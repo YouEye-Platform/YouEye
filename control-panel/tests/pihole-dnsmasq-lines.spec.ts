@@ -50,13 +50,16 @@ function load(options: { exitCode?: number; loadAfter?: number | null; initial?:
   };
   let now = 0;
   const clock = { now: () => now };
-  runInNewContext(source, {
-    exports, fetch, AbortSignal, console: { log() {}, warn() {}, error() {} },
+  // Each copy of the module in a function of its own, all in one realm (as Next.js loads a module once per bundle).
+  const second: Record<string, unknown> = {};
+  runInNewContext(`(function (exports) {${source}\n})(exports); (function (exports) {${source}\n})(second);`, {
+    exports, second, fetch, AbortSignal, console: { log() {}, warn() {}, error() {} },
     Date: { now: () => clock.now() }, JSON, Promise, Set,
     setTimeout: (fn: () => void, ms: number) => { now += ms; fn(); },
     require: withRealOperations((id: string) => { if (!(id in modules)) throw new Error(`unexpected module ${id}`); return modules[id]; }),
   });
-  return { api: exports as Record<string, (...args: string[]) => Promise<void>>, state };
+  type Api = Record<string, (...args: string[]) => Promise<void>>;
+  return { api: exports as Api, otherCopy: second as Api, state };
 }
 
 test('DNS lines are written with pihole-FTL --config, never the API Pi-hole refuses them on', async () => {
@@ -81,4 +84,117 @@ test('removing a domain that has no lines writes nothing', async () => {
   const { api, state } = load({ initial: ['server=/lan/192.0.2.9'] });
   await api.removeDomainDNS('box.example');
   assert.equal(state.execs.length, 0);
+});
+
+test('the address Pi-hole gives each of the box\'s names, in the order asked; a name without a line is left out', async () => {
+  const { api } = load({ initial: ['server=/lan/192.0.2.1', 'address=/Home.Example.Test/192.0.2.20', 'address=/id.old.example.test/192.0.2.21',
+    'address=/blocked.example.test/#', 'address=/bad.example.test/999.1.1.1'] });
+  const getNameAddresses = api.getNameAddresses as unknown as (names: string[]) => Promise<Array<{ name: string; ip: string }>>;
+  // A line whose address is not a well-formed IPv4 one (999.1.1.1) is left out like a missing one.
+  assert.equal(JSON.stringify(await getNameAddresses(['id.old.example.test', 'home.example.test', 'missing.example.test', 'blocked.example.test', 'bad.example.test', 'home.example.test'])),
+    JSON.stringify([{ name: 'id.old.example.test', ip: '192.0.2.21' }, { name: 'home.example.test', ip: '192.0.2.20' }]));
+});
+
+test('host records for the box\'s names: owned ones replaced, others kept, a write only when the set changes', async () => {
+  const owner = 'host-record=nas.box.example,alias.box.example,192.0.2.50';
+  const mark = ' # YouEye box host record';
+  const { api, state } = load({ initial: ['server=/lan/192.0.2.9', 'address=/box.example/192.0.2.10', owner,
+    `host-record=gone.box.example,192.0.2.10${mark}`] });
+  const setBoxHostRecords = api.setBoxHostRecords as unknown as
+    (records: Array<{ name: string; ip: string }>) => Promise<boolean>;
+  const records = [{ name: 'notes.box.example', ip: '192.0.2.10' }, { name: 'id.Box.Example', ip: '192.0.2.10' },
+    { name: 'alias.box.example', ip: '192.0.2.10' }];
+  assert.equal(await setBoxHostRecords(records), true);
+  assert.equal(JSON.stringify(state.ftl), JSON.stringify(['server=/lan/192.0.2.9', 'address=/box.example/192.0.2.10',
+    owner, `host-record=id.box.example,192.0.2.10${mark}`, `host-record=notes.box.example,192.0.2.10${mark}`]));
+  // The same set in another order, or the lines moved by a later address= write: nothing written.
+  state.ftl = [`host-record=notes.box.example,192.0.2.10${mark}`, 'server=/lan/192.0.2.9', owner,
+    `host-record=id.box.example,192.0.2.10${mark}`, 'address=/box.example/192.0.2.10'];
+  assert.equal(await setBoxHostRecords([...records].reverse()), false);
+  assert.equal(state.execs.length, 1);
+  await assert.rejects(setBoxHostRecords([{ name: 'bad name', ip: '192.0.2.10' }]), /Invalid host record/);
+  await assert.rejects(setBoxHostRecords([{ name: 'box.example', ip: '2001:db8::1' }]), /Invalid host record/);
+  assert.equal(state.execs.length, 1);
+  assert.equal(await setBoxHostRecords([]), true);
+  assert.equal(JSON.stringify(state.ftl), JSON.stringify(['server=/lan/192.0.2.9', owner, 'address=/box.example/192.0.2.10']));
+});
+
+test('two line writes at once both land: each reads what the other wrote', async () => {
+  const { api, state } = load({ initial: ['server=/lan/192.0.2.9'] });
+  const setBoxHostRecords = api.setBoxHostRecords as unknown as (records: Array<{ name: string; ip: string }>) => Promise<boolean>;
+  await Promise.all([api.setDomainDNS('box.example', '192.0.2.10'),
+    setBoxHostRecords([{ name: 'box.example', ip: '192.0.2.10' }])]);
+  assert.equal(JSON.stringify(state.ftl), JSON.stringify(['server=/lan/192.0.2.9', 'address=/box.example/192.0.2.10',
+    'host-record=box.example,192.0.2.10 # YouEye box host record']));
+});
+
+test('two copies of the module (a route bundle and the health pass) share the one queue of line writes', async () => {
+  const { api, otherCopy, state } = load({ initial: ['server=/lan/192.0.2.9'] });
+  await Promise.all([api.setDomainDNS('box.example', '192.0.2.10'),
+    (otherCopy.setBoxHostRecords as unknown as (records: Array<{ name: string; ip: string }>) => Promise<boolean>)(
+      [{ name: 'id.box.example', ip: '192.0.2.10' }])]);
+  assert.equal(JSON.stringify(state.ftl), JSON.stringify(['server=/lan/192.0.2.9', 'address=/box.example/192.0.2.10',
+    'host-record=id.box.example,192.0.2.10 # YouEye box host record']));
+});
+
+test('the route and startup share one login, release it when idle and retry an expired session only once', async () => {
+  const source = ts.transpileModule(readFileSync('src/lib/apps/pihole-api.ts', 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  let logins = 0;
+  let rejected = false;
+  let full = false;
+  const closed: string[] = [];
+  const shared = {};
+  const timers = new Set<() => void>();
+  const runTimers = () => { for (const fn of timers) fn(); timers.clear(); };
+  const fake = async (url: string, init: RequestInit) => {
+    assert.doesNotMatch(url, /sid=/);
+    if (init.method === 'POST') {
+      if (full) return new Response(null, { status: 429 });
+      return Response.json({ session: { valid: true, sid: String(++logins), csrf: 'c' } });
+    }
+    const sid = new Headers(init.headers).get('X-FTL-SID')!;
+    if (init.method === 'DELETE') {
+      closed.push(sid);
+      return new Response(null, { status: 204 });
+    }
+    assert.equal(sid, String(logins));
+    return Response.json({}, { status: rejected ? 401 : 200 });
+  };
+  function bundle() {
+    const exports = {} as typeof import('../src/lib/apps/pihole-api');
+    const modules: Record<string, unknown> = {
+      '@/lib/incus/container-ip': { getContainerIP: async () => 'localhost' },
+      '@/lib/incus/operations': {},
+      '@/lib/apps/secrets': { getPiholePassword: async () => 'test' },
+      '@/lib/apps/manifest': { PIHOLE_MANIFEST: { containerName: 'test' } },
+    };
+    runInNewContext(source, {
+      exports, globalThis: shared, AbortSignal, fetch: fake, require: (id: string) => modules[id],
+      setTimeout(fn: () => void) { timers.add(fn); return { fn, unref() {} }; },
+      clearTimeout(timer: { fn: () => void }) { timers.delete(timer.fn); },
+    });
+    return exports.piholeRequest;
+  }
+  const startup = bundle(), route = bundle();
+  await Promise.all([startup('/api/info/version'), route('/api/config/dns')]);
+  assert.equal(logins, 1);
+  const read = route('/api/config/dns');
+  await read;
+  assert.equal(timers.size, 1);
+  runTimers();
+  assert.deepEqual(closed, ['1']);
+  full = true;
+  await assert.rejects(route('/api/config/dns'), { name: 'PiholeBusyError' });
+  full = false;
+  rejected = true;
+  await assert.rejects(startup('/api/info/version'), /401/);
+  assert.equal(logins, 3);
+  assert.equal(timers.size, 0);
+  rejected = false;
+  await route('/api/info/version');
+  assert.equal(logins, 4);
+  runTimers();
+  assert.deepEqual(closed, ['1', '4']);
 });

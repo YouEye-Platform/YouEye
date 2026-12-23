@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"net"
 	"os"
 	"os/exec"
@@ -34,6 +35,7 @@ type applianceConsoleSnapshot struct {
 	Slot                string
 	Stage               string
 	Detail              string
+	HasRadio            bool
 	NetworkPhase        string
 	NetworkDetail       string
 	IPv4Address         string
@@ -280,13 +282,13 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 	}
 	address := snapshot.IPv4Address
 	if address == "" {
-		address = "waiting for wired IPv4"
+		address = "waiting for IPv4"
 	}
 	localName := valueOr(snapshot.LocalName, "youeye.local")
 	setup := ""
 	switch {
 	case snapshot.IPv4Address == "":
-		setup = "Setup       waiting for wired IPv4"
+		setup = "Setup       waiting for IPv4"
 	case !snapshot.Complete:
 		setup = fmt.Sprintf("Watch at    http://%s or http://%s", localName, snapshot.IPv4Address)
 	case snapshot.ConsoleUnclaimed:
@@ -356,10 +358,14 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 			fmt.Sprintf("Open https://%s/settings/reset-owner and enter it.", valueOr(box, "<this box's IP address>")),
 			"The code is valid 24 hours, once.", "")
 	}
+	networkTitle := "Configure and test wired network"
+	if snapshot.HasRadio {
+		networkTitle = "Configure Wi-Fi or Ethernet"
+	}
 	if snapshot.ConsoleUnclaimed && !snapshot.ConsoleRootPassword {
-		tail = append(tail, theme.Key.Render("N")+"  Configure and test wired network (until the box has an admin)")
+		tail = append(tail, theme.Key.Render("N")+"  "+networkTitle+" (until the box has an admin)")
 	} else if snapshot.ConsoleRootPassword {
-		tail = append(tail, theme.Key.Render("N")+"  Configure and test wired network (root password required)")
+		tail = append(tail, theme.Key.Render("N")+"  "+networkTitle+" (root password required)")
 	} else {
 		tail = append(tail, "Net setup   on Ctrl+Alt+F2: sudo youeye-installer network")
 	}
@@ -486,14 +492,24 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 			snapshot.Detail = safeConsoleText(progress.Detail, 100)
 		}
 	})
-	readConsoleJSON(filepath.Join(root, "bootstrap/network-status.json"), func(raw []byte) {
+	networkStatus := "bootstrap/network-status.json"
+	var selected *wifi.Profile
+	if wifi.Supported() {
+		snapshot.HasRadio = wifi.Radio("").State != "no-radio"
+		if p, err := wifi.Load(filepath.Join(root, "bootstrap")); err == nil {
+			selected = &p
+			networkStatus = "bootstrap/wifi-status.json"
+			snapshot.NetworkDetail = "Wi-Fi (" + safeConsoleText(p.SSID, 32) + ")"
+		}
+	}
+	readConsoleJSON(filepath.Join(root, networkStatus), func(raw []byte) {
 		var status struct {
 			Phase  string `json:"phase"`
 			Detail string `json:"detail"`
 		}
 		if json.Unmarshal(raw, &status) == nil {
 			snapshot.NetworkPhase = safeConsoleText(status.Phase, 48)
-			snapshot.NetworkDetail = safeConsoleText(status.Detail, 100)
+			snapshot.NetworkDetail = strings.TrimSpace(snapshot.NetworkDetail + " " + safeConsoleText(status.Detail, 100))
 		}
 	})
 	// Console access: only whether root has a password and password SSH is
@@ -568,8 +584,10 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 	if info, err := os.Stat(filepath.Join(root, "first-deploy/complete")); err == nil && info.Mode().IsRegular() {
 		snapshot.Complete = true
 	}
-	if interfaces, err := netInterfaces(); err == nil {
-		snapshot.IPv4Address = interfaces
+	if selected != nil {
+		snapshot.liveWiFi(wifi.Radio(selected.MAC), netInterfaces)
+	} else {
+		snapshot.IPv4Address, _ = netInterfaces("")
 	}
 	snapshot.LocalName = consoleLocalName(time.Now())
 	snapshot.CAFingerprint = consoleCAFingerprint(filepath.Join(root, "tls/root.crt"))
@@ -607,8 +625,41 @@ func readOwnerResetCode(stateRoot, runDir string, now time.Time) string {
 	return code
 }
 
-func netInterfaces() (string, error) {
-	interfaces, err := net.InterfaceAddrs()
+// On a deployed box the boot check may be days old. Only the saved
+// adapter with carrier, a default route and IPv4 can still be ready.
+func (s *applianceConsoleSnapshot) liveWiFi(r wifi.Result, address func(string) (string, error)) {
+	s.IPv4Address = ""
+	if r.State == "ready" && r.Adapter != "" {
+		if ip, err := address(r.Adapter); err == nil {
+			s.IPv4Address = ip
+		}
+	}
+	if s.IPv4Address == "" && s.NetworkPhase == "ready" {
+		s.NetworkPhase = "waiting for Wi-Fi"
+	} else if s.IPv4Address != "" && (s.NetworkPhase == "waiting for Wi-Fi" || s.Complete && s.NetworkPhase == "starting") {
+		s.NetworkPhase = "ready"
+	}
+}
+
+func netInterfaces(selected string) (string, error) {
+	// Prefer the route owner. A bridge address cannot open setup on the LAN.
+	routes, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return "", err
+	}
+	var interfaces []net.Addr
+	for _, line := range strings.Split(string(routes), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 8 || fields[1] != "00000000" || fields[7] != "00000000" || (selected != "" && fields[0] != selected) {
+			continue
+		}
+		iface, e := net.InterfaceByName(fields[0])
+		if e != nil || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagRunning == 0 {
+			continue
+		}
+		interfaces, err = iface.Addrs()
+		break
+	}
 	if err != nil {
 		return "", err
 	}

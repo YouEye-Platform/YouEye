@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { accountItems } from '../../packages/account/items';
 import assert from 'node:assert/strict';
 
 // The menu's own rules (no "Manage your account", the 76 px picture, the responsive width, Light/Dark/Auto)
@@ -37,4 +38,15 @@ test('the phone sheet is the shared account sheet with the notifications and Edi
   assert.match(src, /accountItems\(\{ surface: "sheet", apps: true, notifications: true, editHome: !!onEditHome \}\)/);
   assert.match(src, /notifications=\{<NotificationBell embedded inSheet /);
   assert.match(src, /<AccountLocaleProvider locale=\{locale\}>/);
+});
+
+test("Show me around follows settings for dashboard people on both surfaces", () => {
+  for (const surface of ["sheet", "panel"] as const) {
+    for (const baseUrl of ["", "https://box.example.test/"]) {
+      const items = accountItems({ surface, baseUrl, appSettings: { name: "Notes", href: "/notes" } });
+      assert.deepEqual(items[items.findIndex(item => item.key === "app-settings") + 1],
+        { key: "walkthrough", kind: "link", href: baseUrl.replace(/\/$/, "") + "/?walkthrough=1" });
+      assert.equal(accountItems({ surface, baseUrl, hasUserContext: false }).length, 2);
+    }
+  }
 });

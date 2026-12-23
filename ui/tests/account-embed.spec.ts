@@ -12,6 +12,7 @@ import { ThemeProvider } from "next-themes";
 import {
   accountAppFor,
   accountMessages,
+  driveAccountApp,
   accountPanelMaxHeight,
   accountPanelPosition,
   isAccountHostOrigin,
@@ -177,7 +178,8 @@ test("the panel: the shared rows in order, the app's settings row, links in the 
   assert.match(html, /anna@example\.test/);
   assert.match(html, /Hi, Anna/);
   const order = [...html.matchAll(/data-account-item="([a-z-]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(order, ["timeline", "settings", "app-settings", "appearance", "sign-out"]);
+  assert.match(html, /href="\/\?walkthrough=1" target="_top"/);
+  assert.deepEqual(order, ["timeline", "settings", "app-settings", "walkthrough", "appearance", "sign-out"]);
   assert.match(html, /href="\/settings\/apps\/notes\?tab=app-settings" target="_top"/);
   assert.match(html, /Notes settings/);
   assert.match(html, /href="\/timeline" target="_top"/);
@@ -194,7 +196,8 @@ test("the panel: the shared rows in order, the app's settings row, links in the 
 test("an app that is not a registered native app gets no settings row", () => {
   const html = render({ appSettings: null });
   const order = [...html.matchAll(/data-account-item="([a-z-]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(order, ["timeline", "settings", "appearance", "sign-out"]);
+  assert.match(html, /href="\/\?walkthrough=1" target="_top"/);
+  assert.deepEqual(order, ["timeline", "settings", "walkthrough", "appearance", "sign-out"]);
   assert.doesNotMatch(html, /settings\/apps\//);
 });
 
@@ -202,7 +205,8 @@ test("the sheet: places, the dashboard's own notifications, appearance and sign 
   const html = render({ surface: "sheet", appSettings: { name: "Notes", href: "/settings/apps/notes?tab=app-settings" } }, "ru");
   assert.match(html, /data-account-embed="sheet"/);
   const order = [...html.matchAll(/data-account-item="([a-z-]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(order, ["home", "apps", "timeline", "settings", "app-settings", "appearance", "sign-out"]);
+  assert.match(html, /href="\/\?walkthrough=1" target="_top"/);
+  assert.deepEqual(order, ["home", "apps", "timeline", "settings", "app-settings", "walkthrough", "appearance", "sign-out"]);
   assert.match(html, /Здравствуйте, Anna/);
   assert.match(html, /Настройки Notes/);
   assert.match(html, /id="account-sheet-notifications"/);
@@ -215,8 +219,10 @@ test("the page: signed out answers with the sign-in page; the app row and the ho
   const page = readFileSync(path.join(root, "src/app/embed/account/page.tsx"), "utf8");
   assert.match(page, /redirect\(isSSOConfigured\(\) \? `\/api\/auth\/sso\?redirect=\$\{encodeURIComponent\(back\)\}` : "\/login"\);/);
   assert.match(page, /const back = `\/embed\/account\?\$\{new URLSearchParams\(/);
-  assert.match(page, /const app = accountAppFor\(params\.app, apps\);/);
-  assert.match(page, /const appOrigin = app \? publicAppOrigin\(app\.subdomain, publicBaseDomain\(requestHeaders\.get\("host"\), false\)\) : null;/);
+  assert.match(page, /const app = drive \? null : accountAppFor\(params\.app, apps\);/);
+  assert.match(page, /const appOrigin = drive \? drive\.appOrigin : app \? publicAppOrigin\(app\.subdomain, publicBaseDomain\(requestHeaders\.get\("host"\), false\)\) : null;/);
+  // Drive's pages: their origin only when Drive is this person's (the keeper's list), the row for an admin.
+  assert.match(page, /driveAccountApp\(params\.app, driveUrlFor\(await getDrivePages\(\)\.catch\(\(\) => null\), user\?\.identityId\), session\.isAdmin\)/);
   assert.match(page, /export const dynamic = "force-dynamic";/);
   // The sign-in guard in front of every page also covers this one: /embed is no public route.
   const middleware = readFileSync(path.join(root, "src/proxy.ts"), "utf8");
@@ -261,4 +267,18 @@ test("a short window: the panel ends 12 px above the window's bottom and scrolls
   assert.match(menu, /max-h-\[var\(--radix-popover-content-available-height\)\]/);
   assert.match(menu, /\$\{POPOVER_PANEL_CLASS\}/);
   assert.match(menu, /const POPOVER_PANEL_CLASS = ACCOUNT_PANEL_CLASS\.replace\("overflow-hidden", "overflow-x-hidden overflow-y-auto"\);/);
+});
+
+test("Drive's pages: Drive settings for an admin, the menu talks to Drive's origin, nothing when Drive is not theirs", () => {
+  const drive = "https://drive.box.example.test";
+  assert.deepEqual(driveAccountApp("drive", drive, true), { appSettings: { name: "Drive", href: "/settings/drive" }, appOrigin: drive });
+  // Someone who is not an admin: no settings row, but the menu still answers Drive's pages.
+  assert.deepEqual(driveAccountApp("drive", drive, false), { appSettings: null, appOrigin: drive });
+  // Drive not set up, or not this person's: nothing (the menu then talks only to the frame's parent as reported).
+  assert.equal(driveAccountApp("drive", null, true), null);
+  assert.equal(driveAccountApp("notes", drive, true), null);
+  assert.equal(driveAccountApp(undefined, drive, true), null);
+  // Drive's origin is a direct subdomain of the dashboard, so the menu takes it as its host.
+  assert.equal(resolveAccountHostOrigin({ appOrigin: drive, ancestorOrigin: drive, dashboardOrigin: dashboard }), drive);
+  assert.equal(resolveAccountHostOrigin({ appOrigin: drive, ancestorOrigin: notes, dashboardOrigin: dashboard }), drive);
 });

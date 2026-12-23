@@ -464,3 +464,23 @@ test('the Control Panel start hook runs the setup server convergence', async () 
   const source = readFileSync(new URL('../src/instrumentation.ts', import.meta.url), 'utf8');
   assert.match(source, /startSetupHttpServerConvergence\(\)/);
 });
+
+test('the strip route drops the agent bridge key, and an older box\'s strip route gets the full list once', async () => {
+  assert.ok(STRIPPED_REQUEST_HEADERS.includes('X-Agent-Bridge-Token'));
+  const strip = (config: CaddyConfig) => config.apps!.http!.servers!.srv0.routes!.find((r) => r['@id'] === 'security-header-strip')!;
+  await withFixtures(adaptedCaddyfile(), async (current) => {
+    await ensureHeaderStrippingRoute();
+    // The shape a box holds from before the agent bridge: its list without the new header.
+    const old = current();
+    (strip(old).handle![0] as { request: { delete: string[] } }).request.delete = STRIPPED_REQUEST_HEADERS.filter((h) => h !== 'X-Agent-Bridge-Token');
+    await withFixtures(old, async (fixed, writes) => {
+      await ensureHeaderStrippingRoute();
+      assert.deepEqual((strip(fixed()).handle![0] as { request: { delete: string[] } }).request.delete, [...STRIPPED_REQUEST_HEADERS]);
+      assert.equal(fixed().apps!.http!.servers!.srv0.routes!.filter((r) => r['@id'] === 'security-header-strip').length, 1, 'one strip route');
+      assert.equal(fixed().apps!.http!.servers!.srv0.routes![0]['@id'], 'security-header-strip', 'still first');
+      assert.equal(writes(), 1);
+      await ensureHeaderStrippingRoute();
+      assert.equal(writes(), 1, 'no write when already converged');
+    });
+  });
+});

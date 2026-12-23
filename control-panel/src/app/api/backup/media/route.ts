@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { spineClient } from '@/lib/spine/client';
 import { updateBackupConfig } from '@/lib/backup/backup-config';
+import { readRecoveryPointsBack, RecoveryPointsReadBackError } from '@/lib/backup/drive-recovery-list';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,11 +29,32 @@ export async function POST(request: NextRequest) {
         passphrase: body.passphrase,
       }));
     }
+    if (body.action === 'read-drive' && typeof body.mediaId === 'string' && body.mediaId.length <= 256
+      && (body.useStoredPassphrase === true || typeof body.passphrase === 'string')) {
+      // A drive whose list was lost or damaged: its points are read back with the recovery key, typed or stored.
+      if (body.useStoredPassphrase !== true && (body.passphrase.length < 12 || body.passphrase.length > 256)) {
+        return new Response('Recovery key must contain 12 to 256 characters', { status: 400 });
+      }
+      try {
+        const points = await readRecoveryPointsBack(body.mediaId,
+          body.useStoredPassphrase === true ? { useStoredPassphrase: true } : { passphrase: body.passphrase });
+        return NextResponse.json({ status: 'read', count: points.length });
+      } catch (error) {
+        const code = error instanceof RecoveryPointsReadBackError ? error.code : 'failed';
+        return NextResponse.json({ error: error instanceof Error ? error.message : 'Backup drive action failed', code },
+          { status: code === 'wrong-key' ? 422 : code === 'busy' ? 409 : 400 });
+      }
+    }
     if (body.action === 'shared-folders' && typeof body.enabled === 'boolean') {
       // The owner's choice ends the update's rule (shared-folder-choice.ts): it never changes a written value.
       const enabled: boolean = body.enabled;
       await updateBackupConfig(current => ({ ...current, sharedFolders: enabled }));
       return NextResponse.json({ status: 'saved', sharedFolders: body.enabled });
+    }
+    if (body.action === 'home-folders' && typeof body.enabled === 'boolean') {
+      const enabled: boolean = body.enabled;
+      await updateBackupConfig(current => ({ ...current, homeFolders: enabled }));
+      return NextResponse.json({ status: 'saved', homeFolders: enabled });
     }
     if (body.action === 'schedule' && body.enabled === false) {
 	  await updateBackupConfig(current => ({ ...current, enabled: false })).catch(() => null);
@@ -50,6 +72,8 @@ export async function POST(request: NextRequest) {
         targetPath: '',
         // The shared-folders choice is its own; saving the schedule keeps it.
         ...(typeof existing?.sharedFolders === 'boolean' ? { sharedFolders: existing.sharedFolders } : {}),
+        // So is the Home folders choice.
+        ...(typeof existing?.homeFolders === 'boolean' ? { homeFolders: existing.homeFolders } : {}),
         mediaId: body.mediaId,
         selectedApps: body.appIds,
         recoveryKeyStored: true,

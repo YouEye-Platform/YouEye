@@ -28,6 +28,14 @@ import {
   restoreSharedFolders,
   type PreparedSharedFolder,
 } from '@/lib/backup/shared-restore';
+import {
+  discardHomeFolderCopies,
+  parseHomeFolderSelection,
+  prepareHomeFolderCopies,
+  restorableHomeFolders,
+  restoreHomeFolders,
+  type PreparedHomeFolder,
+} from '@/lib/backup/home-restore';
 import { rm } from 'node:fs/promises';
 
 export const dynamic = 'force-dynamic';
@@ -116,11 +124,23 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
       return new Response('Restore selection contains a shared folder this recovery point does not hold', { status: 400 });
     }
   }
-  if (!restoreCore && appIds.length === 0 && sharedFolders.length === 0) {
-    return new Response('Select at least one app or shared folder to restore', { status: 400 });
+  // People's Homes likewise, only when picked, from the point's own copies.
+  const homeFolders = parseHomeFolderSelection(body.homeFolders);
+  if (!homeFolders) return new Response('Restore selection contains an invalid Home folder', { status: 400 });
+  if (homeFolders.length) {
+    const offered = restorableHomeFolders(point, new Map()).map(home => home.person);
+    if (homeFolders.some(person => !offered.includes(person))) {
+      return new Response('Restore selection contains a Home folder this recovery point does not hold', { status: 400 });
+    }
+  }
+  if (!restoreCore && appIds.length === 0 && sharedFolders.length === 0 && homeFolders.length === 0) {
+    return new Response('Select at least one app, shared folder or Home folder to restore', { status: 400 });
   }
   const restoresApps = restoreCore || appIds.length > 0;
+  const picked = [appIds.length ? 'apps' : '', sharedFolders.length ? 'shared folders' : '', homeFolders.length ? 'Home folders' : '']
+    .filter(Boolean);
   const done = restoreCore ? 'Restore completed. The server interface is restarting.'
+    : homeFolders.length ? `Selected ${new Intl.ListFormat('en', { type: 'conjunction' }).format(picked)} restored.`
     : appIds.length && sharedFolders.length ? 'Selected apps and shared folders restored.'
     : appIds.length ? 'Selected apps restored.' : 'Selected shared folders restored.';
 
@@ -157,10 +177,11 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
 	  let preRestore: BackupSetRecord | null = null;
 	  const progress: FullRestoreProgress = { changed: false, stoppedServices: [] };
 	  let sharedCopies: PreparedSharedFolder[] = [];
-	  // Set once the apps and the core are restored: a shared folder that fails after that rolls nothing back.
+	  let homeCopies: PreparedHomeFolder[] = [];
+	  // Set once the apps and the core are restored: a shared folder or Home that fails after that rolls nothing back.
 	  let restored = !restoresApps;
 	  // The watchdog stays out of the core services from here until the restore and its rollback have ended.
-	  const releaseServices = restoreCore ? holdRestoreServices() : () => undefined;
+	  const releaseServices = restoreCore ? await holdRestoreServices() : () => undefined;
 	  // Each step goes to the Control Panel's log, the rollback's too: its events reach no client.
 	  const logged = (phase: string) => (event: BackupEvent) =>
 		console.log(`[restore] ${phase} ${operationId}: ${event.stage}: ${event.message}`);
@@ -170,6 +191,12 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
 		  const installed = await listInstalledApps();
 		  sharedCopies = await withUserOperationLockWait(() => withRestoreLock(() => prepareSharedFolderCopies(
 			{ backupPath, passphrase, groups: sharedFolders, installed },
+			event => send({ status: event.status, stage: event.stage, message: event.message, progress: event.progress }))));
+		}
+		if (homeFolders.length) {
+		  // So is every picked Home's.
+		  homeCopies = await withUserOperationLockWait(() => withRestoreLock(() => prepareHomeFolderCopies(
+			{ backupPath, passphrase, people: homeFolders },
 			event => send({ status: event.status, stage: event.stage, message: event.message, progress: event.progress }))));
 		}
 		if (restoreCore) {
@@ -202,6 +229,8 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
           restored = true;
           // After the apps and the core: the apps on a folder are stopped for its swap and started again.
           if (sharedCopies.length) await restoreSharedFolders(sharedCopies, relay);
+          // Then the Homes, after the people they belong to: Drive is stopped for each swap and started again.
+          if (homeCopies.length) await restoreHomeFolders(homeCopies, relay);
         }));
         const completedAt = new Date().toISOString();
         await writeRestoreStatus({
@@ -222,7 +251,7 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
 		// not being restored; it is tried a second time if it fails. A restore refused before it changed anything is
 		// not rolled back at all.
 		if (restored && restoresApps) {
-		  // The apps and the core are restored; only a shared folder failed, and that one is as it was.
+		  // The apps and the core are restored; only a shared folder or a Home failed, and that one is as it was.
 		  message = `${restoreCore ? 'The server was' : 'The selected apps were'} restored, but ${message}`;
 		  if (restoreCore) {
 			await spineClient.restartControl(5).catch(error => logOperationFailure(`Restore ${operationId} restart`, error));
@@ -270,6 +299,7 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
       } finally {
 		releaseServices();
 		await discardSharedFolderCopies(sharedCopies);
+		await discardHomeFolderCopies(homeCopies);
 		hold.release();
         if (streamOpen) {
           try {

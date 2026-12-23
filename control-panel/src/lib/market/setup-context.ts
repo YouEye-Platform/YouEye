@@ -10,7 +10,11 @@ import { buildCanonicalContext, clearPlatformContextCache } from './platform-env
 import { readAppInputs } from './app-inputs';
 import type { AppManifest, InstallMetadata, VariableContext } from './types';
 
-export type SsoClient = { clientId: string; clientSecret: string; slug: string };
+/**
+ * The app's YouEye ID client for its `${sso.*}` values. `publicIssuer`: the client's issuer kind (identity/issuer.ts),
+ * which `${sso.issuer}` and `${sso.discovery_url}` follow; absent for a client made from the manifest just now.
+ */
+export type SsoClient = { clientId: string; clientSecret: string; slug: string; publicIssuer?: boolean; callbackUrl?: string };
 
 /** The app's secrets by name (missing files are left out; a step using one then fails). */
 export async function readInstalledSecrets(manifest: Pick<AppManifest, 'secrets'>, appId: string): Promise<Record<string, string>> {
@@ -28,7 +32,8 @@ export async function installedSsoClient(meta: InstallMetadata): Promise<SsoClie
   if (!meta.enableSSO || !clientId) return undefined;
   const client = await getClient(clientId);
   if (!client) return undefined;
-  return { clientId, clientSecret: client.client_secret || '', slug: meta.ssoSlug || `youeye-app-${meta.appId}` };
+  return { clientId, clientSecret: client.client_secret || '', slug: meta.ssoSlug || `youeye-app-${meta.appId}`,
+    publicIssuer: client.public_issuer === true, callbackUrl: client.redirect_uris?.[0] };
 }
 
 /**

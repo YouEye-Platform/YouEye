@@ -42,6 +42,7 @@ function fixture() {
       if (id === './mode') return { secureCookieFor: () => true };
       if (id === './cli-token') return { isValidCLIToken: () => false };
       if (id === './rate-limit') return {};
+      if (id === './agent-session') return { agentActingSession: () => undefined };
       return realRequire(id);
     },
   });

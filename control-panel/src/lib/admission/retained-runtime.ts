@@ -88,16 +88,65 @@ export async function verifyRetainedRuntime(binding: RetainedRuntimeBinding) {
 }
 
 /** Copy only after stopping. Never delete the source until provider readback passes. */
-export async function retainRuntime(binding: RetainedRuntimeBinding) {
+export async function retainRuntime(binding: RetainedRuntimeBinding, checkpoint?: string, stagedOperation?: string): Promise<void> {
   validate(binding);
-  if (await read(binding.retainedName)) {
+  const existing = await read(binding.retainedName);
+  if (existing) {
+    if (checkpoint && existing.status === 'Stopped' && existing.config['user.youeye.update_source'] === binding.sourceName) {
+      // A crash after POST can leave the copy with the checkpoint's devices
+      // and labels. Only resume isolation for this installation and source.
+      verifyTags(existing, retentionTags(binding));
+      const source = await read(checkpoint);
+      if (!source || source.status !== 'Stopped' || !source.config['user.youeye.update_operation']
+        || source.config['user.youeye.update_operation'] !== existing.config['user.youeye.update_operation']
+        || source.config['user.youeye.update_source'] !== binding.sourceName) {
+        throw new RetainedRuntimeMismatchError('Retained checkpoint source changed');
+      }
+      verifyTags(source, ownership(binding));
+      rootDevice(existing, binding.pool);
+      return isolateRetainedRoot(binding, existing, rootDevice(source, binding.pool), true);
+    }
+    // An interruption after POST can also leave the canonical source's
+    // devices on the copy. Never touch a foreign or running instance.
+    if (!checkpoint && existing.status === 'Stopped' && existing.config['boot.autostart'] === 'false'
+      && !existing.config['user.youeye.update_operation']
+      && (existing.profiles.length || Object.keys(existing.expanded_devices).length > 1)) {
+      verifyTags(existing, retentionTags(binding));
+      const source = await read(binding.sourceName);
+      if (!source || source.status !== 'Stopped') throw new RetainedRuntimeMismatchError('Retained source changed');
+      verifyTags(source, ownership(binding));
+      rootDevice(existing, binding.pool);
+      return isolateRetainedRoot(binding, existing, rootDevice(source, binding.pool), false);
+    }
     await verifyRetainedRuntime(binding);
+    if (checkpoint) {
+      const source = await read(checkpoint);
+      if (!source || source.status !== 'Stopped' || source.config['user.youeye.update_source'] !== binding.sourceName
+        || !source.config['user.youeye.update_operation']) throw new RetainedRuntimeMismatchError('Checkpoint source changed');
+      verifyTags(source, ownership(binding));
+      rootDevice(source, binding.pool);
+      if (source.config['volatile.base_image'] !== existing.config['volatile.base_image']
+        || source.config['image.id'] !== existing.config['image.id']) {
+        // An older pending delete could stage the failed release. Only
+        // replace a temporary copy under the same operation, never a
+        // published root. The verified source survives an interrupted copy.
+        if (source.config['user.youeye.update_operation'] !== stagedOperation) {
+          throw new RetainedRuntimeMismatchError('Kept runtime differs from the recovery checkpoint');
+        }
+        await deleteRetainedRuntime(binding);
+        return retainRuntime(binding, checkpoint);
+      }
+    }
     return;
   }
-  const source = await read(binding.sourceName);
+  const sourceName = checkpoint ?? binding.sourceName;
+  const source = await read(sourceName);
   if (!source) throw new Error('Source runtime is missing before retention');
   verifyTags(source, ownership(binding));
   const root = rootDevice(source, binding.pool);
+  if (checkpoint && (source.status !== 'Stopped' || source.config['user.youeye.update_source'] !== binding.sourceName)) {
+    throw new RetainedRuntimeMismatchError('Recovery checkpoint is no longer safe to retain');
+  }
   if (source.status !== 'Stopped') {
     // A connection NIC's DHCP client would keep it running past the stop's 30 s.
     await endConnectionDhcpClients(binding.sourceName);
@@ -111,17 +160,25 @@ export async function retainRuntime(binding: RetainedRuntimeBinding) {
   }
   await mutate('POST', '/1.0/instances', {
     name: binding.retainedName, instance_only: true,
-    source: { type: 'copy', source: binding.sourceName },
+    source: { type: 'copy', source: sourceName },
     config: { ...retentionTags(binding), 'boot.autostart': 'false' },
     profiles: [], devices: root, ephemeral: false,
   });
   const copied = await read(binding.retainedName);
   if (!copied || copied.status !== 'Stopped') throw new Error('Retained copy did not remain stopped');
   verifyTags(copied, retentionTags(binding));
+  await isolateRetainedRoot(binding, copied, root, !!checkpoint);
+}
+
+async function isolateRetainedRoot(binding: RetainedRuntimeBinding, copied: Instance, root: Instance['devices'], checkpoint: boolean) {
   // Incus copy can inherit source devices. Replace them explicitly rather than
   // treating the copy request's overrides as evidence of network isolation.
+  const config: Record<string, string> = { ...copied.config, ...retentionTags(binding), 'boot.autostart': 'false' };
+  if (checkpoint) {
+    for (const key of ['update_operation', 'update_source', 'update_restored']) delete config[`user.youeye.${key}`];
+  }
   await mutate('PUT', `/1.0/instances/${binding.retainedName}`, {
-    config: { ...copied.config, ...retentionTags(binding), 'boot.autostart': 'false' },
+    config,
     devices: root, profiles: [], ephemeral: false,
   });
   await verifyRetainedRuntime(binding);

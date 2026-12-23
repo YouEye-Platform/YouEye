@@ -21,28 +21,27 @@ function read(relativePath: string): string {
 
 const engine = read('src/lib/reconfigure/index.ts');
 
-test('reconfigure engine propagates env by exact string replacement (both container models)', () => {
-  // LXD/native apps: /etc/<container>.env rewrite
-  assert.match(engine, /updateContainerEnvFile/);
-  assert.match(engine, /\/etc\/\$\{containerName\}\.env/);
-  // OCI/market apps: Incus environment.* config rewrite
-  assert.match(engine, /updateContainerEnvConfig/);
-  assert.match(engine, /key\.startsWith\('environment\.'\)/);
-  // Exact replacement, never regex/secret-rotating re-resolution
-  assert.match(engine, /function replaceAll\(/);
-  // The dead pre-0.5.6 path resolved `${install.*}` templates from
-  // manifest.containers[].environment and missed env files entirely.
-  assert.doesNotMatch(engine, /template\.includes\('\$\{install\./);
-});
-
-test('reconfigure engine refreshes manifest config files (replace existing, render missing)', () => {
-  assert.match(engine, /refreshConfigFiles/);
-  assert.match(engine, /writeConfigFileToStorage\(/);
-  assert.match(engine, /readConfigFile\(target\.containerName, cf, ctx, volumes\)/);
-  assert.match(engine, /target\.type === 'oci'/);
-  assert.match(engine, /meta\.storageVolumes/);
+test('reconfigure engine renders each app again for the new names, as an app update does', () => {
+  // The installed manifest's templates with the box's current context and the app's stored values.
+  assert.match(engine, /async function renameRender\(/);
+  assert.match(engine, /await buildCanonicalContext\(manifest,\s+\{ appId, subdomain: meta\.subdomain, domain: newDomain,/);
+  assert.match(engine, /updateConfigurationContext\(manifest, environments, \{ \.\.\.canonical, secret \},/);
+  // Every template for a rename (a language change picks only what uses the language: applyLanguageToApp).
+  assert.match(engine, /templateRenders\(manifest, meta, ctx, options\.uses \?\? \(\(\) => true\)\)/);
+  assert.match(engine, /await renameRender\(meta, manifest, newDomain, identityOrigins\?\.\[1\]\)/);
+  assert.match(engine, /await rename\.writer\.writeContainer\(render\)/);
+  assert.match(engine, /await writeAllConfigFiles\(render\.files, name, render\.containerName, rename\.ctx, render\.volumes\)/);
   assert.match(engine, /readFrozenUpdateManifest/);
   assert.doesNotMatch(engine, /fetchManifestFromSource|fetchManifest\(/);
+  // No reverse matching of installed text: the old matcher is gone.
+  assert.doesNotMatch(engine, /rewriteAppUrls|matchAppUrlChange|renderAppUrlChange/);
+  // Only an app whose installed manifest is gone gets the old domain replaced (both container models).
+  assert.match(engine, /updateContainerEnvFile/);
+  assert.match(engine, /\/etc\/\$\{containerName\}\.env/);
+  assert.match(engine, /updateContainerEnvConfig/);
+  assert.match(engine, /key\.startsWith\('environment\.'\)/);
+  assert.match(engine, /function replaceAll\(/);
+  assert.doesNotMatch(engine, /template\.includes\('\$\{install\./);
 });
 
 test('reconfigure engine applies an explicit TLS target for the new name', () => {
@@ -101,7 +100,7 @@ test('reconfigure route sanitizes wire input — bundle targets are programmatic
 test('post-setup apply endpoints exist for names and domain bundles', () => {
   // The bundle's identity and certificate are installed by lib/youeye-names/apply.ts (shared with the box finishing
   // an unfinished change by itself).
-  const namesApply = read('src/app/api/tls/youeye-names/apply/route.ts') + read('src/lib/youeye-names/apply.ts');
+  const namesApply = read('src/app/api/tls/youeye-names/apply/route.ts') + read('src/lib/youeye-names/change-stream.ts') + read('src/lib/youeye-names/apply.ts');
   assert.match(namesApply, /applyBundleIdentity/);
   assert.match(namesApply, /parseNamesBundle/);
   assert.match(namesApply, /validateCertificateMaterial/);

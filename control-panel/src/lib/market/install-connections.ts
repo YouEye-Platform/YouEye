@@ -18,6 +18,8 @@ export interface InstallConnectionResult extends InstallConnectionPair {
   state: ConnectionApproval['state'] | 'failed';
   reason?: string;
   waitingFor?: string;
+  /** With `setup-failed`: the person has no working key for this app (the dialog asks for one). */
+  needsKey?: string;
 }
 
 type Emit = (status: InstallEvent['status'], message: string) => void;
@@ -36,7 +38,7 @@ async function appName(appId: string, names: Map<string, string>): Promise<strin
  * reported and left, and a failed approval keeps its suggestion with the reason.
  */
 export async function makeInstallConnections(
-  appId: string, name: string, pairs: InstallConnectionPair[], emit: Emit,
+  appId: string, name: string, pairs: InstallConnectionPair[], emit: Emit, options: { person?: string } = {},
 ): Promise<InstallConnectionResult[]> {
   const names = new Map([[appId, name]]);
   const results: InstallConnectionResult[] = [];
@@ -58,11 +60,15 @@ export async function makeInstallConnections(
     }
     emit('running', `Connecting ${pair}…`);
     try {
-      const approval = await approveConnection(suggestion);
+      const approval = await approveConnection(suggestion, false, options.person ? { person: options.person } : {});
       results.push({ from, to, state: approval.state,
-        ...(approval.reason ? { reason: approval.reason } : {}), ...(approval.waitingFor ? { waitingFor: approval.waitingFor } : {}) });
+        ...(approval.reason ? { reason: approval.reason } : {}), ...(approval.waitingFor ? { waitingFor: approval.waitingFor } : {}),
+        ...(approval.needsKey ? { needsKey: approval.needsKey } : {}) });
       if (approval.state === 'connected') emit('success', `Connected ${pair}`);
-      else if (approval.state === 'setup-failed') {
+      else if (approval.state === 'setup-failed' && approval.needsKey) {
+        // The install dialog asks for the key (it reads the connection's `needsKey`); the CLI says where to add it.
+        emit('warning', `Connected ${pair}, but it needs a key for ${await appName(approval.needsKey, names)}: ${approval.reason ?? ''}`);
+      } else if (approval.state === 'setup-failed') {
         emit('warning', `Connected ${pair}, but its setup failed: ${approval.reason ?? 'no reason given'}. Try again in Settings → Apps → Connections.`);
       } else {
         emit('success', `Connected ${pair}; it is set up when ${await appName(approval.waitingFor ?? to, names)} starts`);
@@ -123,9 +129,9 @@ export function installConnectionsLine(
 /** `makeInstallConnections`, then `installConnectionsLine` over the suggestions as they are then. Never throws. */
 export async function finishInstallConnections(
   appId: string, name: string, pairs: InstallConnectionPair[], emit: Emit,
-  options: { bundle?: { members: string[]; connections: InstallConnectionPair[] } } = {},
+  options: { bundle?: { members: string[]; connections: InstallConnectionPair[] }; person?: string } = {},
 ): Promise<InstallConnectionResult[]> {
-  const results = pairs.length ? await makeInstallConnections(appId, name, pairs, emit) : [];
+  const results = pairs.length ? await makeInstallConnections(appId, name, pairs, emit, options.person ? { person: options.person } : {}) : [];
   try {
     const line = installConnectionsLine(appId, results, await listSuggestions(), options);
     if (line) emit(line.status, line.message);

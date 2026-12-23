@@ -10,6 +10,7 @@ import { ServerNameWidget } from "./server-name-widget";
 import { BookmarksWidget } from "./bookmarks-widget";
 import { ClockWidget } from "./clock-widget";
 import { AppWidget } from "./app-widget";
+import { DriveWidget } from "./drive-widget";
 import type { ComponentType } from "react";
 
 export interface WidgetComponentProps {
@@ -125,6 +126,15 @@ export const WIDGET_CATALOG: WidgetMeta[] = [
         default: true,
       },
     ],
+  },
+  {
+    id: "drive",
+    name: "Drive",
+    description: "Your Home in Drive and the space it uses; opens Drive",
+    category: "built-in",
+    component: DriveWidget,
+    defaultSize: { width: 16, height: 8 },
+    minSize: { width: 10, height: 6 },
   },
 ];
 

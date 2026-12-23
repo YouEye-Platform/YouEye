@@ -70,7 +70,9 @@ export async function POST(request: NextRequest) {
     // The uninstaller decides from the app's install.json (never the live catalog):
     // delete-data removes the app's own database and role, volumes, secrets and CA directory.
     const appId = body.appId;
-    if (body.force === true) {
+    const { pendingRemovalUpdate } = await import('@/lib/market/update-removal');
+    const pending = pendingRemovalUpdate(appId);
+    if (body.force === true && !pending) {
       // For what the normal removal refuses (a broken install record or ownership data): remove what carries this
       // app's id and recorded installation id, and report exactly what was and wasn't removed.
       // Only for a broken or unfinished install: an intact app goes through the normal removal, which keeps its
@@ -85,7 +87,8 @@ export async function POST(request: NextRequest) {
         ...(kept ? { code: 'kept_during_removal' } : {}), ...(cleaned.unresolved.length === 0 ? cancelQueued(appId) : {}) },
         { status: cleaned.unresolved.length === 0 ? 200 : 409 });
     }
-    const result = await withUserOperationLockWait(() => uninstallApp(appId, { keepData }));
+    const result = await withUserOperationLockWait(() => uninstallApp(appId,
+      { keepData, ...(pending ? { recoveryId: pending.id } : {}) }));
     if (!result.success) {
       logOperationFailure(`Uninstall of ${appId}`, new Error(result.errors.join('; ')));
     }
@@ -93,10 +96,14 @@ export async function POST(request: NextRequest) {
       emitEvent('app.uninstalled', { appId: body.appId, keepData });
     }
     const cancelled = result.success ? cancelQueued(appId) : {};
-    return NextResponse.json({ ...result, ...(result.keptForKeepRequest ? { code: 'kept_during_removal' } : {}), ...cancelled },
+    return NextResponse.json({ ...result, ...(result.keptForKeepRequest ? { code: 'kept_during_removal' }
+      : !pending && result.errors.some(line => line.startsWith('No install record')) ? { code: 'broken_install' } : {}), ...cancelled },
       { status: result.success ? 200 : 409 });
   } catch (err) {
     logOperationFailure(`Uninstall of ${body.appId}`, err);
+    if (err instanceof Error && 'code' in err && err.code === 'recovery_required') {
+      return NextResponse.json({ success: false, errors: [err.message], error: err.message, code: err.code }, { status: 409 });
+    }
     if (isLifecycleBusy(err)) {
       // A keep-data request says whether its keep was recorded before it waited.
       const keepRecorded = keepRecordedOf(err);

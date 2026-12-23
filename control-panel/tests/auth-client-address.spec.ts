@@ -10,10 +10,14 @@ import { afterEach, beforeEach, mock, test } from 'node:test';
 import {
   clientAddressFrom,
   loadPeerRoles,
+  loadPeerRolesThroughSpine,
   normalizeAddress,
   PEER_HEADER,
   PEER_HEADER_FLAG,
+  peerRoles,
   peerRolesFrom,
+  resetPeerRoles,
+  warmPeerRoles,
   type PeerRoles,
   requestClientAddress,
 } from '../src/lib/auth/client-address';
@@ -25,6 +29,8 @@ import {
   signInRetryAfterSeconds,
   signInSucceeded,
 } from '../src/lib/identity/sign-in-limit';
+import { forgetKeptNetworks } from '../src/lib/incus/kept-networks';
+import { announceIncusChange } from '../src/lib/incus/network-changes';
 
 // Not the usual offset on purpose: Caddy's addresses come from Incus, never from a constant.
 const CADDY = '10.80.3.7';
@@ -46,6 +52,8 @@ function request(peer: string | null, headers: Record<string, string> = {}): Hea
 
 beforeEach(() => {
   resetSignInLimits();
+  resetPeerRoles();
+  forgetKeptNetworks();
   mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-23T12:00:00Z') });
 });
 afterEach(() => mock.timers.reset());
@@ -77,18 +85,27 @@ test('peer roles come from Incus: Caddy\'s live addresses, the host\'s bridge ad
   assert.deepEqual([...ROLES.shared].sort(), ['10.76.0.1', HOST, 'fd42:1::1']);
   assert.equal(clientAddressFrom(request('fd42:1::13', { 'x-forwarded-for': '192.168.10.50' }), ROLES), '192.168.10.50');
 
+  forgetKeptNetworks();
   const paths: string[] = [];
   const get = async <T>(path: string) => {
     paths.push(path);
     if (path === '/1.0/instances/youeye-caddy/state') {
       return { type: 'sync', metadata: { network: { eth0: { addresses: [{ family: 'inet', address: '10.76.200.13' }] } } } as T };
     }
-    return { type: 'sync', metadata: [{ managed: true, config: { 'ipv4.address': '10.76.200.1/24' } }] as T };
+    if (path === '/1.0/networks') return { type: 'sync', metadata: ['/1.0/networks/incusbr0', '/1.0/networks/ens18'] as T };
+    if (path === '/1.0/networks/incusbr0') return { type: 'sync', metadata: { managed: true, type: 'bridge', config: { 'ipv4.address': '10.76.200.1/24' } } as T };
+    if (path === '/1.0/networks/ens18') return { type: 'sync', metadata: { managed: false, type: 'physical', config: {} } as T };
+    throw new Error(`unexpected ${path}`);
   };
   const loaded = await loadPeerRoles(get);
-  assert.deepEqual(paths.sort(), ['/1.0/instances/youeye-caddy/state', '/1.0/networks?recursion=1']);
+  assert.deepEqual(paths.sort(), ['/1.0/instances/youeye-caddy/state', '/1.0/networks', '/1.0/networks/ens18', '/1.0/networks/incusbr0']);
   assert.deepEqual([...loaded!.caddy], ['10.76.200.13']);
   assert.deepEqual([...loaded!.shared], ['10.76.200.1']);
+  // The next load reads Caddy and the list of names only: each network is kept.
+  paths.length = 0;
+  assert.deepEqual([...(await loadPeerRoles(get))!.shared], ['10.76.200.1']);
+  assert.deepEqual(paths.sort(), ['/1.0/instances/youeye-caddy/state', '/1.0/networks']);
+  forgetKeptNetworks();
 
   // Caddy unreadable (Incus down, no Caddy, no address): unknown, so no per-address key at all.
   assert.equal(await loadPeerRoles(async () => { throw new Error('incus down'); }), null);
@@ -129,6 +146,14 @@ test('the host\'s bridge address (every NATing app, the UI) is no client: one ap
   // A browser through Caddy is another source: the owner's right password works at once.
   const browser = beginSignInAttempt('owner', clientAddressFrom(request(CADDY, { 'x-forwarded-for': '192.168.10.50' }), ROLES));
   assert.equal(browser.allowed, true);
+});
+
+test('roles that lack a network (partial) give an unknown peer no address: it may be a bridge not read yet', () => {
+  const partial = { ...ROLES, partial: true };
+  assert.equal(clientAddressFrom(request('10.76.0.2'), partial), null);
+  assert.equal(clientAddressFrom(request(HOST), partial), null);
+  assert.equal(clientAddressFrom(request(CADDY, { 'x-forwarded-for': '192.168.10.192' }), partial), '192.168.10.192', 'Caddy still counts');
+  assert.equal(clientAddressFrom(request('10.76.0.2'), ROLES), '10.76.0.2', 'whole roles key it again');
 });
 
 test('loopback and no peer are no client address; local callers are never limited by address', () => {
@@ -199,6 +224,183 @@ test("an app's forged X-Forwarded-For neither dodges nor resets YouEye ID's per-
   assert.equal(beginSignInAttempt('owner', clientAddressFrom(request('10.76.1.2'), ROLES)).allowed, true);
 });
 
+/** A loader that answers only when released, counting its loads. */
+function slowLoader(roles: PeerRoles | null = ROLES) {
+  const pending: Array<() => void> = [];
+  const loader = {
+    loads: 0,
+    load: () => {
+      loader.loads += 1;
+      return new Promise<PeerRoles | null>((resolve) => { pending.push(() => resolve(roles)); });
+    },
+    release: async () => {
+      for (const done of pending.splice(0)) done();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+  };
+  return loader;
+}
+
+test('kept roles answer at once when stale; one refresh runs behind them', async () => {
+  const loader = slowLoader();
+  const first = peerRoles(CADDY, loader.load, Date.now());
+  assert.equal(loader.loads, 1, 'no roles yet: the first request waits for the first load');
+  await loader.release();
+  assert.equal(await first, ROLES);
+
+  mock.timers.tick(61_000);
+  const stale = await Promise.race([
+    peerRoles(CADDY, loader.load, Date.now()),
+    new Promise((resolve) => setImmediate(() => resolve('waited'))),
+  ]);
+  assert.equal(stale, ROLES, 'a stale cache answers without waiting for Incus');
+  assert.equal(loader.loads, 2, 'and starts one refresh');
+  for (let i = 0; i < 5; i++) assert.equal(await peerRoles(HOST, loader.load, Date.now()), ROLES);
+  assert.equal(loader.loads, 2, 'one refresh at a time');
+  await loader.release();
+  assert.equal(await peerRoles(CADDY, loader.load, Date.now()), ROLES);
+  assert.equal(loader.loads, 2, 'the refreshed roles are fresh again');
+});
+
+test('a peer no role knows waits for a refresh once the roles are older than 5 s', async () => {
+  const fresh = peerRolesFrom({ network: { eth0: { addresses: [{ address: '10.80.3.9' }] } } }, []);
+  let roles: PeerRoles = ROLES;
+  let loads = 0;
+  const load = async () => { loads += 1; return roles; };
+  await peerRoles(CADDY, load, Date.now());
+  assert.equal(loads, 1);
+  mock.timers.tick(2_000);
+  assert.equal(await peerRoles('10.80.3.9', load, Date.now()), ROLES, 'younger than 5 s: no new load');
+  assert.equal(loads, 1);
+  mock.timers.tick(4_000);
+  roles = fresh;
+  assert.equal(await peerRoles('10.80.3.9', load, Date.now()), fresh, 'Caddy restarted with a new address: found at once');
+  assert.equal(loads, 2);
+  roles = null as unknown as PeerRoles;
+  mock.timers.tick(6_000);
+  assert.equal(await peerRoles('10.76.9.9', async () => { loads += 1; return null; }, Date.now()), fresh,
+    'Incus unreadable: the kept roles stay');
+});
+
+test('after a network change (an app install or removal) or a change to Caddy, the next request waits for a refresh', async () => {
+  let loads = 0;
+  const load = async () => { loads += 1; return ROLES; };
+  await peerRoles(CADDY, load, Date.now());
+  assert.equal(loads, 1);
+  await peerRoles(CADDY, load, Date.now());
+  assert.equal(loads, 1, 'fresh roles: no load');
+  announceIncusChange({ network: 'yeapp7' });
+  assert.equal(await peerRoles(CADDY, load, Date.now()), ROLES);
+  assert.equal(loads, 2, 'read again before the answer');
+  await peerRoles(CADDY, load, Date.now());
+  assert.equal(loads, 2);
+  announceIncusChange({ instance: 'memos' });
+  await peerRoles(CADDY, load, Date.now());
+  assert.equal(loads, 2, "another app's instance is not a role change");
+  announceIncusChange({ instance: 'youeye-caddy' });
+  await peerRoles(CADDY, load, Date.now());
+  assert.equal(loads, 3, "Caddy's NICs changed");
+});
+
+test('roles older than 5 minutes (a quiet box) are read again before they are used', async () => {
+  let loads = 0;
+  const load = async () => { loads += 1; return ROLES; };
+  await peerRoles(CADDY, load, Date.now());
+  mock.timers.tick(4 * 60_000);
+  await peerRoles(CADDY, load, Date.now());
+  assert.equal(loads, 2, 'stale: a refresh behind the answer');
+  await new Promise((resolve) => setImmediate(resolve));
+  mock.timers.tick(60 * 60_000);
+  let waited = false;
+  await peerRoles(CADDY, async () => { await new Promise((resolve) => setImmediate(resolve)); waited = true; loads += 1; return ROLES; }, Date.now());
+  assert.equal(waited, true);
+  assert.equal(loads, 3);
+});
+
+test('a change during a refresh: the request waits for the refresh that follows it, one load at a time', async () => {
+  const loader = slowLoader();
+  const first = peerRoles(CADDY, loader.load, Date.now());
+  await loader.release();
+  await first;
+  mock.timers.tick(61_000);
+  await peerRoles(CADDY, loader.load, Date.now());
+  assert.equal(loader.loads, 2, 'a background refresh is running');
+  announceIncusChange({ network: 'yeapp8' });
+  announceIncusChange({ network: 'yeapp9' });
+  let answered = 0;
+  const waiting = [1, 2, 3].map(() => peerRoles(CADDY, loader.load, Date.now()).then((roles) => { answered += 1; return roles; }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(loader.loads, 2, 'still one load at a time');
+  await loader.release();
+  assert.equal(loader.loads, 3, 'one more load follows the one the changes came during');
+  assert.equal(answered, 0, 'the requests wait for it');
+  await loader.release();
+  assert.deepEqual(await Promise.all(waiting), [ROLES, ROLES, ROLES]);
+  await peerRoles(CADDY, loader.load, Date.now());
+  assert.equal(loader.loads, 3, 'and then the roles are fresh');
+
+  // No roles yet and changes keep coming (installs right after a start): requests share the loads, and the
+  // answers are used and kept, not thrown away.
+  resetPeerRoles();
+  const busy = slowLoader();
+  const early = peerRoles(CADDY, busy.load, Date.now());
+  announceIncusChange({ network: 'yeapp10' });
+  const late = peerRoles(HOST, busy.load, Date.now());
+  assert.equal(busy.loads, 1);
+  let lateAnswered = false;
+  void late.then(() => { lateAnswered = true; });
+  await busy.release();
+  assert.equal(await early, ROLES, 'the request from before the change takes the first load');
+  assert.equal(busy.loads, 2, 'the follow-up load');
+  assert.equal(lateAnswered, false, 'the request after the change waits for the follow-up');
+  await busy.release();
+  assert.equal(await late, ROLES);
+  assert.equal(await peerRoles(CADDY, async () => { throw new Error('not asked'); }, Date.now()), ROLES);
+});
+
+test('a partial read (one network unreadable) keeps the last shared addresses and is read again after 5 s', async () => {
+  let loads = 0;
+  await peerRoles(CADDY, async () => { loads += 1; return ROLES; }, Date.now());
+  mock.timers.tick(61_000);
+  const partial: PeerRoles = { caddy: ROLES.caddy, shared: new Set(['10.76.0.1']), partial: true };
+  await peerRoles(CADDY, async () => { loads += 1; return partial; }, Date.now());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(loads, 2);
+  const kept = await peerRoles(CADDY, async () => { throw new Error('not asked yet'); }, Date.now());
+  assert.ok(kept!.shared.has(HOST), "the host's bridge address stays shared");
+  assert.equal(clientAddressFrom(request(HOST), kept), null);
+  mock.timers.tick(5_000);
+  await peerRoles(CADDY, async () => { loads += 1; return ROLES; }, Date.now());
+  assert.equal(loads, 3, 'looked at again after 5 s');
+
+  forgetKeptNetworks();
+  const get = async <T>(path: string) => {
+    if (path === '/1.0/instances/youeye-caddy/state') return { type: 'sync', metadata: { network: { eth0: { addresses: [{ address: CADDY }] } } } as T };
+    if (path === '/1.0/networks') return { type: 'sync', metadata: ['/1.0/networks/incusbr0'] as T };
+    return { type: 'error', error: 'busy', error_code: 503 };
+  };
+  assert.equal((await loadPeerRoles(get))!.partial, true);
+  forgetKeptNetworks();
+});
+
+test("Spine's partial answer is passed on; a load waits at most 3 s for networks it never read", async () => {
+  const through = await loadPeerRolesThroughSpine(async () => ({ caddy: [CADDY], shared: [HOST], partial: true }));
+  assert.equal(through!.partial, true);
+  assert.equal((await loadPeerRolesThroughSpine(async () => ({ caddy: [CADDY], shared: [HOST] })))!.partial, undefined);
+
+  forgetKeptNetworks();
+  const get = async <T>(path: string) => {
+    if (path === '/1.0/instances/youeye-caddy/state') return { type: 'sync', metadata: { network: { eth0: { addresses: [{ address: CADDY }] } } } as T };
+    return new Promise<never>(() => undefined);
+  };
+  const started = performance.now();
+  const roles = await loadPeerRoles(get);
+  const waited = performance.now() - started;
+  assert.ok(waited >= 2_900 && waited < 4_800, `waited ${Math.round(waited)} ms`);
+  assert.equal(roles!.partial, true);
+  assert.deepEqual([...roles!.caddy], [CADDY]);
+});
+
 function sources(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {
     const path = join(dir, name);
@@ -206,6 +408,21 @@ function sources(dir: string): string[] {
     return /\.(ts|tsx)$/.test(name) ? [path] : [];
   });
 }
+
+test('the start-up load is tried again until it gives roles (Spine\'s door can come a moment after the start), then stops', async () => {
+  let loads = 0;
+  const roles = await warmPeerRoles(async () => { loads += 1; return loads < 3 ? null : ROLES; }, 1);
+  assert.equal(loads, 3);
+  assert.equal(roles, ROLES);
+  loads = 0;
+  assert.equal(await peerRoles(CADDY, async () => { loads += 1; return ROLES; }), ROLES);
+  assert.equal(loads, 0, 'the warmed roles answer the first request');
+
+  resetPeerRoles();
+  loads = 0;
+  assert.equal(await warmPeerRoles(async () => { loads += 1; throw new Error('no door'); }, 1, 4), null);
+  assert.equal(loads, 4, 'a bounded number of tries');
+});
 
 test('only client-address.ts reads a client address header; the limited routes use it', () => {
   const readers = sources(join(root, 'src'))

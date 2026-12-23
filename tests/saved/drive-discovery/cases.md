@@ -1,0 +1,24 @@
+# Drive discovery and backup disks
+
+- A box name with accents, spaces and XML punctuation keeps its display name and gets a DNS label.
+- A rename or stopping SMB replaces the previous records. With no usable label the box keeps its mDNS name.
+- Discovery ignores other device types, mismatched IDs, malformed messages and packets over 32 KiB.
+- A backup disk stays private to the device login and disappears from Samba when turned off.
+- Disabling backups cannot lower the saved limit. Enabling checks usage against each existing disk.
+- Soft removal and disabling keep backups. Final removal and explicit admin deletion remove the chosen disk.
+- Someone missing without a removal (older settings restored) keeps their disk; only a disk marked at the removal goes.
+- A refused removal, and a restore, take the mark away again.
+- A disk is made beside its Home. While its storage is away nobody gets a second one and nothing is deleted.
+- A new Home takes the uid of the person's kept disk, and never one another disk has.
+- A disk whose limit can't be changed, or was changed during an update, is served with the limit it has.
+- A failed pass, or an Incus that doesn't answer, leaves the announcement as it was.
+- Phones use the SMB server address. Only Macs with a disk see Time Machine instructions.
+- If Drive fails to reload when a disk goes away, the keeper retries before detaching the volume, and the rest of the pass goes on.
+- A keeper pass sends the actual SMB status to Spine. An older Spine answering 404 does not interrupt the pass.
+- A disk whose file system ends at the limit tells the Mac what is really free; the maximum size is only for one that doesn't.
+- A removal that fails after it happened keeps the marks on the Home and the disk.
+- With two people, a disk Drive could not prepare is asked for again while the other one is served.
+- The disk of someone who can't use Drive doesn't stop a smaller limit for the others.
+- While another device has the box's name, Windows is told Avahi's own name, and the box's name once its record is held.
+- A name with only digits, a hexadecimal number or `localhost` gives no host name. Letters such as ß, ø and ł are folded.
+- No app can take the ports of Windows discovery (UDP 3702, TCP 5357).

@@ -18,6 +18,21 @@ import (
 const coreSelectionRequiredPath = "/usr/share/youeye/core-selection-required"
 
 func prepareCoreInstallInput(ctx context.Context, input applianceInstallInput, bundle verifiedApplianceBundle, client *http.Client, required bool) (applianceInstallInput, error) {
+	if input.Offline != nil {
+		if input.CoreRelease == nil && input.Operation != "resume" {
+			// An offline installer installs its own release, online or not,
+			// and the box follows the bundle's channel afterwards.
+			input.CoreRelease = input.Offline.selection()
+			policy := input.Offline.policy()
+			policy.ServiceSelection = input.ReleasePolicy.ServiceSelection
+			input.ReleasePolicy = policy
+			input.AnswerPath = ""
+		} else if input.CoreRelease == nil || input.CoreRelease.ManifestSHA256 != input.Offline.digest {
+			// Another release was chosen (an answer naming it): its files
+			// come from the network, as with an ordinary installer.
+			input.Offline = nil
+		}
+	}
 	if input.CoreRelease == nil && !required {
 		return input, nil
 	}

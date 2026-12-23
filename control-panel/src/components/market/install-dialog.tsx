@@ -1,4 +1,6 @@
 'use client';
+import { IncompleteData } from './incomplete-data';
+import type { MissingAppData } from '@/lib/market/missing-data';
 import {useLocale} from "next-intl";
 
 
@@ -32,9 +34,11 @@ import { homeNetworkInstallChoice } from '@/lib/market/usb-choices';
 import { NO_DEVICE, UsbSlotPicker, useHomeNetworkHint, useHostDevices, useLanAccessHint } from '@/components/market/app-devices';
 import { gpuInstallChoice, gpuLowMemory, useGpuHint, useHostGpu } from '@/components/market/app-gpu';
 import { InputFields, inputProblem, missingInputs, typedInputs, useInputProblemText, type InputValues } from '@/components/market/app-inputs';
+import { SignInFields, signInDraftProblems, signInRequest, type SignInDraft } from '@/components/market/app-sign-in';
 import { InstallPorts, installPortChoices, installPortsReady, keptOwnerPorts, keptPortChoices, useBoxPorts, useProtocolText, type KeptPort, type PortChoices } from '@/components/market/app-ports';
 import { displayAppVersion } from '@/lib/version';
 import { InstallConnections, defaultConnectChoices, tickedConnections, type ConnectChoices } from '@/components/market/install-connections';
+import { HouseholdFolderLines, useFolderRefusals } from '@/components/market/household-folder-lines';
 
 interface InstallDialogProps {
   app: MarketApp;
@@ -104,8 +108,10 @@ function formatBytes(value: number | null): string {
 
   const t = useTranslations('market');
   const marketStore = useInterfaceTranslations('marketStore');
+  const householdText = useInterfaceTranslations('householdFolders');
+  const folderRefusals = useFolderRefusals();
   const tc = useTranslations('common');
-  const [retainedData, setRetainedData] = useState<{ retained: boolean; canAdopt?: boolean; version?: string; existingAccess?: { publicAccess: boolean; mode?: string; onlyMeAtInstall?: boolean; people?: string[] } | null; ports?: KeptPort[] }>();
+  const [retainedData, setRetainedData] = useState<{ retained: boolean; canAdopt?: boolean; missingData?: MissingAppData; version?: string; existingAccess?: { publicAccess: boolean; mode?: string; onlyMeAtInstall?: boolean; people?: string[] } | null; ports?: KeptPort[] }>();
   const [adoptRetainedData, setAdoptRetainedData] = useState(false);
   useEffect(() => {
     let cancelled = false;
@@ -182,6 +188,8 @@ function formatBytes(value: number | null): string {
   const [usbPicks, setUsbPicks] = useState<Record<string, string>>({});
   // The values the app asks the owner for (`inputs:`); required ones must be typed before Install.
   const [inputValues, setInputValues] = useState<InputValues>({});
+  // The sign-in the owner may choose (`credentials[].choose`): empty fields keep the default name and a generated password.
+  const [signInDrafts, setSignInDrafts] = useState<Record<string, SignInDraft>>({});
   const inputProblemText = useInputProblemText();
   // Host ports: each on its own number unless another app holds it (the owner picks another, or leaves it closed).
   const appPorts = app.ports ?? [];
@@ -289,6 +297,12 @@ function formatBytes(value: number | null): string {
   const keepsInputs = Boolean(retainedData?.retained && adoptRetainedData);
   const inputsMissing = !keepsInputs && missingInputs(app.inputs, inputValues).length > 0;
   const inputInvalid = inputProblem(inputValues);
+  // Over kept data the app keeps its sign-in: only an entry the box renders again (`change: restart`) takes a new one,
+  // and its fields start empty (a typed one replaces the kept one); one the app keeps in its own data is just named.
+  const signInPrompts = app.signIn ?? [];
+  const signInChoosable = keepsInputs ? signInPrompts.filter((prompt) => prompt.choose.change === 'restart') : signInPrompts;
+  const signInKeptOnly = keepsInputs ? signInPrompts.filter((prompt) => prompt.choose.change !== 'restart') : [];
+  const signInInvalid = signInChoosable.some((prompt) => signInDraftProblems(prompt, signInDrafts[prompt.id]).length > 0);
   // The same check the install makes: YouEye AI has a model for the picked group. Said before Install, with a way on:
   // no group has one (aiNoModel: AI off, or Settings → AI), or the picked one has none while another has (pick it).
   const aiChecked = supportsAI && useAISettings && !aiGroupsLoading && !aiGroupsError;
@@ -296,7 +310,7 @@ function formatBytes(value: number | null): string {
   const aiGroupNoModel = aiChecked && !aiNoModel && Boolean(aiGroupId)
     && !installAIGroupUsable(aiGroups.find((group) => group.id === aiGroupId));
   const installDisabled =
-    inputsMissing || Boolean(inputInvalid) ||
+    inputsMissing || Boolean(inputInvalid) || signInInvalid ||
     !displayName.trim() ||
     !subdomain.trim() ||
     !directConsent ||
@@ -342,6 +356,8 @@ function formatBytes(value: number | null): string {
       ...(appPorts.length && installPortChoices(portChoices) ? { ports: installPortChoices(portChoices) } : {}),
       ...(usbSlotsOfApp.length ? { usb: Object.fromEntries(Object.entries(usbPicks).filter(([, value]) => value !== NO_DEVICE)) } : {}),
       ...(app.inputs?.length ? { inputs: typedInputs(inputValues) } : {}),
+      ...(signInChoosable.length && Object.keys(signInRequest(signInChoosable, signInDrafts, (prompt) => keepsInputs ? null : prompt.username)).length
+        ? { signIn: signInRequest(signInChoosable, signInDrafts, (prompt) => keepsInputs ? null : prompt.username) } : {}),
       ...(connections?.connectNow?.length ? { connections: tickedConnections(connections.connectNow, connectChoices) } : {}),
       aiSettings: supportsAI
         ? { enabled: useAISettings, ...(useAISettings ? { modelGroupId: aiGroupId } : {}) }
@@ -400,6 +416,7 @@ function formatBytes(value: number | null): string {
       : `${marketStore('install.onlyUsersOff', { app: app.name, host: fullUrl.replace(/^https:\/\//, '') })}${youEyeSignIn ? ` ${marketStore('install.onlyUsersOffSignIn', { site: siteName })}` : ''}`;
   const otherIntegrations = app.integrations?.filter((integration) => integration.id !== loginIntegration?.id) ?? [];
   const internetChoice = !!connections?.internet?.needsInternet;
+  const foldersRefused = (connections?.householdFolders?.problems.length ?? 0) > 0;
   const blockedByRetained = !retainedData || (retainedData.retained && (!retainedData.canAdopt || !adoptRetainedData));
 
   // One row of the dialog: a label, a line about it, and its switch.
@@ -442,16 +459,18 @@ function formatBytes(value: number | null): string {
             <Alert>
               <AlertTitle>{translateInterface("m9d7821eaa7d7")}</AlertTitle>
               <AlertDescription>
-                <p>{translateInterface("m502211a79754", {version: retainedData.version ? displayAppVersion(retainedData.version, app.integration === "native") : translateInterface("ma191bf55dd89")})}</p>
-                {retainedData.canAdopt ? (
-                  <label className="mt-3 flex items-center gap-2">
-                    <input type="checkbox" checked={adoptRetainedData} onChange={event => {
-                      setAdoptRetainedData(event.target.checked);
-                      // The kept data brings its ports back: the dialog starts from them, as the reinstall does.
-                      setPortChoices(event.target.checked ? keptPortChoices(app, keptPorts) : {});
-                    }} />
-                    {translateInterface("mc6c504da789d")}</label>
-                ) : <p className="mt-2">{translateInterface("mb6d7676c3f6f")}</p>}
+                {retainedData.missingData ? <IncompleteData missing={retainedData.missingData} /> : <>
+                  <p>{translateInterface("m502211a79754", {version: retainedData.version ? displayAppVersion(retainedData.version, app.integration === "native") : translateInterface("ma191bf55dd89")})}</p>
+                  {retainedData.canAdopt ? (
+                    <label className="mt-3 flex items-center gap-2">
+                      <input type="checkbox" checked={adoptRetainedData} onChange={event => {
+                        setAdoptRetainedData(event.target.checked);
+                        // The kept data brings its ports back: the dialog starts from them, as the reinstall does.
+                        setPortChoices(event.target.checked ? keptPortChoices(app, keptPorts) : {});
+                      }} />
+                      {translateInterface("mc6c504da789d")}</label>
+                  ) : <p className="mt-2">{translateInterface("mb6d7676c3f6f")}</p>}
+                </>}
               </AlertDescription>
             </Alert>
           )}
@@ -506,6 +525,19 @@ function formatBytes(value: number | null): string {
             </Alert>
           )}
 
+          {connections?.householdFolders && (connections.householdFolders.problems.length > 0 ? (
+            <Alert variant="destructive" role="alert">
+              <AlertDescription>{householdText("refused", { app: displayName || app.name,
+                reason: folderRefusals(connections.householdFolders.refusals) })}</AlertDescription>
+            </Alert>
+          ) : (connections.householdFolders.view.folders.length > 0 || connections.householdFolders.view.whole.length > 0) && (
+            <section aria-labelledby="install-household" className="settings-section">
+              <h3 id="install-household" className="settings-section-title">{householdText("title")}</h3>
+              <HouseholdFolderLines app={displayName || app.name} view={connections.householdFolders.view} tense="install"
+                internet={internetChoice && allowInternet} className="space-y-1 px-1 text-[13px] leading-relaxed text-muted-foreground" />
+            </section>
+          ))}
+
           {(app.inputs?.length ?? 0) > 0 && (
             <section aria-labelledby="install-inputs" className="settings-section">
               <h3 id="install-inputs" className="settings-section-title">{marketStore("inputs.installTitle", { app: displayName || app.name })}</h3>
@@ -516,6 +548,35 @@ function formatBytes(value: number | null): string {
                 help={{ url: fullUrl, fqdn: `${subdomain}.${domain}`, subdomain, name: displayName || app.name, domain, siteName }}
                 onChange={(name, value) => setInputValues((current) => ({ ...current, [name]: value }))} />
               {inputInvalid && <p role="alert" className="mt-2 text-[13px] text-destructive">{inputProblemText(inputInvalid, app.inputs ?? [])}</p>}
+            </section>
+          )}
+
+          {signInPrompts.length > 0 && (
+            <section aria-labelledby="install-sign-in" className="settings-section">
+              <h3 id="install-sign-in" className="settings-section-title">{marketStore("signIn.installTitle", { app: displayName || app.name })}</h3>
+              <p className="mb-3 text-[13px] leading-relaxed text-muted-foreground">
+                {marketStore(keepsInputs ? "signIn.installHintKept" : "signIn.installHint", { app: displayName || app.name })}
+              </p>
+              <div className="space-y-5">
+                {signInChoosable.map((prompt) => (
+                  <div key={prompt.id} className="min-w-0 space-y-2">
+                    {signInPrompts.length > 1 && <p className="text-sm font-medium text-foreground">{prompt.label}</p>}
+                    <SignInFields prompt={prompt} draft={signInDrafts[prompt.id]} idPrefix="install-sign-in"
+                      usernameShown={keepsInputs ? '' : prompt.username}
+                      passwordHint={marketStore(keepsInputs ? "signIn.passwordKeep" : "signIn.passwordGenerated")}
+                      onChange={(draft) => setSignInDrafts((current) => ({ ...current, [prompt.id]: draft }))} />
+                    <p className="text-[13px] leading-relaxed text-muted-foreground">
+                      {marketStore(prompt.choose.change === 'restart' ? "signIn.changeLaterSettings" : "signIn.changeLaterApp",
+                        { app: displayName || app.name })}
+                    </p>
+                  </div>
+                ))}
+                {signInKeptOnly.map((prompt) => (
+                  <p key={prompt.id} className="text-[13px] leading-relaxed text-muted-foreground">
+                    {marketStore("signIn.keptInApp", { label: prompt.label, app: displayName || app.name })}
+                  </p>
+                ))}
+              </div>
             </section>
           )}
 
@@ -743,7 +804,7 @@ function formatBytes(value: number | null): string {
 
         <div className="flex shrink-0 gap-2 border-t px-5 py-3.5 pb-[max(.875rem,env(safe-area-inset-bottom))] sm:justify-end">
           <Button type="button" variant="outline" className="flex-1 rounded-full sm:flex-none" onClick={onClose}>{tc('cancel')}</Button>
-          <Button type="submit" form="install-form" className="flex-1 rounded-full px-6 sm:flex-none" disabled={installDisabled || blockedByRetained}>
+          <Button type="submit" form="install-form" className="flex-1 rounded-full px-6 sm:flex-none" disabled={installDisabled || blockedByRetained || foldersRefused}>
             {t('install')}
           </Button>
         </div>

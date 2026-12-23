@@ -3,13 +3,14 @@
 
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { groupClass, selectClass } from '@/components/settings-shell/app-section';
+import { UNREAD, useLostAnswer, useReads, useWhileWaiting } from '@/components/settings-shell/section-reads';
 import { authenticatedFetch } from '@/lib/api-client';
-import { accessSwitchState, gateBypassMethodsLabel, gateOnlyMessageKey, putOnlyUsers, type GateOnlyReason } from '@/lib/market/public-access';
+import { accessAfterPowerChange, accessSwitchState, entryChoices, gateBypassMethodsLabel, gateOnlyMessageKey, putOnlyUsers, type GateOnlyReason } from '@/lib/market/public-access';
 import type { GateBypassEntry } from '@/lib/admission/gate-bypass';
 import type { AdmissionPolicy, ResourceOwnership } from '../../../../shared/admission';
 
@@ -32,63 +33,98 @@ interface AccessData {
   resources: Array<{ resourceId: string; declaration: ResourceOwnership; state: string }>;
 }
 
+/** Whose data the app keeps in use (not set aside). */
+function dataOwners(data: AccessData) {
+  return [...new Set(data.resources.filter(r => r.state === 'active' || r.state === 'retained')
+    .map(r => r.declaration.identityUserId || r.declaration.ownerId))];
+}
+
 /** How long the switch waits for public access to be applied before it offers to try again. */
 const OPENING_WAIT_MS = 30_000;
 
-export function AppAccessSettings({ appId, appName }: { appId: string; appName?: string }) {
+export function AppAccessSettings({ appId, appName, again = 0, onSignInChanged }: {
+  appId: string; appName?: string;
+  /** Changes when the app was started, stopped or restarted, or the tab was opened: read again then. */
+  again?: number;
+  /** "Sign in with YouEye" was switched: the app's own login is on or off now. */
+  onSignInChanged?: () => void;
+}) {
   const translateInterface = useInterfaceTranslations("interface");
   const marketStore = useInterfaceTranslations("marketStore");
   const settingsApps = useInterfaceTranslations("settingsApps");
 
   const [data, setData] = useState<AccessData | null>(null);
   const [draft, setDraft] = useState<AdmissionPolicy | null>(null);
-  const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [pendingPublic, setPendingPublic] = useState<boolean | null>(null);
-  const [switchError, setSwitchError] = useState('');
+  // Public access is saved and not applied for longer than one waits for it.
+  const [slowToOpen, setSlowToOpen] = useState(false);
   // The switch's last request, so "Try again" repeats it (opening, or closing).
   const [lastOnlyUsers, setLastOnlyUsers] = useState<boolean | null>(null);
   const [attempt, setAttempt] = useState(0);
-  // "Sign in with YouEye": the value on its way (the app restarts), and why it failed.
+  // "Sign in with YouEye": the value on its way (the app restarts).
   const [signInSwitching, setSignInSwitching] = useState<boolean | null>(null);
-  const [signInError, setSignInError] = useState('');
   const url = `/api/market/apps/${encodeURIComponent(appId)}/access`;
   const load = async () => {
     const response = await authenticatedFetch(url);
     if (!response.ok) throw new Error(response.status === 403 ? translateInterface("mf1e67275e7de") : translateInterface("m2c7d5f3825cc"));
     return await response.json() as AccessData;
   };
-  useEffect(() => {
-    let mounted = true;
-    load().then(current => { if (mounted) { setData(current); setDraft(current.policy); } })
-      .catch(err => { if (mounted) setError(err.message); });
-    return () => { mounted = false; };
-  }, [url]);
-  // While public access is saved but not applied, ask again until it is (or offer to try again).
+  const reads = useReads();
+  const [change, { errors, unsure }] = useLostAnswer<AccessData>();
+  const { onlyUsers: switchFailed = '', signIn: signInError = '', ...saveErrors } = errors;
+  const error = Object.values(saveErrors).at(-1) || loadError;
+  const form = useRef({ data, draft });
+  // Saves of who may enter that failed, and that the box may still have made (`entryChoices`, the last one last).
+  const saves = useRef<string[]>([]);
+  useEffect(() => { form.current = { data, draft }; }, [data, draft]);
+  // Who may enter, once saved, is not taken back by the box: what differs later is somebody else's change.
+  const onceMade = (made: (now: AccessData) => boolean) => {
+    let was = false;
+    return (now: AccessData) => (was ||= made(now));
+  };
+  // What the box has now; choices not saved yet stay, unless somebody else changed who may enter.
+  const take = (current: AccessData) => {
+    const next = accessAfterPowerChange(form.current, current, saves.current);
+    // (Each was for the revision shown then: past it, none can be made any more.)
+    if ((current.policy?.revision ?? 0) > (form.current.data?.policy?.revision ?? 0)) saves.current = [];
+    form.current = next;
+    setData(next.data);
+    setDraft(next.draft);
+  };
+  // Read again; a read that fails is said only while nothing is shown.
+  const readAgain = () => {
+    const read = reads.begin();
+    return load().then(current => {
+      if (!read.counts()) return;
+      if (!form.current.data) setLoadError('');
+      take(current);
+      change.seen(current);
+    }).catch(err => { if (read.failed() && !form.current.data) setLoadError(err.message); });
+  };
+  useEffect(() => { void readAgain(); }, [url, again, reads]);
+  useWhileWaiting(((!data && !!loadError) || unsure) && !saving && pendingPublic === null && signInSwitching === null, readAgain, { ...UNREAD, again });
+  // A change that is saved but not applied: the box applies it by itself, so ask until it has.
+  useWhileWaiting(data?.reconciliation === 'pending' && !saving && pendingPublic === null && signInSwitching === null, readAgain,
+    { every: 2000, times: 15, again: attempt + again });
   const waitingForOpen = data?.policy?.publicAccess === true && data.reconciliation !== 'applied';
   useEffect(() => {
     if (!waitingForOpen) return;
-    let stopped = false;
-    const started = Date.now();
-    const timer = setInterval(() => {
-      if (Date.now() - started > OPENING_WAIT_MS) {
-        clearInterval(timer);
-        if (!stopped) setSwitchError(settingsApps("access.stillPending"));
-        return;
-      }
-      load().then(current => {
-        if (stopped) return;
-        setData(current);
-        setDraft(previous => previous && current.policy ? { ...previous, publicAccess: current.policy.publicAccess, revision: current.policy.revision, state: current.policy.state } : current.policy);
-      }).catch(() => {});
-    }, 2000);
-    return () => { stopped = true; clearInterval(timer); };
-  }, [waitingForOpen, url, attempt]);
+    const timer = setTimeout(() => setSlowToOpen(true), OPENING_WAIT_MS);
+    return () => { clearTimeout(timer); setSlowToOpen(false); };
+  }, [waitingForOpen, attempt]);
+  // What went wrong with the switch is no longer so once the box has what was asked for.
+  const switched = data?.reconciliation === 'applied' && data.policy?.publicAccess === !lastOnlyUsers;
+  const switchError = (!switched && switchFailed) || (waitingForOpen && slowToOpen ? settingsApps("access.stillPending") : '');
   const save = async (disposition?: string) => {
     if (!draft || !data?.policy) return;
-    setSaving(true); setError('');
+    const key = disposition ? `aside ${disposition}` : 'save';
+    setSaving(true); setLoadError('');
+    change.begin(key);
+    let response: Response | null = null;
     try {
-      const response = await authenticatedFetch(url, {
+      response = await authenticatedFetch(url, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(disposition
           ? { action: 'retain_quarantined', principalId: disposition, expectedRevision: data.policy.revision }
@@ -97,20 +133,30 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || translateInterface("m9c6efb45910a"));
-      setData(result); setDraft(result.policy);
-    } catch (err) { setError(translateInterface("m9c6efb45910a")); }
+      reads.changed();
+      if (disposition) take(result);
+      else { saves.current = []; setData(result); setDraft(result.policy); }
+    } catch (err) {
+      // (A policy changed elsewhere is what the next save starts from.)
+      if (!disposition && form.current.data?.policy?.revision === data.policy.revision) saves.current.push(entryChoices(draft));
+      change.failed({ key, error: translateInterface("m9c6efb45910a"), answer: response,
+        made: onceMade(now => disposition ? !dataOwners(now).includes(disposition) : !!now.policy && entryChoices(now.policy) === entryChoices(draft)) });
+      await readAgain();
+    }
     finally { setSaving(false); }
   };
   // The switch saves at once: off asks for public access, on closes the app to the policy's people again. A retry
   // reads the policy again first, so a revision conflict resolves instead of repeating.
   const setOnlyUsers = async (onlyUsers: boolean, retry = false) => {
     if (!data?.policy) return;
-    setPendingPublic(!onlyUsers); setSwitchError(''); setLastOnlyUsers(onlyUsers); setAttempt(count => count + 1);
+    setPendingPublic(!onlyUsers); setLastOnlyUsers(onlyUsers); setAttempt(count => count + 1);
+    change.begin('onlyUsers');
+    let response: Response | null = null;
     try {
       const result = await putOnlyUsers({
         load,
         put: async (body) => {
-          const response = await authenticatedFetch(url, {
+          response = await authenticatedFetch(url, {
             method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
           });
           const answer = await response.json();
@@ -118,31 +164,34 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
           return answer as AccessData;
         },
       }, data, onlyUsers, retry);
-      setData(result);
-      setDraft(previous => previous && result.policy ? { ...previous, publicAccess: result.policy.publicAccess, revision: result.policy.revision, state: result.policy.state } : result.policy);
+      reads.changed();
+      take(result);
     } catch (err) {
-      setSwitchError(err instanceof Error ? err.message : translateInterface("m9c6efb45910a"));
+      // Whether the app is open to everyone is what the box says.
+      change.failed({ key: 'onlyUsers', error: err instanceof Error ? err.message : translateInterface("m9c6efb45910a"), answer: response,
+        made: onceMade(now => now.policy?.publicAccess === !onlyUsers) });
+      await readAgain();
     } finally { setPendingPublic(null); }
   };
   // The switch renders the app again and restarts it; the gate follows on the server (closed while it is on).
   const setYouEyeSignIn = async (on: boolean) => {
-    setSignInSwitching(on); setSignInError('');
+    setSignInSwitching(on);
+    change.begin('signIn');
+    let response: Response | null = null;
     try {
-      const response = await authenticatedFetch(url, {
+      response = await authenticatedFetch(url, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'youeye_sign_in', on }),
       });
       const answer = await response.json();
       if (!response.ok) throw new Error(answer.error || translateInterface("m9c6efb45910a"));
-      setData(answer);
-      setDraft(previous => previous && answer.policy ? { ...previous, publicAccess: answer.policy.publicAccess, revision: answer.policy.revision, state: answer.policy.state } : answer.policy);
+      reads.changed();
+      take(answer);
     } catch (err) {
-      setSignInError(err instanceof Error ? err.message : translateInterface("m9c6efb45910a"));
       // A switch that failed half way (the gate closed, the restart failed) changed what the box has: show that.
-      await load().then(current => {
-        setData(current);
-        setDraft(previous => previous && current.policy ? { ...previous, publicAccess: current.policy.publicAccess, revision: current.policy.revision, state: current.policy.state } : current.policy);
-      }).catch(() => undefined);
-    } finally { setSignInSwitching(null); }
+      change.failed({ key: 'signIn', error: err instanceof Error ? err.message : translateInterface("m9c6efb45910a"), answer: response,
+        made: now => now.youeyeSignInOnly?.on === on, turned: () => onSignInChanged?.() });
+      await readAgain();
+    } finally { setSignInSwitching(null); onSignInChanged?.(); }
   };
   const toggle = (field: 'userIds' | 'groupIds', id: string) => {
     if (draft) setDraft({ ...draft, [field]: draft[field].includes(id)
@@ -290,8 +339,7 @@ export function AppAccessSettings({ appId, appName }: { appId: string; appName?:
             })}
           </ul> : <p className="text-sm text-muted-foreground">{translateInterface("m0e2352ed721c")}</p>}
           {(() => {
-            const owners = [...new Set(data.resources.filter(r => r.state === 'active' || r.state === 'retained')
-              .map(r => r.declaration.identityUserId || r.declaration.ownerId))];
+            const owners = dataOwners(data);
             return owners.length > 0 && <div className="space-y-2">
               <p className={hint}>{translateInterface("me81dccf553c2")}</p>
               <div className="flex flex-wrap gap-2">

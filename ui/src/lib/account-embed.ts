@@ -192,3 +192,20 @@ export function accountAppFor(
     settingsHref: `/settings/apps/${encodeURIComponent(app.id)}?tab=app-settings`,
   };
 }
+
+/** The `?app=` Drive's pages send: Drive is the box's own, not an installed app. */
+export const DRIVE_ACCOUNT_APP = "drive";
+
+/**
+ * Drive's row and host in the account menu (`?app=drive`): the menu talks to Drive's pages when they are set up for
+ * this person (`driveOrigin`, from the keeper's word), and an admin gets "Drive settings" (Settings → Drive). Null
+ * when the page is not Drive's or Drive is not this person's.
+ */
+export function driveAccountApp(
+  appId: string | null | undefined,
+  driveOrigin: string | null | undefined,
+  isAdmin: boolean,
+): { appSettings: { name: string; href: string } | null; appOrigin: string } | null {
+  if (String(appId ?? "").trim() !== DRIVE_ACCOUNT_APP || !driveOrigin) return null;
+  return { appSettings: isAdmin ? { name: "Drive", href: "/settings/drive" } : null, appOrigin: driveOrigin };
+}

@@ -1,0 +1,19 @@
+[Unit]
+Description=Join the selected YouEye Wi-Fi network
+After=youeye-wifi-prepare.service systemd-udev-settle.service
+Before=network-online.target
+ConditionPathExists=|/run/youeye-wifi/radio
+ConditionPathExists=|/run/youeye-wifi/waiting
+
+[Service]
+EnvironmentFile=-/run/youeye-wifi/radio
+ExecStartPre=/bin/sh -c 'test ! -e /run/youeye-wifi/waiting || exec /usr/local/bin/youeye network detect'
+ExecStart=/usr/sbin/wpa_supplicant -Dnl80211 -i ${RADIO} -c /run/youeye-wifi/wpa.conf
+Restart=on-failure
+RestartSec=3
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

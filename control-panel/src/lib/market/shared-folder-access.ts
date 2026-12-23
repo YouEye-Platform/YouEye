@@ -243,8 +243,9 @@ export async function ensureAllSharedFolderAccess(): Promise<void> {
   if (passRunning) return;
   passRunning = true;
   try {
-    for (const folder of await listSharedFolderVolumes()) {
-      if (folder.householdAccess === '1') continue;
+    for (const folder of await listSharedFolderVolumes({ sizes: false })) {
+      // One on storage that isn't connected waits for it.
+      if (folder.householdAccess === '1' || folder.available === false) continue;
       const access = await ensureSharedFolderAccess(folder.pool, folder.name);
       if (access.state === 'failed') {
         console.warn(`[shared-folders] Household access for ${folder.name} is not set up yet: ${access.error}`);

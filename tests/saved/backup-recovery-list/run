@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# A backup drive's recovery list: its saved tests (cases.md) and the specs of the list, its read-back and the setup
+# restore. From the repository root:
+#   tests/saved/backup-recovery-list/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$(git -C "$here" rev-parse --show-toplevel)/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test "$here"/*.spec.ts tests/backup-drive-list.spec.ts tests/backups.spec.ts

@@ -41,6 +41,7 @@ function loadAppStatus(respond: (push: Push) => boolean, signals: { timeouts: nu
   return { status: exports as {
     pushProbeStatusToUI(appId: string, state: string): Promise<boolean>;
     pushAppRuntimeStatusToUI(appId: string, status: string): Promise<boolean>;
+    observeUIStart(start: string | null): void;
     UI_STATUS_PUSH_TIMEOUT_MS: number;
     uiStatusForProbe(state: string): string | null;
   }, pushes };
@@ -91,6 +92,24 @@ test('the first check after a start sends every app once, and a push the UI refu
   assert.deepEqual(pushes.map(push => `${push.appId}:${push.status}`), ['notes:healthy', 'notes:healthy', 'wiki:healthy']);
 });
 
+test('after the dashboard restarted, every status is sent once again; the same start sends only changes', async () => {
+  const { status, pushes } = loadAppStatus(() => true);
+  status.observeUIStart('2026-12-18T04:00:00Z');
+  await status.pushProbeStatusToUI('notes', 'running');
+  await status.pushProbeStatusToUI('wiki', 'crash-looping');
+  status.observeUIStart('2026-12-18T04:00:00Z');
+  status.observeUIStart(null); // a round that listed no instances says nothing
+  await status.pushProbeStatusToUI('notes', 'running');
+  await status.pushProbeStatusToUI('wiki', 'crash-looping');
+  assert.equal(pushes.length, 2);
+  status.observeUIStart('2026-12-18T05:30:00Z');
+  await status.pushProbeStatusToUI('notes', 'running');
+  await status.pushProbeStatusToUI('wiki', 'crash-looping');
+  await status.pushProbeStatusToUI('notes', 'running');
+  assert.deepEqual(pushes.map(push => `${push.appId}:${push.status}`),
+    ['notes:healthy', 'wiki:unhealthy', 'notes:healthy', 'wiki:unhealthy']);
+});
+
 test('a push gives up after a few seconds instead of waiting for a dashboard that does not answer', async () => {
   const signals = { timeouts: [] as number[], timedOut: true };
   const { status } = loadAppStatus(() => true, signals);
@@ -109,10 +128,12 @@ function loadHealthChecker(pushDelayMs: number) {
       getAppProbeResults: () => [],
       probeInstalledApps: async () => ['notes', 'wiki', 'cinema'].map(appId => ({ appId, state: 'crash-looping' })),
       resetHealthyBackoff: async () => { events.push('backoff'); },
+      lastListedStart: (name: string) => (name === 'youeye-ui' ? '2026-12-18T04:00:00Z' : null),
     },
     './reconciler': { reconcileApps: async () => { events.push('reconcile'); } },
     '@/lib/health/jittered-timer': { startJitteredLoop: () => () => {} },
     '@/lib/ui/app-status': {
+      observeUIStart: (start: string | null) => { events.push(`ui start ${start}`); },
       pushProbeStatusToUI: async (appId: string) => {
         events.push(`push ${appId}`);
         await new Promise(resolve => setTimeout(resolve, pushDelayMs));
@@ -140,10 +161,10 @@ test('a health check restarts apps first and tells the drawer afterwards, every 
   await checker.refreshHealthCheck();
   const took = Date.now() - started;
   // The restarts never wait for the dashboard.
-  assert.deepEqual(events.slice(0, 2), ['backoff', 'reconcile']);
+  assert.deepEqual(events.slice(0, 3), ['backoff', 'reconcile', 'ui start 2026-12-18T04:00:00Z']);
   // All three pushes start before the first ends: a slow dashboard costs one push's time, not one per app.
-  assert.deepEqual(events.slice(2, 5).sort(), ['push cinema', 'push notes', 'push wiki']);
-  assert.equal(events.length, 8);
+  assert.deepEqual(events.slice(3, 6).sort(), ['push cinema', 'push notes', 'push wiki']);
+  assert.equal(events.length, 9);
   assert.ok(took < 1000, `three 400 ms pushes took ${took} ms: they ran one after another`);
   assert.equal(checker.isHealthCheckInProgress(), false);
 });

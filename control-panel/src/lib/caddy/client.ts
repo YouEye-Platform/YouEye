@@ -36,7 +36,7 @@ import { withCaddyMutation } from './serial';
 import { applyTlsPermission, tlsPermissionOutdated } from './tls-permission';
 import { isUsableIPv4 } from '@/lib/incus/ipv4';
 import { CONTROL_CONTAINER, IDENTITY_CONTAINER, IDENTITY_PORT, identityContainer, type IdentityContainer } from '@/lib/identity/location';
-import { containerExists } from '@/lib/infrastructure/oci-deployer';
+import { containerExists, containerPresent } from '@/lib/infrastructure/oci-deployer';
 import {
   applyClientAddressListenerWrappers,
   applyControlPanelRetry,
@@ -1575,7 +1575,7 @@ export async function ensureSetupHttpServer(containerName: string = 'youeye-cont
  * Security: Ensure a global header-stripping route exists at position 0.
  *
  * Strips service-auth headers (X-YouEye-App, X-YouEye-User, X-App-Slug,
- * X-UI-Bridge-Token) from ALL external requests that enter
+ * X-UI-Bridge-Token, X-Agent-Bridge-Token) from ALL external requests that enter
  * through Caddy. Internal traffic (app→UI via proxy devices) does NOT go
  * through Caddy, so this only affects browser/internet traffic.
  *
@@ -1597,11 +1597,6 @@ export async function ensureHeaderStrippingRoute(): Promise<void> {
 
   const routes = config.apps.http.servers[serverName].routes || [];
 
-  // Already exists? Skip.
-  if (routes.some(r => r['@id'] === 'security-header-strip')) {
-    return;
-  }
-
   // Non-terminal route: strips headers, then falls through to next route.
   // No "match" = matches ALL requests.
   const stripRoute: CaddyRoute = {
@@ -1614,8 +1609,16 @@ export async function ensureHeaderStrippingRoute(): Promise<void> {
     }],
   };
 
-  // Insert at position 0 (before api-ping-route and all host-matched routes)
-  routes.unshift(stripRoute);
+  // Already there: kept, unless it is an older one without a header added since (a box's route is rewritten with the
+  // full list, e.g. X-Agent-Bridge-Token).
+  const existing = routes.findIndex(r => r['@id'] === 'security-header-strip');
+  if (existing >= 0) {
+    if (canonicalJSON(routes[existing]) === canonicalJSON(stripRoute)) return;
+    routes[existing] = stripRoute;
+  } else {
+    // Insert at position 0 (before api-ping-route and all host-matched routes)
+    routes.unshift(stripRoute);
+  }
   config.apps.http.servers[serverName].routes = withLeadingRoutesFirst(routes);
 
   await setConfig(config);
@@ -1894,6 +1897,166 @@ function configurePointerInferenceRoutes(config: CaddyConfig, domain: string, up
   config.apps.http.servers[serverName].routes = replaceManagedRoutes(routes, [inferenceRoute]);
 }
 
+/** youeye-api's apex route: AI agents' /mcp and its OAuth protected-resource metadata (api/internal/server). */
+export const AGENT_API_ROUTE_ID = 'youeye-api-route';
+export const AGENT_API_PORT = 3005;
+export const AGENT_API_PATHS = ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/*', '/mcp', '/mcp/*'];
+
+/**
+ * Route AI agents' paths at the apex to youeye-api when `upstreamDial` is given (a box with a YouEye Name), and take
+ * the route away otherwise: without a certificate every computer trusts, an agent could not sign in safely.
+ */
+export function configureAgentApiRoutes(config: CaddyConfig, domain: string, upstreamDial: string | null): void {
+  if (!config.apps) config.apps = {};
+  if (!config.apps.http) config.apps.http = {};
+  if (!config.apps.http.servers) config.apps.http.servers = {};
+  const serverName = mainServerName(config);
+  if (!config.apps.http.servers[serverName]) {
+    config.apps.http.servers[serverName] = newMainServer();
+  }
+  const server = config.apps.http.servers[serverName];
+  const routes = server.routes || [];
+  if (!upstreamDial) {
+    if (routes.some(route => route['@id'] === AGENT_API_ROUTE_ID)) {
+      server.routes = routes.filter(route => route['@id'] !== AGENT_API_ROUTE_ID);
+    }
+    return;
+  }
+  ensureHTTPSConfig(config, server);
+  ensureTLSSubject(config, domain);
+  const agentRoute: CaddyRoute = {
+    '@id': AGENT_API_ROUTE_ID,
+    match: [{ host: [domain], path: [...AGENT_API_PATHS] }],
+    handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: upstreamDial }] }],
+    terminal: true,
+  };
+  server.routes = replaceManagedRoutes(routes, [agentRoute]);
+}
+
+/** youeye-api's dial on a box with a YouEye Name for `domain` (its static address, so it needs no lookup); else null. */
+export async function agentApiDial(domain: string): Promise<string | null> {
+  const [{ boxHasYouEyeName }, { getSystemStaticIP }] = await Promise.all([
+    import('@/lib/youeye-names/box-name'), import('@/lib/incus/static-ips'),
+  ]);
+  if (!(await boxHasYouEyeName(domain))) return null;
+  const address = await getSystemStaticIP('youeye-api');
+  return address && isUsableIPv4(address) ? `${address}:${AGENT_API_PORT}` : null;
+}
+
+/** Drive's WebDAV at the apex (`https://<domain>/dav/`), served by youeye-drive (api/internal/drive). */
+export const DRIVE_DAV_ROUTE_ID = 'youeye-drive-dav-route';
+export const DRIVE_DAV_PATHS = ['/dav', '/dav/*'];
+/** Drive's own pages at `https://drive.<domain>`, served by youeye-drive too. */
+export const DRIVE_WEB_ROUTE_ID = 'youeye-drive-web-route';
+
+/**
+ * Route WebDAV at the apex and Drive's pages at `drive.<domain>` to youeye-drive. Its devices sign in with their own
+ * passwords (basic auth), and its pages sign people in with YouEye ID themselves, so both routes are outside the
+ * YouEye sign-in, as AI agents' /mcp is. Each is taken away when its dial is null; the pages' route is kept as it is
+ * when its dial is undefined (it could not be worked out now).
+ */
+export function configureDriveRoutes(config: CaddyConfig, domain: string, upstreamDial: string | null, webDial: string | null | undefined): void {
+  if (!config.apps) config.apps = {};
+  if (!config.apps.http) config.apps.http = {};
+  if (!config.apps.http.servers) config.apps.http.servers = {};
+  const serverName = mainServerName(config);
+  if (!config.apps.http.servers[serverName]) {
+    config.apps.http.servers[serverName] = newMainServer();
+  }
+  const server = config.apps.http.servers[serverName];
+  const wanted: CaddyRoute[] = [];
+  if (upstreamDial) {
+    wanted.push({
+      '@id': DRIVE_DAV_ROUTE_ID,
+      match: [{ host: [domain], path: [...DRIVE_DAV_PATHS] }],
+      handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: upstreamDial }] }],
+      terminal: true,
+    });
+  }
+  const keptWeb = webDial === undefined ? (server.routes || []).find(route => route['@id'] === DRIVE_WEB_ROUTE_ID) : undefined;
+  if (keptWeb) wanted.push(keptWeb);
+  if (webDial) {
+    wanted.push({
+      '@id': DRIVE_WEB_ROUTE_ID,
+      match: [{ host: [`drive.${domain}`] }],
+      handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: webDial }] }],
+      terminal: true,
+    });
+  }
+  const ids = new Set(wanted.map(route => route['@id']));
+  const routes = (server.routes || []).filter(route =>
+    (route['@id'] !== DRIVE_DAV_ROUTE_ID && route['@id'] !== DRIVE_WEB_ROUTE_ID) || ids.has(route['@id']));
+  if (!wanted.length) {
+    if (routes.length !== (server.routes || []).length) server.routes = routes;
+    return;
+  }
+  ensureHTTPSConfig(config, server);
+  ensureTLSSubject(config, domain);
+  if (webDial) ensureTLSSubject(config, `drive.${domain}`);
+  server.routes = replaceManagedRoutes(routes, wanted);
+}
+
+/**
+ * Bring only the `drive.<domain>` route up to date (Drive's keeper, after each pass): an app holding that address
+ * that is removed, or one installed that takes it, changes it at once, not at the next start. `webDial` null takes the
+ * route away. True when Caddy's config changed.
+ */
+export async function syncDriveWebRoute(domain: string, webDial: string | null): Promise<boolean> {
+  const dialOf = (route: CaddyRoute | undefined): string | null => {
+    const handler = route?.handle?.[0];
+    return handler?.handler === 'reverse_proxy' ? (handler as ReverseProxyHandler).upstreams?.[0]?.dial ?? null : null;
+  };
+  if (webDial && !domain) throw new Error('Drive\'s pages need the box\'s domain');
+  return withCaddyMutation(async () => {
+    const config = await getConfig();
+    const routes = config.apps?.http?.servers?.[mainServerName(config)]?.routes ?? [];
+    const current = routes.find(route => route['@id'] === DRIVE_WEB_ROUTE_ID);
+    if (!webDial && !current) return false;
+    if (webDial && current && dialOf(current) === webDial
+      && canonicalConfig(current.match) === canonicalConfig([{ host: [`drive.${domain}`] }])) return false;
+    const at = routes.findIndex(route => route['@id'] === DRIVE_DAV_ROUTE_ID);
+    const dav = at >= 0 ? routes[at] : undefined;
+    // Only the pages' route changes: WebDAV is left out here and put back exactly as it was, where it was.
+    configureDriveRoutes(config, domain, null, webDial);
+    if (dav) {
+      const server = config.apps!.http!.servers![mainServerName(config)];
+      const after = server.routes ?? [];
+      after.splice(Math.min(at, after.length), 0, dav);
+      server.routes = after;
+    }
+    await setConfig(config);
+    return true;
+  });
+}
+
+/** youeye-drive's pages dial from its static address, without the app check (`ensureDriveWeb` made it). */
+export async function driveWebAddressDial(): Promise<string | null> {
+  const [{ getSystemStaticIP }, { DRIVE_CONTAINER, DRIVE_WEB_PORT }] = await Promise.all([
+    import('@/lib/incus/static-ips'), import('@/lib/drive/constants'),
+  ]);
+  const address = await getSystemStaticIP(DRIVE_CONTAINER);
+  return address && isUsableIPv4(address) ? `${address}:${DRIVE_WEB_PORT}` : null;
+}
+
+/** youeye-drive's WebDAV dial (its static address, so it needs no lookup); null when it has none. */
+export async function driveDavDial(): Promise<string | null> {
+  const [{ getSystemStaticIP }, { DRIVE_CONTAINER, DRIVE_DAV_PORT }] = await Promise.all([
+    import('@/lib/incus/static-ips'), import('@/lib/drive/constants'),
+  ]);
+  const address = await getSystemStaticIP(DRIVE_CONTAINER);
+  return address && isUsableIPv4(address) ? `${address}:${DRIVE_DAV_PORT}` : null;
+}
+
+/**
+ * youeye-drive's pages dial; null when it has no address, or when an app installed before Drive had pages holds
+ * `drive.<domain>` (the app keeps its address; Drive's pages are then not served).
+ */
+export async function driveWebDial(domain: string): Promise<string | null> {
+  const { driveHostHeldByApp } = await import('@/lib/drive/web');
+  if (await driveHostHeldByApp(domain)) return null;
+  return driveWebAddressDial();
+}
+
 function canonicalConfig(value: unknown): string {
   return JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
@@ -1954,6 +2117,18 @@ export interface ManagedRouteDependencies {
   pointerDeployed: () => Promise<boolean>;
   /** The container YouEye ID runs in (its placement record). */
   identity: () => Promise<IdentityContainer>;
+  /** youeye-api's dial when AI agents are served at this domain (a YouEye Name), else null (agentApiDial). */
+  agentApi: (domain: string) => Promise<string | null>;
+  /** youeye-drive's WebDAV dial (driveDavDial). */
+  driveDav: () => Promise<string | null>;
+  /** youeye-drive's pages dial at this domain (driveWebDial). */
+  driveWeb: (domain: string) => Promise<string | null>;
+  /**
+   * Whether a system container exists (youeye-api, youeye-drive): both are made only after an update commits, while
+   * their static addresses are known before, so a route to one is written only once it is there. It throws when
+   * Incus can't say (containerPresent): the route is then kept as it is, neither added nor taken away.
+   */
+  deployed: (name: string) => Promise<boolean>;
 }
 
 export interface ManagedRouteOptions {
@@ -1985,6 +2160,10 @@ export async function reconcileManagedRoutes(
     verify: (target, config, verifyOptions) => verifyManagedProxy(target, config, 443, verifyOptions),
     pointerDeployed: () => containerExists('youeye-pointer'),
     identity: () => identityContainer(),
+    agentApi: agentApiDial,
+    driveDav: driveDavDial,
+    driveWeb: driveWebDial,
+    deployed: containerPresent,
     ...overrides,
   };
   const operation = managedRouteTail.then(async () => {
@@ -2017,6 +2196,17 @@ export async function reconcileManagedRoutes(
     const candidate = structuredClone(before);
     configureControlSettingsRoutes(candidate, domain, dials.get('youeye-control:3000')!);
     if (pointer) configurePointerInferenceRoutes(candidate, domain, dials.get('youeye-pointer:4002')!);
+    // AI agents' /mcp only on a box with a YouEye Name; its probe is not part of the check (youeye-api is optional).
+    // youeye-api and youeye-drive are made after an update commits: this start may be inside an update that still
+    // rolls back, so their routes are written only once the container is there (ensureCoreContainerRoutes puts them
+    // in then, the health monitor's pass; Drive's keeper the pages' route).
+    const core = await coreContainerDials(domain, dependencies, before);
+    configureAgentApiRoutes(candidate, domain, core.agentApi);
+    // Drive's WebDAV; its probe is not part of the check either.
+    // The pages' route is kept as it is when its dial can't be worked out now (the app list unreadable for a moment):
+    // Drive's keeper brings it up to date at its next pass.
+    configureDriveRoutes(candidate, domain, core.driveDav,
+      core.driveDeployed ? await dependencies.driveWeb(domain).catch(() => undefined) : null);
     rewriteDial(candidate, replacements);
     applyControlPanelRetry(candidate, controlPanelDials(dials.get('youeye-control:3000')!.split(':')[0],
       (await dependencies.resolve(IDENTITY_CONTAINER, IDENTITY_PORT).catch(() => null))?.split(':')[0] ?? null));
@@ -2064,6 +2254,54 @@ export async function reconcileManagedRoutes(
   });
   managedRouteTail = operation.catch(() => undefined);
   return operation;
+}
+
+/** The reverse_proxy dial of the main server's route `id`, or null when there is no such route. */
+function routeDial(config: CaddyConfig, id: string): string | null {
+  const routes = config.apps?.http?.servers?.[mainServerName(config)]?.routes ?? [];
+  const handler = routes.find(route => route['@id'] === id)?.handle?.[0];
+  return handler?.handler === 'reverse_proxy' ? (handler as ReverseProxyHandler).upstreams?.[0]?.dial ?? null : null;
+}
+
+/**
+ * youeye-api's and youeye-drive's WebDAV dials, each null while it can't be given or its container isn't there.
+ * When Incus can't say whether a container is there, it counts as there only if `config` already routes to it: a
+ * moment's Incus error neither takes a working box's route away nor adds one.
+ */
+async function coreContainerDials(domain: string, dependencies: Pick<ManagedRouteDependencies, 'agentApi' | 'driveDav' | 'deployed'>,
+  config: CaddyConfig): Promise<{ agentApi: string | null; driveDav: string | null; driveDeployed: boolean }> {
+  const there = (name: string, ...ids: string[]) =>
+    dependencies.deployed(name).catch(() => ids.some(id => routeDial(config, id) !== null));
+  const agentApi = await dependencies.agentApi(domain).catch(() => null);
+  // Without its static address Drive has no route either (the pages' dial is the same address), so it isn't asked.
+  const driveDav = await dependencies.driveDav().catch(() => null);
+  // Drive's keeper may have written the pages' route before /dav: either one tells that the container was there.
+  const driveDeployed = !!driveDav && await there('youeye-drive', DRIVE_DAV_ROUTE_ID, DRIVE_WEB_ROUTE_ID);
+  return {
+    agentApi: agentApi && await there('youeye-api', AGENT_API_ROUTE_ID) ? agentApi : null,
+    driveDav: driveDeployed ? driveDav : null,
+    driveDeployed,
+  };
+}
+
+/**
+ * Put AI agents' /mcp and Drive's WebDAV routes in once youeye-api and youeye-drive are made (after an update
+ * commits, or again after one is replaced), without waiting for the next start: the start's reconciliation left them
+ * out while the container was not there. It reconciles only when one of the two routes is missing or has another
+ * dial; that reconciliation is the whole one, so it also takes away a route whose container is gone. Takes the Caddy
+ * lock itself. True when it reconciled.
+ */
+export async function ensureCoreContainerRoutes(domain: string, overrides: Partial<ManagedRouteDependencies> = {}): Promise<boolean> {
+  const dependencies = { agentApi: agentApiDial, driveDav: driveDavDial, deployed: containerPresent, read: getConfig, ...overrides };
+  return withCaddyMutation(async () => {
+    const config = await dependencies.read();
+    const wanted = await coreContainerDials(domain, dependencies, config);
+    const missing = (wanted.agentApi && routeDial(config, AGENT_API_ROUTE_ID) !== wanted.agentApi)
+      || (wanted.driveDav && routeDial(config, DRIVE_DAV_ROUTE_ID) !== wanted.driveDav);
+    if (!missing) return false;
+    await reconcileManagedRoutes(domain, overrides);
+    return true;
+  });
 }
 
 /**

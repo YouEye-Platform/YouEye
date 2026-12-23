@@ -48,8 +48,9 @@ async function createClient(manifest: AppManifest, meta: InstallMetadata): Promi
     backchannelLogoutUri: sso.backchannel_logout_path ? `${appUrl}${sso.backchannel_logout_path}` : undefined,
     scopes: oauthScopes(manifest),
     roleClaim: sso.role_claim ?? null,
+    publicIssuer: sso.public_issuer === true,
   });
-  return { clientId: result.clientId, clientSecret: result.clientSecret, slug };
+  return { clientId: result.clientId, clientSecret: result.clientSecret, slug, callbackUrl: redirectUris[0] };
 }
 
 /** Let the app's containers reach YouEye ID (gateway proxy, egress policy, Caddy root CA). */

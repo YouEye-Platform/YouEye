@@ -36,6 +36,7 @@ import {
 import { generateCsr } from './csr';
 import { loadCertificateIntoCaddy } from './fallback';
 import { validateStoredIdentity } from './identity';
+import { keepsNameApart } from './kept';
 import { privateNamesAddress } from './setup-request';
 import { discoverNamesService, namesServiceBinding, validateManagedName, type NamesService } from './service';
 import {
@@ -67,6 +68,11 @@ export interface NamesJobIO {
   loadIntoCaddy(certPem: string, keyPem: string, domains: string[]): Promise<void>;
   store(cert: StoredCert): Promise<void>;
   storedCertificate(): Promise<StoredCert | null>;
+  /** A name got after setup for a box on another address: its certificate is kept apart until the Move (kept.ts). */
+  keepsApart(fqdn: string): Promise<boolean>;
+  keep(cert: StoredCert): Promise<void>;
+  /** Drop the kept copy (the name was released while its certificate was being installed). */
+  dropKept(): Promise<void>;
   heartbeat(name: string, input: HeartbeatInput): Promise<void>;
   delay(ms: number): Promise<void>;
   exclusive<T>(work: () => Promise<T>): Promise<T>;
@@ -86,6 +92,9 @@ export const defaultNamesJobIO: NamesJobIO = {
   loadIntoCaddy: async (certPem, keyPem, domains) => { await loadCertificateIntoCaddy(certPem, keyPem, domains); },
   store: (cert) => tlsStorage.storeCert(cert),
   storedCertificate: () => tlsStorage.getCert(),
+  keepsApart: (fqdn) => keepsNameApart(fqdn),
+  keep: (cert) => tlsStorage.keepNamesCert(cert),
+  dropKept: () => tlsStorage.dropKeptNamesCert(),
   heartbeat: async (name, input) => { await heartbeat(name, input); },
   delay: (ms) => sleep(ms),
   exclusive: (work) => withIndependentCopyExclusion(work),
@@ -403,8 +412,7 @@ async function installNamesCertificate(
   ) throw new NamesJobError('youeye_names_certificate_metadata_mismatch', JOB_MESSAGES.youeye_names_certificate_metadata_mismatch);
   await advance(state.name, 'activating');
   const domains = [...validated.domains];
-  await withCaddyMutation(() => io.loadIntoCaddy(validated.certificateChain, keyPem, domains));
-  await io.store({
+  const certificate: StoredCert = {
     mode: 'manual',
     certPem: validated.certificateChain,
     keyPem,
@@ -412,7 +420,15 @@ async function installNamesCertificate(
     domains,
     expiresAt: validated.expiresAt,
     issuedAt: validated.issuedAt,
-  });
+  };
+  // After setup on another address the box keeps serving its own certificate: the name's waits for the Move.
+  const keptApart = await io.keepsApart(state.fqdn);
+  if (keptApart) {
+    await io.keep(certificate);
+  } else {
+    await withCaddyMutation(() => io.loadIntoCaddy(validated.certificateChain, keyPem, domains));
+    await io.store(certificate);
+  }
   const completedAt = new Date().toISOString();
   let cancelled = false;
   await updateNamesLifecycleState((current) => {
@@ -432,7 +448,11 @@ async function installNamesCertificate(
       lastError: null,
     };
   });
-  if (cancelled) return null;
+  if (cancelled) {
+    // Released meanwhile: a kept copy would be taken for the name's if the same name were got again.
+    if (keptApart) await io.dropKept();
+    return null;
+  }
   console.log(`[youeye-names] certificate for ${state.fqdn} issued in ${Math.round((Date.parse(completedAt) - Date.parse(state.provisioning!.startedAt)) / 1000)} s (lease claimed ${state.provisioning!.startedAt}, active ${completedAt})`);
   return { name: state.name, validated };
 }

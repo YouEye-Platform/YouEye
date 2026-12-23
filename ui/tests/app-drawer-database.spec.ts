@@ -78,6 +78,33 @@ test("drawer pins, All apps placement and the update on a real database", { skip
     admit(id, everyone);
   }
 
+  await t.test("Drive is listed for the people on the keeper's list while its pages are set up, and opens its address", async () => {
+    const { setDrivePages } = await import("../src/lib/db/queries/drive-pages");
+    await setDrivePages({ origin: "https://drive.example.com", subjects: [ana.identityId], keySha256: "a".repeat(64) });
+    const anaApps = await queries.getUserAppsWithConfig(ana.id);
+    assert.deepEqual(anaApps.suggestions, ["platform-drive", "app0", "app1", "app2"]);
+    const drive = anaApps.apps.find((app) => app.id === "platform-drive");
+    assert.ok(drive, "Drive for someone on the list");
+    assert.equal(drive.containerUrl, "https://drive.example.com");
+    assert.equal(drive.icon, "/icons/drive.svg");
+    assert.equal(drive.platform, true);
+    assert.equal(drive.launcherVisible, true, "in All apps from the start");
+    assert.deepEqual(anaApps.apps.slice(-3).map((app) => app.id), ["platform-drive", "platform-market", "platform-settings"]);
+    assert.ok(!(await queries.getUserAppsWithConfig(ben.id)).apps.some((app) => app.id === "platform-drive"), "not for someone off the list");
+    // Pinned, then gone (an app took drive.<domain>): the pin is left out, and back with Drive.
+    await setPins(ana, [{ kind: "app", id: "platform-drive" }]);
+    assert.deepEqual((await queries.getUserAppsWithConfig(ana.id)).pins, [{ kind: "app", id: "platform-drive" }]);
+    assert.deepEqual((await queries.getUserAppsWithConfig(ana.id)).suggestions, []);
+    await setDrivePages(null);
+    const without = await queries.getUserAppsWithConfig(ana.id);
+    assert.deepEqual(without.pins, []);
+    assert.ok(!without.apps.some((app) => app.id === "platform-drive"));
+    await setDrivePages({ origin: "https://drive.example.com", subjects: [ana.identityId], keySha256: "a".repeat(64) });
+    assert.deepEqual((await queries.getUserAppsWithConfig(ana.id)).pins, [{ kind: "app", id: "platform-drive" }]);
+    await setPins(ana, []);
+    await setDrivePages(null);
+  });
+
   await t.test("a new person's drawer is empty and suggests the first four of All apps", async () => {
     const data = await queries.getUserAppsWithConfig(cy.id);
     assert.deepEqual(data.pins, []);
@@ -262,6 +289,16 @@ test("drawer pins, All apps placement and the update on a real database", { skip
   await t.test("an app whose folder is gone shows loose", async () => {
     await sql`UPDATE user_app_config SET folder_id = 'f-nowhere' WHERE user_id = ${ana.id} AND app_id = 'app6'`;
     assert.equal((await queries.getUserAppsWithConfig(ana.id)).apps.find((app) => app.id === "app6")?.folderId, null);
+  });
+
+  await t.test("empty drawers lead with Drive only for the people who have it", async () => {
+    const { setDrivePages } = await import("../src/lib/db/queries/drive-pages");
+    await setDrivePages({ origin: "https://drive.example.com", subjects: [ana.identityId], keySha256: "a".repeat(64) });
+    for (const person of everyone) await setPins(person, []);
+    assert.equal((await queries.getUserAppsWithConfig(ana.id)).suggestions[0], "platform-drive");
+    for (const person of [ben, cy]) {
+      assert.ok(!(await queries.getUserAppsWithConfig(person.id)).suggestions.includes("platform-drive"));
+    }
   });
 
   await t.test("deleting a person deletes their drawer and their opens", async () => {

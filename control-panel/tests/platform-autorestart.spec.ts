@@ -17,7 +17,9 @@ test('Caddy, Pi-hole, PostgreSQL and Pointer ask Incus to restart them; Pi-hole 
   const pointer = readFileSync('src/lib/pointer/runtime.ts', 'utf8');
   const manifest = pointer.slice(pointer.indexOf('export function pointerManifest('), pointer.indexOf('\n}\n', pointer.indexOf('export function pointerManifest(')));
   assert.match(manifest, /autostart: false,[\s\S]*autorestart: true,/);
-  assert.deepEqual([...PLATFORM_AUTORESTART].sort(), [...manifests.map(m => m.containerName), 'youeye-pointer'].sort());
+  // Drive makes its container itself, with the key (drive/container.ts).
+  assert.match(readFileSync('src/lib/drive/container.ts', 'utf8'), /\[AUTORESTART_KEY\]: 'true'/);
+  assert.deepEqual([...PLATFORM_AUTORESTART].sort(), [...manifests.map(m => m.containerName), 'youeye-drive', 'youeye-pointer'].sort());
 });
 
 test('only a platform container may carry the key: an app asking for it is refused', () => {

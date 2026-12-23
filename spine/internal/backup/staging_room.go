@@ -41,6 +41,7 @@ var (
 	datasetBytes = zfsReferenced
 	volumeBytes  = incusVolumeUsed
 	imageBytes   = incusRuntimeImage
+	roomQuery    = queryRoom
 	syncPool     = func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -145,14 +146,25 @@ func zfsReferenced(dataset string) uint64 {
 	return value
 }
 
-// incusVolumeUsed is what Incus reports a custom volume takes on disk (0 when it can't be read).
+// incusVolumeUsed is what a custom volume on another Incus pool takes on disk (0 when it can't be read). On ZFS it is
+// what its dataset holds now: Incus's own number counts the volume's snapshots in (Drive's older versions), which the
+// export leaves out.
 func incusVolumeUsed(volume IncusVolumeRef) uint64 {
+	var pool struct {
+		Driver string            `json:"driver"`
+		Config map[string]string `json:"config"`
+	}
+	if roomQuery("/1.0/storage-pools/"+volume.Pool, &pool) && pool.Driver == "zfs" && pool.Config["zfs.pool_name"] != "" {
+		if held := datasetBytes(pool.Config["zfs.pool_name"] + "/custom/default_" + volume.Name); held > 0 {
+			return held
+		}
+	}
 	var state struct {
 		Usage *struct {
 			Used uint64 `json:"used"`
 		} `json:"usage"`
 	}
-	if !queryRoom("/1.0/storage-pools/"+volume.Pool+"/volumes/custom/"+volume.Name+"/state", &state) || state.Usage == nil {
+	if !roomQuery("/1.0/storage-pools/"+volume.Pool+"/volumes/custom/"+volume.Name+"/state", &state) || state.Usage == nil {
 		return 0
 	}
 	return state.Usage.Used
@@ -164,7 +176,7 @@ func incusRuntimeImage(runtime string) (string, uint64) {
 	var instance struct {
 		Config map[string]string `json:"config"`
 	}
-	if !queryRoom("/1.0/instances/"+runtime, &instance) {
+	if !roomQuery("/1.0/instances/"+runtime, &instance) {
 		return "", 0
 	}
 	fingerprint := instance.Config["volatile.base_image"]
@@ -174,7 +186,7 @@ func incusRuntimeImage(runtime string) (string, uint64) {
 	var image struct {
 		Size uint64 `json:"size"`
 	}
-	if !queryRoom("/1.0/images/"+fingerprint, &image) {
+	if !roomQuery("/1.0/images/"+fingerprint, &image) {
 		return "", 0
 	}
 	return fingerprint, image.Size

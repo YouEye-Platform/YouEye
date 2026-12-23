@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"net"
 	"sort"
 	"strings"
@@ -22,7 +23,7 @@ func discoverApplianceNetworkAdapters() ([]applianceNetworkAdapter, error) {
 	for _, candidate := range interfaces {
 		name := strings.TrimSpace(candidate.Name)
 		hardware := candidate.HardwareAddr
-		if candidate.Flags&net.FlagLoopback != 0 || virtualNetworkInterface(name) || len(hardware) != 6 || hardware[0]&1 != 0 {
+		if candidate.Flags&net.FlagLoopback != 0 || virtualNetworkInterface(name) || wifi.Wireless("/sys/class/net/"+name) || len(hardware) != 6 || hardware[0]&1 != 0 {
 			continue
 		}
 		adapters = append(adapters, applianceNetworkAdapter{Name: name, MAC: hardware.String()})

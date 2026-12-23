@@ -310,6 +310,62 @@ export async function suspendRestoredAppCredentials(): Promise<void> {
   ], 10_000, 'Suspend restored app credential readiness');
 }
 
+async function createAppRole(user: string, password: string | null) {
+  const userIdentifier = quotedIdentifier(user, 'App database user');
+  const ownerSessionPolicy = restoredAppOwnerSessionPolicy(user);
+  const maintenance = ['psql', '--username', PLATFORM_POSTGRES_ADMIN, '--dbname', 'postgres', '--set', 'ON_ERROR_STOP=1'];
+  const rolePath = `/tmp/youeye-role-${randomUUID()}.sql`;
+  const passwordSql = password ? `'${sqlLiteral(password)}'` : 'NULL';
+  const roleSql = `CREATE ROLE ${userIdentifier} LOGIN PASSWORD ${passwordSql};\n`
+    + ownerSessionPolicy;
+  await incusUploadFile(PLATFORM_POSTGRES_CONTAINER, rolePath, Buffer.from(roleSql, 'utf8'), {
+    timeout: 10_000,
+    mode: '0600',
+  });
+  try {
+    const result = await execCommand(PLATFORM_POSTGRES_CONTAINER, [
+      ...maintenance, '--single-transaction', '--file', rolePath,
+    ], { timeout: 10_000, environment: PRIVATE_ROLE_SESSION });
+    if (result.exitCode !== 0) throw new Error('Restore application database owner failed');
+  } finally {
+    await execCommand(PLATFORM_POSTGRES_CONTAINER, ['rm', '-f', rolePath], { timeout: 5_000 })
+      .catch(() => undefined);
+  }
+}
+
+/** Restore only verified survivors on a clean target. Never replace another
+ * installation's role or database, or invent a missing password. */
+export async function restoreIncompleteAppDatabase(options: {
+  database: string; user: string; password: string | null; dump?: Buffer;
+}) {
+  const database = checkedIdentifier(options.database, 'App database name');
+  const user = checkedIdentifier(options.user, 'App database user');
+  if (isReservedDatabase(database) || isPlatformRole(user)) throw new Error('Refusing to restore a platform database');
+  const maintenance = ['psql', '--username', PLATFORM_POSTGRES_ADMIN, '--dbname', 'postgres', '--set', 'ON_ERROR_STOP=1'];
+  const present = await checkedExec(PLATFORM_POSTGRES_CONTAINER, [
+    ...maintenance, '-tAc', `SELECT EXISTS (SELECT FROM pg_database WHERE datname='${database}')
+      OR EXISTS (SELECT FROM pg_roles WHERE rolname='${user}')`,
+  ], 10_000, 'Check retained database target');
+  if (present.stdout.trim() !== 'f') throw new Error('Retained database target is not empty');
+  await createAppRole(user, options.password);
+  if (!options.dump) return;
+  let created = false;
+  try {
+    await checkedExec(PLATFORM_POSTGRES_CONTAINER, [
+      ...maintenance, '--command', `CREATE DATABASE "${database}" OWNER "${user}"`,
+    ], 10_000, 'Restore retained database');
+    created = true;
+    await applyPostgresDump({ container: PLATFORM_POSTGRES_CONTAINER, database, user, dump: options.dump });
+  } catch (error) {
+    // Only roll back creates acknowledged during this attempt. In particular,
+    // a racing CREATE must never cause a different database to be dropped.
+    if (created) await dropDatabaseForced(PLATFORM_POSTGRES_CONTAINER, maintenance, database);
+    await checkedExec(PLATFORM_POSTGRES_CONTAINER, [...maintenance, '--command', `DROP ROLE "${user}"`],
+      10_000, 'Undo retained database role creation');
+    throw error;
+  }
+}
+
 export async function replacePlatformAppDatabase(options: {
   database: string;
   user: string;
@@ -321,7 +377,6 @@ export async function replacePlatformAppDatabase(options: {
   // An app's backup names its database and role; a corrupt or hostile one must not name the platform's, which this
   // would FORCE-drop (the Control Panel's own database) and replace.
   if (isReservedDatabase(database) || isPlatformRole(user)) throw new Error('Refusing to replace a platform database');
-  const ownerSessionPolicy = restoredAppOwnerSessionPolicy(user);
   const databaseIdentifier = quotedIdentifier(database, 'App database name');
   const userIdentifier = quotedIdentifier(user, 'App database user');
   const maintenance = ['psql', '--username', PLATFORM_POSTGRES_ADMIN, '--dbname', 'postgres', '--set', 'ON_ERROR_STOP=1'];
@@ -331,23 +386,7 @@ export async function replacePlatformAppDatabase(options: {
     ...maintenance, '--command', `DROP ROLE IF EXISTS ${userIdentifier}`,
   ], 10_000, `Drop PostgreSQL role ${user}`);
 
-  const rolePath = `/tmp/youeye-role-${randomUUID()}.sql`;
-  const roleSql = `CREATE ROLE ${userIdentifier} LOGIN PASSWORD '${sqlLiteral(options.password)}';\n`
-    + ownerSessionPolicy;
-  await incusUploadFile(PLATFORM_POSTGRES_CONTAINER, rolePath, Buffer.from(roleSql, 'utf8'), {
-    timeout: 10_000,
-    mode: '0600',
-  });
-  try {
-    const result = await execCommand(PLATFORM_POSTGRES_CONTAINER, [
-      ...maintenance, '--file', rolePath,
-    ], { timeout: 10_000, environment: PRIVATE_ROLE_SESSION });
-    if (result.exitCode !== 0) throw new Error('Restore application database owner failed');
-  } finally {
-    await execCommand(PLATFORM_POSTGRES_CONTAINER, ['rm', '-f', rolePath], { timeout: 5_000 })
-      .catch(() => undefined);
-  }
-
+  await createAppRole(user, options.password);
   await checkedExec(PLATFORM_POSTGRES_CONTAINER, [
     ...maintenance, '--command', `CREATE DATABASE ${databaseIdentifier} OWNER ${userIdentifier}`,
   ], 10_000, `Create PostgreSQL database ${database}`);

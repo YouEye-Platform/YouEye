@@ -21,6 +21,16 @@ export const NIC_IPV6_KEY = 'ipv6.address';
 
 /** How long one answer of the gate is used (the 30 s reconcile pass asks once per pass). */
 const GATE_TTL_MS = 30_000;
+/**
+ * How long the networks without IPv6 are reused while the gate stays open. They come from the kept network reads
+ * (`kept-networks.ts`: the list of names, and each network read once); the set changes only when a network is made
+ * or changed, and an install, which makes its app's bridge, asks with `refresh`. Any other change, the Control
+ * Panel's own included, is seen once this period has passed, or at the next install; one made outside the Control
+ * Panel (only Spine's `ipv6.address none` on incusbr0 at install, which errs to the safe side) may be seen up to two
+ * such periods late. A network that cannot be read closes the gate for that
+ * pass (the safe side: nothing is written).
+ */
+export const NETWORKS_TTL_MS = 10 * 60_000;
 
 export interface NicIpv6Gate {
   /** The setting may be written now. */
@@ -65,14 +75,14 @@ const defaultDependencies: NicIpv6GateDependencies = {
     return !!status.transaction && !status.transaction.complete;
   },
   noIpv6Networks: async () => {
-    const { incusRequest } = await import('./server');
-    const networks = await incusRequest<Array<{ name?: string; type?: string; managed?: boolean; config?: Record<string, string> }>>(
-      'GET', '/1.0/networks?recursion=1');
-    if (networks.type === 'error' || !Array.isArray(networks.metadata)) throw new Error(networks.error || 'Incus networks unreadable');
-    return new Set(networks.metadata
-      .filter(network => network.managed && network.type === 'bridge' && network.config?.['ipv6.address'] === 'none')
-      .map(network => network.name ?? '')
-      .filter(Boolean));
+    const { readKeptNetworks } = await import('./kept-networks');
+    // Kept networks past their time answer as kept and are read again behind (an existing bridge's IPv6 setting
+    // changes only by Spine at install); a new bridge is read before the answer.
+    const read = await readKeptNetworks(undefined, { expired: 'background' });
+    if (!read.complete) throw new Error('a network could not be read');
+    return new Set(read.networks
+      .filter(network => network.managed && network.type === 'bridge' && network.config['ipv6.address'] === 'none')
+      .map(network => network.name));
   },
   now: () => Date.now(),
   log: line => console.log(`[incus] ${line}`),
@@ -80,8 +90,15 @@ const defaultDependencies: NicIpv6GateDependencies = {
 
 let cached: { at: number; gate: Promise<NicIpv6Gate> } | null = null;
 let lastAllowed: boolean | null = null;
+let networksRead: { at: number; networks: ReadonlySet<string> } | null = null;
+/**
+ * Counts the reads of the networks. A read started before the last answer was kept or forgotten (`settledRead`) is
+ * used for its own gate only: a slow older read never replaces a newer one's answer (an install's) or a reset.
+ */
+let networkReads = 0;
+let settledRead = 0;
 
-async function decide(dependencies: NicIpv6GateDependencies): Promise<NicIpv6Gate> {
+async function decide(dependencies: NicIpv6GateDependencies, refresh: boolean): Promise<NicIpv6Gate> {
   let allowed = false;
   let why = '';
   try {
@@ -99,11 +116,26 @@ async function decide(dependencies: NicIpv6GateDependencies): Promise<NicIpv6Gat
   let gate = CLOSED;
   if (allowed) {
     try {
-      gate = { allowed: true, noIpv6Networks: await dependencies.noIpv6Networks() };
+      const at = dependencies.now();
+      const kept = networksRead;
+      const reuse = !refresh && lastAllowed === true && kept !== null && at - kept.at >= 0 && at - kept.at < NETWORKS_TTL_MS;
+      const read = reuse ? 0 : ++networkReads;
+      const networks = reuse && kept ? kept.networks : await dependencies.noIpv6Networks();
+      if (!reuse && read > settledRead) {
+        networksRead = { at, networks };
+        settledRead = read;
+      }
+      gate = { allowed: true, noIpv6Networks: networks };
     } catch (error) {
+      networksRead = null;
+      settledRead = networkReads;
       allowed = false;
       why = `the networks could not be read (${error instanceof Error ? error.message : String(error)})`;
     }
+  }
+  if (!allowed) {
+    networksRead = null;
+    settledRead = networkReads;
   }
   if (allowed !== lastAllowed) {
     dependencies.log(allowed
@@ -115,16 +147,16 @@ async function decide(dependencies: NicIpv6GateDependencies): Promise<NicIpv6Gat
 }
 
 /**
- * Whether `ipv6.address: none` may be written now, and on which networks. Answers are reused for 30 s; `refresh`
- * asks again (an install, whose app bridge is new).
+ * Whether `ipv6.address: none` may be written now, and on which networks. Answers are reused for 30 s, the networks
+ * for NETWORKS_TTL_MS while the gate stays open; `refresh` asks both again (an install, whose app bridge is new).
  */
 export function nicIpv6Gate(
   options: { refresh?: boolean } = {},
   dependencies: NicIpv6GateDependencies = defaultDependencies,
 ): Promise<NicIpv6Gate> {
   const now = dependencies.now();
-  if (!options.refresh && cached && now - cached.at < GATE_TTL_MS) return cached.gate;
-  const gate = decide(dependencies);
+  if (!options.refresh && cached && now - cached.at >= 0 && now - cached.at < GATE_TTL_MS) return cached.gate;
+  const gate = decide(dependencies, Boolean(options.refresh));
   cached = { at: now, gate };
   return gate;
 }
@@ -133,6 +165,8 @@ export function nicIpv6Gate(
 export function resetNicIpv6Gate(): void {
   cached = null;
   lastAllowed = null;
+  networksRead = null;
+  settledRead = networkReads;
 }
 
 /** True for a NIC device on a managed bridge (not macvlan, not a NIC with a host parent). */

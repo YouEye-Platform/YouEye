@@ -37,4 +37,17 @@ export const INTEGRATION_POINTS: readonly IntegrationPoint[] = [
     fields: ['provides[].type=ai-models'],
     since: '0.10.0',
   },
+  {
+    id: 'chosen-sign-in',
+    title: 'The owner chooses its everyday sign-in at install, and changes it in Settings',
+    fields: ['credentials[].id', 'credentials[].choose'],
+    since: '0.11.0',
+  },
+  {
+    // `provision: setup` with setup/api-user.yaml (YouEye makes each key), or `manual` with a hint (the person pastes it).
+    id: 'app-keys',
+    title: "Each person's own key for the app's API, made by YouEye or pasted, for other apps and AI agents",
+    fields: ['api.auth[].provision', 'api.auth[].hint', 'api.auth[].check'],
+    since: '0.11.0',
+  },
 ];

@@ -5,6 +5,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import * as identityName from '../src/lib/identity/name';
 import * as siteName from '../src/lib/ui/site-name';
+import * as domainName from '../src/lib/domain-name';
 
 // YouEye ID's name after setup: Title Studio saves it through the reconfigure path, the one way to change it.
 
@@ -36,6 +37,7 @@ function reconfigureRoute() {
     '@/lib/reconfigure': { reconfigure: async (request: Record<string, unknown>) => { applied.push(request); return { newUrl: 'https://example.test' }; } },
     '@/lib/ui/site-name': siteName,
     '@/lib/identity/name': identityName,
+    '@/lib/domain-name': domainName,
   });
   const post = (body: unknown) => route.POST({ headers: new Headers({ 'X-CSRF-Token': 'csrf' }), json: async () => body }) as Promise<Response>;
   return { post, applied };

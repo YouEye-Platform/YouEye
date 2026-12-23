@@ -101,7 +101,7 @@ test('uninstall API returns non-success while durable cleanup is incomplete', as
   assert.match(
     source,
     // (with code kept_during_removal when a keep request stopped it)
-    /NextResponse\.json\(\{ \.\.\.result, [^\n]*\},\s*\{ status: result\.success \? 200 : 409 \}\)/,
+    /NextResponse\.json\(\{ \.\.\.result,[\s\S]*?\.\.\.cancelled \},\s*\{ status: result\.success \? 200 : 409 \}\)/,
   );
   assert.match(source, /if \(result\.success\) \{\s*emitEvent\('app\.uninstalled'/);
 });

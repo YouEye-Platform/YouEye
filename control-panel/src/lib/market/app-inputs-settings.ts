@@ -15,6 +15,7 @@ import {
   appInputStore, inputViews, planInputChange, readStoredInputs, type AppInputStore, type InputView,
 } from './app-inputs';
 import { resolveUpdateTemplate, updateConfigurationContext } from './update-configuration';
+import type { SsoClient } from './setup-context';
 import type { AppManifest, ConfigFileSpec, InstallMetadata, StorageVolumeMeta, VariableContext } from './types';
 
 export class InputSettingsError extends Error {
@@ -90,12 +91,13 @@ export interface InputSettingsDeps {
   store: AppInputStore;
   siteName(): Promise<string>;
   /** The app's render context without inputs: canonical values, its secrets, credentials from its environment. */
-  context(meta: InstallMetadata, manifest: AppManifest): Promise<Partial<VariableContext>>;
+  context(meta: InstallMetadata, manifest: AppManifest,
+    normalize?: Parameters<typeof updateConfigurationContext>[3]): Promise<Partial<VariableContext>>;
   /** Write one container's env values (and entrypoint), marked as waiting for its restart. */
   writeContainer(render: InputRender): Promise<void>;
   writeFile(render: InputRender, file: ConfigFileSpec, ctx: Partial<VariableContext>): Promise<void>;
   /** Restart the app's containers that run (stop order, then start order); clear their restart marks. */
-  restart(meta: InstallMetadata): Promise<void>;
+  restart(meta: InstallMetadata, originalRunning?: readonly string[]): Promise<void>;
   /** After the restart: the files' owners and modes. */
   enforceFile(render: InputRender, file: ConfigFileSpec, ctx: Partial<VariableContext>): Promise<void>;
 }
@@ -119,13 +121,14 @@ async function viewsOf(meta: InstallMetadata, manifest: AppManifest, call: Input
  * Render every container's share with `ctx` and restart the app, unless the owner stopped it or nothing it runs uses
  * an input (an input only a setup file uses: setup files are not run again). True when it restarted.
  */
-export async function applyRenders(meta: InstallMetadata, renders: InputRender[], ctx: Partial<VariableContext>, call: InputSettingsDeps): Promise<boolean> {
+export async function applyRenders(meta: InstallMetadata, renders: InputRender[], ctx: Partial<VariableContext>, call: InputSettingsDeps,
+  originalRunning?: readonly string[]): Promise<boolean> {
   for (const render of renders) {
     if (Object.keys(render.env).length || render.entrypoint) await call.writeContainer(render);
     for (const file of render.files) await call.writeFile(render, file, ctx);
   }
-  if (!renders.length || meta.desiredState === 'stopped' || meta.enabled === false) return false;
-  await call.restart(meta);
+  if (!renders.length || originalRunning?.length === 0 || meta.desiredState === 'stopped' || meta.enabled === false) return false;
+  await call.restart(meta, originalRunning);
   for (const render of renders) {
     for (const file of render.files) await call.enforceFile(render, file, ctx);
   }
@@ -238,6 +241,22 @@ export function setEnvFileValues(content: string, values: Record<string, string>
   return `${next.join('\n')}\n`;
 }
 
+async function observedContainerState(name: string): Promise<'Running' | 'Stopped'> {
+  const { containerState } = await import('@/lib/incus/snapshot');
+  const state = await containerState(name);
+  if (state === 'Running' || state === 'Stopped') return state;
+  throw new InputSettingsError(503, 'YouEye could not confirm the app’s container state. Retry in a moment.', 'app-state-unavailable');
+}
+
+/** Snapshot before a change can stop a container, for recovery if a subsequent start fails. */
+export async function runningAppContainers(meta: InstallMetadata): Promise<string[]> {
+  if (meta.desiredState === 'stopped' || meta.enabled === false) return [];
+  const { containerTargets } = await import('@/lib/apps/container-order');
+  const names: string[] = [];
+  for (const { name } of containerTargets(meta.containers)) if (await observedContainerState(name) === 'Running') names.push(name);
+  return names;
+}
+
 export async function serverDeps(): Promise<InputSettingsDeps> {
   const { readInstallMetadata } = await import('./metadata');
   const { readInstalledAppManifest } = await import('./frozen-manifest');
@@ -247,7 +266,7 @@ export async function serverDeps(): Promise<InputSettingsDeps> {
   const { writeConfigFileToStorage, enforceConfigFilePermissions } = await import('./config-writer');
   const { writeContainerEnvironment, markEnvRestartPending, clearEnvRestartPending } = await import('./propagation');
   const { incusDownloadFile, incusUploadFile } = await import('@/lib/incus/server');
-  const { containerState, startContainer, stopContainerOrForce, stopTimeoutSec, waitForRunning } = await import('@/lib/incus/snapshot');
+  const { startContainer, stopContainerOrForce, stopTimeoutSec, waitForRunning } = await import('@/lib/incus/snapshot');
   const { containerTargets, orderContainers } = await import('@/lib/apps/container-order');
   return {
     readMetadata: readInstallMetadata,
@@ -257,14 +276,15 @@ export async function serverDeps(): Promise<InputSettingsDeps> {
       const raw = await settingsService.getRaw() as Record<string, unknown>;
       return typeof raw.site_name === 'string' && raw.site_name ? raw.site_name : 'YouEye';
     },
-    context: async (meta, manifest) => {
+    context: async (meta, manifest, normalize) => {
       // The app's own credentials as the install made them: its OAuth client and its database password.
-      let sso: { clientId: string; clientSecret: string; slug: string } | undefined;
+      let sso: SsoClient | undefined;
       const clientId = meta.ssoClientId || meta.ssoSlug;
       if (clientId && (meta.hasSSO ?? meta.enableSSO)) {
         const { getClient } = await import('@/lib/identity/store');
         const client = await getClient(clientId).catch(() => null);
-        if (client?.client_secret) sso = { clientId, clientSecret: client.client_secret, slug: meta.ssoSlug || clientId };
+        if (client?.client_secret) sso = { clientId, clientSecret: client.client_secret, slug: meta.ssoSlug || clientId,
+          publicIssuer: client.public_issuer === true, callbackUrl: client.redirect_uris?.[0] };
       }
       const dbPassword = manifest.database ? await readAppSecret(meta.appId, 'db_password').catch(() => null) ?? undefined : undefined;
       const canonical = await buildCanonicalContext(manifest, { appId: meta.appId, subdomain: meta.subdomain, domain: meta.domain },
@@ -274,7 +294,7 @@ export async function serverDeps(): Promise<InputSettingsDeps> {
         const value = await readAppSecret(meta.appId, spec.name);
         if (value) secret[spec.name] = value;
       }
-      return updateConfigurationContext(manifest, await installedEnvironments(meta, manifest), { ...canonical, secret });
+      return updateConfigurationContext(manifest, await installedEnvironments(meta, manifest), { ...canonical, secret }, normalize);
     },
     writeContainer: async (render) => {
       if (render.type === 'oci') {
@@ -289,17 +309,17 @@ export async function serverDeps(): Promise<InputSettingsDeps> {
       await incusUploadFile(render.containerName, file, Buffer.from(setEnvFileValues(current, render.env)), { mode: '0600' });
     },
     writeFile: (render, file, ctx) => writeConfigFileToStorage(render.containerName, file, ctx, render.volumes),
-    restart: async (meta) => {
-      const restarted: string[] = [];
-      for (const { name, role } of orderContainers(containerTargets(meta.containers), 'stop')) {
-        if (await containerState(name) !== 'Running') continue;
-        await stopContainerOrForce(name, { timeoutSec: stopTimeoutSec(role) });
-        restarted.push(name);
-        await clearEnvRestartPending(name).catch(() => undefined);
+    restart: async (meta, originalRunning) => {
+      const restarting = new Set(originalRunning ?? await runningAppContainers(meta));
+      const targets = containerTargets(meta.containers).filter(({ name }) => restarting.has(name));
+      if (targets.length !== restarting.size) throw new Error('The app’s containers changed during the restart');
+      for (const { name, role } of orderContainers(targets, 'stop')) {
+        if (await observedContainerState(name) === 'Running') await stopContainerOrForce(name, { timeoutSec: stopTimeoutSec(role) });
       }
-      for (const name of restarted.reverse()) {
+      for (const { name } of orderContainers(targets, 'start')) {
         await startContainer(name);
         await waitForRunning(name, 60);
+        await clearEnvRestartPending(name).catch(() => undefined);
       }
     },
     enforceFile: (render, file, ctx) => enforceConfigFilePermissions(render.containerName, file, ctx, render.volumes),

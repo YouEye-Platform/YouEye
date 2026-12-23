@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Drive: its saved tests (cases.md). The Go tests of the Drive service and of Spine's Home restore and recovery list,
+# then the Control Panel specs of the keeper, the Home restore and backup, the shared folders' delete, the server
+# restore's hold, a person's removal with their Home, and the Drive passwords section. From the repository root:
+#   tests/saved/drive/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/drive -count=1 \
+  -run 'TestCopyMoveRefused|TestControlAPIAndWebDAV|TestRevokeNotSavedStaysRevoked|TestParseAuthLine|TestReloadReownsARestoredHome|TestReloadReownsAHomeWithADamagedFile|TestReloadRetriesAHomeThatCantBeListed|TestReloadForgetsPeopleGoneForGood')
+(cd "$top/spine" && go test ./internal/backup -count=1 \
+  -run 'TestRestoreHomeFolder|TestRecoverHomeFolderRestores|TestStoreReadsHomesBackIntoAnOlderList')
+
+# The box's CLI calls youeye-api and youeye-drive its own, not untracked containers.
+(cd "$top/spine" && go test ./internal/cmd -count=1 -run 'TestTrackedContainerNames|TestSystemContainers')
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+# WebDAV's /dav is routed only once youeye-drive exists, and put in without a restart once its keeper has made it.
+node --import tsx --test \
+  --test-name-pattern "youeye-api and youeye-drive|core containers' routes back" tests/caddy-managed-reconciliation.spec.ts
+exec node --import tsx --test tests/drive-keeper.spec.ts tests/home-folder-restore.spec.ts \
+  tests/home-folder-backup.spec.ts tests/shared-folders.spec.ts tests/server-restore-in-place.spec.ts \
+  tests/setup-restore-route.spec.ts tests/person-removal.spec.ts tests/drive-passwords.spec.ts

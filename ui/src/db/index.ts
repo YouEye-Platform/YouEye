@@ -110,6 +110,18 @@ async function initSchema() {
     await queryClient`ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone TEXT`;
     await queryClient`ALTER TABLE users ADD COLUMN IF NOT EXISTS user_origin TEXT`;
     await queryClient`ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_completed BOOLEAN DEFAULT FALSE`;
+    // Only the update that introduces the column exempts existing people from the welcome.
+    await queryClient`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'walkthrough_seen_at'
+        ) THEN
+          ALTER TABLE users ADD COLUMN walkthrough_seen_at TIMESTAMPTZ;
+          UPDATE users SET walkthrough_seen_at = now();
+        END IF;
+      END $$`;
 
     await queryClient`
       CREATE TABLE IF NOT EXISTS widgets (
@@ -301,6 +313,15 @@ async function initSchema() {
     await queryClient`
       CREATE INDEX IF NOT EXISTS idx_timeline_user_collection
         ON timeline_entries(user_id, collection)`;
+
+    // What a timeline read filters and sorts by, encrypted as the entries are (lib/db/queries/timeline-index.ts).
+    await queryClient`
+      CREATE TABLE IF NOT EXISTS timeline_index (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        encrypted_index TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT NOW()
+      )`;
 
     await queryClient`
       CREATE TABLE IF NOT EXISTS user_encryption_keys (

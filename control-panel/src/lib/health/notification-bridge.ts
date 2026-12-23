@@ -48,6 +48,8 @@ export interface NotificationPayload {
   source: 'system' | 'app';
   userId: string | null;
   actionUrl?: string;
+  /** The action link's words (the dashboard shows them on the card; a dashboard without labels ignores it). */
+  actionLabel?: string;
   appId?: string;
 }
 
@@ -78,7 +80,7 @@ export async function sendNotificationToUI(
 
   // Build the action object if actionUrl is provided
   const action = payload.actionUrl
-    ? { type: 'navigate', url: payload.actionUrl }
+    ? { type: 'navigate', url: payload.actionUrl, ...(payload.actionLabel ? { label: payload.actionLabel } : {}) }
     : undefined;
 
   if (payload.userId) {

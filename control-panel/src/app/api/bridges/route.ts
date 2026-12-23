@@ -2,6 +2,7 @@
  * Bridge Management API
  *
  * GET  /api/bridges — list all bridges (optional ?appId= filter), each with how its setup last went (`lastWiring`)
+ *      and, when that run needed its person's key, `keyNeeded` ({ app, name, hint?, mine })
  * POST /api/bridges — create a new bridge
  */
 
@@ -16,6 +17,8 @@ import {
 } from '@/lib/bridges/manager';
 import { SYSTEM_APP_IDS } from '@/lib/incus/app-network';
 import { requireAdminCsrf, requireAdmin } from '@/lib/auth/rbac';
+import { withKeyNeeds } from '@/lib/bridges/connection-keys';
+import { sessionPerson } from '@/lib/vault/http';
 
 export async function GET(request: Request) {
   const auth = await requireAdmin();
@@ -28,8 +31,10 @@ export async function GET(request: Request) {
     ? await getBridgesForApp(appId)
     : await loadBridges();
 
-  // A connection that waits for a stopped app names it (`waitingFor`).
-  return NextResponse.json({ bridges: await withWaitingFor(bridges) });
+  // A connection that waits for a stopped app names it (`waitingFor`); one whose file needed its person's key says
+  // whose app's key, and whether the person asking can add it (`keyNeeded`).
+  const person = await sessionPerson(auth.session).catch(() => null);
+  return NextResponse.json({ bridges: await withKeyNeeds(await withWaitingFor(bridges), person) });
 }
 
 export async function POST(request: Request) {

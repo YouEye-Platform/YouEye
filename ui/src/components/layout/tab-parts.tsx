@@ -37,6 +37,7 @@ export function BarTab({
   Icon,
   active = false,
   primary = false,
+  walkthrough,
   expanded,
 }: {
   href?: string;
@@ -48,6 +49,7 @@ export function BarTab({
   primary?: boolean;
   /** For a tab that opens a sheet. */
   expanded?: boolean;
+  walkthrough?: "search" | "all";
 }) {
   const pill = (
     <span className={pillClassName(active, primary)}>
@@ -62,7 +64,7 @@ export function BarTab({
     );
   }
   return (
-    <button type="button" onClick={onClick} aria-label={label} title={label} aria-haspopup={expanded === undefined ? undefined : "dialog"} aria-expanded={expanded} className={SLOT_CLASS}>
+    <button type="button" data-walkthrough={walkthrough} onClick={onClick} aria-label={label} title={label} aria-haspopup={expanded === undefined ? undefined : "dialog"} aria-expanded={expanded} className={SLOT_CLASS}>
       {pill}
     </button>
   );

@@ -121,7 +121,7 @@ test('a running update says its stage in the screen\'s language, by the stage\'s
   assert.match(queue, /download: 'stageDownload', stopping: 'stageStopping', 'restore-point': 'stageRestorePoint', 'new-image': 'stageNewImage',\n\s+starting: 'stageStarting', 'health-check': 'stageHealthCheck', done: 'stageDone',/);
   assert.match(queue, /const key = progress\.shown \? undefined : STAGE_KEYS\[progress\.updateStage as keyof typeof STAGE_KEYS\];/);
   // Settings: the stream it started and an update it only sees in the queue; the dashboard's card; the Market's note.
-  assert.match(settings, /message: event\.stage === "rebuilding" \? stageText\(event, event\.message\) : event\.message,/);
+  assert.match(settings, /message: event\.stage === "rebuilding" \? stageText\(event, event\.message\)\s*: event\.code === "folders-refused" && Array\.isArray\(event\.householdRefusals\)\s*\? folderRefusals\(event\.householdRefusals as FolderProblem\[\]\) : event\.message,/);
   assert.match(settings, /message: stageText\(queueJob\.progress\)/);
   assert.match(embed, /\{stageText\(job\.progress, /);
   // Said in words ("Updating Immich: Stopping the app"), in every language.

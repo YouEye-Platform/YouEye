@@ -37,3 +37,13 @@ export async function requireSetupSession(
   }
   return { session: session as SetupSession };
 }
+
+/**
+ * A signed-in session that is not the setup's (a YouEye ID sign-in, the CLI): 403, it is someone, just not the owner
+ * finishing setup. Null with no session (`requireSetupSession` then answers 401) or with the setup's.
+ */
+export async function otherSessionRefusal(): Promise<Response | null> {
+  const session = await getSession();
+  if (!session || session.authMethod === 'setup') return null;
+  return NextResponse.json({ error: 'Only the setup of this server can do this; use the Market to add apps.' }, { status: 403 });
+}

@@ -46,9 +46,9 @@ test('an unfinished removal: the record pending and the credential revoked, noth
   assert.equal(await m.removalUnfinished({ appId: 'restored', serviceCredentialState: 'pending' }), false);
   // A store that can't be read: no guess, the ordinary message.
   assert.equal(await m.removalUnfinished({ appId: 'broken', serviceCredentialState: 'pending' }), false);
-  // Both forms, because the CLI deletes the data unless --keep-data, and the stopped removal may have kept it.
+  // Both forms let the owner repeat the original choice.
   assert.match(m.unfinishedRemovalMessage('sabnzbd'),
-    /removal of sabnzbd did not finish.*youeye app remove sabnzbd --keep-data if you chose to keep its data, youeye app remove sabnzbd to delete it \(or Remove in Settings, which asks\)/);
+    /removal of sabnzbd did not finish.*youeye app remove sabnzbd --keep-data if you chose to keep its data, youeye app remove sabnzbd --delete-data to delete it \(or Remove in Settings, which asks\)/);
 });
 
 /** The real start path of `lib/apps/lifecycle.ts`, with the record and the store faked. */
@@ -134,7 +134,7 @@ test('Settings: no Reconcile button for an unfinished removal, its own status li
   assert.match(source, /\{canReconcile && \(\s*<Button variant="outline" onClick=\{\(\) => void reconcileCredentials\(\)\}/);
   assert.doesNotMatch(source, /isAdmin && credentialState === "pending" && \(/, 'no other path shows Reconcile');
   assert.match(source, /removalUnfinished \? \{ text: translateInterface\("m176648d8341c"\), serious: true \}/);
-  assert.match(source, /isAdmin && isUserApp && <AppUninstall appId=\{appId\} appName=\{title\} \/>/);
+  assert.match(source, /isAdmin && isUserApp && <AppUninstall appId=\{appId\} appName=\{title\}\s[^]{0,200}onLeft=/);
   for (const lang of ['en', 'ru', 'es', 'de', 'fr']) {
     const catalogue = JSON.parse(readFileSync(path.join(ROOT, `messages/${lang}.json`), 'utf8'));
     assert.ok(catalogue.interface.m176648d8341c, `${lang} has the line`);

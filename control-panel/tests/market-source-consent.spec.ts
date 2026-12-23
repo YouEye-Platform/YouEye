@@ -330,6 +330,7 @@ test('a bundle installs its members from its own accepted source and records it'
     './engine': { installApp: async (_manifest: unknown, config: unknown) => { installs.push(config); }, connectInstalledApp: async () => {} },
     './install-tracker': { logOperationFailure() {}, sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: () => 'failed' },
     './catalog': catalog,
+    './household-folders': { previewBundleFolders: async () => [] },
     './metadata': { listInstalledApps: async () => [] },
     '../settings': { settingsService: { getRaw: async () => ({ domain: 'box.example.test' }) } },
   });

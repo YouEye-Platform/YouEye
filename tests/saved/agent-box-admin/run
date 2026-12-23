@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# An admin's AI agents managing the box: their saved tests (cases.md). youeye-api's box tools and their documentation,
+# then the Control Panel specs of the agent door, its requests, drafts and draft updates. From the repository root:
+#   tests/saved/agent-box-admin/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/admintools -count=1)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/agent-door.test.ts tests/agent-requests.test.ts tests/agent-drafts.test.ts \
+  tests/agent-draft-updates.spec.ts tests/agent-consent.spec.ts

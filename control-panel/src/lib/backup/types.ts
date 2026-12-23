@@ -99,8 +99,15 @@ export interface AppRestoreConfig {
 /** A shared folder a setup restore did not give back, and why (a stable code: never backup text). */
 export interface SharedFolderNotRestored {
   group: string;
-  /** `no-space`: Data has no room for it; `no-copy`: the set holds no readable copy; `failed`: its restore failed. */
-  reason: 'no-space' | 'no-copy' | 'failed';
+  /** `no-space`: Data has no room for it; `no-copy`: the set holds no readable copy; `not-connected`: the folder is on
+   * storage that isn't connected; `failed`: its restore failed. */
+  reason: 'no-space' | 'no-copy' | 'not-connected' | 'failed';
+}
+
+/** A person's Home a setup restore did not give back, and why (the same codes as a shared folder's). */
+export interface HomeFolderNotRestored {
+  person: string;
+  reason: 'no-space' | 'no-copy' | 'not-connected' | 'failed';
 }
 
 export interface SetupRestoreCheckpoint {
@@ -112,6 +119,8 @@ export interface SetupRestoreCheckpoint {
   quiesced(): string[];
   /** Records the set's shared folders the restore went on without, for its status (empty: none). */
   rememberSharedFoldersNotRestored?(entries: SharedFolderNotRestored[]): Promise<void>;
+  /** Records the set's Homes the restore went on without, for its status (empty: none). */
+  rememberHomeFoldersNotRestored?(entries: HomeFolderNotRestored[]): Promise<void>;
 }
 
 /** What a server restore has done so far; the caller of a failed one reads it to put the box back. */
@@ -182,6 +191,11 @@ export interface BackupScheduleConfig {
    * writes it. Every writer of the config keeps it.
    */
   sharedFolders?: boolean;
+  /**
+   * Back up each person's Home (Drive), kept Homes of removed people included, once per recovery point. Absent reads
+   * as off; only the owner's switch writes it. Every writer of the config keeps it.
+   */
+  homeFolders?: boolean;
   schedule: {
     core: {
       frequency: 'daily' | 'weekly' | 'monthly';
@@ -224,6 +238,10 @@ export interface ExternalRecoveryPoint {
   source?: BackupSourceIdentity;
   /** The shared folders the point holds; missing or null on a point made before shared folders had their own entry. */
   shared_folders?: string[] | null;
+  /** The people whose Home the point holds; missing or null on a point without any (or from before Homes were backed up). */
+  home_folders?: string[] | null;
+  /** Set when the point was read back from the drive after the drive's list was lost or lacked it. */
+  rebuilt_at?: string;
 }
 
 /** Portable source identity recorded in every recovery point. */

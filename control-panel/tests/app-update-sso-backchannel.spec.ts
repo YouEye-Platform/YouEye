@@ -88,7 +88,7 @@ test('the updater sets the URI as one journal step before the new release starts
   // Restored with the other values the update wrote, before the data and containers.
   const provider = source.slice(source.indexOf('async restore(record: AppUpdateRecord)'));
   assert.ok(provider.indexOf('restoreBackchannelLogout(record, plan.ssoBackchannel)') > provider.indexOf('await removeSetInputs(record)'));
-  assert.ok(provider.indexOf('restoreBackchannelLogout(record, plan.ssoBackchannel)') < provider.indexOf('await this.bootFence(record, true)'));
+  assert.ok(provider.indexOf('restoreBackchannelLogout(record, plan.ssoBackchannel)') < provider.indexOf('if (signIn.failed.length) throw'));
 });
 
 function identityProvider(client: { client_secret: string; redirect_uris: string[] } | null) {

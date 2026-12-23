@@ -23,7 +23,7 @@ const nodeRequire = createRequire(import.meta.url);
 
 const PINS = {
   caddy: { version: '2.11.9', image: 'docker.io/library/caddy@sha256:05d7be1eb161002c57802c6e55758fb833decec4de0ad085a91306d42c7dba41', containerName: 'youeye-caddy' },
-  pihole: { version: '2026.11.0', image: 'docker.io/pihole/pihole@sha256:66c798d79a95c2691f280329c3611dba1746117c61c9f331907ca35a06a52778', containerName: 'youeye-pihole' },
+  pihole: { version: '2026.12.0', image: 'docker.io/pihole/pihole@sha256:dfc42061ef48df869b8ac128ff7a5d4af021d113419ac1458995f100f870d026', containerName: 'youeye-pihole' },
   postgresql: { version: '18.7', image: 'docker.io/library/postgres@sha256:7cfc08c81cabfd5aa1c0d7673bbabb76e87ec891e799f33cfe3ebc40e1f9e00e', containerName: 'youeye-postgres' },
 };
 /** PostgreSQL keeps a pin per major: a box's files stay on theirs until a System update moves them. */

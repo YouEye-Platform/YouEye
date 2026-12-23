@@ -259,6 +259,23 @@ test('an app using a field newer than its requires.youeye is refused (rows above
   assert.deepEqual(index.apps.find((app) => app.id === 'beta')!.requires, { youeye: '>=0.7.1' });
 });
 
+test('an app whose YouEye ID client has the public issuer (sso.public_issuer) requires YouEye 0.11.0', (t) => {
+  const root = fixture(t);
+  const strictApp = (changes: Record<string, unknown>) => yaml(appDocument({
+    id: 'beta', name: 'Beta', listing: listing('Beta'),
+    sso: { callback: '/oidc/callback', public_issuer: true, env: { OIDC_ISSUER: '${sso.issuer}', OIDC_CLIENT_ID: '${sso.client_id}' } },
+    ...changes,
+  }));
+  put(root, 'apps/beta/youeye-app.yaml', strictApp({}));
+  refused(root, /apps\/beta: youeye-app\.yaml: sso\.public_issuer needs YouEye 0\.11\.0, but requires\.youeye is missing/);
+  put(root, 'apps/beta/youeye-app.yaml', strictApp({ requires: { youeye: '>=0.10.0' } }));
+  refused(root, /sso\.public_issuer needs YouEye 0\.11\.0, but requires\.youeye is ">=0\.10\.0"/);
+  put(root, 'apps/beta/youeye-app.yaml', strictApp({ requires: { youeye: '>=0.11.0' } }));
+  const market = buildMarket(root, OPTIONS);
+  const index = readMarketIndex(market.files.get(readMarketPointer(market.files.get('market.json')!).index.path)!);
+  assert.deepEqual(index.apps.find((app) => app.id === 'beta')!.requires, { youeye: '>=0.11.0' });
+});
+
 test('an app on the home network needs its own sign-in and requires YouEye 0.6.21', (t) => {
   const root = fixture(t);
   const lanApp = (changes: Record<string, unknown>) => yaml(appDocument({
@@ -294,6 +311,24 @@ test('an app that asks the owner for values (inputs:) requires YouEye 0.6.21', (
   const market = buildMarket(root, OPTIONS);
   const index = readMarketIndex(market.files.get(readMarketPointer(market.files.get('market.json')!).index.path)!);
   assert.deepEqual(index.apps.find((app) => app.id === 'beta')!.requires, { youeye: '>=0.6.21' });
+});
+
+test('an app whose sign-in the owner chooses (credentials[].choose) requires YouEye 0.11.0', (t) => {
+  const root = fixture(t);
+  const signInApp = (changes: Record<string, unknown>) => yaml(appDocument({
+    id: 'beta', name: 'Beta', listing: listing('Beta'),
+    credentials: [{ label: 'Dashboard', username: 'admin', password: 'admin_password', id: 'signin',
+      choose: { username: 'name', password: true, change: 'restart' } }],
+    env: { DASHBOARD_USER: '${credential.signin.username}', DASHBOARD_PASSWORD: '${secret.admin_password}' }, ...changes,
+  }));
+  put(root, 'apps/beta/youeye-app.yaml', signInApp({}));
+  refused(root, /apps\/beta: youeye-app\.yaml: credentials\[\]\.(id|choose) needs YouEye 0\.11\.0, but requires\.youeye is missing/);
+  put(root, 'apps/beta/youeye-app.yaml', signInApp({ requires: { youeye: '>=0.10.0' } }));
+  refused(root, /credentials\[\]\.(id|choose) needs YouEye 0\.11\.0, but requires\.youeye is ">=0\.10\.0"/);
+  put(root, 'apps/beta/youeye-app.yaml', signInApp({ requires: { youeye: '>=0.11.0' } }));
+  const market = buildMarket(root, OPTIONS);
+  const index = readMarketIndex(market.files.get(readMarketPointer(market.files.get('market.json')!).index.path)!);
+  assert.deepEqual(index.apps.find((app) => app.id === 'beta')!.requires, { youeye: '>=0.11.0' });
 });
 
 test('an app with host ports or no web page requires YouEye 0.6.21', (t) => {
@@ -554,4 +589,133 @@ test('an image app with platform: native is a native entry of the index (YouEye 
   })));
   writeProvenance(root);
   refused(root, /platform.*needs YouEye 0\.8\.0/);
+});
+
+// ─── Household folders: the dictionary in catalog.yaml and the apps' folders ───
+
+const NAMES = (en: string) => ({ en, ru: `${en} ru`, es: `${en} es`, de: `${en} de`, fr: `${en} fr` });
+const DICTIONARY = {
+  spaces: { media: { names: NAMES('Media'), whole: ['alpha'] }, personal: { names: NAMES('Personal'), private: true } },
+  folders: {
+    movies: { names: NAMES('Movies'), icon: 'film', space: 'media', at: 'media/movies' },
+    music: { names: NAMES('Music'), icon: 'music', space: 'media', at: 'media/music' },
+    downloads: { names: NAMES('Downloads'), icon: 'download', space: 'media', people: 'read', working: true,
+      parts: { torrents: { names: NAMES('Torrents'), at: 'torrents' }, usenet: { names: NAMES('Usenet'), at: 'usenet' } } },
+    photos: { names: NAMES('Photos'), icon: 'image', space: 'personal', at: 'photos' },
+  },
+};
+
+function folderCatalog(root: string, changes: Record<string, unknown> = {}): void {
+  put(root, 'catalog.yaml', yaml({
+    schema: 'youeye.catalog.v1',
+    categories: [{ id: 'utilities', label: 'Utilities', icon: 'wrench', order: 1, tile: { bg: '#fff', fg: '#000' } }],
+    ...structuredClone(DICTIONARY), ...changes,
+  }));
+}
+
+function folderApp(root: string, id: 'alpha' | 'beta', changes: Record<string, unknown>): void {
+  put(root, `apps/${id}/youeye-app.yaml`, yaml(appDocument({ id, name: id === 'alpha' ? 'Alpha' : 'Beta', listing: listing(id === 'alpha' ? 'Alpha' : 'Beta'),
+    requires: { youeye: '>=0.11.0' }, ...changes })));
+}
+
+test('household folders: catalog.yaml\'s spaces and folders go into the index, and the box reads them back', (t) => {
+  const root = fixture(t);
+  put(root, 'catalog.yaml', yaml({ schema: 'youeye.catalog.v1', categories: [{ id: 'utilities', label: 'Utilities', icon: 'wrench', order: 1, tile: { bg: '#fff', fg: '#000' } }] }));
+  folderCatalog(root);
+  folderApp(root, 'alpha', { shared: { media: '/data' }, folders: { movies: {}, downloads: {} } });
+  folderApp(root, 'beta', { folders: { movies: '/media/movies', music: { path: '/media/music', write: true } } });
+  const market = buildMarket(root, OPTIONS);
+  const pointer = json(market, 'market.json');
+  const raw = json(market, pointer.index.path);
+  assert.deepEqual(Object.keys(raw.spaces), ['media', 'personal']);
+  assert.deepEqual(raw.spaces.media, { names: NAMES('Media'), whole: ['alpha'] });
+  assert.deepEqual(raw.folders.downloads.parts.torrents, { names: NAMES('Torrents'), at: 'torrents' });
+  const index = readMarketIndex(market.files.get(pointer.index.path)!);
+  assert.deepEqual(index.warnings, []);
+  assert.deepEqual(index.dictionary.spaces.personal, { names: NAMES('Personal'), private: true });
+  assert.equal(index.dictionary.folders.movies.at, 'media/movies');
+  assert.equal(index.dictionary.folders.downloads.working, true);
+  assert.deepEqual(verifyFiles((file) => market.files.get(file) ?? null), []);
+
+  // A catalog without the sections builds an index without them.
+  put(root, 'catalog.yaml', yaml({ schema: 'youeye.catalog.v1', categories: [{ id: 'utilities', label: 'Utilities', icon: 'wrench', order: 1, tile: { bg: '#fff', fg: '#000' } }] }));
+  folderApp(root, 'alpha', {});
+  folderApp(root, 'beta', {});
+  const plain = buildMarket(root, OPTIONS);
+  const plainIndex = json(plain, json(plain, 'market.json').index.path);
+  assert.equal('spaces' in plainIndex, false);
+  assert.equal('folders' in plainIndex, false);
+});
+
+test('household folders: each rule of the dictionary and of the apps\' folders is refused with its reason', (t) => {
+  const root = fixture(t);
+  const dictionaryCases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ spaces: { ...DICTIONARY.spaces, media: { names: { ...NAMES('Media'), fr: 'Mé/dia' } } } }, /spaces\.media\.names\.fr: a name has none of/],
+    [{ spaces: { ...DICTIONARY.spaces, media: { names: { ...NAMES('Media'), de: ' Medien' } } } }, /a name does not start or end with a dot or a space/],
+    [{ spaces: { ...DICTIONARY.spaces, media: { names: { ...NAMES('Media'), ru: 'x'.repeat(41) } } } }, /a name is 1 to 40 characters/],
+    [{ spaces: { ...DICTIONARY.spaces, media: { names: { en: 'Media', ru: 'Медиа', es: 'Medios', de: 'Medien' } } } }, /spaces\.media\.names\.fr/],
+    [{ spaces: { ...DICTIONARY.spaces, personal: { names: NAMES('Personal'), private: true, whole: ['alpha'] } } }, /a private space is never mounted whole: no whole list/],
+    [{ spaces: { ...DICTIONARY.spaces, media: { names: NAMES('Media'), whole: ['ghost'] } } }, /spaces\.media\.whole names "ghost", which is not in the catalog/],
+    [{ folders: { ...DICTIONARY.folders, movies: { ...DICTIONARY.folders.movies, at: '/media/movies' } } }, /a place is relative to its space/],
+    [{ folders: { ...DICTIONARY.folders, movies: { ...DICTIONARY.folders.movies, at: 'media/../movies' } } }, /a place has no \. or \.\. parts/],
+    [{ folders: { ...DICTIONARY.folders, movies: { ...DICTIONARY.folders.movies, at: 'media/.hidden' } } }, /a place has no dot-named parts/],
+    [{ folders: { ...DICTIONARY.folders, movies: { ...DICTIONARY.folders.movies, at: '' } } }, /a place is not empty/],
+    [{ folders: { ...DICTIONARY.folders, films: { ...DICTIONARY.folders.movies, at: 'media/movies/films' } } }, /movies \(media\/movies\) and films \(media\/movies\/films\) of space media/],
+    [{ folders: { ...DICTIONARY.folders, more: { ...DICTIONARY.folders.movies, at: 'torrents' } } }, /downloads\.torrents \(torrents\) and more \(torrents\)/],
+    [{ folders: { ...DICTIONARY.folders, movies: { ...DICTIONARY.folders.movies, space: 'books' } } }, /folders\.movies\.space.*space "books" is not in spaces/],
+    [{ folders: { ...DICTIONARY.folders, movies: { ...DICTIONARY.folders.movies, icon: 'not-an-icon-at-all' } } }, /folders\.movies\.icon "not-an-icon-at-all" is not a Lucide icon/],
+    [{ folders: { ...DICTIONARY.folders, movies: { names: NAMES('Movies'), icon: 'film', space: 'media' } } }, /a folder has exactly one of at \(its place\) or parts/],
+    [{ folders: { ...DICTIONARY.folders, Movies: DICTIONARY.folders.movies } }, /folders/],
+    [{ folders: { ...DICTIONARY.folders, movies: { ...DICTIONARY.folders.movies, people: 'write' } } }, /folders\.movies\.people/],
+  ];
+  for (const [changes, pattern] of dictionaryCases) {
+    folderCatalog(root, changes);
+    refused(root, pattern);
+  }
+
+  folderCatalog(root);
+  const appCases: Array<['alpha' | 'beta', Record<string, unknown>, RegExp]> = [
+    ['beta', { folders: { films: '/films' } }, /apps\/beta: folders: Uses a folder the Market doesn't know yet: films/],
+    ['beta', { shared: { media: '/data' } }, /apps\/beta: folders: Only apps the Market lets change all of Media may use it whole/],
+    ['beta', { shared: { personal: '/personal' } }, /apps\/beta: folders: No app may change all of Personal/],
+    ['alpha', { shared: { media: '/data' }, folders: { movies: '/data/media/movies' } }, /apps\/alpha: .*mounted|inside/],
+    ['alpha', { shared: { media: '/data' }, folders: { movies: '/movies' } }, /movies: Media is mounted whole at \/data, so the folder is already there; give it no path/],
+    ['beta', { folders: { movies: {} } }, /movies: give the folder its path \(the container doesn't mount all of Media\)/],
+    ['beta', { folders: { movies: { write: true } } }, /write is for a folder mounted alone/],
+    ['beta', { folders: { movies: '/media', music: '/media/music' } }, /folders\.music: \/media\/music is inside or above \/media, another mount of the container/],
+    ['beta', { data: ['/media'], folders: { movies: '/media/movies' } }, /folders\.movies: \/media\/movies is inside or above \/media, another mount/],
+    ['beta', { folders: { movies: 'media/movies' } }, /folders\.movies/],
+    ['beta', { requires: { youeye: '>=0.10.0' }, folders: { movies: '/movies' } }, /folders needs YouEye 0\.11\.0/],
+  ];
+  for (const [id, changes, pattern] of appCases) {
+    folderApp(root, 'alpha', {});
+    folderApp(root, 'beta', {});
+    folderApp(root, id, changes);
+    refused(root, pattern);
+  }
+  // A shared group no dictionary names is a plain shared folder, as before; two folders of one space side by side.
+  folderApp(root, 'alpha', {});
+  folderApp(root, 'beta', { shared: { books: '/books' }, folders: { movies: '/media/movies', music: '/media/music' } });
+  assert.equal(buildMarket(root, OPTIONS).summary.apps, 3);
+});
+
+test('household folders: an index with spaces and folders still reads where a box knows neither key', async () => {
+  // Today's reader without the two keys is the reader of a box before them: z.object drops unknown keys.
+  const { MarketIndexSchema } = await import('../src/lib/market/market-format');
+  const old = MarketIndexSchema.omit({ spaces: true, folders: true });
+  const { MARKET_INDEX_SCHEMA } = await import('../src/lib/market/market-format');
+  const index = { schema: MARKET_INDEX_SCHEMA, apps: [], spaces: { media: { names: NAMES('Media') } }, folders: { movies: DICTIONARY.folders.movies } };
+  const parsed = old.safeParse(index);
+  assert.ok(parsed.success);
+  assert.equal('spaces' in parsed.data, false);
+  // The box's reader skips a broken entry with a warning and keeps the others.
+  const read = readMarketIndex(JSON.stringify({ ...index, schema: MARKET_INDEX_SCHEMA,
+    spaces: { media: { names: NAMES('Media'), future: 1 }, bad: { names: { en: 'Bad' } } },
+    folders: { movies: DICTIONARY.folders.movies, films: { ...DICTIONARY.folders.movies, at: 'media/movies/films' }, orphan: { ...DICTIONARY.folders.music, space: 'nowhere' } } }));
+  assert.deepEqual(Object.keys(read.dictionary.spaces), ['media']);
+  assert.deepEqual(Object.keys(read.dictionary.folders), ['movies']);
+  assert.equal(read.warnings.length, 3);
+  assert.match(read.warnings.join('\n'), /space bad: names/);
+  assert.match(read.warnings.join('\n'), /folder films: its place is the same as or inside another folder's/);
+  assert.match(read.warnings.join('\n'), /folder orphan: space nowhere is not in the dictionary/);
 });

@@ -26,7 +26,7 @@ import { settingsService } from '@/lib/settings';
 import { repairRouteForCurrentDomain } from '@/lib/reconfigure/route-repair';
 import { deleteAppStorage, findAppOwnedVolumes } from './storage';
 import { AppLifecycleAdmissionError, withAppInventory, withAppLifecycle } from './update-admission';
-import { pushConnectionsToUI, refreshConnectionGrants, startRewirePass, UIProjectionDriftError } from '../bridges/manager';
+import { pushConnectionsToUI, refreshConnectionGrants, startRewirePass, UIProjectionDriftError, type AddressRound } from '../bridges/manager';
 import { uiRegistrationExtras } from './ui-registration';
 import { forgetUIRegistrations, uiRegistrationsFor } from './ui-registrations-cache';
 import { getIdentityProviderConfig, removeForwardAuth, removeOAuthClient } from '@/lib/identity/provider';
@@ -104,6 +104,14 @@ export async function reconcileApps(): Promise<ReconcileResult> {
   repaired.push(...networkResult.repaired);
   unresolved.push(...networkResult.unresolved);
   skipped.push(...(networkResult.skipped ?? []));
+  // Pi-hole's host records follow the box's names (an install or removal whose write failed, a restored box); every
+  // five minutes, a write only on change. A failure is tried again next pass.
+  try {
+    const { reconcileBoxHostRecords } = await import('@/lib/apps/box-names-dns');
+    if (await reconcileBoxHostRecords()) repaired.push('pihole-host-records');
+  } catch (error) {
+    console.warn('[reconcile] Pi-hole host records:', error instanceof Error ? error.message : String(error));
+  }
   // The platform's OCI containers (PostgreSQL, Caddy, Pi-hole): no DHCPv6 on eth0 once a committed System update on
   // Incus 7.0.2 allows it (the apps' NICs are in the network pass above). A failure is tried again next pass.
   try {
@@ -159,6 +167,8 @@ export async function reconcileApps(): Promise<ReconcileResult> {
     : { list: new Map<string, unknown>(), fresh: true };
   const uiRegistrations = registrations?.list ?? null;
 
+  // One instance list for the addresses every audit below lists (bridges/manager.ts AddressRound).
+  const addressRound: AddressRound = {};
   for (let meta of metadata) {
     let containers = normalizeContainers(meta.containers, meta.appId);
     for (const name of containers) appInstanceNames.delete(name);
@@ -177,7 +187,7 @@ export async function reconcileApps(): Promise<ReconcileResult> {
       if (operationReadable && (!operation || (operation.done && !operation.error))) {
         try {
           await pushConnectionsToUI(meta.appId, {
-            required: true, observed: uiRegistrations.get(meta.appId), auditOnly: true,
+            required: true, observed: uiRegistrations.get(meta.appId), auditOnly: true, round: addressRound,
           });
           continue;
         } catch (error) {
@@ -1125,6 +1135,10 @@ export async function keptDataRefusal(appId: string): Promise<string | null> {
     // An `adopted` record is a leftover of an adoption whose copy cleanup failed: its data now lives in the installed
     // app, so it is not kept data (the stale copies are left alone).
     const retained = await readRetainedInstallMetadata(appId);
+    if (retained?.missingData) {
+      const { incompleteDataMessage } = await import('./missing-data');
+      return `ownership:${appId}:${incompleteDataMessage(appId, retained.missingData)}`;
+    }
     if (retained && retained.retainedRoots?.state !== 'adopted') return kept;
   } catch {
     return `ownership:${appId}:its kept-data record could not be read; nothing was removed`;

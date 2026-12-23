@@ -298,20 +298,27 @@ test('the projection leaves out the apps not bound yet, and drops cached "pendin
   const challenge = '33333333-3333-4333-8333-333333333333';
   const projection = loadModule('admission/projection.ts', {
     'node:fs': { readFileSync: () => 'bridge-token' },
-    './store': { getAdmissionSnapshot: async (appId: string) => ({
+    './store': { getAdmissionSnapshots: async () => APPS.map(appId => ({
       policy: { appId, installationId: `inst-${appId}`, revision: 2 },
-      reconciled: acknowledged.has(appId), principals: [] }) },
+      reconciled: acknowledged.has(appId), principals: [] })) },
+    'node:perf_hooks': { performance },
+    '../../../../shared/admission-digest': { ADMISSION_RENEW_PATH: '/api/ui-bridge/admission/renew',
+      admissionProjectionDigest: () => 'digest' },
     './logout': { reconcileAdmissionLogouts: async () => {} },
     './start-pending': startPending,
     '../identity/forward-auth-cache': { dropPendingForwardAuthDecisions: () => { drops++; } },
     '../../../../shared/admission': { isAdmissionPolicy: () => true, isUuid: () => true },
-    '@/lib/identity/internal-api': { identityOperation: (_name: string, body: unknown) => body },
+    '@/lib/identity/internal-api': { identityOperation: (_name: string, body: unknown) => body,
+      IdentityOperationMissingError: class extends Error {} },
     '@/lib/identity/store': {
       ensureIdentitySchema: async () => {},
       identitySql: (value: unknown) => `'${String(value)}'`,
       identityRows: async (statement: string) => {
-        if (/SELECT app_id FROM admission_policies/.test(statement)) return APPS.map(app_id => ({ app_id }));
-        if (/lease_sequence = lease_sequence \+ 1/.test(statement)) return [{ sequence: 1, issued: 1, expires: 2 }];
+        // The leases of a round, one statement for every app it sends.
+        if (/lease_sequence = o\.lease_sequence \+ 1/.test(statement)) {
+          return [...statement.matchAll(/\('(inst-[a-z]+)'::uuid, '(\d+)'::bigint\)/g)].map(([, installation_id, revision]) => ({
+            installation_id, revision: Number(revision), sequence: 1, issued: Date.now(), expires: Date.now() + 60_000 }));
+        }
         return [];
       },
       // The acknowledgement: written (and "newly") only when the app is not acknowledged yet.

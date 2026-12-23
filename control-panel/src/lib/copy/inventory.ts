@@ -43,7 +43,9 @@ export function inspectCopyApp(metadata:InstallMetadata,manifest:AppManifest):Co
 }
 
 export function inspectCopyClients(apps:CopyAppInventory[],clientIds:string[]):string[] {
-  const expected=['youeye-control','youeye-ui',...apps.map(a=>a.clientId)].sort();
+  // Drive's pages' client (youeye-drive) is the platform's own: a copy gives it a new secret, which the Control Panel
+  // copies to Drive at its next pass.
+  const expected=['youeye-control','youeye-ui',...(clientIds.includes('youeye-drive')?['youeye-drive']:[]),...apps.map(a=>a.clientId)].sort();
   if(new Set(clientIds).size!==clientIds.length||JSON.stringify([...clientIds].sort())!==JSON.stringify(expected))throw new CopyInventoryError('Independent copy requires an adapter for unknown or missing identity clients');
   return expected;
 }

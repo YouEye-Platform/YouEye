@@ -185,7 +185,10 @@ export async function createOAuthClient(params: {
   clientSecret?: string;
   /** Per-app role claim (manifest `sso.role_claim`); null or omitted for none. */
   roleClaim?: IdentityRoleClaim | null;
+  /** The public https issuer (manifest `sso.public_issuer`); a Market app's client only. Omitted: an existing client keeps its own. */
+  publicIssuer?: boolean;
 }): Promise<{ clientId: string; clientSecret: string }> {
+  if (params.publicIssuer && !params.clientId.startsWith('youeye-app-')) throw new Error('Only an app client can ask for the public issuer');
   if (params.publicClient && params.clientSecret) throw new Error('Public clients cannot have a client secret');
   if (params.publicClient && params.backchannelLogoutUri) throw new Error('Public clients cannot register a back-channel endpoint');
   if (params.publicClient && params.redirectUris.some((redirect) => {
@@ -206,6 +209,7 @@ export async function createOAuthClient(params: {
     backchannelLogoutUri: params.backchannelLogoutUri,
     scopes: params.scopes || ['openid', 'profile', 'email', 'groups'],
     roleClaim: params.roleClaim ?? null,
+    ...(params.publicIssuer !== undefined ? { publicIssuer: params.publicIssuer } : {}),
   });
 
   return { clientId: client.client_id, clientSecret: client.client_secret };
@@ -341,9 +345,11 @@ export async function createUser(input: {
   return toAdminUser(created);
 }
 
-/** The people changed: the models of apps that serve them go to everyone each app lets in now (in the background). */
+/** The people changed: the models of apps that serve them go to everyone each app lets in now, and Drive follows (in the background). */
 function peopleChanged(): void {
   void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
+  // Drive follows: a new person's Home, a disabled person's access, a username.
+  void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
 }
 
 export async function updateUser(id: string, input: {

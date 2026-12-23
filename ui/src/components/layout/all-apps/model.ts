@@ -15,6 +15,7 @@ export interface LauncherApp {
   custom_icon_url: string | null;
   status: string | null;
   url: string | null;
+  connect?: { noWebPage: boolean } | null;
   /** The app's place in All apps (the drawer has its own order). */
   launcher_order: number;
   folder_id: string | null;

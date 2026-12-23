@@ -34,6 +34,8 @@ export async function GET(request: NextRequest) {
       rolledBack: operation.rolledBack,
       cleanupComplete: operation.cleanupComplete,
       recoveryRequired: operation.recoveryRequired,
+      recoveryFailed: operation.recoveryFailed,
+      removalPending: operation.removalPending,
       pending: operation.pending,
       reopened: operation.reopened,
       errorCode: operation.errorCode && /^[a-z0-9_-]{1,80}$/.test(operation.errorCode)

@@ -55,6 +55,12 @@ export interface Bridge {
    * wiring waits for a stopped app).
    */
   lastWiring?: LastWiring;
+  /**
+   * The person who made the connection (their YouEye ID id): who approved it in Settings or ticked it in the install
+   * dialog. A connection that carries a person's key (`connects[].key: person`, or a target with no key of its own
+   * that takes a person's) uses theirs. Absent: made before, or by the CLI or a bundle with no person.
+   */
+  person?: string;
 }
 
 export interface LastWiring {
@@ -70,6 +76,11 @@ export interface LastWiring {
   step?: string;
   /** With `failed`: why, one line, redacted (`wire-runner.ts`). */
   reason?: string;
+  /**
+   * With `failed`: the run had no working key of the connection's person for this app (its id): they add one (the
+   * install dialog, Settings → Apps → Connections, or Settings → Keys and access) and the file runs again.
+   */
+  needsKey?: string;
 }
 
 /** A stored `lastWiring` this release can show; anything else is dropped on read, never a reason to refuse the store. */
@@ -78,8 +89,13 @@ export function validLastWiring(value: unknown): value is LastWiring {
   const wiring = value as Partial<LastWiring>;
   const text = (field: unknown, max: number) => field === undefined || (typeof field === 'string' && field.length <= max);
   return (wiring.state === 'ok' || wiring.state === 'failed') && typeof wiring.at === 'string' && wiring.at.length <= 64
-    && text(wiring.startedAt, 64) && text(wiring.step, 512) && text(wiring.reason, 4096);
+    && text(wiring.startedAt, 64) && text(wiring.step, 512) && text(wiring.reason, 4096)
+    && (wiring.needsKey === undefined || (typeof wiring.needsKey === 'string' && BRIDGE_APP_ID.test(wiring.needsKey)));
 }
+
+const BRIDGE_APP_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** A YouEye ID person id as a connection keeps it (a UUID; checked loosely: one line of id characters). */
+export const BRIDGE_PERSON_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** The bridge store's directory, made with its rules (a real directory, 0700); the link store (`links.ts`) shares it. */
 export async function ensureBridgeStoreDir(): Promise<void> {
@@ -121,12 +137,17 @@ function validateBridge(value: unknown, index: number): Bridge {
       throw new Error(`Bridge record ${index} contains an invalid environment mapping`);
     }
   }
+  // A field this release cannot use is dropped on read, never a reason to refuse the store.
+  let kept = bridge;
   if (bridge.lastWiring !== undefined && !validLastWiring(bridge.lastWiring)) {
-    const rest = { ...bridge };
-    delete rest.lastWiring;
-    return rest as Bridge;
+    kept = { ...kept };
+    delete kept.lastWiring;
   }
-  return bridge as Bridge;
+  if (bridge.person !== undefined && (typeof bridge.person !== 'string' || !BRIDGE_PERSON_ID.test(bridge.person))) {
+    kept = { ...kept };
+    delete kept.person;
+  }
+  return kept as Bridge;
 }
 
 export async function loadBridges(): Promise<Bridge[]> {

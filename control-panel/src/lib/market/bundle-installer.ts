@@ -13,11 +13,12 @@
 
 import { connectInstalledApp, installApp } from './engine';
 import { logOperationFailure, sanitiseInstallEvent, sensitivitySafeInstallError } from './install-tracker';
-import { resolveCatalogApp } from './catalog';
+import { isMarketAppUnavailable, resolveCatalogApp } from './catalog';
 import { listInstalledApps } from './metadata';
 import { connectApps } from '../bridges/manager';
 import { forgetBridgeSuggestion } from '../bridges/suggestions';
 import { settingsService } from '../settings';
+import type { BundleMemberFolders } from './household-folders';
 import type { InstallConfig, InstallEvent, InstallEventCallback, MarketBundle } from './types';
 
 async function platformDomain(): Promise<string> {
@@ -40,6 +41,47 @@ export class BundleInputsError extends Error {
   }
 }
 
+/** A bundle with a member whose household folders this box can't give installs nothing (docs/market.md "Bundles"). */
+export class BundleFoldersRefusedError extends Error {
+  constructor(readonly apps: BundleMemberFolders[]) {
+    super(`${apps.map((app) => `${app.name} can't be installed on this box: ${app.problems.join('. ')}`).join('. ')}. Nothing was installed.`);
+    this.name = 'BundleFoldersRefusedError';
+  }
+}
+
+type ResolvedMembers = Map<string, Awaited<ReturnType<typeof resolveCatalogApp>>>;
+
+/** The members a bundle would install, by id, in its order, and why each other one can't be read (it is not installed). */
+async function membersToInstall(bundle: MarketBundle, installed: Set<string>): Promise<{ members: ResolvedMembers; unread: Map<string, unknown> }> {
+  const members: ResolvedMembers = new Map();
+  const unread = new Map<string, unknown>();
+  for (const memberId of bundle.members) {
+    if (installed.has(memberId)) continue;
+    try {
+      members.set(memberId, await resolveCatalogApp(memberId, bundle.sourceId));
+    } catch (error) {
+      unread.set(memberId, error);
+    }
+  }
+  return { members, unread };
+}
+
+async function foldersOf(members: ResolvedMembers): Promise<BundleMemberFolders[]> {
+  const { previewBundleFolders } = await import('./household-folders');
+  return previewBundleFolders([...members.values()].map(({ manifest, source }) => ({ manifest, sourceId: source.id })));
+}
+
+/**
+ * What the members a bundle would install get of the household folders, for the question before it. Writes nothing.
+ * Throws when a member can't be read now: its folders would go unsaid. One its market doesn't offer this box is left
+ * out, since the bundle can't install it.
+ */
+export async function bundleFolders(bundle: MarketBundle): Promise<BundleMemberFolders[]> {
+  const { members, unread } = await membersToInstall(bundle, new Set((await listInstalledApps()).map((meta) => meta.appId)));
+  for (const error of unread.values()) if (!isMarketAppUnavailable(error)) throw error;
+  return foldersOf(members);
+}
+
 export interface BundleInstallResult {
   bundleId: string;
   members: { appId: string; status: 'installed' | 'already-installed' | 'failed'; error?: string }[];
@@ -56,6 +98,8 @@ export interface BundleInstallOptions {
   admissionActorId?: string;
   /** Members whose retained data the owner chose to reinstall with (the install dialog's adoption question). */
   adoptRetainedData?: string[];
+  /** The YouEye ID person installing it: its connections are theirs (`Bridge.person`). */
+  person?: string;
 }
 
 /**
@@ -75,20 +119,14 @@ export async function installBundle(
   const totalSteps = bundle.members.length + bundle.connections.length;
   let step = 0;
 
-  // Before anything is installed: a member to install that needs values from the owner stops the bundle.
-  const resolvedMembers = new Map<string, Awaited<ReturnType<typeof resolveCatalogApp>>>();
-  const needsValues: string[] = [];
-  for (const memberId of bundle.members) {
-    if (installed.has(memberId)) continue;
-    try {
-      const resolved = await resolveCatalogApp(memberId, bundle.sourceId);
-      resolvedMembers.set(memberId, resolved);
-      if (resolved.manifest.inputs?.some((input) => input.required)) needsValues.push(resolved.manifest.metadata.name || memberId);
-    } catch {
-      // Reported by its install below.
-    }
-  }
+  // Before anything is installed: a member to install that needs values from the owner, or household folders this box
+  // can't give, stops the bundle.
+  const { members: resolvedMembers, unread } = await membersToInstall(bundle, installed);
+  const needsValues = [...resolvedMembers].filter(([, { manifest }]) => manifest.inputs?.some((input) => input.required))
+    .map(([memberId, { manifest }]) => manifest.metadata.name || memberId);
   if (needsValues.length) throw new BundleInputsError(needsValues);
+  const refused = (await foldersOf(resolvedMembers)).filter((member) => member.problems.length);
+  if (refused.length) throw new BundleFoldersRefusedError(refused);
 
   // 1. Install missing members in order (providers before consumers). Shared storage
   //    groups are realized by each member's `storageGroup` volume during its install.
@@ -102,7 +140,9 @@ export async function installBundle(
       continue;
     }
     try {
-      const resolved = resolvedMembers.get(memberId) ?? await resolveCatalogApp(memberId, bundle.sourceId);
+      // Only a member the checks above read is installed.
+      const resolved = resolvedMembers.get(memberId);
+      if (!resolved) throw unread.get(memberId);
       const { manifest, reference, source } = resolved;
       const config: InstallConfig = {
         appId: memberId,
@@ -155,7 +195,7 @@ export async function installBundle(
     }
     try {
       onEvent({ step, totalSteps, status: 'running', message: `Connecting ${conn.from} → ${conn.to}…`, phase: 'verify' });
-      const { activated, waitingFor, setupFailed } = await connectApps(conn.from, conn.to, 'bundle');
+      const { activated, waitingFor, setupFailed } = await connectApps(conn.from, conn.to, 'bundle', options.person ? { person: options.person } : {});
       // Each member's install suggested the pair; the bundle approved it, so it is not listed as waiting.
       await forgetBridgeSuggestion(conn.from, conn.to).catch((error) =>
         logOperationFailure(`Bundle ${bundle.id} suggestion ${conn.from} → ${conn.to}`, error));

@@ -26,7 +26,7 @@ import { access } from 'node:fs/promises';
 import { NextRequest } from 'next/server';
 import { secretEquals } from '@/lib/auth/secret-equals';
 import { settingsService } from '@/lib/settings';
-import { setDomainDNS, setIdentityHostDNS } from '@/lib/apps/pihole-api';
+import { writeBoxNamesDns } from '@/lib/apps/box-names-dns';
 import { getIdentityIssuerOrigin } from '@/lib/identity/config';
 import { tlsStorage } from '@/lib/acme/storage';
 import { getByoDnsProviderConfig } from '@/lib/dns-providers/config';
@@ -34,6 +34,7 @@ import { syncByoDomainDns } from '@/lib/dns-providers/sync';
 import { updateIp } from '@/lib/youeye-names/client';
 import { IDENTITY_FILE_PATH } from '@/lib/youeye-names/identity';
 import { readNamesLifecycleState } from '@/lib/youeye-names/state';
+import { isYouEyeNamesCertForDomain } from '@/lib/youeye-names/box-name';
 
 export const dynamic = 'force-dynamic';
 
@@ -52,18 +53,6 @@ async function hasYouEyeNamesIdentity(): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function isYouEyeNamesCertForDomain(
-  cert: Awaited<ReturnType<typeof tlsStorage.getCert>>,
-  domain: string,
-): boolean {
-  if (!cert) return false;
-  if (cert.mode !== 'manual') return false;
-  if (cert.issuer.trim().toLowerCase() !== 'youeye names') return false;
-
-  const normalized = normalizeDomain(domain);
-  return cert.domains.some((entry) => normalizeDomain(entry) === normalized);
 }
 
 export async function POST(request: NextRequest) {
@@ -134,20 +123,14 @@ export async function POST(request: NextRequest) {
   let dnsOk = false;
   if (dnsRequired) {
     try {
-      await setDomainDNS(domain, newIP);
       // A rename can leave the canonical issuer under an older domain. Its
       // explicit DNS record must follow the appliance's new address as well.
       const issuerOrigin = await getIdentityIssuerOrigin();
-      if (issuerOrigin) {
-        const issuerHost = new URL(issuerOrigin).hostname;
-        if (issuerHost !== domain && !issuerHost.endsWith(`.${domain}`)) {
-          await setIdentityHostDNS(issuerHost, newIP);
-        }
-      }
+      await writeBoxNamesDns(domain, newIP, { identityHost: issuerOrigin ? new URL(issuerOrigin).hostname : null });
       dnsOk = true;
       console.log(`[host-ip/migrate] dnsmasq_lines: *.${domain} → ${newIP}`);
     } catch (err) {
-      console.error('[host-ip/migrate] setDomainDNS failed:', err);
+      console.error('[host-ip/migrate] Pi-hole DNS failed:', err);
     }
   } else {
     console.log('[host-ip/migrate] skipping dnsmasq update — no domain in settings');

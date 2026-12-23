@@ -1,6 +1,6 @@
 import { createPlatformBackup } from './platform-backup';
 import { spineClient } from '@/lib/spine/client';
-import { updateBackupConfig } from './backup-config';
+import { restoreHomeFolderChoice, updateBackupConfig } from './backup-config';
 import { applySharedFolderRule } from './shared-folder-choice';
 import type { BackupScheduleConfig } from './types';
 import { sendNotificationToUI } from '@/lib/health/notification-bridge';
@@ -48,6 +48,8 @@ export async function checkBackupMediaOffers(): Promise<void> {
   // A drive seen for the first time since the Control Panel started may hold points that decide the shared-folders
   // choice (shared-folder-choice.ts).
   await applySharedFolderRule({ media: inventory.media }).then(() => { lastRuleWarning = ''; }, warnRule);
+  // A config an older Spine wrote lost the Home folders choice: the Control Panel's copy puts it back.
+  await restoreHomeFolderChoice().catch(warnRule);
 }
 
 function entryDue(entry: { frequency: string; last_run?: string }, now: Date, time: string): boolean {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import * as asyncHooks from 'node:async_hooks';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
@@ -13,6 +14,7 @@ type Fixture = {
   status?: Record<string, string>;
   serviceActive?: boolean;
   httpOk?: boolean;
+  httpStatus?: number;
   healthCheck?: unknown;
   /** Install metadata's own `healthCheck: false` (the only value that turns the HTTP check off). */
   appHealthcheck?: false;
@@ -22,10 +24,18 @@ type Fixture = {
   /** Each container's last start (`last_used_at`). */
   started?: Record<string, string>;
   clock?: { now: number };
+  /** More installed apps beside notes (each with one container `app-<id>`), and the apps stopped on purpose. */
+  apps?: string[];
+  stoppedOnPurpose?: string[];
+  /** What the round's address lookup answers, in turn (default: 10.0.0.2, not kept). */
+  addresses?: Array<{ address: string | null; kept: boolean }>;
+  /** Addresses whose HTTP check fails; how long each HTTP check takes on the clock. */
+  downAt?: string[];
+  checkMs?: number;
 };
 
 function prober(fixture: Fixture = {}) {
-  const calls = { requests: [] as string[], execs: [] as string[], tcp: [] as string[], fetches: 0, cancelled: 0, statuses: [] as Array<{ state: string; level?: string }> };
+  const calls = { requests: [] as string[], execs: [] as string[], tcp: [] as string[], fetches: 0, cancelled: 0, statuses: [] as Array<{ state: string; level?: string }>, addresses: [] as string[], urls: [] as string[] };
   const clock = fixture.clock ?? { now: Date.parse('2026-12-13T12:00:00Z') };
   const status = fixture.status ?? { 'app-notes': 'Running' };
   const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(), 'src/lib/market/app-prober.ts'), 'utf8');
@@ -42,25 +52,42 @@ function prober(fixture: Fixture = {}) {
   runInNewContext(code, {
     exports: api, console, AbortSignal, encodeURIComponent,
     Date: class extends Date { static now() { return clock.now; } },
-    async fetch() {
+    async fetch(url: string, init: RequestInit) {
       calls.fetches += 1;
-      if (fixture.httpOk === false) throw new Error('connection refused');
-      return { ok: true, status: 200, body: { cancel: async () => { calls.cancelled += 1; } } };
+      calls.urls.push(url);
+      assert.equal(init.redirect, 'manual');
+      clock.now += fixture.checkMs ?? 0;
+      if (fixture.httpOk === false || fixture.downAt?.some(ip => url.includes(`//${ip}:`))) throw new Error('connection refused');
+      const status = fixture.httpStatus ?? 200;
+      return { ok: status >= 200 && status < 300, status, body: { cancel: async () => { calls.cancelled += 1; } } };
     },
     require(id: string) {
       if (id.endsWith('update-admission')) return { isAppHeld: () => false, isAppHeldByCaller: () => false, isAppUpdateReserved: () => false };
+      if (id === 'node:async_hooks') return asyncHooks;
+      if (id.endsWith('incus/container-ip')) return {
+        forgetLeasesExcept() {},
+        async runningInstanceAddress(record: { name: string }, options: { fresh?: boolean } = {}) {
+          calls.addresses.push(`${record.name}${options.fresh ? ' fresh' : ''}`);
+          return fixture.addresses?.shift() ?? { address: '10.0.0.2', kept: false };
+        },
+      };
       if (id.endsWith('app-reconciler')) return {
-        shouldSuppressAppRecovery: () => false,
+        shouldSuppressAppRecovery: (m: { appId: string }) => (fixture.stoppedOnPurpose ?? []).includes(m.appId),
         appReconciler: () => ({ request() {}, observeHealthy() {} }),
       };
       if (id.endsWith('installed-apps')) return {
-        async getAllInstalledApps() { return [{ appId: 'notes' }]; },
+        async getAllInstalledApps() { return ['notes', ...(fixture.apps ?? [])].map(appId => ({ appId })); },
         async updateHealthProbeState() {},
         async updateHealthStatus(_id: string, _status: string, detail: { appHealthState: string; failingLevel?: string }) {
           calls.statuses.push({ state: detail.appHealthState, level: detail.failingLevel });
         },
       };
-      if (id.endsWith('metadata')) return { readInstallMetadata: async () => structuredClone(meta) };
+      if (id.endsWith('metadata')) return {
+        readInstallMetadata: async (appId: string) => appId === 'notes' ? structuredClone(meta) : {
+          ...structuredClone(meta), appId,
+          containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true, port: 3000, healthCheck: { type: 'http', retries: 1 } }],
+        },
+      };
       if (id.endsWith('oci-deployer')) return {
         containerExists: async () => assert.fail('the prober reads the instance record itself'),
         getContainerIP: async () => '10.0.0.2',
@@ -68,6 +95,11 @@ function prober(fixture: Fixture = {}) {
       if (id.endsWith('incus/server')) return {
         async incusRequest(method: string, route: string) {
           calls.requests.push(`${method} ${route}`);
+          if (route === '/1.0/instances?recursion=1') {
+            return { type: 'sync', status_code: 200, metadata: Object.entries(status).map(([name, value]) => ({
+              name, status: value, last_used_at: fixture.started?.[name] ?? '2026-12-13T08:00:00Z',
+            })) };
+          }
           const name = decodeURIComponent(route.split('/')[3] ?? '');
           if (!(name in status)) return { type: 'error', error: 'Instance not found', metadata: null };
           return { type: 'sync', status_code: 200, metadata: { name, status: status[name], last_used_at: fixture.started?.[name] ?? '2026-12-13T08:00:00Z' } };
@@ -91,7 +123,11 @@ function prober(fixture: Fixture = {}) {
       throw new Error(`Unexpected dependency ${id}`);
     },
   });
-  return { calls, clock, fixture, probe: () => api.probeInstalledApp('notes') as Promise<{ state: string; failingLevel?: string; detail: string }> };
+  return {
+    calls, clock, fixture,
+    probe: () => api.probeInstalledApp('notes') as Promise<{ state: string; failingLevel?: string; detail: string }>,
+    round: async () => JSON.parse(JSON.stringify(await api.probeInstalledApps())) as Awaited<Promise<Array<{ appId: string; state: string; failingLevel?: string; detail: string }>>>,
+  };
 }
 
 test('a running container is read from its instance record, never from /state', async () => {
@@ -109,6 +145,13 @@ test('a healthy native app with an HTTP check makes no exec', async () => {
   // The probe lets go of the response body (left unread, a later socket end threw in Node's HTTP client).
   assert.equal(p.calls.cancelled, 1);
   assert.deepEqual(p.calls.execs, []);
+});
+
+test('the periodic HTTP probe accepts an app sign-in redirect', async () => {
+  const p = prober({ httpStatus: 302 });
+  assert.equal((await p.probe()).state, 'running');
+  assert.equal(p.calls.fetches, 1);
+  assert.deepEqual(p.calls.tcp, []);
 });
 
 test('failing HTTP and a declared port that refuses report L2, asked over TCP, not by an exec', async () => {
@@ -251,4 +294,67 @@ test('a failure of the app asks its dependencies again at once on the next probe
   p.clock.now += 30_000;
   await p.probe();
   assert.equal(p.calls.execs.length, 2, 'after the failure: asked at once');
+});
+
+// ─── A round: one instance list for every app, nothing for an app stopped on purpose ───
+
+test('a round reads every instance in one list: no read per app, and none for apps stopped on purpose', async () => {
+  const apps = Array.from({ length: 30 }, (_, i) => `app${i}`);
+  const status: Record<string, string> = { 'app-notes': 'Running', 'app-app0': 'Running', 'app-app1': 'Running' };
+  for (const appId of apps.slice(2)) status[`app-${appId}`] = 'Stopped';
+  const p = prober({ apps, stoppedOnPurpose: apps.slice(2), status });
+  const results = await p.round();
+  assert.equal(results.length, 31);
+  assert.deepEqual(results.filter(r => r.state === 'running').map(r => r.appId).sort(), ['app0', 'app1', 'notes']);
+  assert.deepEqual(p.calls.requests, ['GET /1.0/instances?recursion=1'], 'one list call for 31 apps');
+  assert.deepEqual(p.calls.addresses.sort(), ['app-app0', 'app-app1', 'app-notes']);
+  assert.equal(p.calls.fetches, 3);
+});
+
+test('a round where every app is stopped on purpose asks Incus nothing', async () => {
+  const p = prober({ apps: ['wiki'], stoppedOnPurpose: ['notes', 'wiki'] });
+  const results = await p.round();
+  assert.deepEqual(results.map(r => r.detail), ['Intentionally stopped by administrator', 'Intentionally stopped by administrator']);
+  assert.deepEqual(p.calls.requests, []);
+});
+
+test('a container the list does not show running is read on its own before it counts as down', async () => {
+  const p = prober({ status: { 'app-notes': 'Stopped' } });
+  const [result] = await p.round();
+  assert.equal(result.failingLevel, 'L1');
+  assert.deepEqual(p.calls.requests, ['GET /1.0/instances?recursion=1', 'GET /1.0/instances/app-notes']);
+  assert.equal(p.calls.fetches, 0);
+});
+
+test('a list older than a few seconds (a slow check in between) is read again', async () => {
+  const p = prober({ apps: ['wiki', 'cinema'], status: { 'app-notes': 'Running', 'app-wiki': 'Running', 'app-cinema': 'Running' }, checkMs: 3_000 });
+  await p.round();
+  // notes at 0 s and wiki at 3 s use the first list; cinema's check begins at 6 s and reads it again.
+  assert.deepEqual(p.calls.requests, ['GET /1.0/instances?recursion=1', 'GET /1.0/instances?recursion=1']);
+  assert.equal(p.calls.fetches, 3);
+});
+
+test('a check that fails on a kept address reads the lease again and checks the new address once', async () => {
+  const p = prober({
+    addresses: [{ address: '10.0.0.2', kept: true }, { address: '10.0.0.9', kept: false }],
+    downAt: ['10.0.0.2'],
+  });
+  const [result] = await p.round();
+  assert.equal(result.state, 'running');
+  assert.deepEqual(p.calls.addresses, ['app-notes', 'app-notes fresh']);
+  assert.deepEqual(p.calls.urls, ['http://10.0.0.2:3000/health', 'http://10.0.0.9:3000/health']);
+});
+
+test('a check that fails on a freshly read address, or on a kept one that did not change, is not asked again', async () => {
+  const fresh = prober({ addresses: [{ address: '10.0.0.2', kept: false }], downAt: ['10.0.0.2'] });
+  assert.equal((await fresh.round())[0].failingLevel, 'L3');
+  assert.ok(!fresh.calls.addresses.includes('app-notes fresh'));
+  assert.equal(fresh.calls.urls.filter(url => url.endsWith('/health')).length, 1);
+
+  const same = prober({
+    addresses: [{ address: '10.0.0.2', kept: true }, { address: '10.0.0.2', kept: false }], downAt: ['10.0.0.2'],
+  });
+  assert.equal((await same.round())[0].failingLevel, 'L3');
+  assert.deepEqual(same.calls.addresses.slice(0, 2), ['app-notes', 'app-notes fresh']);
+  assert.equal(same.calls.urls.filter(url => url.endsWith('/health')).length, 1);
 });

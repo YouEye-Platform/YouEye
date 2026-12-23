@@ -12,7 +12,7 @@ import * as configEquality from '../src/lib/incus/config-equality';
 import { connectionInterface } from '../src/lib/incus/connection-nic';
 import * as ipam from '../src/lib/incus/app-network-ipam';
 import * as targetStopped from '../src/lib/bridges/target-stopped';
-import { withRealOperations } from './fixtures/update-provider-harness';
+import { loadSource, withRealOperations } from './fixtures/update-provider-harness';
 const require = createRequire(import.meta.url);
 
 // Load app-network.ts with a fake Incus: instances, ACLs and leases in memory.
@@ -85,7 +85,14 @@ function fixture(options: {
           return ok({ status: stopped.has(name) ? 'Stopped' : 'Running', network });
         }
         if (instances[name]) {
-          if (method === 'PATCH' || method === 'PUT') instances[name].devices = structuredClone(body.devices);
+          if (method === 'PATCH' || method === 'PUT') {
+            if (body.devices) instances[name].devices = structuredClone(body.devices);
+            for (const [key, value] of Object.entries(body.config ?? {})) {
+              instances[name].config ??= {};
+              if (value === '') delete instances[name].config[key];
+              else instances[name].config[key] = value;
+            }
+          }
           return ok({ ...instances[name], status: stopped.has(name) ? 'Stopped' : 'Running', expanded_devices: instances[name].devices });
         }
         return { type: 'error', error_code: 404, error: 'Instance not found' };
@@ -563,14 +570,20 @@ test('the refresh pass checks a running native consumer\'s connection file once,
  * restore or `youeye app connect` runs it. The wire runner fails while sonarr is stopped, as the real one does (the
  * connect file needs both apps' addresses).
  */
-function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicUp?: boolean; manifests?: Record<string, any>; consumers?: string[] } = {}) {
+function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicUp?: boolean; manifests?: Record<string, any>; consumers?: string[];
+  oci?: boolean; failScopedGrant?: boolean; failScopedRemoval?: boolean; failRestartAt?: number;
+} = {}) {
   let bridges: any[] = [];
   const wired: string[] = [];
   // Restarts (`restartContainer`): Incus's own DHCP client brings every NIC up at an OCI container's start.
   const restarts: string[] = [];
   const files: Record<string, string> = {};
+  const reads: string[] = [];
+  const logs: string[] = [];
+  const certificateInjections: string[] = [];
+  let scopedRoute: unknown;
   const installed: Record<string, any> = {
-    sonarr: { appId: 'sonarr', subdomain: 'sonarr', domain: 'home.test', containers: [{ containerName: 'app-sonarr', port: 8989 }] },
+    sonarr: { appId: 'sonarr', subdomain: 'sonarr', domain: 'home.test', containers: [{ containerName: 'app-sonarr', type: options.oci ? 'oci' : 'lxd', port: 8989 }] },
     prowlarr: { appId: 'prowlarr', subdomain: 'prowlarr', domain: 'home.test', containers: [{ containerName: 'app-prowlarr', port: 9696 }] },
     ...Object.fromEntries((options.consumers ?? []).map((appId) => [appId,
       { appId, subdomain: appId, domain: 'home.test', containers: [{ containerName: `app-${appId}`, port: 8000 }] }])),
@@ -586,6 +599,13 @@ function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicU
         bridges = bridges.map((b) => b.id === id ? { ...b, ...updates } : b);
         return structuredClone(bridges.find((b) => b.id === id) ?? null);
       },
+      updateBridgeIf: async (id: string, decide: (current: any) => any) => {
+        const current = bridges.find((b) => b.id === id);
+        const updates = current && decide(structuredClone(current));
+        if (!updates) return null;
+        bridges = bridges.map((b) => b.id === id ? { ...b, ...updates } : b);
+        return structuredClone(bridges.find((b) => b.id === id) ?? null);
+      },
     },
     './internet-store': { listInternetGrants: async () => [] },
     '../market/metadata': { readInstallMetadata: async (appId: string) => installed[appId] ?? null, listInstalledApps: async () => Object.values(installed) },
@@ -598,12 +618,29 @@ function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicU
     '../incus/container-ip': { getContainerIP: async () => '10.10.0.2' },
     '../incus/server': {
       incusRequest: f.incusRequest,
-      incusDownloadFile: async (container: string, file: string) => Buffer.from(files[`${container}:${file}`] ?? ''),
+      incusDownloadFile: async (container: string, file: string) => {
+        const path = `${container}:${file}`;
+        reads.push(path);
+        if (!(path in files)) throw new Error('Incus file download failed');
+        return Buffer.from(files[path]);
+      },
       incusUploadFile: async (container: string, file: string, content: Buffer) => { files[`${container}:${file}`] = content.toString('utf8'); },
     },
+    '../caddy/client': {
+      addScopedAppGrantRoute: async (route: { appToken: string }) => {
+        scopedRoute = structuredClone(route);
+        if (options.failScopedGrant) throw new Error(`Provider echoed ${route.appToken}`);
+      },
+      removeScopedAppGrantRoute: async () => {
+        if (options.failScopedRemoval) throw new Error('Provider echoed private-fixture-token');
+        scopedRoute = undefined;
+      },
+    },
+    '../market/caddy-ca': { injectCaddyRootCA: async (name: string) => { certificateInjections.push(name); } },
     '../incus/snapshot': {
       restartContainer: async (name: string) => {
         restarts.push(name);
+        if (restarts.length === options.failRestartAt) throw new Error('Could not restart');
         if (options.restartBringsNicUp !== false) {
           for (const device of Object.values(f.instances[name]?.devices ?? {}) as any[]) {
             if (device.type === 'nic' && device.name !== 'eth0') f.nicUp(name, device.name);
@@ -627,13 +664,14 @@ function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicU
     '../apps/intended-restarts': { isIntendedRestart: () => false },
   };
   const exports: Record<string, any> = {};
+  mocks['./environment'] = loadSource('lib/bridges/environment.ts', name => mocks[name] ?? {});
   const source = ts.transpileModule(readFileSync('src/lib/bridges/manager.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
   vm.runInNewContext(source, {
     exports, process: { env: {} }, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, Buffer, structuredClone, AbortController,
     require: withRealOperations((name: string) => mocks[name] ?? (['crypto', 'path', 'node:crypto'].includes(name) ? require(name) : {})),
-    fetch: async () => ({ ok: true }), console: { log() {}, warn() {}, error() {} },
+    fetch: async () => ({ ok: true }), console: { log() {}, warn() {}, error: (...args: string[]) => { logs.push(args.join(' ')); } },
   });
-  return { api: exports, wired, restarts, files, bridges: () => bridges };
+  return { api: exports, wired, restarts, files, reads, logs, certificateInjections, route: () => scopedRoute, bridges: () => bridges };
 }
 
 test('connecting while the consumer is stopped approves the connection, waits for its start, and the start wires it', async () => {
@@ -685,6 +723,21 @@ test('a Disconnect restarts a consumer without ip once when its default route we
   const restarted = n.restarts.length;
   await n.api.deactivateBridge(n.bridges()[0].id);
   assert.equal(n.restarts.length, restarted);
+});
+
+test('a connection is its approver\'s (`person`): approved again by another it stays theirs; one with none becomes the approver\'s', async () => {
+  const f = fixture({ sourceExists: true });
+  const m = managerOver(f);
+  await m.api.connectApps('sonarr', 'prowlarr', 'settings', { person: 'anna-id' });
+  assert.equal(m.bridges()[0].person, 'anna-id');
+  await m.api.connectApps('sonarr', 'prowlarr', 'settings', { person: 'ben-id' });
+  assert.equal(m.bridges()[0].person, 'anna-id', 'whose key it carries changes only by disconnecting it');
+  const g = fixture({ sourceExists: true });
+  const n = managerOver(g);
+  await n.api.connectApps('sonarr', 'prowlarr', 'restore');
+  assert.equal('person' in n.bridges()[0], false);
+  await n.api.connectApps('sonarr', 'prowlarr', 'settings', { person: 'ben-id' });
+  assert.equal(n.bridges()[0].person, 'ben-id');
 });
 
 // ─── No DHCPv6 on an OCI container's NICs (nic-ipv6.ts) ───────────────────
@@ -788,6 +841,133 @@ test('one restart covers both: the env mappings of an old connection and a NIC t
   assert.deepEqual([...restarted], ['sonarr']);
   assert.deepEqual(m.restarts, ['app-sonarr'], 'one restart, not two');
   assert.equal(m.files['app-sonarr:/etc/app-sonarr.env'], 'A=1\nPROWLARR_URL=http://10.76.0.5:9696\n');
+});
+
+for (const oci of [false, true]) {
+  test(`a scoped grant reads its ${oci ? 'OCI' : 'LXD'} consumer's app token and removes the route and mappings`, async () => {
+    const f = fixture({ sourceExists: true });
+    const manifests = { sonarr: { wants: [{ appId: 'prowlarr', proxy: { paths: ['/search*', '/autocompleter*'], methods: ['GET'] } }] } };
+    const m = managerOver(f, { oci, manifests });
+    const token = 'test-grant-token';
+    const path = 'app-sonarr:/etc/app-sonarr.env';
+    const config = f.instances['app-sonarr'].config;
+    if (oci) {
+      config['environment.YOUEYE_APP_TOKEN'] = token;
+      config['environment.PROWLARR_URL'] = 'http://original.example.test';
+    } else m.files[path] = `KEEP=1\nYOUEYE_APP_TOKEN=old\nYOUEYE_APP_TOKEN=${token}\n`;
+    await m.api.createBridge({ from: 'sonarr', to: 'prowlarr', approvedBy: 'admin',
+      envMappings: [{ container: 'app-sonarr', key: 'PROWLARR_URL', template: 'x', resolved: 'http://example.test' }] });
+    const { bridge } = await m.api.activateBridge('sonarr-to-prowlarr');
+    assert.equal(bridge.active, true);
+    assert.deepEqual(m.route(), {
+      id: 'app-grant-sonarr-to-prowlarr', hostname: 'prowlarr.home.test', upstreamDial: '10.76.0.5:9696',
+      paths: ['/search*', '/autocompleter*'], methods: ['GET'], appToken: token,
+    });
+    assert.deepEqual(m.restarts, ['app-sonarr'], 'one restart covers the grant and its mapping');
+    if (oci) assert.equal(config['environment.PROWLARR_URL'], 'http://example.test');
+    else assert.match(m.files[path], /PROWLARR_URL=http:\/\/example\.test/);
+
+    await m.api.deactivateBridge('sonarr-to-prowlarr');
+    assert.equal(m.route(), undefined);
+    assert.equal(m.bridges()[0].active, false);
+    if (oci) {
+      assert.equal(config['environment.PROWLARR_URL'], 'http://original.example.test');
+      assert.equal(config['user.youeye.bridge-env-base.PROWLARR_URL'], undefined);
+      assert.equal(config['environment.YOUEYE_APP_TOKEN'], token);
+      assert.deepEqual(m.reads, []);
+    } else {
+      assert.doesNotMatch(m.files[path], /PROWLARR_URL/);
+      assert.match(m.files[path], /^KEEP=1/);
+    }
+    assert.doesNotMatch(m.logs.join(' '), new RegExp(token));
+  });
+}
+
+test('overlapping OCI mappings restore the remaining connection and then the app value', async () => {
+  const f = fixture({ sourceExists: true });
+  const config = f.instances['app-sonarr'].config;
+  const key = 'environment.PEER_URL';
+  config[key] = 'https://default.example.test';
+  const environment = loadSource('lib/bridges/environment.ts', name =>
+    name === '../incus/server' ? { incusRequest: f.incusRequest } : {});
+  const A = { container: 'app-sonarr', key: 'PEER_URL', template: 'a', resolved: 'https://first.example.test' };
+  const B = { ...A, resolved: 'https://second.example.test' };
+  await (await environment.prepareConnectionEnvironment('app-sonarr', true, [A])).apply();
+  await (await environment.prepareConnectionEnvironment('app-sonarr', true, [B])).apply();
+  assert.equal(config[key], B.resolved);
+  await (await environment.prepareConnectionEnvironment('app-sonarr', true, [B], new Map([[A.key, A.resolved]]))).apply();
+  assert.equal(config[key], A.resolved);
+  const removeA = () => environment.prepareConnectionEnvironment('app-sonarr', true, [A], new Map());
+  await (await removeA()).apply();
+  await (await removeA()).apply();
+  assert.equal(config[key], 'https://default.example.test');
+  assert.equal(config['user.youeye.bridge-env-base.PEER_URL'], undefined);
+});
+
+test('an OCI route failure rolls its route back and keeps the app token out of the error and the log', async () => {
+  const f = fixture({ sourceExists: true });
+  const m = managerOver(f, { oci: true, failScopedGrant: true, manifests: {
+    sonarr: { wants: [{ appId: 'prowlarr', proxy: { paths: ['/search*'] } }] },
+  } });
+  f.instances['app-sonarr'].config['environment.YOUEYE_APP_TOKEN'] = 'private-fixture-token';
+  await assert.rejects(m.api.connectApps('sonarr', 'prowlarr', 'admin'), /Bridge activation sonarr-to-prowlarr failed/);
+  assert.equal(m.route(), undefined);
+  assert.equal(m.bridges()[0].active, false);
+  assert.match(m.logs.join(' '), /route rollback verified/);
+  assert.doesNotMatch(m.logs.join(' '), /private-fixture-token/);
+});
+
+test('a failed OCI disconnect restart restores the environment and leaves the scoped grant active', async () => {
+  const f = fixture({ sourceExists: true });
+  const m = managerOver(f, { oci: true, failRestartAt: 2, manifests: {
+    sonarr: { wants: [{ appId: 'prowlarr', proxy: { paths: ['/search*'] } }] },
+  } });
+  const config = f.instances['app-sonarr'].config;
+  config['environment.YOUEYE_APP_TOKEN'] = 'test-app-token';
+  await m.api.createBridge({ from: 'sonarr', to: 'prowlarr', approvedBy: 'admin',
+    envMappings: [{ container: 'app-sonarr', key: 'PROWLARR_URL', template: 'x', resolved: 'http://example.test' }] });
+  await m.api.activateBridge('sonarr-to-prowlarr');
+  const route = m.route();
+  await assert.rejects(m.api.deactivateBridge('sonarr-to-prowlarr'), /Could not restart/);
+  assert.deepEqual(m.route(), route);
+  assert.equal(m.bridges()[0].active, true);
+  assert.equal(config['environment.PROWLARR_URL'], 'http://example.test');
+  await m.api.deactivateBridge('sonarr-to-prowlarr');
+  assert.equal(m.route(), undefined);
+  assert.equal(m.bridges()[0].active, false);
+  assert.equal(config['environment.PROWLARR_URL'], undefined);
+});
+
+test('a scoped disconnect reports a Caddy failure without its configuration', async () => {
+  const f = fixture({ sourceExists: true });
+  const m = managerOver(f, { oci: true, failScopedRemoval: true, manifests: {
+    sonarr: { wants: [{ appId: 'prowlarr', proxy: { paths: ['/search*'] } }] },
+  } });
+  f.instances['app-sonarr'].config['environment.YOUEYE_APP_TOKEN'] = 'private-fixture-token';
+  await m.api.connectApps('sonarr', 'prowlarr', 'admin');
+  await assert.rejects(m.api.deactivateBridge('sonarr-to-prowlarr'), (error: Error) =>
+    error.message.includes('Could not verify removal of the scoped route') && !error.message.includes('private-fixture-token'));
+  assert.equal(m.bridges()[0].active, true);
+});
+
+test('an OCI mapping stays through a refresh and periodic re-wiring, and can be disconnected while stopped', async () => {
+  const f = fixture({ sourceExists: true });
+  const m = managerOver(f, { oci: true });
+  const config = f.instances['app-sonarr'].config;
+  config['environment.OTHER'] = 'kept';
+  await m.api.createBridge({ from: 'sonarr', to: 'prowlarr', approvedBy: 'admin',
+    envMappings: [{ container: 'app-sonarr', key: 'PROWLARR_URL', template: 'x', resolved: 'http://example.test' }] });
+  await m.api.activateBridge('sonarr-to-prowlarr');
+  m.bridges()[0].rewirePending = true;
+  await m.api.refreshConnectionGrants();
+  await m.api.rewirePendingConnections();
+  assert.equal(m.bridges()[0].rewirePending, undefined);
+  assert.equal(config['environment.PROWLARR_URL'], 'http://example.test');
+  f.stopped.add('app-sonarr');
+  await m.api.deactivateBridge('sonarr-to-prowlarr');
+  assert.equal(config['environment.PROWLARR_URL'], undefined);
+  assert.equal(config['environment.OTHER'], 'kept');
+  assert.deepEqual(m.restarts, ['app-sonarr'], 'disconnect leaves the app stopped');
 });
 
 test('a consumer whose NIC has no address 60 s after its restart loses the connection, and the approval fails', async () => {

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# The address change's differential check against an earlier commit: tests/saved/<plan>/differential <base> [apps folder]
+# - fuzz.mts with three seeds: each generated case must pass the oracle (what an install on the current names renders
+#   with the same stored values) on this tree's engine, and every step must give the same outcome on <base>'s engine
+#   (control-panel/src/lib/reconfigure/index.ts); FUZZ_CASES cases per seed (default 400);
+# - catalog.mts over every app of a Market checkout, when its apps folder is given (or MARKET_APPS).
+# Exit 0: no failure and no difference.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+base=${1:?usage: differential <base commit> [the Market apps folder]}
+cd "$(git -C "$here" rev-parse --show-toplevel)/control-panel"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+git show "$base:control-panel/src/lib/reconfigure/index.ts" > "$tmp/base-index.ts"
+# Other code the rename renders through runs at this tree's version on both engines: named, so a reader knows.
+changed=$(git diff --name-only "$base" HEAD -- src | grep -vx 'control-panel/src/lib/reconfigure/index.ts' || true)
+if [ -n "$changed" ]; then echo "note: changed since $base, at this tree's version on both engines: $changed"; fi
+export CONTROL_PANEL_ROOT=$PWD HOST_IP=${HOST_IP:-192.0.2.10}
+for seed in 664 1701 4242; do
+  echo "== fuzz, seed $seed"
+  RENAME_BASE_ENGINE="$tmp/base-index.ts" node --import tsx "$here/fuzz.mts" "${FUZZ_CASES:-400}" "$seed" 2>&1 | grep -v '^\['
+done
+apps=${2:-${MARKET_APPS:-}}
+if [ -n "$apps" ]; then
+  echo "== every Market app in $apps"
+  node --import tsx "$here/catalog.mts" "$apps" 2>&1 | grep -v '^\['
+else
+  echo "catalog: no Market apps folder given (second argument or MARKET_APPS): skipped"
+fi

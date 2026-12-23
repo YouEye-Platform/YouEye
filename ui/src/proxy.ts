@@ -49,8 +49,21 @@ const APP_SERVICE_ROUTES: RegExp[] = [
 /** The only routes a request with `X-UI-Bridge-Token` reaches without a session: each checks the token itself. */
 const BRIDGE_ROUTES: RegExp[] = [
   /^\/api\/ui-bridge\/.+$/,
-  /^\/api\/v1\/(users|notifications|apps\/register|apps\/sso-entry-url)$/,
+  /^\/api\/v1\/(users|notifications|apps\/register|apps\/sso-entry-url|apps\/install-queue)$/,
   /^\/api\/v1\/apps\/[^/]+\/(manifest|status|unregister)$/,
+];
+
+/** The only routes a request with `X-Agent-Bridge-Token` (youeye-api's own key) reaches: each checks it itself. */
+const AGENT_BRIDGE_ROUTES: RegExp[] = [
+  /^\/api\/agent-bridge\/.+$/,
+];
+
+/**
+ * The only routes a request YouEye ID signed (`Authorization: Bearer`, lib/agents/timeline-request.ts) reaches: each
+ * checks the signature itself.
+ */
+const IDENTITY_REQUEST_ROUTES: RegExp[] = [
+  /^\/api\/agent-timeline\/[^/]+$/,
 ];
 
 const RETIRED_PUBLIC_404_ROUTES = [
@@ -135,6 +148,17 @@ async function guard(request: NextRequest): Promise<NextResponse> {
   // Control Panel → UI bridge requests (server-to-server), only to the routes that check the bridge token
   // themselves (verifyBridgeToken / authorizeCredentialBridge).
   if (request.headers.has("x-ui-bridge-token") && BRIDGE_ROUTES.some((route) => route.test(pathname))) {
+    return NextResponse.next();
+  }
+
+  // youeye-api → UI agent bridge (server-to-server): only the read routes that check youeye-api's key themselves.
+  if (request.headers.has("x-agent-bridge-token") && AGENT_BRIDGE_ROUTES.some((route) => route.test(pathname))) {
+    return NextResponse.next();
+  }
+
+  // YouEye ID → dashboard, about a person's timeline key for their agents: the route checks YouEye ID's signature.
+  if (request.method === "POST" && request.headers.get("authorization")?.startsWith("Bearer ")
+    && IDENTITY_REQUEST_ROUTES.some((route) => route.test(pathname))) {
     return NextResponse.next();
   }
 

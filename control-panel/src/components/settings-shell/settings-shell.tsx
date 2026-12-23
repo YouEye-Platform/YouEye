@@ -26,6 +26,7 @@ import {
   Clock,
   Eye,
   FlaskConical,
+  HardDrive,
   KeyRound,
   Layers,
   Plug,
@@ -49,12 +50,14 @@ const USER_SECTIONS = [
   { id: "privacy", icon: Shield, href: "/settings/privacy" },
   { id: "apps", icon: LayoutGrid, href: "/settings/apps" },
   { id: "ai", icon: Sparkles, href: "/settings/ai" },
+  { id: "keys", icon: KeyRound, href: "/settings/keys" },
 ] as const;
 
 // Market intentionally NOT in Settings (it's a launcher app with its own Sources page).
 const ADMIN_SECTIONS = [
   { id: "general", icon: Info, href: "/settings/general" },
   { id: "users", icon: Users, href: "/settings/users" },
+  { id: "drive", icon: HardDrive, href: "/settings/drive" },
   { id: "network", icon: Globe, href: "/settings/network" },
   { id: "backup", icon: ArchiveRestore, href: "/settings/backup" },
   { id: "updates", icon: CalendarClock, href: "/settings/updates" },

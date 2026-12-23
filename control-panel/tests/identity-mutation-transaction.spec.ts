@@ -102,6 +102,7 @@ function fixture(t: TestContext, options: {
     if(id==='../market/update-admission') return gate;
     if(id==='./forward-auth-cache') return {clearForwardAuthCaches(){}};
     if(id==='./removal-sql') return require('../src/lib/identity/removal-sql.ts');
+    if(id==='./agents-schema') return require('../src/lib/identity/agents-schema.ts');
     if(id==='./standalone') return {identityStandalone:()=>false};
     // YouEye ID's own connection; the operations run here, as in YouEye ID.
     if(id==='./database') return {async identityDatabaseCommand(command:string) {

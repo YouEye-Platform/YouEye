@@ -19,7 +19,7 @@ const systemParts = {
 const passingPreflight = { assertRestoreGate: async () => {}, assertManifestRestorable: async () => {},
   archivedNativeRuntimes: async () => ({}) };
 function loadModule(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
-  if (file === 'backup/app-restore.ts') mocks = { './app-restore-preflight': passingPreflight, ...systemParts, ...mocks };
+  if (file === 'backup/app-restore.ts') mocks = { './storage-connected': { assertStorageConnected: async () => {} }, './app-restore-preflight': passingPreflight, ...systemParts, ...mocks };
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(process.cwd(), 'src/lib', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -84,7 +84,7 @@ for (const databaseMode of ['none', 'own', 'shared']) test(`restore teardown res
   const pass = async (_id: unknown, action: () => unknown) => action();
   const loadedModule = loadModule('market/uninstaller.ts', {
     '../incus/server': { execCommand: async (_container: string, args: string[]) => {
-      sql.push(args); return { exitCode: 0, stdout: '' }; } },
+      sql.push(args); return { exitCode: 0, stdout: '0' }; } },
     '../infrastructure/oci-deployer': { containerExists: async () => false },
     '../caddy/client': { getRoutes: async () => [] },
     './metadata': { readInstallMetadata: async () => metadata, saveInstallMetadata: async () => {},
@@ -114,7 +114,7 @@ for (const databaseMode of ['none', 'own', 'shared']) test(`restore teardown res
   const result = await loadedModule.uninstallApp(binding.appId, { keepData: false, preserveAdmission: true });
   assert.equal(result.success, true);
   assert.equal(result.verification.databaseDropped, databaseMode === 'shared' ? true : null);
-  assert.equal(sql.length, databaseMode === 'shared' ? 4 : 0);
+  assert.equal(sql.length, databaseMode === 'shared' ? 5 : 0);
   if (databaseMode === 'shared') assert.ok(sql.some(args => args.includes('DROP DATABASE IF EXISTS "fixture_db" WITH (FORCE)')));
 });
 
@@ -143,6 +143,7 @@ for (const currentMode of ['none', 'own', 'shared']) test(`historical restore re
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {}, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
@@ -155,6 +156,8 @@ for (const currentMode of ['none', 'own', 'shared']) test(`historical restore re
   assert.equal(seen.length, 1);
   assert.equal(seen[0].keepData, false);
   assert.equal('dropSharedDatabase' in seen[0], false);
+  // The app comes back: each person's key for it stays (an app backup does not carry the vault).
+  assert.equal(seen[0].keepVault, true);
 });
 
 for (const variant of ['no-manifest', 'digest-mismatch']) test(`restore refuses a backup with ${variant === 'no-manifest' ? 'no installed manifest' : 'a manifest that does not match its install record'}`, async () => {
@@ -179,6 +182,7 @@ for (const variant of ['no-manifest', 'digest-mismatch']) test(`restore refuses 
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {}, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
@@ -241,6 +245,7 @@ for (const installRecordLeft of [false, true]) test(`a restore whose reinstall f
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {}, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,
@@ -337,6 +342,7 @@ function sharedArchiveRestore({ prepared, live = [{ pool: 'default' }], archiveP
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
     '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
+    '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {}, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
     '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
     './app-connections': noConnections,

@@ -9,6 +9,8 @@ beforeAll(async()=>{
  if(!enabled)return;
  if(!process.env.DATABASE_URL?.includes('/crew_environment_fixture'))throw Error('Disposable fixture database required');
  db=new Bun.SQL(process.env.DATABASE_URL!);
+ // YouEye ID's own container: its operations run here, not through its internal API.
+ process.env.IDENTITY_SERVICE='true';process.env.IDENTITY_STANDALONE='true';
  mock.module('../../src/lib/market/update-admission',()=>({assertIndependentCopyLifecycle:()=>{}}));
  mock.module('../../src/lib/identity/store',()=>({ensureIdentitySchema:async()=>{},withIdentityAppLifecycle:(work:any)=>work(),identityRows:(query:string)=>db.unsafe(query),identityCommand:async(query:string)=>{const connection=await db.reserve();try{return await connection.unsafe(query).simple();}catch(error:any){await connection.unsafe('ROLLBACK').simple();throw error;}finally{connection.release();}},identitySql:(value:string)=>"'"+value.replaceAll("'","''")+"'",identitySqlJson:(value:unknown)=>"'"+JSON.stringify(value).replaceAll("'","''")+"'::jsonb"}));
  await db.unsafe(`
@@ -24,6 +26,14 @@ beforeAll(async()=>{
  CREATE TABLE identity_logout_deliveries(id text,delivered_at timestamptz);
  CREATE TABLE identity_revoked_before(user_id uuid PRIMARY KEY,revoked_before timestamptz);
  CREATE TABLE identity_secrets(purpose text PRIMARY KEY,secret text,created_at timestamptz DEFAULT now());
+ CREATE TABLE identity_agent_grants(id text,revoked_at timestamptz,updated_at timestamptz,seal jsonb);
+ CREATE TABLE identity_agent_refresh_tokens(token_hash text,revoked_at timestamptz,seal jsonb);
+ CREATE TABLE identity_agent_codes(code_hash text,used_at timestamptz,seal jsonb);
+ CREATE TABLE identity_agent_timeline(grant_id text,wraps jsonb);
+ INSERT INTO identity_agent_grants VALUES('fixture-agent',null,null,null),('fixture-key',null,null,'{"id":"k","sealed":"fixture-sealed"}');
+ INSERT INTO identity_agent_refresh_tokens VALUES('fixture-agent-refresh',null,'{"id":"r","sealed":"fixture-sealed"}');
+ INSERT INTO identity_agent_codes VALUES('fixture-agent-code',null,'{"id":"c","sealed":"fixture-sealed"}');
+ INSERT INTO identity_agent_timeline VALUES('fixture-key','{"k":"fixture-wrapped"}');
  INSERT INTO identity_users VALUES('11111111-1111-1111-1111-111111111111','fixture-user','fixture-password-hash','["fixture-group"]');
  INSERT INTO identity_clients VALUES('youeye-control','fixture-client-secret',now()),('public-test','',now());
  INSERT INTO identity_sessions VALUES('fixture-session',null);
@@ -42,8 +52,12 @@ run('copy authority changes atomically while local user identities, passwords an
  const before=digest(await db`select * from identity_users order by id`);
  expect((await copy.prepareIndependentIdentity(request)).state).toBe('authority-prepared');
  expect(digest(await db`select * from identity_users order by id`)).toBe(before);
- for(const table of ['identity_sessions','identity_refresh_families','identity_refresh_tokens'])expect(Number((await db.unsafe(`select count(*) as n from ${table} where revoked_at is null`))[0].n)).toBe(0);
+ for(const table of ['identity_sessions','identity_refresh_families','identity_refresh_tokens','identity_agent_grants','identity_agent_refresh_tokens'])expect(Number((await db.unsafe(`select count(*) as n from ${table} where revoked_at is null`))[0].n)).toBe(0);
  expect(Number((await db`select count(*) as n from identity_auth_codes where used_at is null`)[0].n)).toBe(0);
+ expect(Number((await db`select count(*) as n from identity_agent_codes where used_at is null`)[0].n)).toBe(0);
+ // No agent's timeline key reaches the copy: neither what was given nor a seal key.
+ expect(Number((await db`select count(*) as n from identity_agent_timeline`)[0].n)).toBe(0);
+ for(const table of ['identity_agent_grants','identity_agent_refresh_tokens','identity_agent_codes'])expect(Number((await db.unsafe(`select count(*) as n from ${table} where seal is not null`))[0].n)).toBe(0);
  expect(Number((await db`select count(*) as n from identity_logout_deliveries where delivered_at is null`)[0].n)).toBe(0);
  expect(Number((await db`select count(*) as n from identity_setup_handoffs where used_at is null`)[0].n)).toBe(0);
  expect((await db`select operation_session_id is null and operation_expires_at is null and owner_user_id='11111111-1111-1111-1111-111111111111' as preserved from identity_appliance_claim`)[0].preserved).toBe(true);

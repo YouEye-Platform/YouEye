@@ -75,6 +75,12 @@ function idempotency(action: string) {
   return `market-${action}-${crypto.randomUUID()}`;
 }
 
+export class PointerLifecycleError extends Error {
+  constructor(readonly status: number, readonly code: string, readonly requestId: string, message: string) {
+    super(`${message} (${code})`);
+  }
+}
+
 async function lifecycleFetch<T>(
   actor: PointerLifecycleActor,
   path: string,
@@ -84,13 +90,14 @@ async function lifecycleFetch<T>(
     throw new Error('Pointer lifecycle path is outside the supported boundary');
   }
   const assertion = await createPointerLifecycleAssertion(actor);
+  const requestId = crypto.randomUUID();
   const response = await fetch(`${POINTER_MANAGEMENT_BASE}${path}`, {
     ...init,
     headers: {
       ...Object.fromEntries(new Headers(init.headers).entries()),
       authorization: `Bearer ${assertion}`,
       'content-type': 'application/json',
-      'x-request-id': crypto.randomUUID(),
+      'x-request-id': requestId,
     },
     cache: 'no-store',
     signal: init.signal ?? AbortSignal.timeout(30_000),
@@ -101,7 +108,7 @@ async function lifecycleFetch<T>(
     } | null;
     const code = payload?.error?.code || `http_${response.status}`;
     const message = payload?.error?.message || 'Pointer application lifecycle request failed';
-    throw new Error(`${message} (${code})`);
+    throw new PointerLifecycleError(response.status, code, requestId, message);
   }
   return response.json() as Promise<T>;
 }

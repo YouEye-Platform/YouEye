@@ -6,7 +6,8 @@
  * YouEye alone. `?surface=panel` (default): a transparent full-window frame with the panel under the
  * host's trigger. `?surface=sheet`: the body of the host's phone sheet. `&mode=light|dark`: the host's
  * look for the first paint. `&app=<app id>`: a registered native app adds its own settings row, and is
- * the only page the menu talks to; anything else gets no row.
+ * the only page the menu talks to; anything else gets no row. `&app=drive`: Drive's pages (the box's own), with
+ * "Drive settings" for an admin, when Drive is set up for this person.
  *
  * Signed out, the sign-in guard in front of every page (`proxy.ts`) answers with sign-in, as for the app
  * drawer; a session the guard let through but this page can't read (the identity check failing for a moment)
@@ -23,7 +24,9 @@ import { getUserSettings } from "@/lib/db/queries/settings";
 import { getUserAppsWithConfig } from "@/lib/db/queries/apps";
 import { publicAppOrigin, publicBaseDomain } from "@/lib/surfaces/app-url";
 import { AccountEmbed } from "@/components/layout/account-embed";
-import { accountAppFor } from "@/lib/account-embed";
+import { accountAppFor, driveAccountApp, DRIVE_ACCOUNT_APP } from "@/lib/account-embed";
+import { getDrivePages } from "@/lib/db/queries/drive-pages";
+import { driveUrlFor } from "@/lib/drive-pages";
 
 export const dynamic = "force-dynamic";
 
@@ -46,12 +49,16 @@ export default async function AccountEmbedPage({ searchParams }: AccountEmbedPag
   const [user, settings, apps, requestHeaders] = await Promise.all([
     findUserById(session.userId),
     getUserSettings(session.userId),
-    params.app ? getUserAppsWithConfig(session.userId).then((data) => data.apps) : Promise.resolve([]),
+    params.app && params.app !== DRIVE_ACCOUNT_APP ? getUserAppsWithConfig(session.userId).then((data) => data.apps) : Promise.resolve([]),
     headers(),
   ]);
 
-  const app = accountAppFor(params.app, apps);
-  const appOrigin = app ? publicAppOrigin(app.subdomain, publicBaseDomain(requestHeaders.get("host"), false)) : null;
+  // Drive's pages (`app=drive`): the box's own, not an installed app; Drive settings for an admin.
+  const drive = params.app === DRIVE_ACCOUNT_APP
+    ? driveAccountApp(params.app, driveUrlFor(await getDrivePages().catch(() => null), user?.identityId), session.isAdmin)
+    : null;
+  const app = drive ? null : accountAppFor(params.app, apps);
+  const appOrigin = drive ? drive.appOrigin : app ? publicAppOrigin(app.subdomain, publicBaseDomain(requestHeaders.get("host"), false)) : null;
 
   return (
     <AccountEmbed
@@ -64,7 +71,7 @@ export default async function AccountEmbedPage({ searchParams }: AccountEmbedPag
         isAdmin: session.isAdmin,
       }}
       themeMode={typeof settings.themeMode === "string" ? settings.themeMode : "system"}
-      appSettings={app ? { name: app.name, href: app.settingsHref } : null}
+      appSettings={drive ? drive.appSettings : app ? { name: app.name, href: app.settingsHref } : null}
       appOrigin={appOrigin}
     />
   );

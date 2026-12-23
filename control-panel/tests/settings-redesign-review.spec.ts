@@ -1,3 +1,4 @@
+import { appTabFromLink } from '../src/components/settings-shell/app-tabs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -32,6 +33,6 @@ test('Settings → Apps: one market lookup per app, Uninstall at once and with t
 test('the install dialog closes only by its own buttons; old anchors and stale errors cannot break pages', () => {
   const dialog = read('src/components/market/install-dialog.tsx');
   assert.doesNotMatch(dialog, /backdrop-blur-sm sm:items-center sm:p-4" onClick=\{onClose\}/);
-  assert.match(read('src/components/settings-shell/apps-client.tsx'), /try \{ return decodeURIComponent\(window\.location\.hash\.slice\(1\)\); \} catch \{ return ""; \}/);
+  assert.deepEqual(appTabFromLink(null, '#%zz', { hasOwnSettings: false }), { tab: 'overview', section: null });
   assert.match(read('src/app/market/[appId]/page.tsx'), /setLoading\(true\);\s*setError\(null\);/);
 });

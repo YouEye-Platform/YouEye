@@ -57,7 +57,7 @@ test('scoped app-token proxy routes deny unapproved app-token fallthrough', () =
   assert.match(manager, /restartContainer\(containerName, \{ timeoutSec: 30, clean: true, reason: 'connection restart' \}\)/);
   const addGrantIndex = manager.indexOf('await addScopedAppGrantRoute');
   const injectCaIndex = manager.indexOf('await injectCaddyRootCA(fromContainer)');
-  const restartIndex = manager.indexOf('await restartInstanceExact(fromContainer)', injectCaIndex);
+  const restartIndex = manager.indexOf('await restartInstanceExact(container)', injectCaIndex);
   assert.ok(addGrantIndex > -1);
   assert.ok(injectCaIndex > addGrantIndex);
   assert.ok(restartIndex > injectCaIndex);

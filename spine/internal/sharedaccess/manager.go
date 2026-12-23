@@ -68,6 +68,9 @@ type Host struct {
 	Query func(ctx context.Context, path string) ([]byte, error)
 	// MountInfo is the host's /proc/self/mountinfo.
 	MountInfo func() ([]byte, error)
+	// MountVolume mounts a volume Incus has not mounted at a private folder for one call (the places route), with the
+	// function that lets it go; nil: such a volume is refused.
+	MountVolume func(driver string, poolConfig map[string]string, volume string) (string, func(), error)
 }
 
 // DefaultHost is the real box.
@@ -82,7 +85,8 @@ func DefaultHost() Host {
 			}
 			return out, nil
 		},
-		MountInfo: func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") },
+		MountInfo:   func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") },
+		MountVolume: mountPrivately,
 	}
 }
 

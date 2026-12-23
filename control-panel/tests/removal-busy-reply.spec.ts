@@ -15,7 +15,7 @@ import { removalBusyMessage } from '../src/lib/http/lifecycle-busy';
 const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
 
 function route(keepRecorded: boolean | undefined, forced = false,
-  outcome: { uninstall?: () => unknown; scan?: () => unknown; waiting?: Array<{ id: string; kind: string; name: string }> } = {}) {
+  outcome: { pending?: boolean; uninstall?: () => unknown; scan?: () => unknown; waiting?: Array<{ id: string; kind: string; name: string }> } = {}) {
   const source = readFileSync(path.join(root, 'src/app/api/market/uninstall/route.ts'), 'utf8');
   const exports: { POST?: (request: Request) => Promise<Response> } = {};
   const busy = () => {
@@ -28,7 +28,11 @@ function route(keepRecorded: boolean | undefined, forced = false,
     'next/server': { NextResponse: { json: Response.json } },
     '@/lib/auth/rbac': { requireAdmin: async () => ({ session: { isAdmin: true } }) },
     '@/lib/auth/session': { verifyCSRFToken: async () => true },
-    '@/lib/market/uninstaller': { uninstallApp: async () => (outcome.uninstall ?? busy)() },
+    '@/lib/market/update-removal': { pendingRemovalUpdate: () => outcome.pending ? { id: 'operation' } : undefined },
+    '@/lib/market/uninstaller': { uninstallApp: async (_: string, options: { recoveryId?: string }) => {
+      if (options.recoveryId === 'operation') throw Object.assign(new Error('Run youeye app recover fixture first.'), { code: 'recovery_required' });
+      return (outcome.uninstall ?? busy)();
+    } },
     '@/lib/market/reconciler': { cleanupAppByScan: async () => (outcome.scan ?? busy)() },
     '@/lib/events/emitter': { emitEvent: () => {} },
     '@/lib/market/update-admission': freeLifecycle,
@@ -41,7 +45,7 @@ function route(keepRecorded: boolean | undefined, forced = false,
     '@/lib/market/app-queue': { holdAppJobs: () => ({ cancel: () => outcome.waiting ?? [], release() {} }) },
   };
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
-    { exports, Response, require: (name: string) => {
+    { exports, Error, Response, require: (name: string) => {
       if (name in mocks) return mocks[name];
       throw new Error(`Unexpected import ${name}`);
     } });
@@ -137,5 +141,15 @@ test('a removal refused while the app\'s own update runs in the queue names it',
     release();
     await queue.appQueueIdle();
     queue.resetAppQueueForTests();
+  }
+});
+
+test('an unfinished update without failed recovery refuses either removal mode, including force', async () => {
+  for (const forced of [false, true]) for (const keep of [true, undefined]) {
+    const response = await route(keep, forced, { pending: true });
+    assert.equal(response.status, 409);
+    const body = await response.json();
+    assert.equal(body.code, 'recovery_required');
+    assert.match(body.errors[0], /youeye app recover fixture first/);
   }
 });

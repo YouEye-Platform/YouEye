@@ -11,6 +11,8 @@ import { getUserTranslator } from "@/i18n/user-translator";
  * Authentication:
  * - Session cookie (ye-ui-session) for browser requests
  * - X-YouEye-App + X-YouEye-User headers for service-to-service (Incus internal)
+ * - Drive's own server: X-YouEye-App: drive with Drive's key (`lib/drive-pages.ts`), for a person on the Drive list
+ *   only; it gets that person's header without the app list. Every other Drive call gets 403.
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -25,8 +27,7 @@ import { connectPageUrl, opensConnectPage } from "@/lib/apps/connect";
 import { getUserAppsWithConfig } from "@/lib/db/queries/apps";
 import { getUserActiveTheme, getDefaultTheme } from "@/lib/db/queries/themes";
 import { generateCompactCSS } from "@/lib/themes/css-generator";
-import { getUserSettings, getDrawerPrefs, getSystemLanguage } from "@/lib/db/queries/settings";
-import { resolvePreferredLocale } from "@/i18n/config";
+import { getUserSettings, getDrawerPrefs, getNotificationsOff } from "@/lib/db/queries/settings";
 import { resolveServiceAuth } from "@/lib/auth/service";
 import { siteNameStyleToCSS } from "@/lib/site-name-utils";
 import { CHARACTER_SHAPE_PRESETS } from "@/lib/wordart-presets";
@@ -35,6 +36,17 @@ import { users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { checkPermission } from '@/lib/db/queries/permissions';
 import { resolveTitle } from "@youeye/branding/appearance";
+import { claimsDrive, driveCaller } from "@/lib/drive-pages";
+import { getDrivePages } from "@/lib/db/queries/drive-pages";
+
+/** The person a call from Drive's server is for, or null (refused: 403). */
+async function driveUser(request: NextRequest) {
+  const caller = driveCaller(request.headers, await getDrivePages().catch(() => null));
+  if (!caller) return null;
+  const [user] = await db.select({ id: users.id, username: users.username, name: users.name, email: users.email })
+    .from(users).where(eq(users.identityId, caller.subject)).limit(1);
+  return user ?? null;
+}
 
 export async function GET(request: NextRequest) {
   // Try session auth first, fall back to service-to-service headers
@@ -44,8 +56,17 @@ export async function GET(request: NextRequest) {
   let email = "";
   let isAdmin = false;
 
-  const session = await getSession({ allowAppOrigin: true });
-  if (session) {
+  // Drive's own server: its key and a person on the Drive list, nothing else (it is no app and has no permissions).
+  const driveCall = claimsDrive(request.headers);
+  const session = driveCall ? null : await getSession({ allowAppOrigin: true });
+  if (driveCall) {
+    const user = await driveUser(request);
+    if (!user) return NextResponse.json({ error: "Drive's key and a person who may use Drive required" }, { status: 403 });
+    userId = user.id;
+    username = user.username ?? "";
+    name = user.name ?? user.username ?? "";
+    email = user.email ?? "";
+  } else if (session) {
     if (session.actingAppId && !await checkPermission(session.userId, session.actingAppId, 'profile:read')) {
       return NextResponse.json({ error: 'profile:read permission required' }, { status: 403 });
     }
@@ -80,8 +101,9 @@ export async function GET(request: NextRequest) {
   const [branding, unreadCount, appsData, activeThemeData, userSettingsData, userProfileRow, drawerPrefs] =
     await Promise.all([
       getBranding(),
-      getUnreadCount(userId),
-      getUserAppsWithConfig(userId),
+      // Drive's bell counts as its refresh does (GET /api/v1/notifications), without the groups the person switched off.
+      driveCall ? getNotificationsOff(userId).then(off => getUnreadCount(userId!, off)) : getUnreadCount(userId),
+      driveCall ? { apps: [], pins: [] } : getUserAppsWithConfig(userId),
       getUserActiveTheme(userId),
       getUserSettings(userId),
       db.select({ image: users.image, identityId: users.identityId }).from(users).where(eq(users.id, userId)).limit(1),
@@ -268,7 +290,7 @@ export async function GET(request: NextRequest) {
         { key: "settings", label: t("m74a883a037bc"), icon: "Settings", url: `${uiBaseUrl}/settings` },
       ],
       // If the request comes from a native app, include a deep link to its settings in YE-UI
-      ...(isServiceCall && request.headers.get("x-youeye-app")
+      ...(isServiceCall && !driveCall && request.headers.get("x-youeye-app")
         ? {
             app_settings_url: `${uiBaseUrl}/settings/apps/${request.headers.get("x-youeye-app")}?tab=app-settings`,
           }

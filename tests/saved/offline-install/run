@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# The offline install's saved tests: every case it holds (cases.md), in the boot network check's tests and the
+# network change's Go test. From the repository root:
+#   tests/saved/offline-install/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$(git -C "$here" rev-parse --show-toplevel)"
+sh spine/internal/boot/scripts/network_test.sh
+(cd spine && go test ./internal/cmd -run '^TestNetworkChangeStepRunsAsChange$' -count=1)

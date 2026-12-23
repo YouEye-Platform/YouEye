@@ -30,7 +30,7 @@ function restoreModule(override?: Exec) {
   const file = path.join(process.cwd(), 'src/lib/backup/postgres.ts');
   vm.runInNewContext(ts.transpileModule(readFileSync(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  }).outputText, { exports, require(name: string) {
+  }).outputText, { exports, Buffer, require(name: string) {
     if (name === '@/lib/incus/server') return { execCommand, incusUploadFile: async () => undefined };
     if (name === '@/lib/market/ui-registrations-cache') return { forgetUIRegistrations() {} };
     if (name === './postgres-owner-policy') return { restoredAppOwnerSessionPolicy: () => '' };
@@ -104,4 +104,21 @@ test('an app restore never replaces or drops a platform database or role', async
     await assert.rejects(drop.exports.dropPlatformAppDatabase(options), /Refusing to drop a platform database/);
     assert.deepEqual(drop.sql, []);
   }
+});
+
+test('partial recovery restores a surviving role alone and never drops an existing database', async () => {
+  const options = { database: 'notes', user: 'notes_role', password: 'fixture' };
+  const target = (exists: boolean) => restoreModule(sql => sql.includes('SELECT EXISTS')
+    ? { exitCode: 0, stdout: exists ? 't' : 'f', stderr: '' } : undefined);
+  const busy = target(true);
+  await assert.rejects(busy.exports.restoreIncompleteAppDatabase(options), /not empty/);
+  assert.equal(busy.sql.length, 1);
+  const role = target(false);
+  await role.exports.restoreIncompleteAppDatabase(options);
+  assert.ok(role.sql.some(line => line.includes('--single-transaction --file')));
+  assert.ok(!role.sql.some(line => /CREATE DATABASE|DROP/.test(line)));
+  const refused = target(false);
+  await assert.rejects(refused.exports.restoreIncompleteAppDatabase({ ...options, dump: Buffer.from('') }), /permission denied/);
+  assert.ok(refused.sql.some(line => line.includes('DROP ROLE "notes_role"')));
+  assert.ok(!refused.sql.some(line => line.includes('DROP DATABASE')));
 });

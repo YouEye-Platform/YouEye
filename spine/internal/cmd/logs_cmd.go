@@ -164,6 +164,10 @@ func runLogsOf(w io.Writer, component, sidecar string, all bool, lines int) erro
 		return tailConsoleLog(w, filepath.Join(logsIncusLogRoot, "youeye-id", "console.log"), lines)
 	case "ui":
 		return tailConsoleLog(w, filepath.Join(logsIncusLogRoot, "youeye-ui", "console.log"), lines)
+	case "api", "youeye-api":
+		return tailConsoleLog(w, filepath.Join(logsIncusLogRoot, "youeye-api", "console.log"), lines)
+	case "drive", "youeye-drive":
+		return tailConsoleLog(w, filepath.Join(logsIncusLogRoot, "youeye-drive", "console.log"), lines)
 	}
 	instances, err := logsListInstances()
 	if err != nil {

@@ -5,6 +5,8 @@
  * Plain data in, plain data out, so the rules can be tested on their own; `lib/db/queries/apps.ts` reads and writes.
  */
 
+import { DRIVE_APP_ID } from "./drive-app";
+
 export type PinKind = "app" | "folder";
 export interface Pin { kind: PinKind; id: string }
 
@@ -67,9 +69,10 @@ export function pinnableNow(current: {
 export const SUGGESTION_COUNT = 4;
 
 /**
- * What an empty drawer suggests: the apps this household opened most (counts summed over everyone), among the apps
- * this person may use and has not pinned, ties by name; when fewer than four were ever opened, the rest come from the
- * start of the person's All apps order (so a box that just updated suggests its usual first apps).
+ * An empty drawer leads with Drive when available, then the apps this household opened most (counts summed over
+ * everyone), among the apps this person may use and has not pinned, ties by name; when fewer than four were ever
+ * opened, the rest come from the start of the person's All apps order (so a box that just updated suggests its usual
+ * first apps).
  */
 export function suggestPins(input: {
   /** The apps this person may use, in their All apps order */
@@ -84,7 +87,8 @@ export function suggestPins(input: {
   const opened = candidates.filter((app) => (input.opens.get(app.id) ?? 0) > 0)
     .sort((a, b) => (input.opens.get(b.id) ?? 0) - (input.opens.get(a.id) ?? 0) || a.name.localeCompare(b.name) || (a.id < b.id ? -1 : 1))
     .map((app) => app.id);
-  const out = opened.slice(0, limit);
+  const first = candidates.some((app) => app.id === DRIVE_APP_ID) ? [DRIVE_APP_ID] : [];
+  const out = [...new Set([...first, ...opened])].slice(0, limit);
   for (const app of candidates) {
     if (out.length >= limit) break;
     if (!out.includes(app.id)) out.push(app.id);

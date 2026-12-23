@@ -55,8 +55,8 @@ export const SYSTEM_IMAGES: Record<SystemImageId, SystemImage> = {
     containerName: 'youeye-caddy',
   },
   pihole: {
-    version: '2026.11.0',
-    image: 'docker.io/pihole/pihole@sha256:66c798d79a95c2691f280329c3611dba1746117c61c9f331907ca35a06a52778',
+    version: '2026.12.0',
+    image: 'docker.io/pihole/pihole@sha256:dfc42061ef48df869b8ac128ff7a5d4af021d113419ac1458995f100f870d026',
     containerName: 'youeye-pihole',
   },
   // The newest major: what a fresh install gets. A box with data runs the pin of its data's major

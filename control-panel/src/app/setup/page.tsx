@@ -4,7 +4,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
-import { useTranslations } from 'next-intl';
+import { useLocale, useTranslations } from 'next-intl';
 import {
   type SiteNameStyle,
   DEFAULT_STYLE,
@@ -22,6 +22,9 @@ import { Brand } from '@youeye/branding/brand';
 import SetupNamesVerification from '@/components/setup/SetupNamesVerification';
 import SetupNamesStatus from '@/components/setup/SetupNamesStatus';
 import SetupProvisioning from '@/components/setup/SetupProvisioning';
+import SetupAppPicker from '@/components/setup/SetupAppPicker';
+import { useSetupAppPicks, ConfirmPicksError } from '@/components/setup/use-setup-app-picks';
+import { afterSetupCompletes, continueTarget, pickedNames, reloadAfterSetup } from '@/lib/setup/app-picks-view';
 import SetupTls from '@/components/setup/SetupTls';
 import SetupDnsExplainer from '@/components/setup/SetupDnsExplainer';
 import { type IconConfig, DEFAULT_ICON_CONFIG } from '@/lib/icon-config';
@@ -85,6 +88,8 @@ export default function SetupPage() {
 
   const t = useTranslations('setup');
   const firstRunText = useTranslations('firstRun');
+  const starterText = useTranslations('starterApps');
+  const locale = useLocale();
   const router = useRouter();
   const [step, setStep] = useState<WizardStep>(-2);
   const [loading, setLoading] = useState(true);
@@ -136,6 +141,25 @@ export default function SetupPage() {
   const [setupRestarting, setSetupRestarting] = useState(false);
   const [setupChecking, setSetupChecking] = useState(false);
   const [setupStatusOnlyRetry, setSetupStatusOnlyRetry] = useState(false);
+  // The picker's end of the step: the Control Panel answers again ("Your server is ready." and Continue).
+  const [serverReady, setServerReady] = useState(false);
+  const [continuing, setContinuing] = useState(false);
+  const [continueError, setContinueError] = useState('');
+  // Setup finished earlier and the picks were never passed on: this screen reopens ready, with no setup run.
+  const resumeReadyPicker = useRef(false);
+  // Whether this page started (or followed) the setup run; set by the reload above too.
+  const provisioningStarted = useRef(false);
+
+  const setupStepsFor = useCallback((choice: TlsChoice): SetupStep[] => [
+    { id: 'config', label: t('savingConfig'), status: 'pending' },
+    { id: 'caddy', label: t('settingUpProxy'), status: 'pending' },
+    ...(choice === 'youeye-names' ? [{ id: 'names', label: t('securingAddress'), status: 'pending' as const }] : []),
+    { id: 'dns', label: t('configuringDns'), status: 'pending' },
+    { id: 'ai', label: t('configuringAi'), status: 'pending' },
+    { id: 'sso_control', label: t('configuringSsoControl'), status: 'pending' },
+    { id: 'sso_ui', label: t('enablingSsoUi'), status: 'pending' },
+    { id: 'finalize', label: t('finalizingSetup'), status: 'pending' },
+  ], [t]);
   const setupRequestInFlight = useRef(false);
 
   // Selected language
@@ -192,8 +216,10 @@ export default function SetupPage() {
     try {
       const [res, appearance] = await Promise.all([fetch('/api/setup/config', { cache: 'no-store' }), fetch('/api/setup/branding', { cache: 'no-store' })]);
       if (!res.ok) throw new Error(translateInterface("m46a341535604"));
-      if (!appearance.ok) throw new Error(translateInterface("ma5bec319c728"));
-      const saved = await appearance.json();
+      // After setup the branding is not served here any more (the reload of the ready picker): only the config counts.
+      const finished = !appearance.ok && Boolean((await res.clone().json().catch(() => null) as SetupConfig | null)?.setup_completed);
+      if (!appearance.ok && !finished) throw new Error(translateInterface("ma5bec319c728"));
+      const saved = appearance.ok ? await appearance.json() : {};
       const design = designSchema.safeParse(saved.site_name_style?.mytitle);
       if (saved.site_name_style?.mytitle !== undefined && !design.success) throw new Error(translateInterface("m6e8198402ff4"));
       setBrandingRevision(saved.site_name_style?.mytitleRevision ?? null);
@@ -201,7 +227,21 @@ export default function SetupPage() {
       if (res.ok) {
         const config: SetupConfig = await res.json();
         if (config.setup_completed) {
-          router.replace(SETUP_COMPLETE_PATH);
+          const kept = await fetch('/api/setup/app-picks?list=0', { cache: 'no-store' })
+            .then((response) => response.ok ? response.json() : null).catch(() => null);
+          if (reloadAfterSetup(kept) === 'setup-complete') {
+            router.replace(SETUP_COMPLETE_PATH);
+            return;
+          }
+          const choice = config.tls_choice || config.extra?.tls_choice || 'selfsigned';
+          resumeReadyPicker.current = true;
+          provisioningStarted.current = true;
+          setTlsChoice(choice);
+          setSetupSteps(setupStepsFor(choice).map((item) => ({ ...item, status: 'done' })));
+          setSetupComplete(true);
+          setServerReady(true);
+          setStep(4);
+          setLoading(false);
           return;
         }
         // A saved design or name, else a new random title and its first icon, once (a retry keeps what was typed).
@@ -300,6 +340,15 @@ export default function SetupPage() {
       ? byoDomain.trim().replace(/^https?:\/\//, '').split('/')[0].replace(/\.+$/, '').toLowerCase()
       : `${domainSlug}${effectiveTld}`;
 
+  // The apps picked on "Setting up your home" (kept by the page, saved as they change, passed on by Continue).
+  const appPicks = useSetupAppPicks(step === 4);
+  const { confirm: confirmPicks, retryList: retryPickerList } = appPicks;
+  const pickedAppNames = pickedNames(appPicks.list, appPicks.picks);
+  const pickedLine = pickedAppNames.length > 0
+    ? starterText('picked', { count: pickedAppNames.length, names: new Intl.ListFormat(locale, { type: 'conjunction' }).format(pickedAppNames) })
+    : appPicks.list.state !== 'ready' ? undefined
+      : setupComplete && serverReady ? starterText('nothingPicked') : starterText('nothingPickedYet');
+
   const waitForControlPanelReady = useCallback(async () => {
     const startedAt = Date.now();
     let sawRestartWindow = false;
@@ -337,21 +386,50 @@ export default function SetupPage() {
   // After provisioning completes:
   // - LE/self-signed/YouEye Names: wait for CP's SSO restart, then show DNS explainer
   // - Upload: show upload flow in step 5
+  // The screen stays either way: the owner may still be picking apps, and Continue moves on (handleContinue).
   const handleProvisioningComplete = useCallback(() => {
     setSetupError('');
-    if (tlsChoice === 'upload') {
-      goToStep(5); // show upload flow
+    if (resumeReadyPicker.current || afterSetupCompletes(tlsChoice) === 'show-continue') {
+      setServerReady(true);
     } else {
       setSetupRestarting(true);
       void waitForControlPanelReady().then(() => {
-        router.replace(SETUP_COMPLETE_PATH);
+        setSetupRestarting(false);
+        setServerReady(true);
+        retryPickerList();
       }).catch((cause) => {
         setSetupRestarting(false);
         setSetupStatusOnlyRetry(true);
         setSetupError(cause instanceof Error ? cause.message : interfaceTranslationRef.current("mc71c1a0619bb"));
       });
     }
-  }, [tlsChoice, goToStep, router, waitForControlPanelReady, interfaceTranslationRef]);
+  }, [tlsChoice, waitForControlPanelReady, interfaceTranslationRef, retryPickerList]);
+
+  // Continue: pass the picks on (they queue as the owner), then the upload step or the "server is ready" page.
+  // After a failed confirm, "Continue anyway" moves on all the same: what is kept is passed on at the hand-off, or
+  // added from the Market.
+  const handleContinue = useCallback(async (withoutPicks = false) => {
+    setContinuing(true);
+    setContinueError('');
+    if (!withoutPicks) {
+      try {
+        await confirmPicks();
+      } catch (cause) {
+        const kind = cause instanceof ConfirmPicksError ? cause.kind : 'unanswered';
+        // Only a confirm the server never answered is passed on again at the hand-off; the other two say what to do.
+        setContinueError(kind === 'signedOut' ? starterText('confirmSignedOut') : kind === 'refused' ? starterText('confirmRefused')
+          : starterText('confirmFailed', { reason: starterText('confirmFailedUnknown') }));
+        setContinuing(false);
+        return;
+      }
+    }
+    if (continueTarget(tlsChoice) === 'upload-step') {
+      setContinuing(false);
+      goToStep(5);
+    } else {
+      router.replace(SETUP_COMPLETE_PATH);
+    }
+  }, [confirmPicks, starterText, tlsChoice, goToStep, router]);
 
   const setupProgressOptions = useCallback(() => ({
     messages: {
@@ -396,16 +474,7 @@ export default function SetupPage() {
     }
   }, [setupProgressOptions, recordSetupCompletion, recordSetupFailure]);
 
-  const initialSetupSteps = useCallback((): SetupStep[] => [
-    { id: 'config', label: t('savingConfig'), status: 'pending' },
-    { id: 'caddy', label: t('settingUpProxy'), status: 'pending' },
-    ...(tlsChoice === 'youeye-names' ? [{ id: 'names', label: t('securingAddress'), status: 'pending' as const }] : []),
-    { id: 'dns', label: t('configuringDns'), status: 'pending' },
-    { id: 'ai', label: t('configuringAi'), status: 'pending' },
-    { id: 'sso_control', label: t('configuringSsoControl'), status: 'pending' },
-    { id: 'sso_ui', label: t('enablingSsoUi'), status: 'pending' },
-    { id: 'finalize', label: t('finalizingSetup'), status: 'pending' },
-  ], [t, tlsChoice]);
+  const initialSetupSteps = useCallback(() => setupStepsFor(tlsChoice), [setupStepsFor, tlsChoice]);
 
   // Submit once. A lost response is reconciled through retained status reads.
   const handleRunSetup = useCallback(async () => {
@@ -503,7 +572,6 @@ export default function SetupPage() {
   }, [yenName, yenFqdn, yenTermsVersion, yenCtAccepted, t, goToStep]);
 
   // Start provisioning when we enter step 4
-  const provisioningStarted = useRef(false);
   useEffect(() => {
     if (step === 4 && !provisioningStarted.current) {
       provisioningStarted.current = true;
@@ -672,6 +740,13 @@ export default function SetupPage() {
               void handleRunSetup();
             }}
             onComplete={handleProvisioningComplete}
+            serverReady={serverReady}
+            picker={<SetupAppPicker list={appPicks.list} picks={appPicks.picks} readOnly={appPicks.confirmed || appPicks.attempted || continuing} onToggle={appPicks.toggle} />}
+            pickedLine={pickedLine}
+            onContinue={() => { void handleContinue(); }}
+            onContinueAnyway={() => { void handleContinue(true); }}
+            continuing={continuing}
+            continueError={continueError}
           />
         )}
 

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
 
 func TestNativeCoreQuiesceRetainsIntentAndReconcilesWithoutRestartingWriters(t *testing.T) {
@@ -614,5 +616,78 @@ func TestCoreCheckpointLeavesAStoppedPointerPreviousAlone(t *testing.T) {
 	delete(b.rows, pointerPrevious)
 	if err := p.verifyContainerIdentities(context.Background(), record.Inventory, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// youeye-api's old container, kept stopped as youeye-api-previous by a replacement of it Spine has not settled yet
+// (Spine stopped midway, or giving it back failed and is tried again in a few minutes), does not refuse a System
+// update either: it holds no state of its own, and the new one (if made) carries its identity. Whether a new
+// youeye-api stands beside it or not, the checkpoint leaves it where it is; running, it is refused by name.
+func TestCoreCheckpointLeavesAStoppedAgentServerPreviousAlone(t *testing.T) {
+	agentPrevious := corepart.AgentServer + corepart.PreviousSuffix
+	for _, beside := range []string{"", "Running", "Stopped"} {
+		t.Run("new youeye-api "+map[string]string{"": "not made", "Running": "running", "Stopped": "stopped"}[beside], func(t *testing.T) {
+			m, j := keptJournal(t, "service")
+			b := newKeptBox(t)
+			if err := (CoreLifecycleBarrier{Root: filepath.Join(b.data, "state", "app-updates")}).Begin(j); err != nil {
+				t.Fatal(err)
+			}
+			if beside != "" {
+				b.rows[corepart.AgentServer] = &keptRow{Name: corepart.AgentServer, Status: beside,
+					Config:          map[string]string{"volatile.uuid": "fixture-new-api", "boot.autostart": "true"},
+					ExpandedDevices: map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": "default"}}}
+			}
+			p := b.checkpoint(m, j)
+			previous := func(status string) {
+				b.rows[agentPrevious] = &keptRow{Name: agentPrevious, Status: status,
+					Config:          map[string]string{"volatile.uuid": "fixture-old-api", "boot.autostart": "false", "user.youeye.held-autostart": "true"},
+					ExpandedDevices: map[string]map[string]string{"root": {"type": "disk", "path": "/", "pool": "default"}}}
+			}
+			previous("Stopped")
+			if _, err := p.Inspect(context.Background(), j); err != nil {
+				t.Fatal("a stopped old youeye-api container refused the checkpoint:", err)
+			}
+			previous("Running")
+			if _, err := p.Inspect(context.Background(), j); err == nil || !strings.Contains(err.Error(), agentPrevious) {
+				t.Fatal("a running old youeye-api container was admitted, or not named", err)
+			}
+			// Drive's keeper replaces youeye-drive without keeping the old one: a youeye-drive-previous is foreign.
+			delete(b.rows, agentPrevious)
+			b.rows["youeye-drive-previous"] = &keptRow{Name: "youeye-drive-previous", Status: "Stopped", Config: map[string]string{"volatile.uuid": "fixture-x"}}
+			if _, err := p.Inspect(context.Background(), j); err == nil {
+				t.Fatal("a foreign -previous container was admitted")
+			}
+			delete(b.rows, "youeye-drive-previous")
+
+			previous("Stopped")
+			record, err := p.Quiesce(context.Background(), j)
+			if err != nil || record.Phase != "quiesced" {
+				t.Fatal(record.Phase, err)
+			}
+			for _, c := range record.Inventory.Containers {
+				if c.Name == agentPrevious {
+					t.Fatal("the old youeye-api container is in the checkpoint inventory")
+				}
+			}
+			if b.stops[agentPrevious] != 0 || b.starts[agentPrevious] != 0 || b.configs[agentPrevious] != 0 || b.holds[agentPrevious] != 0 {
+				t.Fatal("the checkpoint touched the old youeye-api container")
+			}
+			if err := p.verifyContainerIdentities(context.Background(), record.Inventory, true); err != nil {
+				t.Fatal("writer closure refused the stopped old youeye-api container", err)
+			}
+			// Gone meanwhile: still the same writers; back again, stopped: still accepted, running: refused.
+			delete(b.rows, agentPrevious)
+			if err := p.verifyContainerIdentities(context.Background(), record.Inventory, true); err != nil {
+				t.Fatal(err)
+			}
+			previous("Stopped")
+			if err := p.verifyContainerIdentities(context.Background(), record.Inventory, true); err != nil {
+				t.Fatal("writer closure refused a stopped old youeye-api container", err)
+			}
+			previous("Running")
+			if err := p.verifyContainerIdentities(context.Background(), record.Inventory, true); err == nil {
+				t.Fatal("writer closure accepted a running old youeye-api container")
+			}
+		})
 	}
 }

@@ -98,3 +98,45 @@ test('a new app backup exports the app\'s own volumes once each and never a shar
     volume('ye-app-qbittorrent-db', { containerName: 'app-qbittorrent-postgres' }),
   ], 'app-qbittorrent-postgres'), [{ pool: 'default', name: 'ye-app-qbittorrent-config' }]);
 });
+
+test('omitted folders restore empty and policy changes preserve the existing volume', async () => {
+  const { load } = await import('./fixtures/market-world');
+  const { appFixture } = await import('./fixtures/app-format');
+  const { appBackupVolumes, emptyOnRestore } = await import('../src/lib/backup/app-backup');
+  const volumes = new Map<string, any>();
+  const storage = load('src/lib/market/storage.ts', {
+    './update-admission': { withAppLifecycle: (_: string, work: () => unknown) => work() },
+    '../incus/operations': { waitForIncusOperation: async () => {} },
+    '../incus/server': { incusRequest: async (method: string, path: string, data: any) => {
+      if (path.includes('?recursion')) return { metadata: [{ name: 'default', status: 'Created' }] };
+      if (path.endsWith('/resources')) return { metadata: {} };
+      const name = path.split('/').at(-1)!;
+      if (method === 'POST') {
+        assert.equal(volumes.has(data.name), false);
+        volumes.set(data.name, { ...data, contents: '' });
+      } else if (method === 'PUT') Object.assign(volumes.get(name), data);
+      else if (!volumes.has(name)) return { type: 'error', error_code: 404 };
+      return { metadata: volumes.get(name) };
+    } },
+  });
+  const app = appFixture({ data: ['/data', { path: '/models', backup: false }] });
+  const planned = await storage.ensureAppStorage(app, {});
+  const [data, models] = planned;
+  assert.deepEqual(appBackupVolumes(planned), [{ pool: 'default', name: data.name }]);
+  assert.deepEqual(emptyOnRestore(planned), [{ pool: 'default', name: models.name, containerPath: '/models' }]);
+  volumes.get(data.name).contents = 'personal';
+  volumes.get(models.name).contents = 'download';
+  for (const backup of [true, false]) {
+    app.containers[0].volumes[1].backup = backup;
+    const [change] = storage.changedBackupPolicies(planned, app);
+    await storage.setVolumeBackup(change);
+    models.backup = backup;
+    assert.equal(volumes.get(models.name).config['user.youeye.backup'], String(backup));
+    assert.equal(volumes.get(models.name).contents, 'download');
+    assert.equal(appBackupVolumes(planned).length, backup ? 2 : 1);
+  }
+  volumes.delete(models.name);
+  await storage.ensureAppStorage(app, {});
+  assert.equal(volumes.get(models.name).contents, '');
+  assert.equal(volumes.get(data.name).contents, 'personal');
+});

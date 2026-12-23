@@ -21,7 +21,7 @@ export function isAppPath(path: string): boolean {
   return path.startsWith("/") && safeActionUrl(path) === path;
 }
 
-export function appUrl(app: AppWithConfig, { host, proto = "https" }: DrawerJsonOptions): string {
+export function appUrl(app: Pick<AppWithConfig, "id" | "manifest" | "subdomain" | "containerUrl" | "ssoEntryUrl">, { host, proto = "https" }: DrawerJsonOptions): string {
   const baseDomain = host.replace(/:\d+$/, "");
   // An app with no page for people opens its "How to connect" page instead.
   if (opensConnectPage(app.manifest)) return connectPageUrl(app.id, `${proto}://${baseDomain}`);

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# The System's and installer's Wi-Fi firmware: saved checks of the build script and its notes. From the repo root:
+#   tests/saved/wifi-firmware/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+exec bash "$here/firmware_test.sh"

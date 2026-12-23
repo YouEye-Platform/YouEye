@@ -12,7 +12,7 @@
  * reserved, read and changed under one lock (`withPortRegistry`), so two apps never take one port.
  */
 
-import { isReservedHostPort, reservedHostPortReason } from './app-format/reserved-ports';
+import { isRecordableHostPort, isReservedHostPort, reservedHostPortReason, reservedOnInstalledBox } from './app-format/reserved-ports';
 import { PortName } from './app-format/schema';
 import type { AppManifest, AppPortRecord, ContainerSpec, InstallConfig, InstallMetadata, PortSpec, RemoteAccessSpec } from './types';
 import { remoteAccessConnected } from './remote-access-state';
@@ -188,7 +188,7 @@ export function parsePortRecords(raw: unknown): AppPortRecord[] {
     if (typeof value.name !== 'string' || !PortName.safeParse(value.name).success || names.has(value.name)) continue;
     if (typeof value.container !== 'string' || !/^[a-z0-9-]{1,30}$/.test(value.container)) continue;
     if (value.protocol !== 'tcp' && value.protocol !== 'udp' && value.protocol !== 'both') continue;
-    if (!validPort(value.containerPort) || !validPort(value.host) || isReservedHostPort(value.host)) continue;
+    if (!validPort(value.containerPort) || !validPort(value.host) || !isRecordableHostPort(value.host)) continue;
     names.add(value.name);
     result.push({
       name: value.name, container: value.container, protocol: value.protocol, containerPort: value.containerPort,
@@ -232,7 +232,7 @@ function nextFree(from: number, protocol: AppPortRecord['protocol'], held: HeldP
  * was closed), and the ports the owner added open again; one of those another app took meanwhile is a warning and stays
  * closed. A choice in the request still wins, and a chosen number that is taken is refused as on a new install. A
  * restore (`config.restoredPorts`): the backup's ports come back as they were; one another app took meanwhile is a
- * warning and stays closed.
+ * warning and stays closed, as is one the box has kept for itself since.
  */
 export async function planAppPorts(
   manifest: Pick<AppManifest, 'containers' | 'metadata'>,
@@ -259,10 +259,15 @@ export async function planAppPorts(
       for (const protocol of protocolsOf(record.protocol)) held.push({ host: record.host, protocol, appId, portName: record.name });
     };
 
+    // A port from before the box kept it isn't opened anew.
+    const keptForBox = (record: AppPortRecord) => `Port ${record.host} (${record.name}) of ${manifest.metadata.name} is kept for the box now: `
+      + `it stays closed. Open it on another port in ${manifest.metadata.name}'s Ports section.`;
+
     if (config.restoredPorts !== undefined) {
       const containers = new Set(manifest.containers.map((container) => container.name));
       for (const record of parsePortRecords(config.restoredPorts)) {
         if (!containers.has(record.container)) continue;
+        if (reservedOnInstalledBox(record.host)) { warnings.push(keptForBox(record)); continue; }
         const holder = holderOf(held, record.host, record.protocol);
         if (holder) {
           warnings.push(`Port ${record.host} (${record.name}) of ${manifest.metadata.name} is used by ${await call.appName(holder.appId)} now: `
@@ -276,6 +281,7 @@ export async function planAppPorts(
 
     // Kept ports another app took meanwhile stay closed, as on a restore: the install goes on and says so.
     const keepIfFree = async (record: AppPortRecord) => {
+      if (reservedOnInstalledBox(record.host)) { warnings.push(keptForBox(record)); return; }
       const holder = holderOf(held, record.host, record.protocol);
       if (!holder) { take(record); return; }
       const name = holder.appId === appId ? manifest.metadata.name : await call.appName(holder.appId);

@@ -6,7 +6,7 @@
  * the deployment secret and read back before the settings point at the file.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { settingsService } from '@/lib/settings';
 import {
@@ -31,6 +31,8 @@ const DEPLOY_SECRET_FILE =
 const DEFAULT_ACCOUNT_KEY_FILE = join(TLS_DIR, 'acme-account-key.enc');
 const DEFAULT_CERT_FILE = join(TLS_DIR, 'external-cert.pem');
 const DEFAULT_KEY_FILE = join(TLS_DIR, 'external-key.enc');
+/** A YouEye Name's certificate got after setup, kept apart from the box's own until the box moves to the name. */
+const KEPT_NAMES_FILE = join(TLS_DIR, 'names-kept.json');
 
 function asString(value: unknown): string {
   return typeof value === 'string' ? value : '';
@@ -193,6 +195,60 @@ class TLSStorage {
       tls_cert_expires_at: '',
       tls_cert_issued_at: '',
     });
+  }
+
+  /**
+   * Keep a YouEye Name's certificate apart from the box's own (Settings → Network → Get a YouEye Name): the box's
+   * certificate, Caddy and the TLS settings stay as they are until the box moves to the name. One file, written
+   * whole (the key encrypted as the box's own key is) and read back.
+   */
+  async keepNamesCert(cert: StoredCert): Promise<void> {
+    if (!looksLikePem(cert.certPem, 'CERTIFICATE')) throw new Error('certificate is not PEM');
+    if (!looksLikePem(cert.keyPem, 'PRIVATE KEY')) throw new Error('TLS private key is not PEM');
+    const value = JSON.stringify({
+      certPem: cert.certPem.trim(),
+      key: encryptTLSSecret(cert.keyPem.trim(), readDeploySecret()),
+      issuer: cert.issuer,
+      domains: cert.domains,
+      expiresAt: cert.expiresAt,
+      issuedAt: cert.issuedAt,
+    });
+    ensureSecretDir(KEPT_NAMES_FILE);
+    const temporary = `${KEPT_NAMES_FILE}.${process.pid}.tmp`;
+    writeFileSync(temporary, `${value}\n`, { mode: 0o600 });
+    chmodSync(temporary, 0o600);
+    renameSync(temporary, KEPT_NAMES_FILE);
+    const back = await this.getKeptNamesCert();
+    if (back?.certPem !== cert.certPem.trim() || back.keyPem !== cert.keyPem.trim()) {
+      throw new Error(`kept certificate readback failed for ${KEPT_NAMES_FILE}`);
+    }
+  }
+
+  /** The kept YouEye Name certificate, or null when there is none. */
+  async getKeptNamesCert(): Promise<StoredCert | null> {
+    if (!existsSync(KEPT_NAMES_FILE)) return null;
+    const raw = JSON.parse(readFileSync(KEPT_NAMES_FILE, 'utf8')) as Record<string, unknown>;
+    const certPem = asString(raw.certPem);
+    const key = asString(raw.key);
+    if (!looksLikePem(certPem, 'CERTIFICATE') || !isEncryptedTLSSecret(key)) {
+      throw new Error(`invalid kept certificate in ${KEPT_NAMES_FILE}`);
+    }
+    const keyPem = decryptTLSSecret(key, readDeploySecret()).trim();
+    if (!looksLikePem(keyPem, 'PRIVATE KEY')) throw new Error(`decrypted kept key is not PEM in ${KEPT_NAMES_FILE}`);
+    return {
+      mode: 'manual',
+      certPem,
+      keyPem,
+      issuer: asString(raw.issuer) || 'YouEye Names',
+      domains: parseDomains(raw.domains),
+      expiresAt: asString(raw.expiresAt),
+      issuedAt: asString(raw.issuedAt),
+    };
+  }
+
+  /** Forget the kept certificate (the box moved to the name, or the name was released). */
+  async dropKeptNamesCert(): Promise<void> {
+    rmSync(KEPT_NAMES_FILE, { force: true });
   }
 
   private writeCertFiles(certFile: string, keyFile: string, certPem: string, keyPem: string): void {

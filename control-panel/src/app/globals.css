@@ -582,6 +582,36 @@
   .first-run-note[data-tone="success"] { border-color: var(--first-run-success-border); background: var(--first-run-success-bg); color: var(--first-run-success); }
   .first-run-note[data-tone="warning"] { border-color: var(--first-run-warning-border); background: var(--first-run-warning-bg); color: var(--first-run-warning); }
   .first-run-note[data-tone="danger"] { border-color: var(--first-run-danger-border); background: var(--first-run-danger-bg); color: var(--first-run-danger); }
+
+  /* Setup's app picker under the progress (docs/control-panel.md, "Apps picked during setup"). On a phone the step,
+     bar and count stay at the top while the person scrolls the list; wider, the page is short enough as it is. */
+  .setup-progress { display: grid; gap: 12px; }
+  @media (max-width: 639px) {
+    .setup-progress {
+      position: sticky; top: 0; z-index: 5;
+      margin: 0 calc(-20px - env(safe-area-inset-right)) 0 calc(-20px - env(safe-area-inset-left));
+      padding: 10px calc(20px + env(safe-area-inset-right)) 10px calc(20px + env(safe-area-inset-left));
+      border-bottom: 1px solid var(--border); background: var(--first-run-surface);
+    }
+  }
+  .setup-app-picker { display: grid; gap: 20px; margin-top: 8px; }
+  .setup-app-group { min-width: 0; margin: 0; padding: 0; border: 0; }
+  .setup-app-group-title { margin-bottom: 8px; padding: 0; color: var(--muted-foreground); font-size: 14px; font-weight: 500; }
+  .setup-app-row { display: flex; min-height: 64px; align-items: center; gap: 12px; padding: 10px 14px; cursor: pointer; touch-action: manipulation; }
+  .setup-app-group:disabled .setup-app-row { cursor: default; }
+  @media (hover: hover) { .setup-app-group:not(:disabled) .setup-app-row:hover { background: color-mix(in srgb, var(--muted) 70%, transparent); } }
+  .setup-app-row:has(input:checked) { background: color-mix(in srgb, var(--first-run-brand) 8%, var(--card)); }
+  .setup-app-row input { width: 20px; height: 20px; flex: none; margin: 0; accent-color: var(--first-run-brand); }
+  .setup-app-row:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: -2px; }
+  .setup-app-icon { width: 36px; height: 36px; flex: none; border-radius: 8px; object-fit: contain; }
+  span.setup-app-icon { background: var(--muted); }
+  /* Many Market pictures are dark line art: on the dark theme they sit on a light tile. */
+  .dark img.setup-app-icon { padding: 3px; background: #f4f6f7; }
+  .setup-app-text { display: grid; min-width: 0; gap: 2px; }
+  .setup-app-does { color: var(--foreground); font-size: 15px; font-weight: 500; line-height: 1.35; }
+  .setup-app-name { color: var(--muted-foreground); font-size: 13px; line-height: 1.4; }
+  .setup-picked-line { flex: 1 1 100%; color: var(--muted-foreground); font-size: 14px; line-height: 1.45; }
+  @media (min-width: 640px) { .setup-picked-line { flex: 1 1 auto; align-self: center; } }
   .first-run-status { display: flex; align-items: center; gap: 10px; color: var(--muted-foreground); font-size: 14px; }
   .first-run-dot { display: inline-block; width: 8px; height: 8px; flex: none; border-radius: 999px; background: var(--muted-foreground); }
   .first-run-dot[data-tone="success"] { background: #2f8a55; }

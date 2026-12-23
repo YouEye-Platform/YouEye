@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Agent sign-in (youeye-api): its saved tests (cases.md). Spine's System update checkpoint beside a kept old
+# youeye-api, then the Control Panel specs of the /mcp route. From the repository root:
+#   tests/saved/agent-sign-in/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/spine" && go test ./internal/systemupdate -count=1 \
+  -run 'TestCoreCheckpointLeavesAStoppedAgentServerPreviousAlone|TestCoreCheckpointLeavesAStoppedPointerPreviousAlone')
+
+# The box's CLI calls youeye-api and youeye-drive its own, not untracked containers.
+(cd "$top/spine" && go test ./internal/cmd -count=1 -run 'TestTrackedContainerNames|TestSystemContainers')
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+# /mcp is routed only once youeye-api exists, and put in without a restart once Spine has made it.
+node --import tsx --test \
+  --test-name-pattern "youeye-api and youeye-drive|core containers' routes back" tests/caddy-managed-reconciliation.spec.ts

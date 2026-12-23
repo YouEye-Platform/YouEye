@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The dashboard walkthrough's saved tests (cases.md): its rules, then the light on a home that changes under it in a
+# real browser where the pinned Playwright browser is installed. With YOUEYE_BROWSER_TEST=1 also the whole tour on
+# every surface (a few minutes). From the repository root: tests/saved/dashboard-walkthrough/run
+set -euo pipefail
+cd "$(dirname "$0")/../../../ui"
+node --import tsx --test tests/walkthrough.test.ts tests/walkthrough-database.spec.ts tests/app-arrangement.spec.ts tests/app-drawer-model.test.ts tests/account-menu.spec.ts tests/account-embed.spec.ts
+if [[ ${YOUEYE_BROWSER_TEST:-} == 1 ]]; then node --test tests/walkthrough.browser.mjs; fi
+if node -e 'require("../node_modules/.pnpm/playwright@1.59.1/node_modules/playwright").chromium
+  .launch({ args: ["--no-sandbox"] }).then((browser) => browser.close(), () => process.exit(1))' 2>/dev/null; then
+  YOUEYE_BROWSER_TEST=1 node --test tests/walkthrough-follow.browser.mjs
+else
+  echo "no Playwright browser here: tests/walkthrough-follow.browser.mjs skipped"
+fi

@@ -458,3 +458,62 @@ test('every app of the real catalog has the same digest from the generated marke
     }
   })();
 });
+
+test('an app whose sign-in the owner chooses is listed with each entry\'s label, default user name and rules, never a value', withMarketState(async () => {
+  const built = buildFixtureMarket({
+    sequence: 1795000001, commit: '60f999c5',
+    apps: [{ id: 'hermes', changes: {
+      requires: { youeye: '>=0.10.0' },
+      credentials: [
+        { label: 'Dashboard', username: 'admin', password: 'admin_password', id: 'signin', choose: { username: 'name', password: true, change: 'restart' } },
+        { label: 'API', username: 'api', password: 'api_password' },
+      ],
+      env: { DASHBOARD_USER: '${credential.signin.username}', DASHBOARD_PASSWORD: '${secret.admin_password}', API: '${secret.api_password}' },
+    } }, { id: 'plain' }],
+  });
+  const world = marketWorld({ [OFFICIAL]: built.files }, { boxVersion: '0.10.0' });
+  const apps = await world.catalog.fetchAvailableApps();
+  const hermes = apps.find((app: any) => app.id === 'hermes');
+  assert.deepEqual(hermes.signIn, [{ id: 'signin', label: 'Dashboard', username: 'admin',
+    choose: { username: 'name', password: true, change: 'restart', minLength: 8 } }]);
+  assert.equal(apps.find((app: any) => app.id === 'plain').signIn, undefined);
+}));
+
+// ─── Household folders: the dictionary an app's kinds resolve through ───
+
+test('household folders: the official Market\'s definition wins, a whole grant comes only from the app\'s own market, a file app gets the official kinds', withMarketState(async (directory) => {
+  const CUSTOM = 'https://markets.example.org/media/';
+  const names = (en: string) => ({ en, ru: en, es: en, de: en, fr: en });
+  const official = buildFixtureMarket({ sequence: 1795000000, apps: [{ id: 'notes', native: true, version: '0.6.4' }],
+    spaces: { media: { names: names('Media'), whole: ['qbittorrent'] }, personal: { names: names('Personal'), private: true } },
+    folders: { movies: { names: names('Movies'), icon: 'film', space: 'media', at: 'media/movies' },
+      photos: { names: names('Photos'), icon: 'image', space: 'personal', at: 'photos' } } });
+  const custom = buildFixtureMarket({ sequence: 1795000000, apps: [{ id: 'journal' }],
+    // It tries to move Movies, open Personal and grant itself Media; only the grant and a new kind of its own stay.
+    spaces: { media: { names: names('Everything'), whole: ['journal'] }, personal: { names: names('Personal'), whole: ['journal'] } },
+    folders: { movies: { names: names('Films'), icon: 'film', space: 'media', at: 'films' },
+      comics: { names: names('Comics'), icon: 'book', space: 'media', at: 'media/comics' },
+      clash: { names: names('Clash'), icon: 'book', space: 'media', at: 'media/movies/clash' } } });
+  writeFileSync(path.join(directory, 'market-sources.json'), JSON.stringify({ active_sources: [
+    { id: 'official', enabled: true },
+    { id: 'custom-1', name: 'Media people', url: CUSTOM, enabled: true, priority: 1, accepted_at: '2026-11-23T10:00:00.000Z' },
+  ] }));
+  const world = marketWorld({ [OFFICIAL]: official.files, [CUSTOM]: custom.files }, { boxVersion: '0.11.0' });
+  const fromOfficial = await world.catalog.householdDictionaryFor('official');
+  assert.deepEqual(fromOfficial.spaces.media.whole, ['qbittorrent']);
+  assert.deepEqual(Object.keys(fromOfficial.folders).sort(), ['movies', 'photos']);
+
+  const fromCustom = await world.catalog.householdDictionaryFor('custom-1');
+  assert.equal(fromCustom.spaces.media.names.en, 'Media');
+  assert.deepEqual(fromCustom.spaces.media.whole, ['journal']);
+  assert.equal(fromCustom.spaces.personal.private, true);
+  assert.equal(fromCustom.spaces.personal.whole, undefined);
+  assert.equal(fromCustom.folders.movies.at, 'media/movies');
+  assert.equal(fromCustom.folders.movies.names.en, 'Movies');
+  assert.equal(fromCustom.folders.comics.at, 'media/comics');
+  assert.equal(fromCustom.folders.clash, undefined);
+
+  const fromFile = await world.catalog.householdDictionaryFor(null);
+  assert.deepEqual(Object.keys(fromFile.folders).sort(), ['movies', 'photos']);
+  assert.equal(fromFile.spaces.media.whole, undefined);
+}));

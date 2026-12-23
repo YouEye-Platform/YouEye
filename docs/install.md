@@ -13,7 +13,8 @@ page. The owner then claims the box and runs the setup wizard in a browser.
 
 - x86-64 with UEFI. 2 vCPU and 4 GiB RAM minimum; 4 vCPU and 8 GiB recommended.
 - One installation drive of at least 32 GiB; 128 GiB recommended. The installer erases it.
-- Wired IPv4 networking. DHCP by default; static IPv4 is possible.
+- An IPv4 network. Stable and unattended installs require Ethernet, with DHCP or a static address.
+  The development USB installer also supports Wi-Fi with DHCP on WPA2 or WPA3 Personal networks.
 - Proxmox mode: root on the Proxmox host, with `python3`, `qm`, `pvesm`, `pvesh` and `sgdisk`
   (`installer/scripts/install.sh` checks these), a storage for VM disks, a storage for ISOs and a network bridge.
 
@@ -165,7 +166,19 @@ the drive. Run the installer instead; it lists the VM first:
    serial, and what is on it in words: "Empty drive", or "On this drive:" followed by, for example, "a YouEye
    installation", "Windows (NTFS)", "a Linux file system (ext4)", a file system's label, and "3 partitions"
    (`describeDiskContents` in `appliance_discovery.go`; the blank-drive checks use the raw signatures).
-   Networking is wired Ethernet only, by DHCP or a static IPv4 address. You pick the Ethernet adapter, and the
+   On the development ISO with a supported wireless adapter, choose **Wi-Fi** (press **W** in text mode). Pick a network by name,
+   security and signal, or enter a hidden name. Type the password, then choose the release. The installer checks
+   the connection and downloads the release information before you confirm erasure. A scan takes up to 15 seconds.
+   Allow up to 90 seconds for a connection check. If it fails, check the password, rescan or choose Ethernet.
+   Both installers support WPA2 and WPA3 Personal with automatic IPv4 (DHCP). The image includes Debian's Wi-Fi
+   and Bluetooth firmware for Intel, Realtek, MediaTek, Qualcomm Atheros (Killer included), Broadcom, Marvell and TI
+   adapters that have a driver in the Linux kernel. Older Broadcom cards that need Broadcom's own driver (`wl`, or
+   `b43` with downloaded firmware) are not supported. Enterprise, open networks, sign-in pages and fixed Wi-Fi
+   addresses are unsupported. Answer drives and unattended virtual machine installs still use Ethernet.
+   The box rejoins Wi-Fi after you remove the USB stick. Open the address on its screen from another device
+   on the same LAN. Avoid guest networks that prevent devices from reaching each other.
+
+   Ethernet supports DHCP or a static IPv4 address. You pick the Ethernet adapter, and the
    installed system binds its network settings to that adapter's MAC address, so a renamed interface keeps them
    (`adapter_mac` in the network profile written by `appliance_commands.go`; the boot network script
    `spine/internal/boot/scripts/network.sh` writes the same `MACAddress=` match). Without an adapter's MAC address
@@ -203,6 +216,76 @@ appliance media"). Nothing is written in either case.
 Download the ISO of the channel's current release, or install on Proxmox with `install.sh`, which runs the installer
 of the release it installs and so is never too old
 ([troubleshooting.md](troubleshooting.md#an-older-installer-iso-stops)).
+
+## The offline installer
+
+A Beta or Stable release can also have an **offline installer**, `youeye-appliance-offline-amd64.iso` (about 4.4 GB:
+an 8 GB stick). It installs YouEye on a machine with no internet, and the box sets itself up on the home network
+without it. When a release has one, the release's text links it with its `.sha256` file; its download host is not on
+yet, so no release has one so far ([releases.md](releases.md#the-offline-installer) says where it goes).
+
+It is the release's own ISO with one folder added at `/offline` (nothing else differs; it boots the same way):
+
+- `bundle.json` (`youeye.offline-bundle.v1`): the release's repository, channel and channel entry, YouEye AI's
+  channel entry, the system images it carries, the Market's address, the SHA-256 of the file list and the total size;
+- `core-release.json`: the release document's exact bytes;
+- `release-cache/`: a release cache (`youeye.release-cache.v1`, objects split by digest) holding everything a fresh
+  box downloads, each file under the exact address its reader asks for: Spine, the Control Panel and dashboard files,
+  YouEye AI (`image.json`, `image.tar`), PostgreSQL (the newest major only), Caddy and Pi-hole as OCI archives of the
+  images the release pins, and the official Market as it was when the installer was made (`market.json`, its index,
+  every app's description and pictures, and the six native apps' image files).
+
+Every reader still checks each file against the size and SHA-256 it already pins, so the folder adds files but no
+trust; a file it lacks comes from the internet as before.
+
+**Installing.** The launcher links `/run/live/medium/offline` for the installer, which:
+
+- checks `bundle.json`, binds its `core-release.json` to the ISO's own image manifest, and checks every file by size
+  and SHA-256 before it changes any disk (a damaged stick stops here: "The offline files on this installer are damaged … Nothing
+  on any drive was changed.");
+- installs **its own release** and channel, with or without a network: the Software step offers no choice ("This
+  installer holds YouEye 0.12 (Stable). It installs without the internet; once online, the box updates itself like
+  any other."). It never reads a channel index, so an older offline installer never stops working;
+- accepts Ethernet with no internet, and Wi-Fi once joined with an address (the release host is not checked);
+- copies the folder to State (`/var/lib/youeye-state/offline/`, "Copying the offline files"), each file checked again,
+  refusing when State would keep less than 512 MiB free once the boot files are there too
+  (`releasecache.OfflineStateReserve`; packing refuses more than 3 GiB of offline files, `MaxOfflineBundleBytes`). A
+  reinstall that keeps the box's data (answer media) copies them too, and checks that they fit before it changes
+  anything.
+
+**First boot.** In first deployment (and at boot) the network check passes with a link and an address when the box has
+the offline files, also when an earlier attempt reached the internet (the Preparing page says "No internet: YouEye sets
+itself up from the installer's files and updates once online"). The same check runs for a network change in Settings;
+there the files excuse no internet only when the box does not reach the release source on the setting in use just
+before the change (one fetch of the channel index): an offline box can still change its address, and a box with
+internet must reach the release source on the new setting too, or the change is undone. Spine takes its own release from the files, `youeye deploy` moves the folder to the data disk (`/var/lib/youeye/offline/`; a copy on
+State that fails its checks is dropped with a warning, and the box downloads instead), and the Control Panel loads PostgreSQL, Caddy and Pi-hole from it into Incus (Spine's `youeye image load` checks each against
+its pin) instead of pulling them. Pi-hole builds its blocklist database at once with no lists yet when ten lookups
+three seconds apart get no answer (its first download would otherwise wait for the internet and stop it), and leaves
+a marker on its data disk; an hourly line in its crontab downloads the lists once the internet answers and removes the
+marker. Every new Pi-hole container (a repair, a System update) gets that line before its first start, so the lists
+still come within the hour; with no marker it does nothing. A first start cut short (a power cut) is made again at the next one
+(`pihole-first-gravity.ts`). YouEye AI's release comes
+from the files when the channel index can't be read (Spine gives up on the release hosts after 40 seconds) and only
+while the box follows the channel and repository the installer was packed for, and
+the Market shows the copy it carries until the box first reaches market.youeye.me.
+
+**Setup with no internet.** Claiming and the wizard work on the LAN as usual. YouEye Names needs the internet, so the
+address step says so and offers **Use a home address** (an address you choose, such as `youeye.home`, with the box's own certificate). The dashboard,
+sign-in and apps are then at that address, which devices reach when they use the box for DNS (the router or the
+device's own setting), as for any home address. Later, with internet, **Settings → Network → Get a YouEye Name** gets
+a Name with the usual human check and moves the box to it ([youeye-names.md](youeye-names.md#a-name-after-setup)).
+The native apps install from the carried files; Market apps whose images live in a registry need the internet.
+
+**Once online.** The box checks for updates as any box does and takes the channel's newest release through the
+normal System update (never older than its own). The offline files are removed by the cleanup after the first update
+to another release (and any copy that can no longer be read).
+
+**Writing and checking it.** As for the online ISO, but its checksum is the `.sha256` file beside it:
+
+```sh
+sha256sum -c youeye-appliance-offline-amd64.iso.sha256
+```
 
 ## Channels per source
 
@@ -261,8 +344,10 @@ SSH problems: [troubleshooting.md](troubleshooting.md#ssh-permission-denied-publ
 writes its progress to `/var/lib/youeye-state/first-deploy/progress.json`, which the console and the Preparing page
 show. In order:
 
-1. **Network.** `youeye boot network` applies the saved wired profile and checks the network by fetching the
+1. **Network.** `youeye boot network` applies the saved Wi-Fi or Ethernet profile and checks the network by fetching the
    channel index once (a 403 or 429 answer still proves the network works).
+   A box installed from the offline installer only needs a link and an address
+   ([The offline installer](#the-offline-installer)).
 2. **Adopt Spine.** `youeye spine adopt` runs the installed release's Spine on this slot as a trial; first
    deployment then continues in that Spine ([spine.md](spine.md)).
 3. **Converge the System release.** If the release's image is newer than the ISO's, it is written to the other slot
@@ -383,9 +468,12 @@ After the claim the browser goes to the Control Panel's `/setup` page (`control-
    saved earlier or one restored from a backup is kept ([title-studio.md](title-studio.md#the-package)).
 7. **Confirm.**
 8. **Provisioning.** Save config and Caddy, then YouEye Names, DNS, AI (configures the Pointer built at first boot),
-   sign-in for the Control Panel and for the dashboard at the same time, then finalize.
-9. **Done.** Uploaded certificates get their upload step; every other choice waits for the Control Panel to restart
-   with sign-in and opens `/setup-complete`, which explains DNS for the new address. Its button goes to the box:
+   sign-in for the Control Panel and for the dashboard at the same time, then finalize. Meanwhile the owner can pick
+   apps to install once the server is ready ([control-panel.md](control-panel.md#apps-picked-during-setup)).
+9. **Done.** The bar says the server is ready (every choice but an uploaded certificate first waits for the Control
+   Panel to restart with sign-in) and **Continue** passes the picks on. Uploaded certificates then get their upload
+   step; every other choice opens `/setup-complete`, which explains DNS for the new address and says what installs
+   next. Its button goes to the box:
    with the setup session from the claim it signs the owner straight in (a one-time code posted to YouEye ID's
    `/identity/handoff`); without one (another browser, an expired session, the setup address opened again later) it
    opens the dashboard address, where YouEye ID's sign-in page asks (`POST /api/appliance/handoff`,

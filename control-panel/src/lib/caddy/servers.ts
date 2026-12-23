@@ -93,6 +93,7 @@ export const STRIPPED_REQUEST_HEADERS = [
   'X-Youeye-Uid',
   'X-App-Slug',
   'X-Ui-Bridge-Token',
+  'X-Agent-Bridge-Token',
 ];
 
 /** An IPv4-literal Host header, with an optional port. */

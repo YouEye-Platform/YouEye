@@ -8,7 +8,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { tlsStorage } from '@/lib/acme/storage';
+import { namesCertificateFor } from './kept';
 import { validateCertificateMaterial } from './certificate';
 import { resetBrokerRegistrationCache } from './client';
 import {
@@ -141,10 +141,11 @@ export async function exportBundle(): Promise<NamesBundle | null> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
-  const cert = await tlsStorage.getCert();
-  if (!cert || cert.mode !== 'manual') return null;
   const lifecycle = await readNamesLifecycleState();
-  if (!lifecycle || !lifecycle.certificate || !cert.domains.includes(lifecycle.fqdn)) return null;
+  if (!lifecycle || !lifecycle.certificate) return null;
+  // The box's own certificate, or the one kept for a name that waits for its Move.
+  const cert = await namesCertificateFor(lifecycle.fqdn);
+  if (!cert || cert.mode !== 'manual' || !cert.domains.includes(lifecycle.fqdn)) return null;
   const { name, fqdn } = lifecycle;
   const certificate = validateCertificateMaterial({
     certificateChain: cert.certPem,

@@ -25,6 +25,7 @@ import { runAppUpdateTransaction } from './update-transaction';
 import { updateDigest } from './update-workspace';
 import { logOperationFailure } from './install-tracker';
 import { freezeUpdateOCIImage } from './update-oci';
+import { checkConfigAccess, checkConfigMode } from './app-format/oci';
 import { fileImageOf, frozenFileImage, localImageConfig, stageFileImage, type FileImageSpec } from './app-image-file';
 import { DATABASE_MOVE_STAGES, DATABASE_MOVE_STAGE_LABELS } from './update-database-move';
 import { execShell, incusRequest, incusUploadFile } from '@/lib/incus/server';
@@ -34,7 +35,7 @@ import { stopContainer, rebuildContainer, fetchImage, findLocalImage, type Local
 import { withImageStoreUse } from '@/lib/incus/image-store-use';
 import { clearCatalogCache, isMarketAppUnavailable, resolveCatalogApp } from './catalog';
 import { readInstallMetadata, saveInstallMetadata } from './metadata';
-import { attachSharedFolders, ensureSharedFolderVolumes, sharedFolderPoolFor } from './storage';
+import { attachSharedFolders, changeHouseholdMounts, ensureSharedFolderVolumes, sharedFolderPoolFor } from './storage';
 import {
   getInstalledApp,
   recordCatalogAppUpdate,
@@ -73,14 +74,25 @@ import { stageMarketNativeArtifacts, type StagedMarketNativeArtifact } from './n
 import { sameBuild } from './update-routing';
 import { adoptNativeMarketManifest, nativeManifestChanged, olderMarketVersion } from './update-release-metadata';
 import { applyBackchannelLogoutChange, backchannelLogoutChange, SSO_BACKCHANNEL_STEP } from './update-sso';
+import {
+  appClientId, applyIssuerKindChange, ATTACH_IDENTITY_TRUST_STEP, attachUpdateTrust, createUpdateSsoClient,
+  IDENTITY_TRUST_STEP, issuerKindChange, OPEN_IDENTITY_PATH_STEP, openUpdateIdentityPath, SSO_CLIENT_STEP,
+  SSO_ISSUER_STEP, stageUpdateTrust, updateAddsSignIn, updateSignInIO,
+} from './update-sign-in';
+import { installedSsoClient } from './setup-context';
+import { withSignInOff } from './update-configuration';
+import { resolveVariables } from './variables';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import type {
   AppManifest,
   InstallEventCallback,
   InstallEvent,
   JobSpec,
+  StorageVolumeMeta,
 } from './types';
 import { APP_UPDATE_STAGES, APP_UPDATE_STAGE_TEXT, type AppUpdateStage } from './update-stages';
+import type { FolderProblem } from './household-dictionary';
+import { englishFolderLine, folderLines, type HouseholdFolderView } from './household-lines';
 
 // ─── Types ────────────────────────────────────────────────
 
@@ -104,6 +116,17 @@ export interface UpdateConfig {
    * the update starts, nothing is changed and the result says `version-changed`.
    */
   expectVersion?: string;
+  /**
+   * The manifest the caller decided on (an AI agent's update the person allowed on the box): when the app's source
+   * gives another one by the time the update starts, nothing is changed and the result says `app_changed`.
+   */
+  expectManifestDigest?: string;
+  /**
+   * The admin allows a release that widens what the app sees of the household folders (a folder of a private space
+   * added, a read-only folder it now changes, a space mounted whole): without it such an update changes nothing and
+   * answers `folders-widened` with its lines.
+   */
+  allowFolders?: boolean;
   /** Called once the update holds the app (its turn in the queue came and the app's lock is taken). */
   onLocked?: () => void;
 }
@@ -138,6 +161,15 @@ export interface UpdateResult {
   setups?: Array<{ name: string; for: string }>;
   /** `input-required`: the inputs the new version needs a value for (nothing was changed). */
   inputs?: InputPrompt[];
+  /**
+   * `folders-widened`: what the release would newly see or change of the household folders (nothing was changed);
+   * on success, what it sees now that it did not ("Jellyfin now sees Music").
+   */
+  householdFolders?: HouseholdFolderView;
+  /** `folders-widened`: the manifest those folders are of; the allowed update asks for it (`expectManifestDigest`). */
+  manifestDigest?: string;
+  /** `folders-refused`: why, with codes, for a screen's own words. */
+  householdRefusals?: FolderProblem[];
 }
 
 /**
@@ -292,7 +324,11 @@ async function updateLXDContainer(
 interface UpdateCandidate {
   directUpdate: Awaited<ReturnType<typeof fetchDirectMarketAppUpdate>> | null;
   /** An app added by URL (`manifestUrl`) or from a file (`manifestUrl: null`). */
-  directEntry: { sourceId: string; manifestUrl: string | null; manifestDigest: string; manifest: AppManifest } | null;
+  directEntry: { sourceId: string; manifestUrl: string | null; manifestDigest: string; manifest: AppManifest;
+    /** From a file: shown as 'From a file' or (an admin's agent's draft) 'Draft'. */
+    sourceName?: string;
+    /** From a file: an admin's agent's draft, updated only to the manifest of an allowed request. */
+    draft?: boolean } | null;
   resolvedCatalog: Awaited<ReturnType<typeof resolveCatalogApp>> | null;
   routing: ReturnType<typeof classifyAppUpdateRouting> | null;
   manifest: AppManifest;
@@ -340,6 +376,8 @@ async function resolveUpdateCandidate(
     manifestUrl: null,
     manifestDigest: fileEntry.manifestDigest,
     manifest: fileEntry.manifest,
+    sourceName: fileEntry.draft ? 'Draft' : 'From a file',
+    draft: fileEntry.draft === true,
   } : null;
   let resolvedCatalog: Awaited<ReturnType<typeof resolveCatalogApp>> | null = null;
   if (!directEntry) {
@@ -484,6 +522,23 @@ async function updateMarketAppLocked(
     return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0,
       error: `The market now offers ${shownVersion(installedApp, targetVersion)}, not ${shownVersion(installedApp, config.expectVersion)}; nothing was changed`, errorCode: 'version-changed' };
   }
+  const candidateDigest = directEntry?.manifestDigest ?? resolvedCatalog?.reference.digest ?? manifest.frozen?.digest;
+  if (config.expectManifestDigest) {
+    if (candidateDigest !== config.expectManifestDigest) {
+      return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0,
+        error: `${appId} changed since its update was allowed; nothing was changed`, errorCode: 'app_changed' };
+    }
+  }
+  // A draft is updated only to the manifest of an allowed request (its digest pinned above); never by the nightly
+  // updates or a plain Update.
+  if (directEntry?.draft) {
+    const { draftUpdateNeedsRequest, DRAFT_NEEDS_REQUEST } = await import('./file-apps');
+    if (draftUpdateNeedsRequest(directEntry, config.expectManifestDigest)) {
+      emit(onEvent, 1, 1, 'error', DRAFT_NEEDS_REQUEST.message);
+      return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0,
+        error: DRAFT_NEEDS_REQUEST.message, errorCode: DRAFT_NEEDS_REQUEST.code };
+    }
+  }
   const containerSpecs = manifest.containers || [];
 
   // An app added by URL whose new version changes its setup files asks again (decision 7). Compared with the installed
@@ -549,6 +604,27 @@ async function updateMarketAppLocked(
       errorCode: required.code, inputs: required.inputs };
   }
 
+  // Household folders (docs/market.md "Household folders"): checked as an install checks them, and a release that
+  // widens what the app sees waits for the admin (allowFolders; youeye app update <app> --allow-folders). Narrowing
+  // goes through. The target's path folders point at their places from here on.
+  const { planUpdateHouseholdFolders } = await import('./household-folders');
+  const household = await planUpdateHouseholdFolders(manifest, sourceId, installMeta);
+  if (household?.problems.length) {
+    const message = household.problems.join('. ');
+    emit(onEvent, 1, 1, 'error', message);
+    return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: message, errorCode: 'folders-refused',
+      householdRefusals: household.refusals };
+  }
+  if (household?.widens && !config.allowFolders) {
+    const name = manifest.metadata.name;
+    const lines = folderLines(household.widening, { internet: false }).map((line) => englishFolderLine(line, name, 'install'));
+    const message = `The new version of ${name} wants more of the household folders: ${lines.join('; ')}. Nothing was changed. `
+      + `Allow it to update (allowFolders, youeye app update ${appId} --allow-folders)`;
+    emit(onEvent, 1, 1, 'error', message);
+    return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: message,
+      errorCode: 'folders-widened', householdFolders: household.widening, ...(candidateDigest ? { manifestDigest: candidateDigest } : {}) };
+  }
+
   // Each container has an explicit type ('lxd' | 'oci')
   const containerNames = containerSpecs.map((c) => getContainerName(appId, c.name, containerSpecs.length));
   const lxdContainers = containerSpecs.filter((c) => c.type === 'lxd');
@@ -589,11 +665,12 @@ async function updateMarketAppLocked(
     { youeyeSignIn: installMeta.youeyeSignIn });
   const movesToYouEyeSignIn = signsInWithYouEyeOnly && config.gpu === undefined && !youeyeSignInOn(installMeta);
 
-  // Build variable context — preserves existing secrets
+  // Build variable context — preserves existing secrets. The app's YouEye ID client, when it has one, gives the
+  // `${sso.*}` values a release may add, and the derived ones (`${sso.issuer}`, `${sso.discovery_url}`) fresh.
+  const canonicalConfig = { appId, subdomain: installMeta.subdomain, domain: installMeta.domain, youeyeSignIn: signsInWithYouEyeOnly };
+  const installedClient = await installedSsoClient(installMeta);
   let ctx = await buildCanonicalContext(
-    manifest,
-    { appId, subdomain: installMeta.subdomain, domain: installMeta.domain, youeyeSignIn: signsInWithYouEyeOnly },
-    undefined, undefined, await generateAppToken(appId),
+    manifest, canonicalConfig, installedClient, undefined, await generateAppToken(appId),
     installMeta.usePerAppBridge === true,
   );
   const secretValues: Record<string, string> = {};
@@ -620,6 +697,8 @@ async function updateMarketAppLocked(
   let attemptedOperation: string | undefined;
   // A release that no longer uses the GPU: the installed release's setup file, told `none`, before the update.
   let gpuDroppedFrom: AppManifest | null = null;
+  // Takes the household folders this update recorded out of the box's record again, when it is rolled back.
+  let forgetHouseholdFolders: (() => Promise<void>) | undefined;
   const restoreDroppedGpuSetup = async () => {
     if (!gpuDroppedFrom) return;
     const { runGpuSetup } = await import('./app-gpu');
@@ -629,6 +708,14 @@ async function updateMarketAppLocked(
   try {
     const preflight = await prepareIncusAppUpdate(originalInstallMeta, manifest);
     ctx = await preflight.provider.configurationContext(ctx);
+    const addsSignIn = updateAddsSignIn(preflight.old, manifest, installMeta);
+    // No sign-in before the update and none after it: the release's `${sso.*}` values are empty, as at an install.
+    if (!installMeta.enableSSO && !addsSignIn) ctx = withSignInOff(ctx);
+    // Only recovery of the operation that made a client can remove it. A client already there may belong to this
+    // installation even when neither the frozen manifest nor the install record declares sign-in.
+    if (addsSignIn && await updateSignInIO.client(appClientId(appId))) {
+      throw new Error(`A YouEye ID client for ${appId} exists already`);
+    }
     // A secret the installed version already declared is never made again, also when it reads as missing or empty
     // (an install before 0.6.3 kept it elsewhere): its data was made with the old value. Stop before any change.
     // Unless no YouEye ever wrote it and nothing a running install ran used it (an update before 0.6.20 did not
@@ -675,8 +762,22 @@ async function updateMarketAppLocked(
     // the rebuild (Incus keeps it), its VOLUMEs decide the tmpfs devices.
     const { imageConfigFor } = await import('@/lib/incus/oci-image-volumes');
     const imageEnvironments: Record<string, Record<string, string>> = {};
+    const checkAccess = async (name: string, user?: string) => {
+      checkConfigAccess(manifest, name, user);
+      const runtime = installMeta.containers.find(c => c.name === name)!;
+      const volumes = installMeta.storageVolumes?.filter(v => v.containerName === runtime.containerName) ?? [];
+      for (const file of manifest.configFiles.filter(f => f.container === name)) {
+        const { checkStoredConfigFolders } = await import('./config-writer');
+        await checkStoredConfigFolders(file, ctx, volumes, (folder, mode, fileMode) =>
+          checkConfigMode(appId, folder, mode, user, fileMode));
+      }
+    };
     for (const [name, artifact] of frozenOCI) {
-      if (!fileImages.has(artifact.image)) imageEnvironments[name] = (await imageConfigFor(artifact.image)).env;
+      if (!fileImages.has(artifact.image)) {
+        const config = await imageConfigFor(artifact.image);
+        await checkAccess(name, config.user);
+        imageEnvironments[name] = config.env;
+      }
     }
     // Every new image is downloaded into the box's image store now, while the app still runs: the rebuilds below take
     // it from there, so no registry is read while the app is down. A download that fails changes nothing.
@@ -726,7 +827,11 @@ async function updateMarketAppLocked(
     }
     // A file image's configuration is read from the image store, where it now is.
     for (const [name, artifact] of frozenOCI) {
-      if (fileImages.has(artifact.image)) imageEnvironments[name] = (await localImageConfig(localImages.get(artifact.image)!.fingerprint)).env;
+      if (fileImages.has(artifact.image)) {
+        const config = await localImageConfig(localImages.get(artifact.image)!.fingerprint);
+        await checkAccess(name, config.user);
+        imageEnvironments[name] = config.env;
+      }
     }
     // The new release drops `gpu:`: its device goes with the update, so the app is told to use the processor first,
     // while the installed release (and its setup file) still runs. An update that is undone sets it up again.
@@ -765,6 +870,8 @@ async function updateMarketAppLocked(
           : 'The people chosen in its Access settings keep access; each has full admin rights in the app.'));
       }
     }
+    // The client of sign-in this update adds (below, in the transaction), for the record and the dashboard after it.
+    let signInClient: Awaited<ReturnType<typeof createUpdateSsoClient>> | undefined;
     const result = await runAppUpdateTransaction(appUpdateJournalStore(), {
       appId, resources: preflight.inventory.resources,
       originalRunning: preflight.inventory.originalRunning,
@@ -797,14 +904,42 @@ async function updateMarketAppLocked(
         if (placement.created) emit(onEvent, step, totalSteps, 'success', `Made the shared folder ${placement.group}`);
       }
     }
+    // Household folders the release mounts another way (update-inventory.ts householdMountChanges): their spaces'
+    // volumes found (or made, as an install makes them), the release's new folders recorded and their places made
+    // (Spine, never through a link), then each container's mounts changed before its rebuild with the shared folders.
+    const householdMounts = preflight.inventory.householdMounts;
+    const householdVolumes = new Map<string, { pool: string; name: string }>();
+    if (household && householdMounts.length) {
+      const groups = [...new Set(householdMounts.flatMap(change => [...change.add, ...change.drop].map(mount => mount.group)))];
+      const placements = await transaction.mutate('ensure-household-folders', () => ensureSharedFolderVolumes(groups,
+        { pool: sharedFolderPoolFor(originalInstallMeta.storageVolumes), create: true }));
+      for (const placement of placements) {
+        householdVolumes.set(placement.group, { pool: placement.pool, name: placement.name });
+        if (placement.created) emit(onEvent, step, totalSteps, 'success', `Made the shared folder ${placement.group}`);
+      }
+      forgetHouseholdFolders = await household.record();
+      const { makeHouseholdPlaces } = await import('./household-folders');
+      await transaction.mutate('make-household-places', () => makeHouseholdPlaces(household.installed,
+        [...householdVolumes].map(([group, volume]) => ({ ...volume, sharedGroup: group } as StorageVolumeMeta))));
+    } else if (household) {
+      forgetHouseholdFolders = await household.record();
+    }
     const mountAddedFolders = async (i: number) => {
       const folders = addedFolders.filter(folder => folder.container === containerSpecs[i].name);
-      if (!folders.length) return;
-      await transaction.mutate(`attach-shared-folders-${i}`, () => attachSharedFolders(containerNames[i], folders.map(folder => ({
-        group: folder.group, containerPath: folder.containerPath, ...sharedVolumes.get(folder.group)!,
-      }))));
-      emit(onEvent, step, totalSteps, 'success', `${containerNames[i]} mounts the shared folder${folders.length > 1 ? 's' : ''} `
-        + folders.map(folder => `${folder.group} at ${folder.containerPath}`).join(', '));
+      if (folders.length) {
+        await transaction.mutate(`attach-shared-folders-${i}`, () => attachSharedFolders(containerNames[i], folders.map(folder => ({
+          group: folder.group, containerPath: folder.containerPath, ...sharedVolumes.get(folder.group)!,
+        }))));
+        emit(onEvent, step, totalSteps, 'success', `${containerNames[i]} mounts the shared folder${folders.length > 1 ? 's' : ''} `
+          + folders.map(folder => `${folder.group} at ${folder.containerPath}`).join(', '));
+      }
+      const change = householdMounts.find(entry => entry.container === containerSpecs[i].name);
+      if (!change) return;
+      await transaction.mutate(`household-mounts-${i}`, () => changeHouseholdMounts(containerNames[i], {
+        add: change.add.map(mount => ({ ...mount, ...householdVolumes.get(mount.group)! })),
+        drop: change.drop.map(mount => ({ ...mount, ...householdVolumes.get(mount.group)! })),
+      }));
+      emit(onEvent, step, totalSteps, 'success', `${containerNames[i]} mounts its household folders as the new version declares them`);
     };
 
     // ── Step 5: Update containers by type ────────────────
@@ -918,6 +1053,45 @@ async function updateMarketAppLocked(
       }
       emitShown(onEvent, step, totalSteps, 'success', `Moved the database from PostgreSQL ${majors.from} to PostgreSQL ${majors.to}`);
     }
+    // YouEye ID sign-in the release adds (`sso:` on an app installed without it, update-sign-in.ts): its client and
+    // admission binding, the box's CA bundle and variables, and the identity doorway, as an install with sign-in
+    // makes them. Each checked before its journal step names it: a rollback removes what the journal names.
+    let trustBundle: string | undefined;
+    if (addsSignIn) {
+      if (await updateSignInIO.client(appClientId(appId))) throw new Error(`A YouEye ID client for ${appId} exists already`);
+      const client = await transaction.mutate(SSO_CLIENT_STEP, () =>
+        createUpdateSsoClient(manifest, installMeta, (callback) => resolveVariables(callback, ctx)));
+      signInClient = client;
+      ctx = { ...ctx, sso: (await buildCanonicalContext(manifest, canonicalConfig, client, undefined, undefined,
+        installMeta.usePerAppBridge === true)).sso };
+      if (!await updateSignInIO.trustStaged(appId)) {
+        trustBundle = (await transaction.mutate(IDENTITY_TRUST_STEP, () => stageUpdateTrust(appId))).containerPath;
+      } else {
+        trustBundle = '/etc/youeye/trust/ca-bundle.crt';
+      }
+      const ownDatabase = installMeta.databaseMode === 'own' && !databaseMove
+        ? installMeta.containers.find((container) => container.role === 'database')?.containerName : undefined;
+      const trusting = containerSpecs.flatMap((spec, index) =>
+        spec.type === 'oci' && containerNames[index] !== ownDatabase ? [containerNames[index]] : []);
+      await transaction.mutate(ATTACH_IDENTITY_TRUST_STEP, () => attachUpdateTrust(appId, trusting));
+      await transaction.mutate(OPEN_IDENTITY_PATH_STEP, () => openUpdateIdentityPath(manifest, installMeta, containerNames));
+      emit(onEvent, step, totalSteps, 'success', `${manifest.metadata.name} now signs in with YouEye ID`);
+    }
+    // A release that sets or clears `sso.public_issuer`: the app's client gets the issuer kind it asks for (its
+    // `${sso.issuer}` values follow, rendered fresh). A rollback writes the old kind back.
+    const issuerChange = issuerKindChange(preflight.ssoBackchannel, manifest);
+    if (issuerChange) {
+      await transaction.mutate(SSO_ISSUER_STEP, () => applyIssuerKindChange(issuerChange));
+      if (installedClient && ctx.sso) {
+        // Only the derived values: the others may have been taken from the installed environment.
+        const fresh = (await buildCanonicalContext(manifest, canonicalConfig, { ...installedClient, publicIssuer: issuerChange.next },
+          undefined, undefined, installMeta.usePerAppBridge === true)).sso;
+        ctx = { ...ctx, sso: { ...ctx.sso, issuer: fresh?.issuer ?? '', discovery_url: fresh?.discovery_url ?? '' } };
+      }
+      emit(onEvent, step, totalSteps, 'success', issuerChange.next
+        ? `${manifest.metadata.name} now reads YouEye ID at its public https address`
+        : `${manifest.metadata.name} now reads YouEye ID at its internal address`);
+    }
     // The release's back-channel logout endpoint (`sso.backchannel_logout`), added, changed or dropped: the app's
     // YouEye ID client follows it, so signing out of YouEye ID reaches the app. A rollback writes the old URI back.
     const backchannelChange = backchannelLogoutChange(preflight.ssoBackchannel, manifest, installMeta);
@@ -931,7 +1105,8 @@ async function updateMarketAppLocked(
     // the update (or its rollback) they follow the record again.
     await transaction.mutate('write-short-names', () => writeAppShortNames(appId, containerSpecs.map((spec, index) => ({
       name: spec.name, containerName: containerNames[index], aliases: spec.aliases }))));
-    await transaction.mutate('apply-generated-configuration', () => preflight.provider.applyConfiguration(transaction.record(), manifest, ctx, imageEnvironments));
+    await transaction.mutate('apply-generated-configuration', () => preflight.provider.applyConfiguration(transaction.record(), manifest, ctx, imageEnvironments,
+      trustBundle ? { trustBundle } : {}));
     // Start order: the app's database and caches are ready before its workers and the app itself start.
     const startRuntime = async (name: string) => {
       const i = containerNames.indexOf(name);
@@ -956,7 +1131,7 @@ async function updateMarketAppLocked(
     // The jobs run on the new release's data once every other container is up and healthy, before main starts. A job
     // that fails rolls the update back: the restore points undo what it wrote.
     const main = containerNames[Math.max(0, containerSpecs.findIndex((spec) => spec.primary))];
-    let runJob = async (_job: JobSpec) => {};
+    let runJob: (job: JobSpec) => Promise<void> = async () => {};
     if (updateJobs.length) {
       const installationId = installMeta.installationId;
       if (!installationId) throw new Error(`${appId} has no installation id: its jobs cannot run`);
@@ -1062,7 +1237,7 @@ async function updateMarketAppLocked(
       installMeta.catalogKey = `${sourceId}:app:${appId}`;
       installMeta.itemKind = 'app';
       installMeta.sourceId = sourceId;
-      installMeta.sourceName = directEntry ? (directEntry.manifestUrl ? 'Added' : 'From a file') : resolvedCatalog!.source.name;
+      installMeta.sourceName = directEntry ? (directEntry.manifestUrl ? 'Added' : directEntry.sourceName ?? 'From a file') : resolvedCatalog!.source.name;
       installMeta.sourceRepoUrl = directEntry ? directEntry.manifestUrl ?? undefined : resolvedCatalog!.source.url;
       installMeta.manifestSource = directEntry ? directEntry.manifestUrl ?? undefined : resolvedCatalog!.source.url;
       if (directEntry) {
@@ -1107,6 +1282,26 @@ async function updateMarketAppLocked(
       }))];
       installMeta.sharedFolders = [...new Set([...(installMeta.sharedFolders ?? []), ...addedFolders.map((folder) => folder.group)])].sort();
     }
+    // The household mounts as the release declares them, and the folders it uses (install.json `householdFolders`).
+    if (householdMounts.length) {
+      const containerOf = (container: string) => containerNames[containerSpecs.findIndex((spec) => spec.name === container)];
+      const dropped = (volume: StorageVolumeMeta) => householdMounts.some((change) => containerOf(change.container) === volume.containerName
+        && change.drop.some((mount) => householdVolumes.get(mount.group)?.name === volume.name && mount.containerPath === volume.containerPath
+          && (mount.sourcePath ?? undefined) === (volume.sourcePath ?? undefined)));
+      installMeta.storageVolumes = [...(installMeta.storageVolumes ?? []).filter((volume) => !dropped(volume)),
+        ...householdMounts.flatMap((change) => change.add.map((mount) => ({
+          appId, ...householdVolumes.get(mount.group)!, logicalName: mount.logicalName, containerName: containerOf(change.container),
+          containerPath: mount.containerPath, type: 'media' as const, sharedGroup: mount.group, readOnly: mount.readOnly,
+          backup: true as const, sourcePath: mount.sourcePath,
+        })))];
+      const groups = [...new Set((installMeta.storageVolumes ?? []).map((volume) => volume.sharedGroup).filter((group): group is string => Boolean(group)))].sort();
+      if (groups.length) installMeta.sharedFolders = groups;
+      else delete installMeta.sharedFolders;
+    }
+    if (household) {
+      if (household.installed.length) installMeta.householdFolders = household.installed;
+      else delete installMeta.householdFolders;
+    }
     // The new release's job containers (held against other apps' names).
     if (manifest.jobs?.length) {
       installMeta.jobContainers = manifest.jobs.map((job) => jobContainerName(appId, job.name));
@@ -1126,6 +1321,28 @@ async function updateMarketAppLocked(
       else delete next.aliases;
       return next;
     });
+    // Sign-in the release added: the record says so, as the sign-in switch writes it (sign-in.ts). A rollback restores
+    // the record from before.
+    if (signInClient) {
+      installMeta.enableSSO = true;
+      installMeta.hasSSO = true;
+      installMeta.ssoSlug = signInClient.slug;
+      installMeta.ssoClientId = signInClient.clientId;
+      installMeta.selectedIntegrations = [...new Set([...(installMeta.selectedIntegrations ?? []), 'youeye-id'])];
+      if (manifest.sso?.entry_url) installMeta.ssoEntryUrl = resolveVariables(manifest.sso.entry_url, ctx);
+    }
+    const { changedBackupPolicies, setVolumeBackup } = await import('./storage');
+    const changes = changedBackupPolicies(installMeta.storageVolumes ?? [], manifest);
+    if (changes.length) {
+      await transaction.mutate('set-volume-backups', async () => {
+        for (const change of changes) {
+          await setVolumeBackup(change);
+          for (const volume of installMeta.storageVolumes ?? []) {
+            if (volume.pool === change.pool && volume.name === change.name) volume.backup = change.backup;
+          }
+        }
+      });
+    }
     await transaction.mutate('publish-install-metadata', () => saveInstallMetadata(installMeta));
     // Provenance: the market version installed now (a native app's channel release tag and repository are cleared).
     if (config.gpu === undefined) await transaction.mutate('publish-provenance', () => recordCatalogAppUpdate(appId, targetVersion));
@@ -1140,6 +1357,7 @@ async function updateMarketAppLocked(
       success: true, previousVersion: installedVersion, newVersion: targetVersion,
       migrationsRun: 0, sharedFolders: preflight.inventory.sharedFolders, appName,
       ...(newSharedFolders.length ? { addedSharedFolders: newSharedFolders } : {}),
+      ...(household && (household.added.folders.length || household.added.whole.length) ? { householdFolders: household.added } : {}),
     }, metadataDigest: updateDigest(JSON.stringify(saved)) };
     }, id => { attemptedOperation = id; }, (phase) => stage(phase, step, totalSteps));
     if (result.success) stage('done', step, totalSteps);
@@ -1153,6 +1371,12 @@ async function updateMarketAppLocked(
     // setup file runs after every update. A failure leaves the update in place, is reported, and leaves the setup
     // pending in the record: the GPU watch runs the file again within five minutes.
     if (!result.success) await restoreDroppedGpuSetup();
+    // The dashboard opens the app at the entry its sign-in gives (sign-in.ts does the same).
+    if (result.success && signInClient && installMeta.ssoEntryUrl) {
+      const { pushSsoEntryUrlToUI } = await import('./engine');
+      await pushSsoEntryUrlToUI(appId, installMeta.ssoEntryUrl)
+        .catch((error) => logOperationFailure(`The sign-in entry of ${appId} after its update`, error));
+    }
     await writeAppShortNames(appId).catch((error) => logOperationFailure(`The short names of ${appId} after its update`, error));
     if (result.success && setupFor(manifest, 'gpu') && originalInstallMeta.desiredState === 'stopped') {
       // A stopped app stays stopped after its update: its setup file (which talks to the running app) is left
@@ -1212,7 +1436,15 @@ async function updateMarketAppLocked(
     const reopened = !!record?.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed');
     // Not committed and its rollback not verified: recovery failed. The app is in maintenance, whatever failed first.
     const recoveryFailed = !!record && !committed && !record.rollbackVerifiedAt;
+    if (record?.recoveryFailures?.length && !record.cleanupComplete) {
+      const { reportRecoveryFailure } = await import('./update-operations');
+      await reportRecoveryFailure(record).catch(e => logOperationFailure('Recording failed rollback', e));
+    }
     if (!committed && !recoveryFailed) await restoreDroppedGpuSetup();
+    // Rolled back: the folders only the new version declared are not the box's.
+    if (!committed && !recoveryFailed && forgetHouseholdFolders) {
+      await forgetHouseholdFolders().catch((failure) => logOperationFailure(`The household folders of ${appId} after its update`, failure));
+    }
     if (attemptedOperation) {
       await writeAppShortNames(appId).catch((failure) => logOperationFailure(`The short names of ${appId} after its update`, failure));
     }

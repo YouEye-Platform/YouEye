@@ -91,8 +91,8 @@
         "control-panel/scripts/node-LICENSE.txt",
         "ui/scripts/node-LICENSE.txt"
       ],
-      "upstream": "https://nodejs.org/dist/v26.15.0/",
-      "version": "26.15.0",
+      "upstream": "https://nodejs.org/dist/v26.15.1/",
+      "version": "26.15.1",
       "license": "MIT AND LicenseRef-Node-Bundled-Dependencies",
       "notice": "control-panel/scripts/node-LICENSE.txt",
       "review": "upstream-release-checksums-and-complete-bundled-notices-retained"
@@ -168,6 +168,63 @@
       "license": "OFL-1.1",
       "notice": "control-panel/scripts/market-site/fonts/Geist-OFL.txt",
       "review": "unmodified Geist and Geist Mono variable TTF files and SHA-256 inventory retained beside assets"
+    },
+    {
+      "id": "drive-heic-decoder",
+      "kind": "runtime",
+      "paths": [
+        ".youeye/build/oci-drive-packages.json"
+      ],
+      "upstream": "https://github.com/strukturag/libheif (source: https://deb.debian.org/debian/pool/main/libh/libheif/) and https://github.com/strukturag/libde265 (source: https://deb.debian.org/debian/pool/main/libd/libde265/)",
+      "version": "libheif and heif-thumbnailer 1.23.6-2~deb13u1; libde265 1.0.15-1+deb13u2",
+      "license": "LGPL-3.0-or-later AND MIT",
+      "notices": [
+        "legal/text/libheif-copyright.txt",
+        "legal/text/libde265-copyright.txt",
+        "legal/text/LGPL-3.0.txt",
+        "legal/text/GPL-3.0.txt"
+      ],
+      "review": "unmodified Debian packages, pinned by SHA-256; the libraries are LGPL, heif-thumbnailer is MIT"
+    },
+    {
+      "id": "drive-heic-decoder-libraries",
+      "kind": "runtime",
+      "paths": [
+        ".youeye/build/oci-drive-packages.json"
+      ],
+      "upstream": "https://chromium.googlesource.com/webm/libwebp/ (libsharpyuv), http://www.libpng.org/pub/png/ and https://github.com/google/brotli (sources: https://deb.debian.org/debian/pool/main/libw/libwebp/, https://deb.debian.org/debian/pool/main/libp/libpng1.6/ and https://deb.debian.org/debian/pool/main/b/brotli/)",
+      "version": "libsharpyuv0 1.5.0-0.1; libpng16-16t64 1.6.48-1+deb13u6; libbrotli1 1.1.0-2+deb13u1",
+      "license": "BSD-3-Clause AND libpng-2.0 AND MIT",
+      "notices": [
+        "legal/text/libsharpyuv-copyright.txt",
+        "legal/text/libpng-copyright.txt",
+        "legal/text/libbrotli-copyright.txt"
+      ],
+      "review": "unmodified Debian packages, pinned by SHA-256; libraries the HEIC decoder needs"
+    },
+    {
+      "id": "drive-audio-tags",
+      "kind": "go-module",
+      "paths": [
+        "api/go.mod"
+      ],
+      "upstream": "https://github.com/dhowden/tag",
+      "version": "v0.0.0-20240417053706-3d75831295e8",
+      "license": "BSD-2-Clause",
+      "notice": "legal/text/dhowden-tag-BSD-2-Clause.txt",
+      "review": "approved"
+    },
+    {
+      "id": "drive-image-decoders",
+      "kind": "go-module",
+      "paths": [
+        "api/go.mod"
+      ],
+      "upstream": "https://pkg.go.dev/golang.org/x/image",
+      "version": "v0.49.0",
+      "license": "BSD-3-Clause",
+      "notice": "legal/text/golang-x-image-BSD-3-Clause.txt",
+      "review": "approved"
     }
   ]
 }

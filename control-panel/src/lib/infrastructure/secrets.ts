@@ -8,6 +8,7 @@ import { randomBytes, randomUUID } from 'crypto';
 import { constants } from 'fs';
 import { readFile, writeFile, mkdir, chmod, unlink, access, lstat, open, rename, rm } from 'fs/promises';
 import path from 'path';
+import { vaultStoreAt } from '@/lib/vault/store';
 
 export const BASE_DIR = '/var/lib/youeye';
 
@@ -111,11 +112,12 @@ export function appSecretNameFromFile(file: string): string {
 /**
  * App secret storage rooted at `baseDir` (production: /var/lib/youeye). The name is validated
  * again here (defence in depth) and the resolved path must stay directly inside the secrets dir.
- * `folder` is the app directory's subfolder: `secrets` (generated secrets) or `inputs` (the values the owner typed,
- * `lib/market/app-inputs.ts`); both are 0700 with 0600 files and travel with the app directory.
+ * `folder` is the app directory's subfolder: `secrets` (generated secrets), `inputs` (the values the owner typed,
+ * `lib/market/app-inputs.ts`) or `sign-in` (the user names the owner chose, `lib/market/app-sign-in.ts`); each is 0700
+ * with 0600 files and travels with the app directory.
  */
 export function appSecretStoreAt(baseDir: string, folder: string = APP_SECRETS_DIR) {
-  if (!/^[a-z]+$/.test(folder)) throw new Error('Invalid app secret folder');
+  if (!/^[a-z]+(-[a-z]+)*$/.test(folder)) throw new Error('Invalid app secret folder');
   function directory(appId: string): string {
     if (!APP_ID.test(appId)) throw new Error('Invalid app ID for secret storage');
     return path.resolve(baseDir, `app-${appId}`, folder);
@@ -215,19 +217,23 @@ export const getOrCreateAppSecret = appSecrets.getOrCreate;
 export const deleteAppSecret = appSecrets.remove;
 
 /**
- * Remove every secret of the app and the values the owner typed for it (`secrets/` and `inputs/` of the app folder
- * under `baseDir`; `lib/market/app-inputs.ts`). Nothing else in the folder is touched.
+ * Remove every secret of the app and the values the owner typed and chose for it (`secrets/`, `inputs/` and
+ * `sign-in/` of the app folder under `baseDir`; `lib/market/app-inputs.ts`, `lib/market/app-sign-in.ts`), and every
+ * person's key for it (`vault/<app>/` under `baseDir`, `lib/vault/store.ts`) unless `keepVault` (an app restore clears
+ * the app and puts it back: the people's keys stay). Nothing else in the folder is touched.
  */
-export async function deleteAllAppSecretsAt(baseDir: string, appId: string): Promise<void> {
+export async function deleteAllAppSecretsAt(baseDir: string, appId: string, { keepVault = false } = {}): Promise<void> {
   await appSecretStoreAt(baseDir).removeAll(appId);
   await appSecretStoreAt(baseDir, 'inputs').removeAll(appId);
+  await appSecretStoreAt(baseDir, 'sign-in').removeAll(appId);
+  if (!keepVault) await vaultStoreAt(baseDir).removeApp(appId);
 }
 
 /**
- * Remove every secret of the app and the values the owner typed for it (a delete-data removal, a failed new install);
- * a keep-data removal keeps both.
+ * Remove every secret of the app and the values the owner typed and chose for it (a delete-data removal, a failed new
+ * install); a keep-data removal keeps them.
  */
-export async function deleteAllAppSecrets(appId: string): Promise<void> {
-  await deleteAllAppSecretsAt(BASE_DIR, appId);
+export async function deleteAllAppSecrets(appId: string, options: { keepVault?: boolean } = {}): Promise<void> {
+  await deleteAllAppSecretsAt(BASE_DIR, appId, options);
 }
 export const appSecretPath = appSecrets.path;

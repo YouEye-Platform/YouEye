@@ -371,15 +371,50 @@ test('the leftover call: a Spine without the route (Go\'s plain-text 404) is a 4
   }
 });
 
+import { checkConfigAccess, checkConfigMode } from '../src/lib/market/app-format/oci';
+
+test('unreadable configuration refuses an update before download, journal or stop', async () => {
+  const update = marketUpdate({ user: '65532' });
+  assert.match((await update.run()).error, /youeye.*65532.*0700/);
+  assert.deepEqual(update.events, []);
+});
+
+test('the actual 0700 mount blocks a change to a non-root image before the transaction', async () => {
+  const update = marketUpdate({ user: '65532', actualMode: '0700' });
+  assert.match((await update.run()).error, /youeye.*65532.*0700/);
+  assert.deepEqual(update.events, ['inspect']);
+});
+
+test('an existing 0700 script refuses a non-root update before the journal opens', async () => {
+  const update = marketUpdate({ user: '65532', actualMode: '0755', fileMode: '0700' });
+  assert.match((await update.run()).error, /youeye.*65532.*file mode is 0700/);
+  assert.deepEqual(update.events, ['inspect']);
+});
+
 /** The real updater.ts for one OCI app added by URL, with everything around it stubbed; `events` in order. */
-function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>; room?: () => Promise<void>; jobs?: unknown[]; file?: boolean } = {}) {
+function marketUpdate(options: { fileMode?: string; actualMode?: string; user?: string; local?: boolean;
+  fetch?: () => Promise<unknown>; room?: () => Promise<void>; jobs?: unknown[]; file?: boolean;
+  addsSignIn?: boolean; existingClient?: boolean; household?: unknown; allowFolders?: boolean } = {}) {
   const events: string[] = [];
   const holders: Array<string | null> = [];
   const pinned = `ghcr.io/acme/demo@sha256:${DIGEST}`;
-  const manifest = { version: '2.0.0', frozen: { digest: 'd' }, metadata: { name: 'Demo' }, secrets: [], setups: [], inputs: [],
+  const manifest = { version: '2.0.0', frozen: { digest: 'd' }, metadata: { name: 'Demo', id: 'demo' },
+    configFiles: [{ container: 'main', path: '/youeye/start.sh', directoryPermission: options.actualMode ? '0o755' : '0o700', permission: '0o755' }], secrets: [], setups: [], inputs: [],
+    ...(options.addsSignIn ? { sso: { callback_path: '/callback', additional_callbacks: [] } } : {}),
     containers: [options.file
       ? { name: 'main', type: 'oci', image: pinned, imageFile: { url: 'https://releases.example.test/demo/image.tar', sha256: 'c'.repeat(64), size: 5000 } }
       : { name: 'main', type: 'oci', image: 'ghcr.io/acme/demo:2' }], ...(options.jobs ? { jobs: options.jobs } : {}) };
+  const clients = new Map(options.existingClient ? [['youeye-app-demo', { client_secret: 'existing', public_issuer: false }]] : []);
+  const bindings = new Set(clients.keys());
+  const signIn = loadSource('lib/market/update-sign-in.ts', (name) => {
+    if (name === '@/lib/identity/store') return {
+      getClient: async (id: string) => { events.push('check-client'); return clients.get(id) ?? null; },
+    };
+    if (name === '@/lib/identity/provider') return {
+      removeOAuthClient: async (id: string) => { events.push('remove-client'); clients.delete(id); bindings.delete(id); },
+    };
+    return {};
+  });
   const stubs: Record<string, unknown> = {
     './update-admission': { withAppLifecycle: (_: string, work: () => unknown) => work(), appUpdateJournalStore: () => ({ read: () => undefined }) },
     '../incus/app-network': { withAppNetworkOperationLock: (_: string, __: string, work: () => unknown) => work() },
@@ -389,24 +424,34 @@ function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>
       listInstalledApps: async () => [], listRetainedApps: async () => [] },
     './instance-ownership': { assertContainerNamesAvailable: (_: string, names: string[]) => { events.push(`names:${names}`); } },
     './catalog': { clearCatalogCache() {}, isMarketAppUnavailable: () => false },
+    './household-folders': { planUpdateHouseholdFolders: async () => options.household ?? null },
     './update-routing': { recordedCatalogSourceIds: () => ['direct:abc'], sameBuild: () => false },
     './direct-apps': { fetchDirectMarketAppUpdate: async () => ({ entry: { sourceId: 'direct:abc', manifestUrl: 'https://apps.example.test/demo.yaml', manifest }, manifest }) },
     './update-release-metadata': { nativeManifestChanged: () => false },
     '@/lib/version': { isNewer: () => true },
     './platform-env': { assertYouEyeRequirement: async () => {}, buildCanonicalContext: async () => ({}), generateAppToken: async () => 'token' },
     './app-inputs': { readStoredInputs: async () => ({}), checkUpdateInputs: () => ({}), missingRequiredInputs: () => [] },
+    './setup-context': { installedSsoClient: async () => undefined },
+    './update-sign-in': signIn,
+    './update-configuration': { withSignInOff: (context: object) => context },
     './engine-helpers': { getContainerName: () => 'app-demo' },
     './gpu': { readHostGpus: async () => ({}), containerImage: (spec: { image: string }) => spec.image, appUsesGpu: () => false, appliedGpu: () => null },
     './app-devices': { updatedAppDevices: () => ({}) },
     './native-artifact': { stageMarketNativeArtifacts: async () => ({ byContainerName: new Map(), cleanup: async () => {} }) },
     './manifest-secrets': { lostInstalledSecrets: () => [], neverWrittenSecrets: () => [], secretFileWritten: async () => false },
-    './update-provider': { prepareIncusAppUpdate: async () => ({ old: manifest, inventory: { resources: [], originalRunning: [] }, provider: {
+    './update-provider': { prepareIncusAppUpdate: async () => ({ old: { ...manifest, sso: undefined }, inventory: { resources: [], originalRunning: [] }, provider: {
       configurationContext: async (ctx: unknown) => ctx,
       assertImageDownloadRoom: async (containers: string[], bytes: number) => { events.push(`room:${containers}:${bytes}`); await options.room?.(); },
     } }) },
     './update-oci': { freezeUpdateOCIImage: async (image: string) => image.includes('busybox')
       ? { image: `docker.io/library/busybox@sha256:${'b'.repeat(64)}`, sha256: 'b'.repeat(64) } : { image: pinned, sha256: DIGEST } },
-    '@/lib/incus/oci-image-volumes': { imageConfigFor: async () => ({ env: {}, compressedBytes: 1000 }) },
+    './app-format/oci': { checkConfigAccess, checkConfigMode },
+    './config-writer': { checkStoredConfigFolders: async (_file: unknown, _ctx: unknown, _volumes: unknown,
+      check: (path: string, mode: string, file?: string) => void) => {
+      if (options.actualMode) events.push('inspect');
+      check('/youeye', options.actualMode ?? '0700', options.fileMode);
+    } },
+    '@/lib/incus/oci-image-volumes': { imageConfigFor: async () => ({ user: options.user, env: {}, compressedBytes: 1000 }) },
     './app-image-file': { ...appImageFile,
       stageFileImage: async (file: { image: string }, o: { what: string }) => {
         events.push(`load:${file.image === pinned}:${o.what}`);
@@ -447,12 +492,39 @@ function marketUpdate(options: { local?: boolean; fetch?: () => Promise<unknown>
   const updater = loadSource('lib/market/updater.ts', (name) => stubs[name] ?? {});
   const messages: string[] = [];
   const shown: string[] = [];
-  const run = () => updater.updateMarketApp({ appId: 'demo', allowSetup: true }, (event: { message: string; shown?: true }) => {
+  const run = () => updater.updateMarketApp({ appId: 'demo', allowSetup: true, ...(options.allowFolders ? { allowFolders: true } : {}) }, (event: { message: string; shown?: true }) => {
     messages.push(event.message);
     if (event.shown) shown.push(event.message);
   });
-  return { run, events, messages, shown, holders };
+  return { run, events, messages, shown, holders, clients, bindings };
 }
+
+test('an update that widens the household folders waits for the admin before anything is downloaded, and passes once allowed', async () => {
+  const view = (folder: object) => ({ folders: [{ kind: 'photos', space: 'personal', names: { en: 'Photos' }, access: 'read', ...folder }], whole: [] });
+  const wholeMedia = { folders: [], whole: [{ space: 'media', names: { en: 'Media' } }] };
+  for (const [what, widening] of [['a private folder', view({ private: true })], ['a folder it now changes', view({ access: 'write' })],
+    ['a whole space', wholeMedia]] as const) {
+    const household = { problems: [], widens: true, widening, installed: [], added: widening, record: async () => {} };
+    const waiting = marketUpdate({ household });
+    const held = await waiting.run();
+    assert.equal(held.errorCode, 'folders-widened', what);
+    assert.match(held.error, /^The new version of Demo wants more of the household folders: .*(Photos|Media).*\. Nothing was changed\. .*--allow-folders\)$/, what);
+    assert.deepEqual(held.householdFolders, widening);
+    assert.equal(held.manifestDigest, 'd', 'the manifest they are of, for the Allow to ask for');
+    assert.deepEqual(waiting.events, [], `${what}: nothing was downloaded or stopped`);
+    const allowed = marketUpdate({ household, allowFolders: true });
+    assert.equal((await allowed.run()).error, 'past the downloads', what);
+    assert.ok(allowed.events.includes('transaction'), what);
+  }
+  // Narrower, or another folder everyone may see: no question. A folder the box can't give is refused, also when allowed.
+  const narrower = marketUpdate({ household: { problems: [], widens: false, widening: { folders: [], whole: [] }, installed: [], record: async () => {} } });
+  assert.equal((await narrower.run()).error, 'past the downloads');
+  const refusals = [{ code: 'private-whole', space: { en: 'Personal' } }];
+  const refused = marketUpdate({ allowFolders: true, household: { problems: ['No app may change all of Personal'], refusals, widens: true, installed: [] } });
+  const result = await refused.run();
+  assert.deepEqual([result.errorCode, result.error], ['folders-refused', 'No app may change all of Personal']);
+  assert.deepEqual([result.householdRefusals, refused.events], [refusals, []]);
+});
 
 test('an app update downloads its new image, with room for it, before its transaction', async () => {
   const update = marketUpdate();
@@ -468,6 +540,25 @@ test('an app update downloads its new image, with room for it, before its transa
   const local = marketUpdate({ local: true });
   await local.run();
   assert.deepEqual(local.events, ['room:app-demo:0', 'transaction']);
+});
+
+test('an update adding sign-in refuses an existing client before image download and preserves its binding', async () => {
+  const update = marketUpdate({ addsSignIn: true, existingClient: true,
+    fetch: async () => { throw new Error('image download should never run'); } });
+  const result = await update.run();
+  assert.match(result.error, /YouEye ID client for demo exists already/);
+  assert.deepEqual(update.events, ['check-client']);
+  assert.deepEqual(update.clients.get('youeye-app-demo'), { client_secret: 'existing', public_issuer: false });
+  assert.deepEqual([...update.bindings], ['youeye-app-demo']);
+});
+
+test('a failed image download for an update adding sign-in never changes identity state', async () => {
+  const update = marketUpdate({ addsSignIn: true, fetch: async () => { throw new Error('image download failed'); } });
+  const result = await update.run();
+  assert.match(result.error, /download/i);
+  assert.deepEqual(update.events, ['check-client', 'room:app-demo:4000', 'fetch']);
+  assert.equal(update.clients.size, 0);
+  assert.equal(update.bindings.size, 0);
 });
 
 test('an app update whose image is a release file loads that file before its transaction, with no registry call', async () => {

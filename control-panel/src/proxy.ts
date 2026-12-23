@@ -29,6 +29,8 @@ const PUBLIC_ROUTES = [
   '/api/appliance/handoff',
   '/api/setup/config',
   '/api/internal/tls-permission', // Caddy's on-demand certificate permission (container network)
+  '/api/internal/agent-admin', // youeye-api's agent door (lib/agents/door.ts): the route checks its key, its peer and the agent itself
+  '/api/internal/drive', // Drive's door (lib/drive/door.ts): the route checks its key and its peer
   '/api/setup/ca-cert',
   '/api/setup/ca-fingerprint',
   '/api/setup/server-address',
@@ -48,6 +50,7 @@ const PUBLIC_ROUTES = [
   '/oauth',
   '/forward-auth/caddy',
   '/.well-known/openid-configuration',
+  '/.well-known/oauth-authorization-server',
   '/settings/api/branding/favicon',
   '/market/api/branding/favicon',
   '/setup-complete',
@@ -79,6 +82,8 @@ const IDENTITY_SERVICE_ROUTES = [
   '/oauth',
   '/forward-auth/caddy',
   '/.well-known/openid-configuration',
+  // AI agents' authorization server metadata (lib/identity/agents.ts); their endpoints are under /oauth.
+  '/.well-known/oauth-authorization-server',
   '/api/branding/favicon',
   // The Control Panel's calls (lib/identity/internal-api.ts): the route checks the token and the peer itself.
   '/internal/v1',
@@ -288,10 +293,9 @@ function imageSourcesForCsp(request?: NextRequest): string {
  * next.config.ts headers() is evaluated at build time, not runtime.
  */
 function applySecurityHeaders(response: NextResponse, pathname: string, request?: NextRequest): NextResponse {
-  if (pathname === '/api/market/image') {
-    // The image route answers without sign-in with bytes fetched from elsewhere (an SVG can carry script). Its
-    // answer must be sandboxed. A policy set here replaces the route's own (Next never sends both), so the
-    // sandbox policy has to be set here; the route sets the same one for requests that bypass the proxy.
+  if (pathname === '/api/market/image' || /^\/settings\/api\/apps\/[^/]+\/icon\/?$/.test(pathname)) {
+    // Market and installed app images can contain SVG. Apply the same sandbox policy that the routes use,
+    // since Next uses the proxy's CSP for requests through it.
     response.headers.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
   } else if (pathname === '/api/ping') {
     response.headers.set('Content-Security-Policy',
@@ -378,7 +382,12 @@ export async function proxy(request: NextRequest) {
     }
 
     const completed = await isSetupCompleted();
-    if (!setupHostAllows(pathname, request.method, completed)) {
+    // The setup page itself, once setup is done, only for the claim's setup session: a reload of the ready screen
+    // keeps the picker until Continue (docs/control-panel.md, "Apps picked during setup"). The page sends a finished
+    // setup with nothing left to confirm on to /setup-complete itself.
+    const readyPicker = completed && pathname === '/setup' && (request.method === 'GET' || request.method === 'HEAD')
+      && verifiedSession?.authMethod === 'setup';
+    if (!readyPicker && !setupHostAllows(pathname, request.method, completed)) {
       if (pathname.startsWith('/api/')) {
         return NextResponse.json({ error: 'Not available on the setup address.' }, { status: 404 });
       }

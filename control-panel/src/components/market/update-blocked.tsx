@@ -54,6 +54,12 @@ export function useUpdateBlockedText() {
           text: blocked.needsYouEye ? translateInterface("m8d16ca227ec5", { version: displayRelease(blocked.needsYouEye) }) : translateInterface("m435f55837d9d"),
           link: { href: '/settings/system', label: translateInterface("m3f940108cb1e") },
         };
+      case 'draft-needs-request':
+        // An agent's draft: only its update_app request, allowed in Settings → Keys and access, installs it.
+        return {
+          text: translateInterface("m13cd4ac272b3"),
+          link: { href: '/settings/keys', label: translateInterface("m22fa245bd651") },
+        };
       case 'source-changed':
       default:
         // Names both addresses: the API's own words.

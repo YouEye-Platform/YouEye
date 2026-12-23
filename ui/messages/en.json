@@ -1,4 +1,45 @@
 {
+  "walkthrough": {
+    "welcome": "Welcome, {name}",
+    "intro": "A quick look at where things are, in {count} stops.",
+    "introPending": "A quick look at where things are.",
+    "show": "Show me",
+    "later": "Not now",
+    "skip": "Skip",
+    "back": "Back",
+    "next": "Next",
+    "done": "Done",
+    "progress": "Stop {n} of {count}",
+    "note": "Want it later? Your picture, then Show me around.",
+    "ok": "OK",
+    "drawerTitle": "Your apps",
+    "appsTitle": "Your apps",
+    "drawerText": "The nine dots open your app drawer. Type a name to find an app.",
+    "searchTitle": "Search",
+    "allTitle": "All apps",
+    "searchText": "Search finds an app by its name.",
+    "allText": "All apps shows every one.",
+    "appsText": "Search finds an app by its name. All apps shows every one.",
+    "driveTitle": "Drive",
+    "driveText": "Your files, kept on your box.",
+    "moreTitle": "Market and Settings",
+    "moreText": "Get more apps in the Market. Set up AI in Settings.",
+    "marketTitle": "Market",
+    "marketText": "Get more apps in the Market.",
+    "settingsTitle": "Settings",
+    "settingsText": "Your name, picture and password.",
+    "settingsPhoneText": "Your name, picture and password. Search opens this.",
+    "marketPhoneText": "Get more apps in the Market. Search opens this.",
+    "morePhoneText": "Get more apps in the Market. Set up AI in Settings. Search opens this.",
+    "accountTitle": "Notifications and you",
+    "bellTitle": "Notifications",
+    "bellText": "The bell shows news from your apps.",
+    "youTitle": "You",
+    "pictureTitle": "You",
+    "pictureText": "Show me around is under your picture.",
+    "accountText": "The bell shows news from your apps. Show me around is under your picture.",
+    "youText": "Notifications, Settings and your account. Show me around is in here too."
+  },
   "common": {
     "save": "Save",
     "cancel": "Cancel",
@@ -57,7 +98,14 @@
     "search": "Search",
     "timeline": "Timeline Preview",
     "app": "App",
-    "unknown": "Unknown widget: {type}"
+    "unknown": "Unknown widget: {type}",
+    "drive": {
+      "title": "Drive",
+      "open": "Open your files",
+      "usedOf": "{used} of {limit} used",
+      "used": "{used} used",
+      "off": "Drive isn't set up on this server yet."
+    }
   },
   "settings": {
     "sections": {
@@ -322,7 +370,7 @@
     "saveFailed": "Your drawer could not be saved. It shows what is saved now.",
     "emptyTitle": "Pin the apps you use most",
     "emptyNote": "Your drawer shows only what you pin. Every app is always in All apps.",
-    "suggestionsLabel": "Most used in this household",
+    "suggestionsLabel": "Suggested apps",
     "noAppsInstalled": "No apps yet",
     "noAppsAdmin": "Apps you install from the Market show up here.",
     "noAppsPerson": "Apps show up here once they are installed.",
@@ -1021,5 +1069,29 @@
       "large": "Large",
       "strip": "Strip"
     }
+  },
+  "installRow": {
+    "title": "Your apps",
+    "installing": "Installing {name}.",
+    "then": "Then {names}.",
+    "next": "Next: {names}.",
+    "count": "{ready} of {total} ready.",
+    "blocked": {
+      "backup": "Waiting for the backup to finish.",
+      "system": "Waiting for the system update to finish.",
+      "starting": "Waiting for the server to finish starting.",
+      "address": "Waiting for the address change to finish."
+    },
+    "state": {
+      "waiting": "Waiting",
+      "running": "Installing",
+      "open": "Open",
+      "ready": "Ready",
+      "failed": "Not installed"
+    },
+    "failed": "Couldn't install {name}: {reason}",
+    "failedNoReason": "Couldn't install {name}.",
+    "inMarket": "See it in the Market",
+    "dismiss": "Dismiss the message about {name}"
   }
 }

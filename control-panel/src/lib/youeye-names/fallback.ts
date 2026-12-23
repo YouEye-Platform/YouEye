@@ -22,6 +22,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import * as caddy from '@/lib/caddy/client';
 import { IDENTITY_DATA_DIR } from './identity';
+import { keepsNameApart } from './kept';
 import { readNamesLifecycleState } from './state';
 
 const FALLBACK_FILE = path.join(IDENTITY_DATA_DIR, 'names-fallback.json');
@@ -106,11 +107,15 @@ export async function writeNamesFallbackFile(value: NamesFallbackState): Promise
 /**
  * The choice for the active Names name: off when there is no active name, the
  * file is for another name, or the file can't be read (logged; the Names
- * certificate is then served as before this feature).
+ * certificate is then served as before this feature). None for a name that
+ * is not the box's address after setup (kept.ts: one waiting for its Move, or one the box moved away from).
  */
 export async function namesFallbackFor(): Promise<{ fqdn: string; state: NamesFallbackState } | null> {
   const lifecycle = await readNamesLifecycleState().catch(() => null);
   if (!lifecycle || lifecycle.status === 'released') return null;
+  // A name that is not the box's address (got after setup and waiting for its Move, or one the box moved away
+  // from): the box's own certificate is never switched for it, whether or not a kept copy reads back.
+  if (await keepsNameApart(lifecycle.fqdn).catch(() => false)) return null;
   let file: NamesFallbackState | null;
   try {
     file = await readNamesFallbackFile();

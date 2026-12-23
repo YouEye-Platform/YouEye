@@ -145,3 +145,9 @@ test('the install waits for Pi-hole before it takes the app inventory, not insid
   const preflight = engine.slice(engine.indexOf('async function preflightInstallResources('), engine.indexOf('export async function installApp('));
   assert.doesNotMatch(preflight, /waitForPiholeWeb\(/);
 });
+
+test('a full Pi-hole session table gives retry advice without exposing its response', () => {
+  const err = Object.assign(new Error('internal diagnostic'), { name: 'PiholeBusyError' });
+  assert.match(sensitivitySafeInstallError(err), /Pi-hole.*busy.*try installing/);
+  assert.doesNotMatch(sensitivitySafeInstallError(err), /internal diagnostic/);
+});

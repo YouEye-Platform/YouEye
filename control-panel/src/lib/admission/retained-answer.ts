@@ -1,3 +1,4 @@
+import { incompleteDataMessage } from '../market/missing-data';
 import type { AdmissionPolicy, AdmissionPrincipal } from '../../../../shared/admission';
 import type { InstallMetadata } from '../market/types';
 import type { SessionPayload } from '@/lib/auth/session';
@@ -65,6 +66,10 @@ export async function retainedDataAnswer(appId: string, session: SessionPayload,
   // Its mode lets the dialog say who keeps access; the dialog's household choice is hidden then.
   const existingAccess = await keptAccess(appId, policy, use);
   if (!retained) return { retained: false as const, existingAccess };
+  if (retained.missingData) return {
+    retained: true as const, canAdopt: false, existingAccess, missingData: retained.missingData,
+    message: incompleteDataMessage(appId, retained.missingData),
+  };
   const actorId = await use.administrator(session);
   // The ports the kept record had open: the dialog starts from them, as the reinstall does where nothing is chosen.
   const ports = (Array.isArray(retained.ports) ? retained.ports : []).map(({ name, container, protocol, host, source }) =>

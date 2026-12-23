@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import test from 'node:test';
+import { AppUpdateWorkspace } from '../src/lib/market/update-workspace';
 import {
   AppUpdateJournalStore, updateResourceKey, type NewAppUpdate, type UpdateResource,
 } from '../src/lib/market/update-journal';
@@ -610,3 +611,104 @@ test('a pre-0.6.9 receipt keeps its name through later writes', () => temporary(
   assert.equal(store.list('fixture')[0].phase, 'rolled_back');
   resumed.release();
 }));
+
+test('only a failed recovery admits removal and releases reservations after verified cleanup', async t => {
+  const { removeAfterFailedRecovery } = await import('../src/lib/market/update-removal');
+  const { AppUpdateTransaction } = await import('../src/lib/market/update-transaction');
+  const { recoveryMessage } = await import('../src/lib/market/update-operations');
+  for (const keep of [true, false]) {
+    const directory = mkdtempSync(path.join(tmpdir(), 'youeye-removal-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const store = new AppUpdateJournalStore(directory);
+    const lease = prepared(store);
+    const id = lease.snapshot().id;
+    lease.release();
+    const events: string[] = [];
+    const remove = () => removeAfterFailedRecovery('fixture', id, async recovery => {
+      recovery.begin();
+      await recovery.releaseCheckpoints();
+      recovery.verify({ installationId: id, keepData: keep, droppedDb: false });
+      events.push(keep ? 'retained' : 'deleted');
+      return { success: true };
+    }, store, async () => { events.push('snapshots'); }, async issue => { events.push(issue); }, async lease => lease.finishRemoval());
+    await assert.rejects(remove(), /youeye app recover fixture first/);
+    assert.deepEqual(events, []);
+    await assert.rejects(store.withExecutor(id, held => new AppUpdateTransaction(held, {
+      async restore() {}, async verifyRestored() { throw new Error('private diagnostics'); },
+    } as any).recover()), /private diagnostics/);
+    assert.match(recoveryMessage(store.read(id)), /could not be started.*youeye app remove fixture.*Market.*same version.*kept data/);
+    assert.doesNotMatch(JSON.stringify(store.read(id)), /private diagnostics/);
+    await assert.rejects(removeAfterFailedRecovery('fixture', id, async () => {
+      throw new Error('refused before changes');
+    }, store), /refused before changes/);
+    assert.equal(store.read(id).removalRequestedAt, undefined);
+    await assert.rejects(removeAfterFailedRecovery('fixture', id, async recovery => {
+      recovery.begin();
+      return { success: true };
+    }, store), /No verified removal to finish/);
+    assert.ok(store.read(id).removalRequestedAt);
+    assert.equal(store.isReserved(resources[0]), true);
+    await remove();
+    assert.deepEqual(events, ['snapshots', keep ? 'retained' : 'deleted', 'app.fixture.update-recovery']);
+    assert.ok(store.read(id).endedByRemovalAt);
+    assert.ok(store.read(id).cleanupComplete);
+    assert.equal(store.isReserved(resources[0]), false);
+    store.create(input).release();
+  }
+});
+
+test('restart completes either verified removal after the install record disappears, without replaying cleanup', async t => {
+  const { finishVerifiedRemoval } = await import('../src/lib/market/update-removal');
+  for (const mode of ['keep', 'delete', 'partial']) {
+    const keepData = mode !== 'delete';
+    const missingData = mode === 'partial' ? { volumes: ['ye-fixture-data'] } : undefined;
+    const directory = mkdtempSync(path.join(tmpdir(), 'youeye-removal-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const store = new AppUpdateJournalStore(directory);
+    const lease = prepared(store);
+    const id = lease.snapshot().id;
+    lease.transition('recovering');
+    lease.recoveryRequired('start-failed');
+    lease.failedRecovery('start');
+    lease.requestRemoval();
+    const payload = new AppUpdateWorkspace(directory, id);
+    payload.put('postgres-dump', Buffer.from('preserved'));
+    lease.intent('remove-checkpoints');
+    lease.complete('remove-checkpoints');
+    lease.verifyRemoval({ installationId: id, keepData, droppedDb: false, ...(missingData ? { missingData } : {}) });
+    lease.release();
+    const resumed = new AppUpdateJournalStore(directory);
+    assert.ok(resumed.isReserved(resources[0]));
+    assert.deepEqual(resumed.read(id).verifiedRemoval?.missingData, missingData);
+    let current: any = { installationId: 'foreign' };
+    let interrupted = true;
+    const remove = async () => {
+      current = null;
+      if (interrupted) throw new Error('interrupted after unlink');
+    };
+    const io = async () => ({
+      readInstallMetadata: async () => current,
+      readRetainedInstallMetadata: async () => keepData ? { installationId: id, missingData, retainedRoots: { state: missingData ? 'incomplete' : 'ready' } } : null,
+      removeInstallMetadataRecord: keepData ? remove : assert.fail, removeInstallMetadata: keepData ? assert.fail : remove,
+    } as any);
+    const forgotten: string[] = [];
+    const forgetKeys = async (app: string) => { forgotten.push(app); };
+    await assert.rejects(resumed.withExecutor(id, held => finishVerifiedRemoval(held, io, forgetKeys)), /Installation changed/);
+    current = { installationId: id };
+    await assert.rejects(resumed.withExecutor(id, held => finishVerifiedRemoval(held, io, forgetKeys)), /interrupted after unlink/);
+    assert.ok(store.isReserved(resources[0]));
+    assert.equal(payload.get('postgres-dump').toString(), 'preserved');
+    interrupted = false;
+    const restarted = new AppUpdateJournalStore(directory);
+    await restarted.withExecutor(id, held => finishVerifiedRemoval(held, io, forgetKeys));
+    assert.equal(restarted.read(id).cleanupComplete, true);
+    // Each person's key for the app goes with its deleted data, never with kept data.
+    assert.deepEqual(forgotten, keepData ? [] : ['fixture']);
+    assert.throws(() => lstatSync(payload.directory), { code: 'ENOENT' });
+    assert.ok(restarted.read(id).endedByRemovalAt);
+    assert.deepEqual(restarted.read(id).verifiedRemoval?.missingData, missingData);
+    assert.equal(restarted.list('fixture').length, 1);
+    assert.equal(restarted.isReserved(resources[0]), false);
+    restarted.create(input).release();
+  }
+});

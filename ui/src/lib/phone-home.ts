@@ -56,6 +56,7 @@ export function phoneWidgetSizes(type: string): PhoneTileSize[] {
     case "greeting": return ["4x1", "4x2"];
     case "clock": return ["2x2", "4x1", "4x2"];
     case "bookmarks": return ["4x2", "4x4", "2x2"];
+    case "drive": return ["2x2", "4x1", "4x2"];
     default: return ["4x2", "2x2", "4x4"];
   }
 }

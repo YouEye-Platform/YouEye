@@ -3,6 +3,7 @@
 // will happen; the Wired network card then follows the change (Keep and Undo with the time left, or why it went back),
 // every Settings page shows one line while it waits for Keep, and the Screen card sets when the box's screen turns off.
 import test from "node:test";
+import { loadSource } from "./fixtures/update-provider-harness";
 import assert from "node:assert/strict";
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -248,4 +249,64 @@ test("the Screen card: the choices, the value in force and the line about the bo
   const page = readFileSync(new URL("../src/app/settings/(shell)/system/machine/page.tsx", import.meta.url), "utf8");
   assert.match(page, /<ConsoleAccessCard \/>\s*<ScreenOffCard \/>/);
   assert.match(english.systemPages.machine.description, /screen turns off/);
+});
+
+test("Wi-Fi controls require an admin and a capable System. Keep warns about a wired fallback", () => {
+  const wireless = { ...STATUS, wifi_supported: true, kind: "wifi" as const, ssid: "Garden <guest>" };
+  const card = (isAdmin: boolean, initial: HostNetworkView) => render(createElement(HostNetworkCard, { isAdmin, initial }));
+  assert.match(card(true, wireless), /Garden &lt;guest&gt;/);
+  assert.match(card(true, wireless), /Join Wi-Fi/);
+  assert.doesNotMatch(card(false, wireless), /Join Wi-Fi/);
+  assert.doesNotMatch(card(true, STATUS), /Join Wi-Fi/);
+  const pending = change({ wifi: true, phase: "waiting_keep", keep_by: "2026-12-13T12:05:00Z" });
+  assert.match(card(true, { ...wireless, change: pending }), /Keep the cable connected/);
+  assert.doesNotMatch(card(true, { ...wireless, change: { ...pending, wifi_both_slots: true } }), /Keep the cable connected/);
+  assert.equal(draftFrom(wireless).gateway, "");
+});
+
+test("Wi-Fi scans and changes use the admin and CSRF gates before contacting Spine", () => {
+  for (const [path, method] of [["scan/", "POST"], ["", "PUT"]]) {
+    const source = readFileSync(new URL("../src/app/api/appliance/network/" + path + "route.ts", import.meta.url), "utf8");
+    const handler = source.slice(source.indexOf("async function " + method));
+    assert.match(handler, /!session\?\.isAdmin[\s\S]+!\(await verifyCSRFToken[\s\S]+spineClient\.(scanHostWiFi|joinHostWiFi)/);
+    assert.doesNotMatch(handler, /console\.|JSON\.stringify\(body/);
+  }
+});
+
+test("scan and join reject non-admin and invalid CSRF requests and never echo the password", async () => {
+  let admin = false, csrf = false, supported = false;
+  let calls = 0;
+  const load = (path: string) => loadSource("app/api/appliance/network/" + path + "route.ts", (name) => {
+    if (name === "next/server") return { NextResponse: Response };
+    if (name === "@/lib/auth") return { getSession: async () => ({ isAdmin: admin }), verifyCSRFToken: async () => csrf };
+    if (name === "@/lib/spine/client") return { spineClient: {
+      getHostNetworkStatus: async () => ({ wifi_supported: supported }),
+      scanHostWiFi: async () => { calls++; return { state: "no-networks" }; },
+      joinHostWiFi: async (credentials: { password: string }) => {
+        assert.equal(credentials.password, "fixture-only");
+        calls++;
+        return { change: change({ wifi: true }) };
+      },
+    } };
+    return {};
+  });
+  const scan = load("scan/").POST, join = load("").PUT;
+  const request = () => new Request("https://example.test", { method: "PUT", body: JSON.stringify({ wifi: { ssid: "Garden", password: "fixture-only" } }) });
+  for (const action of [scan, join]) {
+    admin = false;
+    csrf = true;
+    assert.equal((await action(request())).status, 403);
+    admin = true;
+    csrf = false;
+    assert.equal((await action(request())).status, 403);
+  }
+  csrf = true;
+  assert.equal((await join(request())).status, 409);
+  assert.equal(calls, 0);
+  supported = true;
+  assert.equal((await scan(request())).status, 200);
+  const response = await join(request());
+  assert.equal(response.status, 202);
+  assert.doesNotMatch(await response.text(), /fixture-only|password/);
+  assert.equal(calls, 2);
 });

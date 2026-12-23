@@ -27,7 +27,7 @@ const manifest = {
 
 /** The real reconciler module; Incus and readiness are a log. */
 function load(states: Map<string, string>, config: Record<string, Record<string, string>> = {},
-  hooks: { started?(name: string): void; restart?(name: string): void } = {}) {
+  hooks: { started?(name: string): void; restart?(name: string): void; places?(): void } = {}) {
   const events: string[] = [];
   const code = ts.transpileModule(readFileSync(path.join(import.meta.dirname, '../src/lib/apps/app-reconciler.ts'), 'utf8'),
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -37,7 +37,11 @@ function load(states: Map<string, string>, config: Record<string, Record<string,
     // Readiness waits go through container-readiness to the health module below.
     './container-readiness': loadSource('lib/apps/container-readiness.ts', (name: string) =>
       name === '@/lib/market/health' ? modules['../market/health'] : {}),
-    '../market/metadata': { readInstallMetadata: async () => immich(), listInstalledApps: async () => [immich()] },
+    '../market/metadata': {
+      readInstallMetadata: async () => ({ ...immich(), ...(hooks.places ? { householdFolders: [{ kind: 'photos' }] } : {}) }),
+      listInstalledApps: async () => [immich()],
+    },
+    '../market/household-folders': { makeHouseholdPlaces: async () => { events.push('places'); hooks.places?.(); } },
     '../market/frozen-manifest': { readFrozenUpdateManifest: async () => manifest },
     '../market/health': {
       waitForPostgresHealth: async (name: string, user: string, _timeoutMs: number, giveUp?: () => boolean) => {
@@ -82,7 +86,7 @@ function load(states: Map<string, string>, config: Record<string, Record<string,
       stopTimeoutSec: (role?: string) => role === 'database' ? 120 : 60,
     },
   };
-  runInNewContext(code, { exports: api, console, encodeURIComponent, require: (id: string) => modules[id] ?? {} });
+  runInNewContext(code, { exports: api, console, encodeURIComponent, Error, require: (id: string) => modules[id] ?? {} });
   const effects = () => events.filter(event => !event.startsWith('admitted:'));
   return { api, events, effects };
 }
@@ -109,6 +113,16 @@ test('an automatic restart starts the stopped dependencies, the database ready f
   // Every start and the restart pass the container's admission (reservation, recovery copies) as the queue itself.
   assert.deepEqual(events.filter(event => event.startsWith('admitted:')),
     ['admitted:app-immich-postgres', 'admitted:app-immich-ml', 'admitted:app-immich-main']);
+});
+
+test('an automatic restart makes the app\'s household folders first; a link there leaves the container running', async () => {
+  const running = () => new Map(immich().containers.map(({ containerName }) => [containerName, 'Running']));
+  const f = load(running(), {}, { places() {} });
+  await f.api.restartApp('immich');
+  assert.deepEqual(f.effects(), ['places', 'restart:app-immich-main:20']);
+  const g = load(running(), {}, { places() { throw Object.assign(new Error('photos in photos is a link, not a folder'), { name: 'HouseholdPlaceRefusedError' }); } });
+  await assert.rejects(g.api.restartApp('immich'), /is a link, not a folder/);
+  assert.deepEqual(g.effects(), ['places']);
 });
 
 test('an automatic restart starts a main container that is not running instead of restarting it', async () => {

@@ -40,6 +40,9 @@ test("search: every app that opens, by name or original name, names that start w
   assert.deepEqual(searchApps(APPS, "page"), [], "no url, not found");
   assert.deepEqual(searchApps(APPS, "  "), []);
   assert.equal(allAppsCount(APPS), 5, "without Market and apps without a page");
+  const drive = app("platform-drive", "Drive", { platform: true, url: "https://drive.example.com", icon: "/icons/drive.svg" });
+  assert.equal(allAppsCount([...APPS, drive]), 6, "Drive counts as an app");
+  assert.deepEqual(searchApps([...APPS, drive], "dri").map((each) => each.id), ["platform-drive"]);
 });
 
 test("Pin adds at the end, taking out removes; suggestions leave as they are pinned", () => {
@@ -48,6 +51,15 @@ test("Pin adds at the end, taking out removes; suggestions leave as they are pin
   assert.deepEqual(keys(togglePin(pins, { kind: "app", id: "notes" })), ["app:nextcloud"]);
   assert.deepEqual(openSuggestions(["notes", "hidden", "nextcloud", "unknown"], APPS, pins).map((each) => each.id), []);
   assert.deepEqual(openSuggestions(["notes", "hidden", "nextcloud"], APPS, []).map((each) => each.id), ["notes", "nextcloud"]);
+});
+
+test("the drawer keeps the suggested order and omits unavailable entries", () => {
+  const drive = app("platform-drive", "Drive", { platform: true });
+  const ai = app("open-webui", "Open WebUI");
+  const ids = [drive.id, ai.id, "notes"];
+  assert.deepEqual(openSuggestions(ids, [...APPS, ai, drive], []).map(a => a.id), ids);
+  assert.deepEqual(openSuggestions(ids, APPS, []).map(a => a.id), ["notes"]);
+  assert.deepEqual(openSuggestions([], [...APPS, ai, drive], [{ kind: "app", id: "notes" }]), []);
 });
 
 test("a reorder keeps pins the drawer does not show at the end", () => {

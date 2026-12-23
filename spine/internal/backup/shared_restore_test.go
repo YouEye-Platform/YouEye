@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,13 +11,17 @@ import (
 )
 
 // fakeSharedIncus keeps volumes (their contents and config), instances and their disk devices as files in
-// $FAKE_STATE, answers `incus query` from them, and fails a command once when a fail-<what> file is there.
+// $FAKE_STATE, answers `incus query` from them, and fails a command once when a fail-<what> file is there. A volume's
+// snapshots are snaps-<volume>; a rename or delete fails "busy" while $FAKE_STATE/mounts (a mountinfo) has one of its
+// snapshots mounted, as ZFS does.
 const fakeSharedIncus = `echo "$*" >> "$FAKE_STATE/log"
 S="$FAKE_STATE"
 fail() { if [ -e "$S/fail-$1" ]; then rm "$S/fail-$1"; echo "Error: refused" >&2; exit 1; fi; }
+busy() { if [ -e "$S/mounts" ] && grep -q "/default/$1/" "$S/mounts"; then echo "Error: dataset is busy" >&2; exit 1; fi; }
 case "$1" in
 query)
 	case "$2" in
+	/1.0/storage-pools) printf '["/1.0/storage-pools/default"]\n'; exit 0 ;;
 	/1.0/storage-pools/*/volumes/custom/*)
 		v="${2##*/}"
 		[ -e "$S/vol-$v" ] || { echo "Error: Storage volume not found" >&2; exit 1; }
@@ -24,7 +29,8 @@ query)
 		for f in "$S"/cfg-"$v"--*; do [ -e "$f" ] || continue; printf '%s"%s":"%s"' "$sep" "${f##*--}" "$(cat "$f")"; sep=","; done
 		printf '},"used_by":['; sep=""
 		for f in "$S"/dev-*; do
-			[ -e "$f" ] && [ "$(cat "$f")" = "$v" ] || continue
+			[ -e "$f" ] || continue
+			c="$(cat "$f")"; [ "${c%%/*}" = "$v" ] || continue
 			i="${f#"$S"/dev-}"; printf '%s"/1.0/instances/%s"' "$sep" "${i%%--*}"; sep=","
 		done
 		for f in "$S"/snap-*; do [ -e "$f" ] && [ "$(cat "$f")" = "$v" ] && printf '%s"/1.0/instances/%s/snapshots/s0"' "$sep" "${f#"$S"/snap-}" && sep=","; done
@@ -59,14 +65,17 @@ storage)
 	"volume unset") rm -f "$S/cfg-$5--$6"; exit 0 ;;
 	"volume rename")
 		case "$5" in ye-restore-*) fail rename-import ;; ye-replaced-*) fail rename-replaced ;; *) fail "rename-$5" ;; esac
+		busy "$5"
 		[ -e "$S/vol-$6" ] && { echo "Error: already exists" >&2; exit 1; }
 		[ -e "$S/vol-$5" ] || { echo "Error: Storage volume not found" >&2; exit 1; }
 		mv "$S/vol-$5" "$S/vol-$6"
 		for f in "$S"/cfg-"$5"--*; do [ -e "$f" ] && mv "$f" "$S/cfg-$6--${f##*--}"; done
+		[ -e "$S/snaps-$5" ] && mv "$S/snaps-$5" "$S/snaps-$6"
 		exit 0 ;;
 	"volume delete")
 		fail delete
-		rm "$S/vol-$5" || exit 1; rm -f "$S"/cfg-"$5"--*; exit 0 ;;
+		busy "$5"
+		rm "$S/vol-$5" || exit 1; rm -f "$S"/cfg-"$5"--* "$S/snaps-$5"; exit 0 ;;
 	esac ;;
 config)
 	case "$3" in
@@ -363,6 +372,144 @@ func TestRecoverSharedFolderRestoresFinishesAPlacedSwap(t *testing.T) {
 	}
 	if _, err := os.Stat(sharedRestoreJournalPath("media")); !os.IsNotExist(err) {
 		t.Fatalf("the record must be gone: %v", err)
+	}
+}
+
+// folderMounts are the disk devices of apps that mount one folder in the shared folder's volume each (Incus: "source"
+// is the volume, then the folder in it): on their own, and beside whole mounts, also on the same app.
+var folderMounts = map[string]map[string]string{
+	"folders alone": {
+		"dev-app-jellyfin--movies": "ye-shared-media/media/movies",
+		"dev-app-jellyfin--tv":     "ye-shared-media/media/tv",
+	},
+	"beside whole mounts": {
+		"dev-app-jellyfin--media":        "ye-shared-media",
+		"dev-app-jellyfin--movies":       "ye-shared-media/media/movies",
+		"dev-app-qbittorrent--downloads": "ye-shared-media",
+	},
+}
+
+// mountFolders gives the box these devices only, and returns them as a swap's record keeps them.
+func mountFolders(t *testing.T, state string, devices map[string]string) []sharedDevice {
+	t.Helper()
+	old, _ := filepath.Glob(filepath.Join(state, "dev-*"))
+	for _, file := range old {
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recorded := []sharedDevice{}
+	for name, source := range devices {
+		writeTestFile(t, filepath.Join(state, name), source+"\n")
+		instance, device, _ := strings.Cut(strings.TrimPrefix(name, "dev-"), "--")
+		recorded = append(recorded, sharedDevice{Instance: instance, Name: device,
+			Config: map[string]string{"type": "disk", "pool": "default", "path": "/data", "source": source}})
+	}
+	return recorded
+}
+
+func assertDevices(t *testing.T, state string, devices map[string]string) {
+	t.Helper()
+	found, _ := filepath.Glob(filepath.Join(state, "dev-*"))
+	if len(found) != len(devices) {
+		t.Fatalf("devices %v, want %v", found, devices)
+	}
+	for name, source := range devices {
+		if got := readState(t, state, name); got != source {
+			t.Fatalf("%s mounts %s, want %s", name, got, source)
+		}
+	}
+}
+
+// An app that mounts single folders of the shared folder is taken off and gets each folder back, as a whole mount is.
+func TestRestoreSharedFolderWithAppsOnSingleFolders(t *testing.T) {
+	for name, devices := range folderMounts {
+		t.Run(name, func(t *testing.T) {
+			state, request := sharedRestoreBox(t)
+			mountFolders(t, state, devices)
+			result, err := RestoreSharedFolder(context.Background(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.Replaced || result.Leftover != "" || readState(t, state, "vol-ye-shared-media") != "backup" || len(volumesIn(t, state)) != 1 {
+				t.Fatalf("result = %#v, volumes %v", result, volumesIn(t, state))
+			}
+			assertDevices(t, state, devices)
+			lines := loggedLines(t, state)
+			for device := range devices {
+				instance, name, _ := strings.Cut(strings.TrimPrefix(device, "dev-"), "--")
+				if indexOfLine(lines, "config device remove "+instance+" "+name) < 0 {
+					t.Fatalf("%s stayed on during the swap: %v", device, lines)
+				}
+			}
+		})
+	}
+}
+
+// The same apps when the swap fails, and when Spine stopped in the middle of one: undone or finished with each folder.
+func TestSharedFolderSwapPutsSingleFoldersBack(t *testing.T) {
+	for name, devices := range folderMounts {
+		t.Run(name+", a failed swap", func(t *testing.T) {
+			for _, failure := range []string{"fail-add", "fail-rename-import"} {
+				state, request := sharedRestoreBox(t)
+				mountFolders(t, state, devices)
+				writeTestFile(t, filepath.Join(state, failure), "")
+				if _, err := RestoreSharedFolder(context.Background(), request); err == nil || strings.Contains(err.Error(), "kept") || stateHas(state, failure) {
+					t.Fatalf("%s: error = %v, want a failure that put everything back", failure, err)
+				}
+				if readState(t, state, "vol-ye-shared-media") != "live" || len(volumesIn(t, state)) != 1 {
+					t.Fatalf("%s: volumes %v; the live folder must be back", failure, volumesIn(t, state))
+				}
+				assertDevices(t, state, devices)
+			}
+		})
+		// Stopped with every device on, and with one of them still off.
+		for _, off := range []bool{false, true} {
+			interrupted := func(t *testing.T, placed bool) string {
+				state, _ := sharedRestoreBox(t)
+				recorded := mountFolders(t, state, devices)
+				if off {
+					if err := os.Remove(filepath.Join(state, "dev-app-jellyfin--movies")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeTestFile(t, filepath.Join(state, "vol-ye-replaced-0123456789abcdef"), "live\n")
+				writeTestFile(t, filepath.Join(state, "vol-ye-shared-media"), "backup\n")
+				if err := writeSharedRestoreJournal(sharedRestoreJournal{Pool: "default", Group: "media", Replaced: "ye-replaced-0123456789abcdef",
+					Devices: recorded, Placed: placed}); err != nil {
+					t.Fatal(err)
+				}
+				if err := RecoverSharedFolderRestores(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				assertDevices(t, state, devices)
+				if _, err := os.Stat(sharedRestoreJournalPath("media")); !os.IsNotExist(err) || len(volumesIn(t, state)) != 1 {
+					t.Fatalf("volumes %v, record %v; the swap must be settled", volumesIn(t, state), err)
+				}
+				return state
+			}
+			t.Run(fmt.Sprintf("%s, an interrupted swap undone (one off: %v)", name, off), func(t *testing.T) {
+				state := interrupted(t, false)
+				if readState(t, state, "vol-ye-shared-media") != "live" {
+					t.Fatal("the live folder must be back")
+				}
+				// The copy that never read back is only renamed away once no app mounts it.
+				for device := range devices {
+					if off && device == "dev-app-jellyfin--movies" {
+						continue
+					}
+					instance, name, _ := strings.Cut(strings.TrimPrefix(device, "dev-"), "--")
+					if indexOfLine(loggedLines(t, state), "config device remove "+instance+" "+name) < 0 {
+						t.Fatalf("%s stayed on the copy that goes", device)
+					}
+				}
+			})
+			t.Run(fmt.Sprintf("%s, a placed swap finished (one off: %v)", name, off), func(t *testing.T) {
+				if state := interrupted(t, true); readState(t, state, "vol-ye-shared-media") != "backup" {
+					t.Fatal("the restored folder must stay")
+				}
+			})
+		}
 	}
 }
 

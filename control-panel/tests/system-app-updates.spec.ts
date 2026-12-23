@@ -318,7 +318,7 @@ test('Pi-hole\'s query database is copied before the rebuild, put back on the wa
   const unrecorded = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0', recordFails: true });
   assert.match((await unrecorded.run()).error, /Incus PATCH timed out\. youeye-pihole was rebuilt on its previous image/);
   assert.deepEqual(unrecorded.events.slice(0, 6), ['copy-db:youeye-pihole', 'stop:youeye-pihole', 'rebuild:youeye-pihole>2',
-    'zone:youeye-pihole', 'start:youeye-pihole', 'record:2026.11.0']);
+    'zone:youeye-pihole', 'start:youeye-pihole', 'record:2026.12.0']);
   assert.ok(unrecorded.events.includes('restore-db:youeye-pihole'), unrecorded.events.join());
   assert.ok(!unrecorded.events.includes('drop-db:youeye-pihole'), unrecorded.events.join());
 
@@ -350,7 +350,7 @@ test("Pi-hole gets the box's time zone after the rebuild, before its first start
   const still = await refused.run();
   assert.equal(still.success, true, still.error);
   assert.ok(refused.events.includes('start:youeye-pihole'), refused.events.join());
-  assert.ok(refused.events.includes('record:2026.11.0'), refused.events.join());
+  assert.ok(refused.events.includes('record:2026.12.0'), refused.events.join());
 
   // A time zone move that holds Pi-hole (it restarts it) is waited for: nothing stops or rebuilds meanwhile.
   const waits = guardedUpdater({ id: 'pihole', recordedVersion: '2026.05.0' });

@@ -39,6 +39,8 @@ export interface ContainerInfo {
   ip?: string;
 }
 
+import type { HouseholdFolderView } from '@/lib/market/household-lines';
+
 export interface UnifiedApp {
   id: string;
   displayName: string;
@@ -60,6 +62,8 @@ export interface UnifiedApp {
   status: 'running' | 'stopped' | 'partial' | 'not-installed' | 'unknown';
   /** False when an installed user app was intentionally turned off */
   enabled?: boolean;
+  /** The installed app provides a settings panel even when turned off and absent from the drawer. */
+  hasSettingsPanel?: true;
   desiredState?: 'running' | 'stopped';
   serviceCredentialState?: 'pending' | 'ready' | 'revoked';
   /** Its removal stopped after the credential was revoked: removing it again finishes it */
@@ -67,6 +71,10 @@ export interface UnifiedApp {
   databaseMode?: 'shared' | 'own' | 'none';
   /** The household shared folders (`shared:` groups) the app mounts, from its install record. */
   sharedFolders?: string[];
+  /** The household folders it sees or changes, with their names (docs/market.md "Household folders"). */
+  householdFolders?: HouseholdFolderView;
+  /** It may reach the internet (the install's choice, else its manifest): an app that sees a private folder says so. */
+  reachesInternet?: boolean;
   /** The app has no web page (devices connect to its ports): no address to open, no sign-in or gate settings. */
   noWebAddress?: true;
   /** An update is available */
@@ -349,7 +357,20 @@ export async function GET() {
     // installed from a file, an address or another market is in no official listing).
     const { readInstalledAppManifest } = await import('@/lib/market/frozen-manifest');
     const manifestResults = await Promise.allSettled(
-      filteredMarket.map((meta) => fetchManifest(meta.appId).catch(() => readInstalledAppManifest(meta.appId)))
+      filteredMarket.map(async (meta) => {
+        // Turning an app off removes it from the drawer. Only its installed version
+        // can tell us whether to keep its settings tab while it is off.
+        if (meta.enabled === false || meta.desiredState === 'stopped') {
+          const installed = await readInstalledAppManifest(meta.appId).catch(() => null);
+          return {
+            manifest: installed ?? await fetchManifest(meta.appId),
+            hasSettingsPanel: installed?.capabilities?.settings_panel === true
+              || installed?.surfaces.some((surface) => surface.kind === 'settings-panel'),
+          };
+        }
+        const manifest = await fetchManifest(meta.appId).catch(() => readInstalledAppManifest(meta.appId));
+        return { manifest, hasSettingsPanel: false };
+      })
     );
 
     // An app whose removal stopped after its credential was revoked: Settings offers to finish the removal.
@@ -357,6 +378,9 @@ export async function GET() {
     const unfinishedRemovals = new Set((await Promise.all(filteredMarket
       .filter((meta) => meta.serviceCredentialState === 'pending')
       .map(async (meta) => (await removalUnfinished(meta)) ? meta.appId : null))).filter(Boolean));
+    // The box's household folders record names each folder an app uses (an unreadable one: no lines, as before).
+    const household = await import('@/lib/market/household-folders');
+    const householdRecord = await household.readHouseholdRecord().catch(() => household.emptyHouseholdRecord());
     const marketApps: UnifiedApp[] = filteredMarket.map((meta, i) => {
       const dbEntry = dbAppsMap.get(meta.appId);
       const catV = dbEntry?.catalogVersion;
@@ -369,9 +393,8 @@ export async function GET() {
       const marketUpdate = dbEntry?.updateAvailable === true;
       // Native apps are numbered like YouEye (0.Y.Z); container apps show their upstream version as it is.
       const shown = (value: string) => dbEntry?.type === 'native' ? displayRelease(value) : value;
-      const manifest = manifestResults[i].status === 'fulfilled'
-        ? manifestResults[i].value
-        : null;
+      const result = manifestResults[i];
+      const { manifest, hasSettingsPanel } = result.status === 'fulfilled' ? result.value : {};
 
       const containers: ContainerInfo[] = meta.containers.map((c: any) => {
         const name = c.containerName;
@@ -401,11 +424,20 @@ export async function GET() {
         ...(dbEntry?.type === 'native' ? { releaseNumbering: true as const } : {}),
         status,
         enabled,
+        ...(hasSettingsPanel ? { hasSettingsPanel: true as const } : {}),
         desiredState: enabled ? 'running' as const : 'stopped' as const,
         serviceCredentialState: meta.serviceCredentialState,
         ...(unfinishedRemovals.has(meta.appId) ? { removalUnfinished: true } : {}),
         databaseMode: meta.databaseMode ?? 'none',
         ...(meta.sharedFolders?.length ? { sharedFolders: [...meta.sharedFolders] } : {}),
+        ...(() => {
+          const view = household.installedFolderView(meta, householdRecord);
+          if (!view.folders.length && !view.whole.length) return {};
+          const reachesInternet = meta.internet ?? Boolean(manifest?.containers.some((container) => container.network === 'internet'));
+          return { householdFolders: view, ...(reachesInternet ? { reachesInternet: true } : {}) };
+        })(),
+        // YouEye turned it off: a household folder's place is a link or a file.
+        ...(meta.refusedPlace && !enabled ? { refusedPlace: household.refusedPlaceView(meta.refusedPlace, householdRecord) } : {}),
         ...(meta.noWebAddress ? { noWebAddress: true as const } : {}),
         updateAvailable: marketUpdate,
         updateInfo: marketUpdate && catV ? `${shown(insV ?? '')} → ${shown(catV)}` : undefined,

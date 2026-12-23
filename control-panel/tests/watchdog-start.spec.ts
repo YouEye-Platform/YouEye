@@ -6,13 +6,13 @@ import test from 'node:test';
 import ts from 'typescript';
 
 // The start gate lives beside the app reconcile queue (tests/app-reconciler.spec.ts covers the queue).
-function fixture(options: { busy?: boolean; maintenance?: boolean; stopped?: boolean; running?: boolean; storage?: boolean; disabledAutostart?: boolean; fail?: boolean; startedMeanwhile?: boolean } = {}) {
+function fixture(options: { busy?: boolean; maintenance?: boolean; stopped?: boolean; running?: boolean; storage?: boolean; disabledAutostart?: boolean; fail?: boolean; startedMeanwhile?: boolean; places?: 'ok' | 'refused' | 'unreachable' } = {}) {
   let held = false;
   let reads = 0;
   const events: string[] = [];
   const code = ts.transpileModule(readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(), 'src/lib/apps/app-reconciler.ts'), 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText;
   const api: any = {};
-  runInNewContext(code, {exports: api, encodeURIComponent, require(id: string) {
+  runInNewContext(code, {exports: api, encodeURIComponent, Error, console: {warn() {}}, require(id: string) {
     if (id.endsWith('update-admission')) return {async withContainerLifecycle(_name: string, work: () => Promise<unknown>, lifecycle: { automatic?: boolean }) {
       assert.equal(lifecycle.automatic, true, 'an automatic start announces no operation');
       if (options.busy) throw Error('App update executor lock is busy');
@@ -20,7 +20,14 @@ function fixture(options: { busy?: boolean; maintenance?: boolean; stopped?: boo
       try { return await work(); } finally { held = false; events.push('unlock'); }
     }};
     if (id.endsWith('container-maintenance')) return {isContainerMaintenanceActive() {assert.ok(held); return !!options.maintenance;}};
-    if (id.endsWith('metadata')) return {async listInstalledApps() {assert.ok(held); return [{appId:'searxng', containers:[{name:'redis',containerName:'app-searxng-redis',type:'oci'}], desiredState: options.stopped ? 'stopped' : 'running'}];}};
+    if (id.endsWith('metadata')) return {async listInstalledApps() {assert.ok(held); return [{appId:'searxng', containers:[{name:'redis',containerName:'app-searxng-redis',type:'oci'}], desiredState: options.stopped ? 'stopped' : 'running',
+      ...(options.places ? {householdFolders: [{kind: 'movies'}], storageVolumes: []} : {})}];}};
+    // Read only for an app with household folders.
+    if (options.places && id === '../market/household-folders') return {async makeHouseholdPlaces() {
+      assert.ok(held); events.push('places');
+      if (options.places === 'refused') throw Object.assign(Error('movies in media/movies is a link, not a folder'), {name: 'HouseholdPlaceRefusedError'});
+      if (options.places === 'unreachable') throw Error('Spine did not answer');
+    }};
     if (id.endsWith('storage')) return {async inspectAppStorage() {assert.ok(held); return {available: options.storage !== false};}};
     if (id.endsWith('server')) return {async incusRequest(method: string) {
       assert.ok(held); events.push(method);
@@ -43,6 +50,14 @@ function fixture(options: { busy?: boolean; maintenance?: boolean; stopped?: boo
 test('watchdog holds shared lifecycle admission until terminal start operation', async () => {
   const f = fixture(); assert.equal(await f.api.startWatchdogContainer('app-searxng-redis'), true);
   assert.deepEqual(f.events, ['lock','GET','PUT','terminal','unlock']);
+});
+test('an app with household folders gets its places before the watchdog starts it; a link there fails the start', async () => {
+  for (const places of ['ok', 'unreachable'] as const) {
+    const f = fixture({places}); assert.equal(await f.api.startWatchdogContainer('app-searxng-redis'), true);
+    assert.deepEqual(f.events, ['lock','GET','places','PUT','terminal','unlock']);
+  }
+  const f = fixture({places: 'refused'}); await assert.rejects(f.api.startWatchdogContainer('app-searxng-redis'), /is a link, not a folder/);
+  assert.ok(!f.events.includes('PUT')); assert.equal(f.events.at(-1), 'unlock');
 });
 test('rename holding app admission prevents the watchdog from starting its stopped dependency', async () => {
   const f = fixture({busy:true}); await assert.rejects(f.api.startWatchdogContainer('app-searxng-redis'), /busy/); assert.deepEqual(f.events, []);

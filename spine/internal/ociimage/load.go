@@ -517,19 +517,38 @@ func runtimeSpec(config imageConfig, accounts accountFiles) ([]byte, error) {
 		volumes = append(volumes, volume)
 	}
 	sort.Strings(volumes)
-	if len(volumes) > 0 {
-		mounts := make([]map[string]any, 0, len(volumes))
-		for _, volume := range volumes {
-			mounts = append(mounts, map[string]any{
-				"destination": volume,
-				"type":        "tmpfs",
-				"source":      "none",
-				"options":     []string{"rw", "nosuid", "nodev", "noexec", "relatime"},
-			})
-		}
-		spec["mounts"] = mounts
+	mounts := defaultMounts()
+	for _, volume := range volumes {
+		mounts = append(mounts, map[string]any{
+			"destination": volume,
+			"type":        "tmpfs",
+			"source":      "none",
+			"options":     []string{"rw", "nosuid", "nodev", "noexec", "relatime"},
+		})
 	}
+	spec["mounts"] = mounts
 	return json.MarshalIndent(spec, "", "  ")
+}
+
+// defaultMounts are the mounts umoci writes first into every image's config.json (its runtime defaults), which Incus
+// honours: without them a container has no /dev/shm (Pi-hole's DNS server can't start) and no /dev/mqueue.
+func defaultMounts() []map[string]any {
+	mount := func(destination, kind, source string, options ...string) map[string]any {
+		m := map[string]any{"destination": destination, "type": kind, "source": source}
+		if len(options) > 0 {
+			m["options"] = options
+		}
+		return m
+	}
+	return []map[string]any{
+		mount("/proc", "proc", "proc"),
+		mount("/dev", "tmpfs", "tmpfs", "nosuid", "strictatime", "mode=755", "size=65536k"),
+		mount("/dev/pts", "devpts", "devpts", "nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620", "gid=5"),
+		mount("/dev/shm", "tmpfs", "shm", "nosuid", "noexec", "nodev", "mode=1777", "size=65536k"),
+		mount("/dev/mqueue", "mqueue", "mqueue", "nosuid", "noexec", "nodev"),
+		mount("/sys", "sysfs", "sysfs", "nosuid", "noexec", "nodev", "ro"),
+		mount("/sys/fs/cgroup", "cgroup", "cgroup", "nosuid", "noexec", "nodev", "relatime", "ro"),
+	}
 }
 
 // resolveUser turns an image's User ("", name, uid, name:group, uid:gid) into numbers.

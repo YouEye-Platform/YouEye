@@ -57,6 +57,7 @@ import { assertNoCriticalIssues, INSTALL_GATE_IGNORED_ISSUES, observeIssue, reso
 import { spineClient } from '@/lib/spine/client';
 import { AppLifecycleAdmissionError, isUserOperationWaiting, withAppLifecycle } from '@/lib/market/update-admission';
 import { CONTROL_CONTAINER, IDENTITY_CONTAINER, IDENTITY_PORT, identityContainer } from '@/lib/identity/location';
+import { DRIVE_CONTAINER, DRIVE_WOPI_SERVICE_PORT } from '@/lib/drive/constants';
 import { containerTargets, orderContainers } from '@/lib/apps/container-order';
 import {
   applyIncusDeviceMergePatch,
@@ -213,7 +214,33 @@ function safeNetworkFailure(error: unknown): string {
 let testNetworkSnapshot: { expiresAt: number; networks: IncusNetwork[] } | null = null;
 let testNetworkSnapshotRequest: Promise<IncusNetwork[]> | null = null;
 
-async function fetchIncusNetworks(): Promise<IncusNetwork[]> {
+/** The bridge objects the network pass read, by name, and when (per process): see `quietStoppedBridge`. */
+function keptBridgeReads(): Map<string, { network: IncusNetwork; at: number }> {
+  const registry = globalThis as typeof globalThis & { __youeyeKeptBridgeReads?: Map<string, { network: IncusNetwork; at: number }> };
+  return registry.__youeyeKeptBridgeReads ??= new Map();
+}
+
+/**
+ * Whether the network pass may use a bridge object it read less than STOPPED_APP_AUDIT_MS ago instead of reading it
+ * again: each read makes Incus work out which instances use the bridge, and with many apps installed that was most of
+ * an idle box's work. Only an app bridge whose app is stopped on purpose and whose audit is not due within the next
+ * minute; its audit (every STOPPED_APP_AUDIT_MS, as before) and every locked repair read it fresh, as does a pass whose
+ * kept reads do not match the allocator.
+ */
+async function quietStoppedBridge(network: IncusNetwork): Promise<boolean> {
+  if (!isOwnedAppNetwork(network)) return false;
+  const appId = network.config?.[OWNERSHIP_APP_KEY];
+  if (!appId || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(appId)) return false;
+  const audited = stoppedNetworkAudits().get(appId);
+  if (audited === undefined || Date.now() - audited >= STOPPED_APP_AUDIT_MS - 60_000) return false;
+  const { readInstallMetadata } = await import('../market/metadata');
+  const metadata = await readInstallMetadata(appId).catch(() => null);
+  if (!metadata || metadata.lifecycleState === 'installing') return false;
+  const { shouldSuppressAppRecovery } = await import('../market/app-prober');
+  return shouldSuppressAppRecovery(metadata);
+}
+
+async function fetchIncusNetworks(reuse?: (network: IncusNetwork) => Promise<boolean>): Promise<IncusNetwork[]> {
   // Incus builds a recursive network response before sending any bytes. At
   // bridge-per-app scale that creates a single long, silent socket interval
   // even though the daemon and exact object reads remain healthy. Inventory
@@ -227,6 +254,9 @@ async function fetchIncusNetworks(): Promise<IncusNetwork[]> {
   );
   const urls = assertIncusSuccess(inventory, 'List Incus network names') ?? [];
   const networks = new Array<IncusNetwork>(urls.length);
+  const kept = keptBridgeReads();
+  const listed = new Set(urls.map((url) => decodeURIComponent(String(url).split('/').pop() ?? '')));
+  for (const name of [...kept.keys()]) if (!listed.has(name)) kept.delete(name);
   let next = 0;
   await Promise.all(Array.from(
     { length: Math.min(NETWORK_INVENTORY_CONCURRENCY, urls.length) },
@@ -238,6 +268,12 @@ async function fetchIncusNetworks(): Promise<IncusNetwork[]> {
         if (!/^\/1\.0\/networks\/[^/]+$/.test(url)) {
           throw new AppNetworkStateError('Incus returned an invalid network inventory entry');
         }
+        const name = decodeURIComponent(url.split('/').pop() ?? '');
+        const previous = kept.get(name);
+        if (reuse && previous && Date.now() - previous.at < STOPPED_APP_AUDIT_MS && await reuse(previous.network)) {
+          networks[index] = structuredClone(previous.network);
+          continue;
+        }
         const response = await incusRequest<IncusNetwork>(
           'GET',
           url,
@@ -245,18 +281,19 @@ async function fetchIncusNetworks(): Promise<IncusNetwork[]> {
           { timeout: NETWORK_OBJECT_TIMEOUT_MS },
         );
         networks[index] = assertIncusSuccess(response, `Read Incus network ${url}`);
+        kept.set(name, { network: structuredClone(networks[index]), at: Date.now() });
       }
     },
   ));
   return networks;
 }
 
-async function listIncusNetworks(): Promise<IncusNetwork[]> {
+async function listIncusNetworks(reuse?: (network: IncusNetwork) => Promise<boolean>): Promise<IncusNetwork[]> {
   const testTtlMs = Number(process.env.YOUEYE_TEST_NETWORK_SNAPSHOT_TTL_MS ?? 0);
   if (!Number.isInteger(testTtlMs) || testTtlMs < 0 || testTtlMs > 1_800_000) {
     throw new AppNetworkStateError('YOUEYE_TEST_NETWORK_SNAPSHOT_TTL_MS must be an integer from 0 through 1800000');
   }
-  if (testTtlMs === 0) return fetchIncusNetworks();
+  if (testTtlMs === 0) return fetchIncusNetworks(reuse);
   if (testNetworkSnapshot && testNetworkSnapshot.expiresAt > Date.now()) {
     return testNetworkSnapshot.networks;
   }
@@ -594,10 +631,12 @@ interface AppNetworkObservation {
   externalCIDRs: string[];
 }
 
-async function observeAppNetworkState(): Promise<AppNetworkObservation> {
+async function observeAppNetworkState(
+  options: { reuse?: (network: IncusNetwork) => Promise<boolean> } = {},
+): Promise<AppNetworkObservation> {
   const [config, networks, routes] = await Promise.all([
     loadAppNetworkConfig(),
-    listIncusNetworks(),
+    listIncusNetworks(options.reuse),
     hostRouteCIDRs(),
   ]);
   const managed = networks.filter(isOwnedAppNetwork);
@@ -690,6 +729,65 @@ export function appIdentityDnsConfig(current: string | undefined, gateway: strin
   // An upstream AAAA NXDOMAIN makes musl reject even our valid A answer.
   if (locals.length === 0) next.push(local);
   return next.join('\n');
+}
+
+/**
+ * One of the box's own names (its domain, the identity host) and the address Pi-hole gives it. `local`: an app bridge
+ * answers every type of the name itself (the identity host); without it only the name's A (the domain).
+ */
+export interface BoxName { name: string; ip: string; local?: boolean }
+
+/**
+ * Each write of new box names to the bridges (`writeBoxNamesToAppBridges`) counts here first, so a health pass that
+ * read the names before it (`PassBoxNames.read`) leaves them as that write made them instead of putting the old ones
+ * back. On `globalThis`: one count per process, however many copies of this module Next.js loads.
+ */
+const boxNamesWritesKey = Symbol.for('youeye.box-names-writes');
+const boxNamesWrites = (globalThis as typeof globalThis & { [boxNamesWritesKey]?: { count: number } })[boxNamesWritesKey] ??= { count: 0 };
+
+/** The box's names a health pass read, and how many box-name writes there had been when it read them. */
+interface PassBoxNames { names: readonly BoxName[]; read: number }
+
+const BOX_DNS_NAME = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+/** A box-name line of an app bridge: every `address=` and `local=` line but the ID host's (`appIdentityDnsConfig`). */
+function isBoxNameLine(line: string): boolean {
+  const match = /^(?:address|local)=\/([^/]*)\//.exec(line);
+  return match !== null && match[1] !== 'id.youeye';
+}
+
+/**
+ * An app bridge's raw.dnsmasq answering the box's own names itself: `address=/<name>/<ip>` for each (the name and
+ * every name under it), and `local=/<name>/` for the identity host. dnsmasq 2.86+ sends the AAAA question of an
+ * `address=` name upstream, which answers NXDOMAIN for a name outside public DNS (a `.test` or LAN-only domain), and
+ * a musl app (Alpine) then gives up on the name; `local=` answers it here with no data, so an app always reaches
+ * YouEye ID by name. The domain gets no `local=`: that would answer its MX, TXT and NS empty inside every app (an
+ * app checking mail addresses of the owner's own domain, a mail app's own checks); its other questions go to
+ * Pi-hole, which answers the AAAA of the box's app addresses with no data itself (its host records,
+ * `box-names-dns.ts`). Only app containers ask this dnsmasq, so the household's DNS is not changed. These lines own
+ * every `address=`/`local=` line but the ID host's: a renamed domain or a new address replaces the old lines; every
+ * other line is kept, in its order. Null when nothing changes.
+ */
+export function appBoxNamesDnsConfig(current: string | undefined, names: readonly BoxName[]): string | null {
+  if (!current || !current.split('\n').some((line) => line.startsWith('server='))) {
+    throw new AppNetworkStateError('App bridge has no DNS forwarding policy');
+  }
+  const wanted: string[] = [];
+  const seen = new Set<string>();
+  for (const { name, ip, local } of names) {
+    if (!BOX_DNS_NAME.test(name) || name === 'id.youeye' || !IPV4.test(ip)) {
+      throw new AppNetworkStateError(`Invalid box name for an app bridge: ${name}`);
+    }
+    if (seen.has(name)) continue;
+    seen.add(name);
+    wanted.push(`address=/${name}/${ip}`);
+    if (local) wanted.push(`local=/${name}/`);
+  }
+  const lines = current.trimEnd().split('\n');
+  const present = lines.filter(isBoxNameLine);
+  if (present.length === wanted.length && present.every((line, index) => line === wanted[index])) return null;
+  return [...lines.filter((line) => !isBoxNameLine(line)), ...wanted].join('\n');
 }
 
 /** A container of an app as its record (or manifest) names it, for its short names on the app's bridge. */
@@ -801,8 +899,10 @@ async function updateAppBridgeDns(
 }
 
 /**
- * The ID host, Caddy's DNS and route rules (see `connectionDnsConfig`) and the app's short names (`appShortNameLines`,
- * from its record) on an app bridge that predates any of them. A bridge that gets its route line now (the first pass
+ * The ID host, Caddy's DNS and route rules (see `connectionDnsConfig`), the app's short names (`appShortNameLines`,
+ * from its record) and the box's names (`appBoxNamesDnsConfig`, as Pi-hole had them at the start of the pass, unless
+ * new ones were written to the bridges since) on an
+ * app bridge that predates any of them. A bridge that gets its route line now (the first pass
  * after the update to 0.6.24) has its running consumers' routes checked once, in the background
  * (`checkConnectionRoutes`): Incus started them before the line was there.
  */
@@ -810,12 +910,17 @@ async function reconcileAppBridgeDns(
   network: IncusNetwork,
   lease: AppNetworkLease,
   containers: readonly ShortNameContainer[],
+  boxNames: PassBoxNames | null,
 ): Promise<void> {
   const hadRouteOption = hasConnectionRouteOption(network.config?.['raw.dnsmasq']);
   const wrote = await updateAppBridgeDns(lease, (current) => {
     const identity = appIdentityDnsConfig(current, lease.gateway);
     const connection = connectionDnsConfig(identity ?? current, { add: [CADDY_CONTAINER] }, lease.gateway) ?? identity;
-    return appNameDnsConfig(connection ?? current, containers) ?? connection;
+    const named = appNameDnsConfig(connection ?? current, containers) ?? connection;
+    // Pi-hole unreadable this pass (null), or new names written since the pass read them: the box's names stay as the
+    // bridge has them.
+    const fresh = boxNames && boxNames.read === boxNamesWrites.count ? boxNames.names : null;
+    return (fresh ? appBoxNamesDnsConfig(named ?? current, fresh) : null) ?? named;
   }, 'App network DNS', network);
   if (wrote && !hadRouteOption) {
     const own = containers.map((container) => container.containerName);
@@ -870,6 +975,38 @@ export async function writeAppShortNames(appId: string, containers?: readonly Sh
   if (!wanted?.length) return false;
   const names = wanted;
   return updateAppBridgeDns(lease, (current) => appNameDnsConfig(current, names), 'App short names');
+}
+
+/**
+ * The box's names (`appBoxNamesDnsConfig`) on every active app bridge, after Pi-hole's lines for them changed (a new
+ * domain, a new address). Each bridge is written under its app's lifecycle and network lock, its lease read again
+ * there, as the health pass's repairs are; an app busy with its own work (an update, a removal) is not waited for,
+ * also when the caller is a user operation that waits for busy apps (`noWait`: a domain change is not held up). A
+ * bridge that fails or is busy is named in `failed` and left for the health pass, which writes the same lines.
+ * Returns the bridges changed and those that failed.
+ */
+export async function writeBoxNamesToAppBridges(names: readonly BoxName[]): Promise<{ changed: string[]; failed: string[] }> {
+  boxNamesWrites.count += 1;
+  const observation = await observeAppNetworkState();
+  const changed: string[] = [];
+  const failed: string[] = [];
+  for (const lease of observation.state.leases) {
+    if (lease.state !== 'active') continue;
+    try {
+      const wrote = await withAppLifecycle(lease.appId, () => withAppNetworkOperationLock(lease.appId, 'box-names', async () => {
+        const state = await readIpamState({ config: await loadAppNetworkConfig(), allowInitialize: false });
+        const current = state.leases.find((candidate) => candidate.appId === lease.appId);
+        if (!current || current.state !== 'active' || current.operationId !== lease.operationId
+          || current.bridgeName !== lease.bridgeName || current.cidr !== lease.cidr) return false;
+        return updateAppBridgeDns(current, (raw) => appBoxNamesDnsConfig(raw, names), 'Box names DNS');
+      }), { automatic: true, noWait: true });
+      if (wrote) changed.push(lease.appId);
+    } catch (error) {
+      failed.push(lease.appId);
+      console.warn(`[app-network] The box's names on ${lease.bridgeName} (${lease.appId}): ${describeErrorChainForLog(error)}`);
+    }
+  }
+  return { changed, failed };
 }
 
 /**
@@ -970,6 +1107,10 @@ export async function createAppNetwork(
   config['raw.dnsmasq'] += `\n${connectionDnsLine(CADDY_CONTAINER)}\n${CONNECTION_DNS_OPTION}\n${connectionRouteOption(lease.gateway)}`;
   // The app's containers reach each other by their manifest names (`redis`, `main`) and aliases.
   for (const line of appShortNameLines(options.containers ?? [])) config['raw.dnsmasq'] += `\n${line}`;
+  // The box's own names, answered here with no AAAA data (`appBoxNamesDnsConfig`). Pi-hole unreadable: the bridge
+  // forwards them to Pi-hole until the health pass adds them.
+  const boxNames = await (await import('../apps/box-names-dns')).readBoxNameAddresses();
+  if (boxNames) config['raw.dnsmasq'] = appBoxNamesDnsConfig(config['raw.dnsmasq'], boxNames) ?? config['raw.dnsmasq'];
 
   try {
     if (!(await bridgeExists(lease.bridgeName))) {
@@ -1063,6 +1204,12 @@ async function readRecordedAppNetworkLease(appId: string): Promise<AppNetworkLea
   const config = await loadAppNetworkConfig();
   const state = await readIpamState({ config, allowInitialize: false });
   return state.leases.find((lease) => lease.appId === appId) ?? null;
+}
+
+/** An app's own network (its addresses and gateway) as recorded; null when it has none. */
+export async function recordedAppNetwork(appId: string): Promise<{ cidr: string; gateway: string } | null> {
+  const lease = await readRecordedAppNetworkLease(appId);
+  return lease ? { cidr: lease.cidr, gateway: lease.gateway } : null;
 }
 
 export async function getAppNetworkLease(appId: string): Promise<AppNetworkLease | null> {
@@ -1182,6 +1329,9 @@ function removalModeWrite(
  * recorded after it stays. Answers whether the request's mode is on record (the busy reply says so).
  */
 export async function recordRemovalMode(appId: string, keepData: boolean, options: { since?: number } = {}): Promise<boolean> {
+  // A delete may release the lease before its final verification. Keep a
+  // synchronous signal through that window, even when the caller gets busy.
+  if (keepData && isRemovalRequested(appId)) liveKeeps.set(appId, Date.now());
   const config = await loadAppNetworkConfig();
   const state = await readIpamState({ config, allowInitialize: false });
   const first = removalModeWrite(state.leases.find((candidate) => candidate.appId === appId), keepData, options.since);
@@ -1207,8 +1357,7 @@ export async function keepAskedSince(appId: string, startedAt: number): Promise<
     const config = await loadAppNetworkConfig();
     const state = await readIpamState({ config, allowInitialize: false });
     const lease = state.leases.find((candidate) => candidate.appId === appId);
-    if (!lease) return false;
-    return keepRecordedSince(lease, startedAt);
+    return (liveKeeps.get(appId) ?? -1) >= startedAt || (!!lease && keepRecordedSince(lease, startedAt));
   } catch (error) {
     console.error(`[app-network] ${appId}: whether a keep was asked could not be read, its data is kept: `
       + describeErrorChainForLog(error));
@@ -1244,7 +1393,12 @@ export function keepRecordedOf(error: unknown): boolean | undefined {
  * still waiting for the inventory lock, which no lifecycle wait registers).
  */
 const removalRequestsKey = Symbol.for('youeye.app-removal-requests');
-const removalRequestsGlobal = globalThis as typeof globalThis & { [removalRequestsKey]?: Map<string, number> };
+const liveKeepsKey = Symbol.for('youeye.app-removal-keeps');
+const removalRequestsGlobal = globalThis as typeof globalThis & {
+  [removalRequestsKey]?: Map<string, number>;
+  [liveKeepsKey]?: Map<string, number>;
+};
+const liveKeeps = removalRequestsGlobal[liveKeepsKey] ??= new Map<string, number>();
 const removalRequests = removalRequestsGlobal[removalRequestsKey] ??= new Map<string, number>();
 
 export async function withRemovalRequest<T>(appId: string, work: () => Promise<T>): Promise<T> {
@@ -1253,7 +1407,11 @@ export async function withRemovalRequest<T>(appId: string, work: () => Promise<T
     return await work();
   } finally {
     const left = (removalRequests.get(appId) ?? 1) - 1;
-    if (left > 0) removalRequests.set(appId, left); else removalRequests.delete(appId);
+    if (left > 0) removalRequests.set(appId, left);
+    else {
+      removalRequests.delete(appId);
+      liveKeeps.delete(appId);
+    }
   }
 }
 
@@ -1862,6 +2020,9 @@ export interface AppEgressOptions {
   lanAccess?: boolean;
   /** The install's internet choice (install.json `internet`); undefined: not recorded (installed before it was). */
   internet?: boolean;
+  /** An office app (manifest `opens.wopi`), which reads and saves the files people open in it at Drive. Undefined: as
+   * its installed manifest says. */
+  opensWopi?: boolean;
 }
 
 /** The address ranges of home networks: what "the home network" means for an app's egress policy. */
@@ -1907,12 +2068,15 @@ function hostLanAddress(): string | null {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(value) ? value : null;
 }
 
+/** The rule that lets an office app reach the files opened in it at Drive. */
+const DRIVE_FILES_RULE = 'Drive: the files opened in this app';
+
 export interface AppEgressInputs {
   appId: string;
   leaseCIDR: string;
   pools: readonly string[];
   /** identity: YouEye ID's own container's address once it runs there; absent, it runs in the Control Panel's. */
-  core: { ui: string; postgres: string; control: string; identity?: string | null; caddy?: string | null; pihole?: string | null; pointer?: string | null };
+  core: { ui: string; postgres: string; control: string; identity?: string | null; caddy?: string | null; pihole?: string | null; pointer?: string | null; drive?: string | null };
   /** incusbr0's subnet (the core containers). Needed only when `lanAccess` is false or the internet is off. */
   coreSubnet?: string | null;
   /** The box's own LAN address. */
@@ -1940,6 +2104,9 @@ export function appEgressRuleList(input: AppEgressInputs, opts: AppEgressOptions
   }
   if (opts.needsAI) {
     if (!core.pointer) throw new Error(`Cannot resolve Pointer inference IP for ${input.appId} egress ACL`);
+  }
+  if (opts.opensWopi && core.drive) {
+    egress.push({ action: 'allow', protocol: 'tcp', destination: `${core.drive}/32`, destination_port: String(DRIVE_WOPI_SERVICE_PORT), description: DRIVE_FILES_RULE });
   }
   egress.push({ action: 'reject', protocol: 'tcp', destination: `${core.control}/32`, destination_port: '3000', description: 'block CP dashboard' });
   if (!opts.needsSharedDb) {
@@ -1983,9 +2150,32 @@ export function appEgressRuleList(input: AppEgressInputs, opts: AppEgressOptions
   return egress;
 }
 
+/** What the installed app's manifest says of it; null for one that is not installed (yet). Throws when it can't be read. */
+async function installedAppOpens(appId: string): Promise<{ wopi: boolean } | null> {
+  const { readInstallMetadata } = await import('../market/metadata');
+  if (!await readInstallMetadata(appId)) return null;
+  const { readInstalledAppManifest } = await import('../market/frozen-manifest');
+  return { wopi: Boolean((await readInstalledAppManifest(appId)).opens?.wopi) };
+}
+
+/**
+ * Whether the app is an office app, as its installed manifest says; false for one that is not installed (yet). While
+ * its manifest can't be read (the dashboard's database restarting), it is what its rules made it before (`current`):
+ * a document open in it can be saved all the same.
+ */
+export async function isOfficeApp(appId: string, current: ReadonlyArray<Record<string, string>>,
+  read: typeof installedAppOpens = installedAppOpens): Promise<boolean> {
+  try {
+    return (await read(appId))?.wopi ?? false;
+  } catch {
+    return current.some((rule) => rule.action === 'allow' && rule.description === DRIVE_FILES_RULE);
+  }
+}
+
 async function buildAppEgressRules(
   appId: string,
   opts: AppEgressOptions,
+  current: ReadonlyArray<Record<string, string>>,
 ): Promise<Array<Record<string, string>>> {
   const config = await loadAppNetworkConfig();
   const state = await readIpamState({ config, allowInitialize: false });
@@ -2004,6 +2194,8 @@ async function buildAppEgressRules(
   if (identityPlace === IDENTITY_CONTAINER && !identityIP) {
     throw new Error(`Cannot resolve YouEye ID's IP for ${appId} egress ACL`);
   }
+  const opensWopi = opts.opensWopi ?? await isOfficeApp(appId, current);
+  const driveIP = opensWopi ? await getSystemStaticIP(DRIVE_CONTAINER) : null;
   const restricted = opts.lanAccess === false || (opts.lanAccess === true && opts.internet === false);
   const boxAddress = restricted ? hostLanAddress() : null;
   if (restricted && !boxAddress) {
@@ -2013,10 +2205,10 @@ async function buildAppEgressRules(
     appId,
     leaseCIDR: lease.cidr,
     pools: config.pools,
-    core: { ui: uiIP, postgres: pgIP, control: controlIP, identity: identityIP, caddy: caddyIP, pihole: piholeIP, pointer: pointerIP },
+    core: { ui: uiIP, postgres: pgIP, control: controlIP, identity: identityIP, caddy: caddyIP, pihole: piholeIP, pointer: pointerIP, drive: driveIP },
     coreSubnet: restricted ? `${await getSubnetBase()}.0/24` : null,
     boxAddress,
-  }, opts);
+  }, { ...opts, opensWopi });
   // Incus requires an explicit state on every ACL rule. Omitting it is not a
   // default-enabled shorthand: current Incus rejects the complete ACL write.
   return egress.map((rule) => ({ state: 'enabled', ...rule }));
@@ -2027,15 +2219,17 @@ export async function prepareAppEgressAcl(
   opts: AppEgressOptions,
 ): Promise<string> {
   const name = appAclName(appId);
-  const egress = await buildAppEgressRules(appId, opts);
-  const body = { name, description: `Default-deny routed app isolation for ${appId}`, egress, ingress: [] as unknown[] };
   const existing = await incusRequest(
     'GET',
     `/1.0/network-acls/${name}`,
     undefined,
     { timeout: NETWORK_OBJECT_TIMEOUT_MS },
   );
-  if (existing.type === 'error' && (existing.status_code === 404 || existing.error_code === 404)) {
+  const missing = existing.type === 'error' && (existing.status_code === 404 || existing.error_code === 404);
+  const egress = await buildAppEgressRules(appId, opts,
+    missing ? [] : (assertIncusSuccess(existing, `Read app ACL ${name}`) as { egress?: Array<Record<string, string>> }).egress ?? []);
+  const body = { name, description: `Default-deny routed app isolation for ${appId}`, egress, ingress: [] as unknown[] };
+  if (missing) {
     const created = await incusRequest('POST', '/1.0/network-acls', body, { timeout: 120_000 });
     await waitForIncusOperation(created, 180, `Create app ACL ${name}`);
   } else {
@@ -2849,6 +3043,8 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
   const unresolved: string[] = [];
   const skipped: string[] = [];
   let observation: AppNetworkObservation;
+  /** The bridges this pass's observation took from kept reads, not read now. */
+  const keptInPass = new Set<string>();
   let activeInstalls: Set<string>;
   let interruptedCleanupPending: (appId: string) => boolean;
 
@@ -2857,12 +3053,23 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
     activeInstalls = new Set(tracker.getAllActiveInstalls().map((operation) => operation.appId));
     interruptedCleanupPending = tracker.isInterruptedInstallCleanupPending;
     try {
-      observation = await observeAppNetworkState();
+      // A stopped-on-purpose app's bridge read in an earlier pass stands in for a new read (`quietStoppedBridge`).
+      observation = await observeAppNetworkState({ reuse: async (network) => {
+        const quiet = await quietStoppedBridge(network);
+        if (quiet) keptInPass.add(network.name);
+        return quiet;
+      } });
     } catch {
-      // An uninstall deleting a bridge in the same second leaves a half-changed view; look once more before
-      // raising a critical issue (which blocks installs and may stop workloads).
-      await new Promise((resolve) => setTimeout(resolve, APP_NETWORK_REOBSERVE_MS));
-      observation = await observeAppNetworkState();
+      keptInPass.clear();
+      // A kept read may be what differs (a stopped app updated since): look again with every bridge read now.
+      try {
+        observation = await observeAppNetworkState();
+      } catch {
+        // An uninstall deleting a bridge in the same second leaves a half-changed view; look once more before
+        // raising a critical issue (which blocks installs and may stop workloads).
+        await new Promise((resolve) => setTimeout(resolve, APP_NETWORK_REOBSERVE_MS));
+        observation = await observeAppNetworkState();
+      }
     }
     await resolveIssue(`${NETWORK_ISSUE_PREFIX}.state`);
   } catch (error) {
@@ -2898,6 +3105,15 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
   }
 
   const initialLeaseCount = observation.state.leases.length;
+  // The box's names as Pi-hole answers them, read once for every bridge of this pass (`appBoxNamesDnsConfig`).
+  // Unreadable: every bridge keeps the names it has, and the pass says so.
+  let boxNames: PassBoxNames | null = null;
+  if (initialLeaseCount > 0) {
+    const read = boxNamesWrites.count;
+    const names = await (await import('../apps/box-names-dns')).readBoxNameAddresses();
+    if (names) boxNames = { names, read };
+    else unresolved.push('app-network-box-names:Pi-hole could not be read');
+  }
   let unchangedApps = 0;
   const auditReads = new Map<string, Promise<unknown>>(observation.networks.map(network => [
     `/1.0/networks/${network.name}`,
@@ -2928,12 +3144,14 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
           continue;
         }
         if (!stopped) stoppedNetworkAudits().delete(candidate.appId);
+        // Started since the observation took its bridge from a kept read: its audit reads the bridge now.
+        if (keptInPass.has(candidate.bridgeName)) auditReads.delete(`/1.0/networks/${candidate.bridgeName}`);
         await readOnlyAudit.run(auditReads, async () => {
           const network = assertIncusSuccess(
             await incusRequest<IncusNetwork>('GET', `/1.0/networks/${candidate.bridgeName}`),
             'Audit app network ownership',
           );
-          await reconcileActiveAppNetwork(candidate, network, metadata);
+          await reconcileActiveAppNetwork(candidate, network, metadata, boxNames);
         });
         await resolveIssue(`${NETWORK_ISSUE_PREFIX}.${candidate.appId}`);
         if (stopped) stoppedNetworkAudits().set(candidate.appId, Date.now());
@@ -3018,7 +3236,7 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
                   if (!unfinishedRemovalsLogged.has(originalLease.appId)) {
                     unfinishedRemovalsLogged.add(originalLease.appId);
                     console.warn(`[app-network] ${originalLease.appId}: its removal did not finish; it is left for `
-                      + `youeye app remove ${originalLease.appId} (add --keep-data to keep its data, or use --force)`);
+                      + `youeye app remove ${originalLease.appId} (add --delete-data to delete its data)`);
                   }
                   return;
                 }
@@ -3067,7 +3285,7 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
               await resolveIssue(`${NETWORK_ISSUE_PREFIX}.${originalLease.appId}`);
               return;
             }
-            await reconcileActiveAppNetwork(currentLease, network, metadata);
+            await reconcileActiveAppNetwork(currentLease, network, metadata, boxNames);
             await resolveIssue(`${NETWORK_ISSUE_PREFIX}.${originalLease.appId}`);
           } catch (error) {
             // A supported install/remove/repair owns the same per-app lock. The
@@ -3147,13 +3365,14 @@ async function reconcileActiveAppNetwork(
   lease: AppNetworkLease,
   network: IncusNetwork,
   metadata: NonNullable<Awaited<ReturnType<typeof import('../market/metadata').readInstallMetadata>>>,
+  boxNames: PassBoxNames | null,
 ): Promise<void> {
   const containerNames = (metadata.containers ?? [])
     .map(container => container.containerName)
     .filter((name): name is string => Boolean(name));
   if (containerNames.length === 0) throw new AppNetworkStateError(`Active lease ${lease.appId} has no recorded containers`);
   const options = appEgressOptionsOf(metadata);
-  await reconcileAppBridgeDns(network, lease, metadata.containers ?? []);
+  await reconcileAppBridgeDns(network, lease, metadata.containers ?? [], boxNames);
   // The bridge's NAT follows the record's internet and home network choices (an app installed before they were
   // recorded keeps the NAT it has).
   await reconcileAppBridgeNat(network, lease, appNatWanted(metadata));

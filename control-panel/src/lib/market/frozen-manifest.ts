@@ -99,10 +99,16 @@ export async function readFrozenUpdateManifest(appId: string, installedVersion?:
     `SELECT manifest::text FROM apps WHERE id='${appId}'`,
   ], { timeout: 10_000, wholeStdout: true });
   if (result.exitCode !== 0) {
-    throw new AppUpdatePreflightError('frozen-manifest-unavailable',
+    // The database gave no answer: this says nothing of the copy itself.
+    throw new AppUpdatePreflightError('frozen-manifest-unread',
       'The installed app manifest could not be read.');
   }
   const manifest = parseFrozenAppManifest(result.stdout, appId, installedVersion, meta.manifestDigest);
+  // Its household folders at the places its install record keeps (the source names only the kinds).
+  const { resolveInstalledFolders, hasUnresolvedFolders, readHouseholdRecord } = await import('./household-folders');
+  if (hasUnresolvedFolders(manifest)) {
+    resolveInstalledFolders(manifest, meta.householdFolders, await readHouseholdRecord().catch(() => undefined));
+  }
   frozenManifestCache().set(appId, { digest: meta.manifestDigest, manifest: structuredClone(manifest) });
   return manifest;
 }

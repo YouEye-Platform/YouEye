@@ -23,7 +23,7 @@ test('YouEye ID stores first-launch app consent per user and client', () => {
 test('OAuth authorize requires consent for app clients before issuing codes', () => {
   const authorize = read('src/app/application/o/authorize/route.ts');
 
-  assert.match(authorize, /FIRST_PARTY_CLIENTS = new Set\(\['youeye-control', 'youeye-ui'\]\)/);
+  assert.match(authorize, /FIRST_PARTY_CLIENTS = new Set\(\['youeye-control', 'youeye-ui', 'youeye-drive'\]\)/);
   assert.match(authorize, /getAppConsent\(user\.id, clientId\)/);
   assert.match(authorize, /consentHtml/);
   assert.match(authorize, /upsertAppConsent\(\{ userId: user\.id, clientId, scopes: scopeList\(scope\) \}\)/);
@@ -164,5 +164,6 @@ test('withdrawing a consent asks for the CSRF token: 403 without it (nothing wit
   assert.deepEqual(revoked, ['u1:youeye-app-memos']);
   // Settings → Apps sends it on both withdrawals.
   const appSettings = read('src/components/settings-shell/apps-client.tsx');
-  assert.equal(appSettings.match(/fetch\(identityConsentApi\(appId\), \{ method: "DELETE", headers: \{ "X-CSRF-Token": /g)?.length, 2);
+  assert.equal(appSettings.match(/fetch\(identityConsentApi\(appId\), \{ method: "DELETE"/g)?.length, 1);
+  assert.match(appSettings, /fetch\(identityConsentApi\(appId\), \{ method: "DELETE", headers: \{ "X-CSRF-Token": csrfToken \} \}\)/);
 });

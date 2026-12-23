@@ -45,3 +45,26 @@ func TestIndependentCopyNetworkRebindsDHCPAndRejectsInheritedStaticAuthority(t *
 		t.Fatal("inherited static address accepted")
 	}
 }
+
+func TestIndependentCopyRefusesWiFiBeforeReadingEthernet(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "var/lib/youeye-state/bootstrap")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"wifi.json", "wifi.json.rollback", ".wifi.json.123456", ".wifi.json.rollback.123", "network-change/.wifi.json.123"} {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("test-secret"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := InspectIndependentCopyNetwork(root); err == nil || !strings.Contains(err.Error(), "Ethernet DHCP") || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("expected safe recovery instruction for %s", name)
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

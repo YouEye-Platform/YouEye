@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import {
-  CONTROL_SERVICE_TOKEN_PATH, IDENTITY_CONTROL_ADDRESS_PATH, IDENTITY_SERVICE_TOKEN_PATH,
-  argumentsFromWire, identityOperation, internalCallAllowed, isIdentityUnavailable, serveIdentityOperation, setIdentityTransport,
-  wireArguments,
+  API_OPERATIONS, CONTROL_SERVICE_TOKEN_PATH, IDENTITY_API_ADDRESS_PATH, IDENTITY_API_TOKEN_PATH,
+  IDENTITY_CONTROL_ADDRESS_PATH, IDENTITY_SERVICE_TOKEN_PATH,
+  IdentityOperationMissingError, argumentsFromWire, identityOperation, identityUnansweredSince, internalCallAllowed,
+  isIdentityUnavailable, serveIdentityOperation, setIdentityTransport, wireArguments,
 } from '../src/lib/identity/internal-api';
 import { PlatformDatabaseUnavailableError } from '../src/lib/postgres/platform-transport';
 
@@ -41,6 +42,23 @@ test('a call needs the token, and comes from youeye-control', async () => {
   // In production without the proxy's peer header nothing is trusted.
   assert.equal(await internalCallAllowed(headers({ authorization: `Bearer ${TOKEN}`, 'x-youeye-peer': CONTROL }),
     { ...standalone, YOUEYE_PEER_HEADER: '' }, read), 'forbidden');
+});
+
+test("youeye-api's own token works only from youeye-api's address, and only for the agents' operations", async () => {
+  const API_TOKEN = 'c'.repeat(64);
+  const API = '10.10.10.19';
+  const withApi: Record<string, string> = { ...files, [IDENTITY_API_TOKEN_PATH]: API_TOKEN, [IDENTITY_API_ADDRESS_PATH]: API };
+  const readApi = async (file: string) => { if (!(file in withApi)) throw new Error('missing'); return withApi[file]; };
+  assert.equal(await internalCallAllowed(headers({ authorization: `Bearer ${API_TOKEN}`, 'x-youeye-peer': API }), standalone, readApi), 'api');
+  // Its token from youeye-control's address, or the Control Panel's token from youeye-api's, is refused.
+  assert.equal(await internalCallAllowed(headers({ authorization: `Bearer ${API_TOKEN}`, 'x-youeye-peer': CONTROL }), standalone, readApi), 'forbidden');
+  assert.equal(await internalCallAllowed(headers({ authorization: `Bearer ${TOKEN}`, 'x-youeye-peer': API }), standalone, readApi), 'forbidden');
+  assert.equal(await internalCallAllowed(headers({ authorization: `Bearer ${TOKEN}`, 'x-youeye-peer': CONTROL }), standalone, readApi), 'ok');
+  // No api token file (a box whose youeye-api is not made yet): its token is just unknown.
+  assert.equal(await internalCallAllowed(headers({ authorization: `Bearer ${API_TOKEN}`, 'x-youeye-peer': API }), standalone, read), 'unauthorized');
+  assert.deepEqual([...API_OPERATIONS].sort(), ['agents.apps', 'agents.check', 'agents.record', 'agents.site', 'agents.timeline', 'agents.timelineForget']);
+  const route = readFileSync(path.join(import.meta.dirname, '../src', 'app/internal/v1/[operation]/route.ts'), 'utf8');
+  assert.match(route, /allowed === 'api' && !API_OPERATIONS\.has\(operation\)\) return NextResponse\.json\([^)]*status: 403/);
 });
 
 test('answers carry the result; a refusal keeps its name, code and details; an unknown name is 404', async () => {
@@ -114,6 +132,8 @@ test('in the Control Panel an operation is a call: the refusal comes back as one
   const refuse = identityOperation('test.refuseAgain', async () => { throw new Error('never here'); });
   const seen: Array<{ url: string; auth: string | null; body: string }> = [];
   let answer: () => Response = () => new Response('{}', { status: 500 });
+  const serveIdentityOperationAnswer = await serveIdentityOperation('test.notThere', '{"args":[]}');
+  assert.equal(serveIdentityOperationAnswer.status, 404);
   setIdentityTransport({
     token: TOKEN,
     origin: async () => 'http://youeye-id.test:3001',
@@ -130,6 +150,14 @@ test('in the Control Panel an operation is a call: the refusal comes back as one
 
     answer = () => Response.json({ error: { name: 'IdentityConflictError', message: 'Taken', code: 'username_taken' } }, { status: 422 });
     await assert.rejects(refuse(), (error: Error & { code?: string }) => error.name === 'IdentityConflictError' && error.code === 'username_taken' && !isIdentityUnavailable(error));
+
+    // An older YouEye ID without the operation answers 404 "No such operation" (serveIdentityOperation): an answer,
+    // which a caller with an older way takes; any other 404 is YouEye ID not answering as it should.
+    answer = () => Response.json((serveIdentityOperationAnswer).body, { status: 404 });
+    await assert.rejects(add(1, 1), (error: Error) => error instanceof IdentityOperationMissingError && !isIdentityUnavailable(error));
+    assert.equal(identityUnansweredSince(), null, 'a missing operation is an answer');
+    answer = () => new Response('Not Found', { status: 404 });
+    await assert.rejects(add(1, 1), (error: Error) => isIdentityUnavailable(error) && !(error instanceof IdentityOperationMissingError));
 
     answer = () => { throw new TypeError('fetch failed'); };
     await assert.rejects(add(1, 1), isIdentityUnavailable);
@@ -181,7 +209,7 @@ test('only YouEye ID serves /internal/: the Control Panel answers 404, and Caddy
 test('only YouEye ID\'s own modules run SQL on its tables; the Control Panel reaches them through operations', () => {
   // SQL text builders and the schema (run as the owner login in the schema step), and the health probe (owner login).
   const builders = new Set(['lib/identity/removal-sql.ts', 'lib/admission/reopen-sql.ts', 'lib/admission/schema.ts',
-    'lib/copy/admission-schema.ts', 'app/api/appliance/core-component/route.ts']);
+    'lib/copy/admission-schema.ts', 'lib/identity/agents-schema.ts', 'app/api/appliance/core-component/route.ts']);
   const tables = /(FROM|INTO|UPDATE|JOIN|TABLE)\s+(identity|admission)_[a-z_]+/;
   const raw = /\b(identityRows|identityCommand|identityStatementRows)\b/;
   const outside = sources(SRC).map(file => path.relative(SRC, file)).filter(file => {

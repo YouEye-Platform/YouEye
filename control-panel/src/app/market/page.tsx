@@ -307,6 +307,9 @@ export default function MarketPage() {
                         {busy ? <Loader2 className="animate-spin" /> : <Download />}
                         {busy ? translateInterface("m530bcc355f0a") : translateInterface("me860b43c8a66")}
                       </Button>
+                      {bundleResult?.bundleId === b.id && bundleResult.failed && !busy && bundleResult.problems.length === 0 && (
+                        <span role="alert" className="basis-full text-[13px] text-destructive [overflow-wrap:anywhere]">{bundleResult.message}</span>
+                      )}
                       {bundleResult?.bundleId === b.id && bundleResult.problems.length > 0 && (
                         <BundleProblems problems={bundleResult.problems} appName={appName} />
                       )}

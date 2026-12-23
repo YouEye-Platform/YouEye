@@ -38,6 +38,7 @@ func TestIndependentCopyProxyAndNetworkInventory(t *testing.T) {
 		corepart.ControlSpec(corepart.Image{}, "10.3.0.10", "/var/run/youeye/youeye.sock", 3000),
 		corepart.IdentitySpec(corepart.Image{}, "10.3.0.11", "/var/run/youeye-id/spine.sock", "youeye-id"),
 		corepart.UISpec(corepart.Image{}, "10.3.0.12"),
+		corepart.APISpec(corepart.Image{}, "10.3.0.13", "ye-api"),
 	} {
 		devices := map[string]map[string]string{"root": {"type": "disk", "pool": "default", "path": "/"},
 			"eth0": {"type": "nic", "network": "youeye0", "ipv4.address": fmt.Sprintf("10.3.0.1%d", i)}}
@@ -54,6 +55,7 @@ func TestIndependentCopyProxyAndNetworkInventory(t *testing.T) {
 	for _, d := range []map[string]string{
 		{"type": "proxy", "bind": "container", "connect": "unix:/var/run/youeye/youeye.sock", "listen": "unix:/run/youeye/youeye.sock"},
 		{"type": "disk", "source": "/var/lib/youeye-state/core/control/etc", "path": "/etc/youeye", "readonly": "true"},
+		{"type": "disk", "source": corepart.APIEtc(), "path": "/etc/youeye-api", "readonly": "true"},
 	} {
 		app, _ := json.Marshal([]any{map[string]any{"name": "app-notes", "expanded_devices": map[string]map[string]string{"root": {"type": "disk", "pool": "default", "path": "/"}, "d": d}}})
 		if validateCopyContainerDevices(app, "/var/lib/youeye") == nil {
@@ -62,6 +64,20 @@ func TestIndependentCopyProxyAndNetworkInventory(t *testing.T) {
 	}
 	if err := validateCopyNetworks(raw, []byte(`[{"name":"youeye0","type":"bridge","managed":true}]`)); err != nil {
 		t.Fatal(err)
+	}
+	// youeye-api's folder or the app keys written, or another folder on youeye-api (on Data too), is refused.
+	for _, d := range []map[string]string{
+		{"type": "disk", "source": corepart.APIEtc(), "path": "/etc/youeye-api"},
+		{"type": "disk", "source": corepart.VaultDir, "path": corepart.APIVault},
+		{"type": "disk", "source": "/var/lib/youeye/apps", "path": corepart.APIVault, "readonly": "true"},
+		{"type": "disk", "source": "/var/lib/youeye", "path": "/var/lib/youeye", "readonly": "true"},
+		{"type": "disk", "source": corepart.IdentityEtc(), "path": "/etc/youeye-api", "readonly": "true"},
+		{"type": "proxy", "bind": "container", "connect": "unix:/var/run/youeye/youeye.sock", "listen": "unix:/run/youeye/youeye.sock"},
+	} {
+		api, _ := json.Marshal([]any{map[string]any{"name": "youeye-api", "expanded_devices": map[string]map[string]string{"root": {"type": "disk", "pool": "default", "path": "/"}, "d": d}}})
+		if validateCopyContainerDevices(api, "/var/lib/youeye") == nil {
+			t.Fatalf("accepted on youeye-api: %v", d)
+		}
 	}
 	for _, networks := range []string{`[]`, `[{"name":"youeye0","type":"physical","managed":true}]`, `[{"name":"youeye0","type":"bridge","managed":false}]`} {
 		if validateCopyNetworks(raw, []byte(networks)) == nil {

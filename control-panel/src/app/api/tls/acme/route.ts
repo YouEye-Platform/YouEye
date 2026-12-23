@@ -13,6 +13,7 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { startOrder, verifyAndFinalize } from '@/lib/acme/client';
 import * as caddy from '@/lib/caddy/client';
 import { withTlsMutation } from '@/lib/acme/mutation';
+import { normalizeDomainName, domainNameProblem } from '@/lib/domain-name';
 
 /** Reject with timeout after ms — safety net around ACME calls */
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -43,16 +44,15 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { domain, includeWildcard = true } = body;
+    const { includeWildcard = true } = body;
 
-    if (!domain || typeof domain !== 'string') {
+    if (!body.domain || typeof body.domain !== 'string') {
       return NextResponse.json({ error: 'Domain is required' }, { status: 400 });
     }
-
-    // Validate domain format
-    const domainRegex = /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z]{2,})+$/;
-    if (!domainRegex.test(domain)) {
-      return NextResponse.json({ error: 'Invalid domain format' }, { status: 400 });
+    const domain = normalizeDomainName(body.domain);
+    const problem = domainNameProblem(domain);
+    if (problem) {
+      return NextResponse.json({ error: problem }, { status: 400 });
     }
 
     console.log(`[TLS/ACME] Starting order for ${domain} (wildcard: ${includeWildcard})`);

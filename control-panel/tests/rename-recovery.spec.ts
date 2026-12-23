@@ -606,3 +606,98 @@ test('a resumed change restarts PostgreSQL only while no night rebuild or backup
   assert.deepEqual(order, ['rebuild', 'lifecycle youeye-postgres', 'rebuilt', 'restart youeye-postgres (held: true)']);
   assert.equal(systemContainerLock.systemContainerBusy('youeye-postgres'), false, 'let go after the restart');
 });
+
+test('an app a new change cannot render refuses it before anything moves, naming the app; a change past its first stage is not checked and goes on', async () => {
+  // An app with a chosen sign-in whose installed manifest cannot be read (the frozen copy is missing here).
+  const apps = { '@/lib/market/metadata': { listInstalledApps: async () => [{ appId: 'demo', subdomain: 'demo', domain: 'a.test',
+    containers: [], credentials: [{ id: 'signin', username: 'owner', password: 'password', choose: { password: true, change: 'restart' } }] }] } };
+  const box = boxBetweenNames();
+  Object.assign(box, { journal: null, caddy: caddyOn('a.test'), caddyDomain: 'a.test', identityRoute: 'id.a.test', pointerIssuer: 'https://id.a.test' });
+  box.settings.domain = 'a.test';
+  const before = snapshot(box);
+  const events: string[] = [];
+  const refusal = await engineFor(box, apps).reconfigure({ domain: 'c.test', tls: 'selfsigned', resumable: true },
+    (event) => events.push(`${event.step}:${event.status}`)).then(() => assert.fail('the change went ahead'), (error: Error & { code?: string }) => error);
+  assert.equal(refusal.code, 'rename_apps_refused');
+  assert.equal(refusal.message, 'The address change did not start. '
+    + "An app cannot follow the new address: demo: demo's installed manifest could not be read, and its chosen sign-in needs it.");
+  assert.ok(events.includes('app_demo:error'), events.join(' '));
+  // The apps step ends with the refusal: Settings shows no step still running beside "the change did not start".
+  assert.equal(events.filter(event => event.startsWith('apps:')).at(-1), 'apps:error', events.join(' '));
+  assert.deepEqual(snapshot(box), before, 'nothing moved');
+  assert.deepEqual([box.savedJournals, box.request, box.scheduled], [[], null, []]);
+
+  // Half-way through a change (past its first stage): the check does not stop it. It goes on to DNS and the
+  // certificate (this harness stops every change at its TLS step); the app fails later, in the apps step, as on any
+  // run, and the change stays for the box to run again.
+  const half = boxBetweenNames('apps');
+  const steps: string[] = [];
+  const resumed = await engineFor(half, apps).reconfigure({ domain: 'b.test', tls: 'selfsigned' }, (event) => steps.push(`${event.step}:${event.status}`))
+    .then(() => assert.fail('the change finished'), (error: Error & { code?: string }) => error);
+  assert.notEqual(resumed.code, 'rename_apps_refused');
+  assert.match(resumed.message, /stopped at the TLS step/);
+  for (const step of ['apps:done', 'dns:running']) assert.ok(steps.includes(step), `${step} in ${steps.join(' ')}`);
+  assert.ok(!steps.includes('app_demo:error'), 'not checked again before it goes on');
+  assert.equal(half.journal?.stage, 'apps', 'the change is kept');
+  assert.equal(half.scheduled.length, 1, 'the box runs it again on its back-off');
+});
+
+test('a new address change while a Control Panel restart is owed is refused before anything moves, and goes once it is made', async () => {
+  // `youeye domain set A`, an app install at once (Spine holds the restart A asked for until the install ends), then
+  // B: the held restart would stop B part-way. B is refused up front, with a code Settings and the CLI read.
+  const restart = { waiting: true, restarting: false };
+  const spine = { '@/lib/spine/client': { spineClient: { controlRestartStatus: async () => ({ ...restart }) } } };
+  const box = boxBetweenNames();
+  Object.assign(box, { journal: null, caddy: caddyOn('a.test'), caddyDomain: 'a.test', identityRoute: 'id.a.test', pointerIssuer: 'https://id.a.test' });
+  box.settings.domain = 'a.test';
+  const before = snapshot(box);
+  const attempt = () => engineFor(box, spine).reconfigure({ domain: 'c.test', tls: 'selfsigned', resumable: true }, () => undefined)
+    .then(() => assert.fail('the change finished'), (error: Error & { code?: string }) => error);
+  for (const state of [{ waiting: true, restarting: false }, { waiting: false, restarting: true }]) {
+    Object.assign(restart, state);
+    const refusal = await attempt();
+    assert.equal(refusal.code, 'restart_owed', JSON.stringify(state));
+    assert.equal(refusal.message, 'YouEye is finishing the last change; try again in a minute.');
+    const engine = engineFor(box, spine) as Engine & { reconfigureErrorEvent: (error: unknown) => Record<string, unknown> };
+    assert.deepEqual({ ...engine.reconfigureErrorEvent(refusal) }, { error: refusal.message, code: 'restart_owed', httpStatus: 409 });
+    assert.deepEqual(snapshot(box), before, 'nothing moved');
+    assert.deepEqual([box.savedJournals, box.request, box.scheduled, box.waited ?? 0], [[], null, [], 0]);
+  }
+  // A change that moves no address (YouEye ID's name alone) restarts nothing: it runs as it does with no restart owed.
+  const nameChange = () => engineFor(box, spine).reconfigure({ identity_name: 'Home ID' }, () => undefined)
+    .then(() => 'finished', (error: Error) => error.message);
+  const namedWhileOwed = await nameChange();
+  Object.assign(restart, { waiting: false, restarting: false });
+  assert.equal(namedWhileOwed, await nameChange());
+  // The restart is made: the change goes ahead (this harness stops every change at its TLS step).
+  const went = await attempt();
+  assert.match(went.message, /stopped at the TLS step/);
+  // A restart asked for while the change waited for the box to finish starting refuses it after the wait.
+  const late = boxBetweenNames();
+  Object.assign(late, { journal: null });
+  late.settings.domain = 'a.test';
+  const lateBefore = snapshot(late);
+  const waitThenOwe = {
+    ...spine,
+    '@/lib/health/box-ready': {
+      waitForBoxReady: async (options: { onWaiting?: (parts: string[]) => void }) => {
+        options.onWaiting?.(['identity']);
+        Object.assign(restart, { waiting: true });
+      },
+      boxWaitingMessage: () => 'waiting for YouEye ID',
+      namesChangeProbes: [],
+    },
+  };
+  const afterWait = await engineFor(late, waitThenOwe).reconfigure({ domain: 'c.test', tls: 'selfsigned' }, () => undefined)
+    .then(() => assert.fail('the change finished'), (error: Error & { code?: string }) => error);
+  assert.equal(afterWait.code, 'restart_owed');
+  assert.deepEqual(snapshot(late), lateBefore, 'nothing moved');
+  assert.deepEqual([late.savedJournals, late.request], [[], null]);
+  // A Spine that does not answer refuses nothing here.
+  const silent = boxBetweenNames();
+  Object.assign(silent, { journal: null });
+  silent.settings.domain = 'a.test';
+  const unanswered = await engineFor(silent, { '@/lib/spine/client': { spineClient: { controlRestartStatus: async () => { throw new Error('no answer'); } } } })
+    .reconfigure({ domain: 'c.test', tls: 'selfsigned' }, () => undefined).then(() => null, (error: Error) => error);
+  assert.match(unanswered!.message, /stopped at the TLS step/);
+});

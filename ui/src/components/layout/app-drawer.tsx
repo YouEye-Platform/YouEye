@@ -4,8 +4,8 @@
  * The app drawer: the person's pins (apps and folders) in their own order, opened from the header's nine dots (or
  * Ctrl+K / Cmd+K, with the cursor in search). A pinned folder opens inside the drawer. Search finds every app the
  * person may open, with Pin on each. Edit makes the icons wiggle: drag (or the arrow keys) to reorder, the minus
- * takes one out (it stays in All apps), Add app goes to search. An empty drawer suggests what the household opens
- * most. Footer: All apps (with how many there are), Market, Settings.
+ * takes one out (it stays in All apps), Add app goes to search. An empty drawer suggests Drive and the
+ * apps the household opens most. Footer: All apps (with how many there are), Market, Settings.
  *
  * Shown in the `/embed/drawer` overlay (layout "popover": a floating panel) and on a phone inside a full-height
  * sheet (layout "sheet"). Every movement goes through `@youeye/motion`; the panel's height follows its content.
@@ -316,7 +316,7 @@ export function AppDrawer({
       // The open starts from the size the panel has now (it took any change while hidden at once); what the reads
       // below change while it is open moves through the size animation.
       settleSize();
-      requestOpen(event.data.focus === "search" || window.matchMedia?.("(pointer: fine)").matches === true);
+      requestOpen(event.data.focus === "search" || (event.data.focus !== "none" && window.matchMedia?.("(pointer: fine)").matches === true));
       void load();
       void loadPrefs();
     };
@@ -657,6 +657,8 @@ export function AppDrawer({
     <div
       ref={rootRef}
       data-app-drawer={layout}
+      data-walkthrough="drawer"
+      data-apps-known={loadState === "ready" ? "" : undefined}
       role={sheet ? undefined : "dialog"}
       aria-label={sheet ? undefined : t("yourApps")}
       className={sheet
@@ -748,11 +750,11 @@ export function AppDrawer({
         )}
         <span className="flex-1" />
         {isAdmin && (
-          <a href="/market" target={embedded ? "_top" : undefined} onClick={() => onNavigate?.()} className={roundButton} aria-label={shell("market")} title={shell("market")}>
+          <a data-walkthrough="market" href="/market" target={embedded ? "_top" : undefined} onClick={() => onNavigate?.()} className={roundButton} aria-label={shell("market")} title={shell("market")}>
             <Store className="size-[17px]" strokeWidth={1.75} aria-hidden="true" />
           </a>
         )}
-        <a href={isAdmin ? "/settings/apps" : "/settings"} target={embedded ? "_top" : undefined} onClick={() => onNavigate?.()} className={roundButton} aria-label={settingsLabel} title={settingsLabel}>
+        <a data-walkthrough="settings" href={isAdmin ? "/settings/apps" : "/settings"} target={embedded ? "_top" : undefined} onClick={() => onNavigate?.()} className={roundButton} aria-label={settingsLabel} title={settingsLabel}>
           <SettingsIcon className="size-[17px]" strokeWidth={1.75} aria-hidden="true" />
         </a>
         {showEdit && (editing ? (

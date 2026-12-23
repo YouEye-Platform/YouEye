@@ -4,7 +4,7 @@
  * GET  /api/shared-folders: each shared folder with its size, the installed apps that mount it, the removed apps
  *      whose kept data still counts it and its household access (`householdAccess`: ready, running with the files
  *      looked at so far, pending (no pass asked for yet), waiting for an app to run, failed with why, removing,
- *      remove-pending, off, unavailable).
+ *      remove-pending, off, unavailable). One on storage that isn't connected has `available: false` and no access.
  * POST /api/shared-folders  { action: 'delete', name, confirm: true }: deletes a folder nothing uses, with its files.
  * POST /api/shared-folders  { action: 'access', name, remove?: boolean }: gives the household group access to every
  *      file in the folder again now (each folder gets it once on its own; this is for files an app set its own
@@ -26,7 +26,8 @@ export async function GET() {
   try {
     const folders = await listSharedFolders();
     return NextResponse.json({ folders: await Promise.all(folders.map(async folder => ({
-      ...folder, householdAccess: await householdAccessStatus(folder.pool, folder.volume) }))) });
+      // Nothing is known of the access in a folder whose storage isn't connected.
+      ...folder, ...(folder.available === false ? {} : { householdAccess: await householdAccessStatus(folder.pool, folder.volume) }) }))) });
   } catch (error) {
     return NextResponse.json({ error: `Shared folders are unavailable: ${error instanceof Error ? error.message : error}` }, { status: 500 });
   }
@@ -60,8 +61,11 @@ async function householdAccess(name: unknown, remove: unknown): Promise<NextResp
     return NextResponse.json({ error: 'Expected { action: "access", name, remove?: boolean }' }, { status: 400 });
   }
   try {
-    const volumes = (await listSharedFolderVolumes()).filter(volume => volume.group === name);
+    const volumes = (await listSharedFolderVolumes({ sizes: false })).filter(volume => volume.group === name);
     if (!volumes.length) return NextResponse.json({ error: `There is no shared folder ${name}` }, { status: 404 });
+    if (volumes.some(volume => volume.available === false)) {
+      return NextResponse.json({ error: `${name} is on storage that isn't connected; connect it first` }, { status: 409 });
+    }
     const access = [];
     for (const volume of volumes) {
       access.push({ name, pool: volume.pool, householdAccess: await setSharedFolderHouseholdAccess(volume.pool, volume.name, remove === true) });

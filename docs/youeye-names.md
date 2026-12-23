@@ -82,6 +82,38 @@ No private install key, TLS key or human-check token ever reaches browser code.
 Timing: the CP logs `[youeye-names] certificate for <name> issued in N s` (`youeye logs control`);
 `setup_step_times.names` in `youeye.yaml` shows how long provisioning waited.
 
+### A Name after setup
+
+A box set up with another address (a home address because it had no internet, as after the offline installer:
+[install.md](install.md#the-offline-installer); its own domain; an upload) can get a YouEye Name later in
+**Settings → Network → Get a YouEye Name** (admins only, after setup; `components/settings-shell/get-youeye-name.tsx`):
+
+1. With Names unreachable the card says so ("Connect the box to the internet, then come back here") and offers nothing.
+2. **Show free names** is the setup preview; the human check and the claim are setup's own, through
+   `POST /api/tls/youeye-names/start` (the same job as `POST /api/setup/names/start`: terms, claim, key and CSR,
+   certificate awaited in the background). The box's address does not change yet.
+3. The certificate is **kept apart** until the move (`lib/youeye-names/kept.ts`; `names-kept.json` beside the box's
+   TLS files, its key encrypted like the box's own). The box's own certificate (uploaded, Let's Encrypt, a DNS
+   provider's), its TLS settings and Caddy stay as they are, so its address keeps serving the same certificate, and
+   renewals, bundle exports and an address change's rollback keep reading the box's own. An address change while the
+   name waits leaves the kept certificate alone. Maintenance renews it in place (never loaded into Caddy), and the
+   box-certificate fallback is never switched for it (nor for any name that is not the box's address after setup).
+   A job whose name is released while its certificate is being kept drops the copy.
+4. Once it is in, **Move the box to <name>** (`POST /api/tls/youeye-names/move`) runs the normal server address change
+   ([control-panel.md](control-panel.md)) to the Name, built on the box from its own identity, name and kept
+   certificate (`lib/youeye-names/change-stream.ts`, shared with applying a saved Name); nothing passes through the
+   browser. The change installs the certificate as the box's own and drops the kept copy; releasing the name drops it
+   too. People sign in again once at the new address.
+
+Settings → Network offers the move only for a name got there (the status route's `awaitingMove`/`moveReady`), never
+for a name the box was set up on and later moved away from. If the kept certificate is gone, the move says so and how
+to get out (release the name, then get one again); it never asks to wait. A kept certificate that expired or can't be
+read (renewals failed while it waited) says to press Check now, else release and get one again. While a renewal runs
+the move waits (`names_renewing`): it would carry the old certificate and lose the renewed one.
+
+During setup the address step does the same as before, but with Names unreachable it says why and offers **Use a home
+address** straight away (`yenOfflineNote`).
+
 ## Maintenance
 
 `maintenance.ts` runs in the Control Panel 90–150 seconds after start. Then it wakes every 15 minutes and runs a

@@ -56,9 +56,11 @@ func getIncusContainers() []incusContainer {
 
 // trackedContainerNames extracts all container names from unified app data.
 func trackedContainerNames(appsRaw []interface{}) map[string]bool {
-	// The core containers Spine runs itself are never untracked: YouEye ID is not among the Control Panel's apps and
-	// `youeye status` shows it under Services.
-	tracked := map[string]bool{corepart.Control: true, corepart.Identity: true, corepart.UI: true}
+	// The box's own containers are never untracked: the core ones Spine runs (YouEye ID is not among the Control
+	// Panel's apps and `youeye status` shows it under Services), youeye-api and youeye-drive. A replace's leftover
+	// (youeye-api-previous) is not one of them, so it shows.
+	tracked := map[string]bool{corepart.Control: true, corepart.Identity: true, corepart.UI: true,
+		corepart.AgentServer: true, corepart.Drive: true}
 	for _, a := range appsRaw {
 		app, ok := a.(map[string]interface{})
 		if !ok {
@@ -78,6 +80,20 @@ func trackedContainerNames(appsRaw []interface{}) map[string]bool {
 		}
 	}
 	return tracked
+}
+
+// systemContainers returns the box's own containers that are not apps and that no other view lists (youeye-api,
+// youeye-drive), with their state from Incus, so the CLI still shows them although they are never untracked.
+func systemContainers(all []incusContainer) []incusContainer {
+	var found []incusContainer
+	for _, want := range []string{corepart.AgentServer, corepart.Drive} {
+		for _, c := range all {
+			if c.Name == want {
+				found = append(found, c)
+			}
+		}
+	}
+	return found
 }
 
 // untrackedContainers returns Incus containers not present in the tracked set.
@@ -269,6 +285,10 @@ var (
 	cpRestartWaitLimit = 3 * time.Minute
 	cpRestartPoll      = 2 * time.Second
 	cpComing           = controlPanelComing
+	cpRestartOwed      = func() bool { return restartComing(GetConfig().API.SocketPath) }
+	// Only a restart Spine's API service says is coming is waited for: with that service down its record alone makes
+	// no restart, and waiting for it would hold every command for the whole limit.
+	restartComing = api.ControlRestartComing
 )
 
 func cliRestartWait() *controlapi.RestartWait {
@@ -276,16 +296,17 @@ func cliRestartWait() *controlapi.RestartWait {
 		Limit:  cpRestartWaitLimit,
 		Poll:   cpRestartPoll,
 		Coming: func() bool { return cpComing() },
+		Owed:   func() bool { return cpRestartOwed() },
 		Say:    func() { output.Info(controlapi.RestartWaitLine) },
 	}
 }
 
 // controlPanelComing reports that the Control Panel is restarting or starting, so a moment without an answer is not
-// a failure: a restart is asked for and not made yet, the box started less than ten minutes ago, Incus does not
-// answer yet, or the Control Panel's container is running, starting or stopping. A container that is stopped or
+// a failure: a restart Spine's API service holds or makes now, the box started less than ten minutes ago, Incus does
+// not answer yet, or the Control Panel's container is running, starting or stopping. A container that is stopped or
 // missing is not coming back by itself.
 func controlPanelComing() bool {
-	if api.ControlRestartAsked(GetConfig().API.SocketPath) {
+	if restartComing(GetConfig().API.SocketPath) {
 		return true
 	}
 	if data, err := os.ReadFile("/proc/uptime"); err == nil {

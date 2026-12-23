@@ -8,6 +8,15 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
 )
 
+func TestAppRemoveKeepsDataByDefault(t *testing.T) {
+	if !appRemoveKeepData || appRemoveDeleteData {
+		t.Fatal("removing an app without flags must keep its data")
+	}
+	if appRemoveCmd.Flags().Lookup("delete-data") == nil {
+		t.Fatal("expected an explicit delete-data option")
+	}
+}
+
 func TestAppRemoveMessageSuccess(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -123,8 +132,15 @@ func TestAppRemoveConnectionsLeftIsCapped(t *testing.T) {
 	}
 }
 
+func TestAppRecoveryFailureShowsTheNextStep(t *testing.T) {
+	response := &controlapi.HTTPError{StatusCode: 409, Body: []byte(`{"error":"Try youeye app remove demo --keep-data","code":"recovery_failed"}`)}
+	if got := appRecoveryFailure("demo", response).Error(); got != "Try youeye app remove demo --keep-data" {
+		t.Fatal(got)
+	}
+}
+
 // A busy refusal shows the Control Panel's words (for --keep-data: whether the keep was recorded) and no --force
-// hint; any other refusal keeps the hint.
+// hint. Only a broken install needs the hint.
 func TestAppRemoveFailureBusy(t *testing.T) {
 	recorded := &controlapi.HTTPError{StatusCode: 409, Body: []byte(`{"success":false,"code":"operation_in_progress",` +
 		`"keepRecorded":true,"errors":["Another operation on this app is in progress, so this removal did not start. Your choice to keep the data is recorded."]}`)}
@@ -137,7 +153,13 @@ func TestAppRemoveFailureBusy(t *testing.T) {
 	if err := appRemoveFailure("fixture-app", false, notRecorded); err == nil || !strings.Contains(err.Error(), "could not be recorded") {
 		t.Fatalf("busy, not recorded = %v", err)
 	}
-	other := &controlapi.HTTPError{StatusCode: 500, Body: []byte(`{"success":false,"errors":["boom"]}`)}
+	for _, code := range []string{"recovery_required", "unavailable"} {
+		refused := &controlapi.HTTPError{StatusCode: 409, Body: []byte(`{"code":"` + code + `","errors":["Run youeye app recover fixture-app first"]}`)}
+		if err := appRemoveFailure("fixture-app", false, refused); err == nil || strings.Contains(err.Error(), "--force") || (code == "recovery_required" && !strings.Contains(err.Error(), "recover fixture-app")) {
+			t.Fatalf("refusal = %v", err)
+		}
+	}
+	other := &controlapi.HTTPError{StatusCode: 409, Body: []byte(`{"success":false,"code":"broken_install","errors":["boom"]}`)}
 	if err := appRemoveFailure("fixture-app", false, other); err == nil || !strings.Contains(err.Error(), "youeye app remove fixture-app --force") {
 		t.Fatalf("other refusal = %v", err)
 	}
@@ -149,8 +171,16 @@ func TestAppRemoveFailureBusy(t *testing.T) {
 		`"errors":["The app data is kept: a keep request came in during the removal"]}`)}
 	for _, force := range []bool{false, true} {
 		err := appRemoveFailure("fixture-app", force, kept)
-		if err == nil || !strings.Contains(err.Error(), "youeye app remove fixture-app --keep-data") || strings.Contains(err.Error(), "--force") {
+		if err == nil || !strings.Contains(err.Error(), "already be gone") || !strings.Contains(err.Error(), "youeye app remove fixture-app --keep-data") || strings.Contains(err.Error(), "--force") {
 			t.Fatalf("kept during removal (force=%v) = %v", force, err)
 		}
+	}
+}
+
+func TestAppRemoveIncompleteData(t *testing.T) {
+	const notice = "App removed. Already missing: volume one. Make a whole-box backup for manual recovery."
+	got, err := appRemoveMessage("fixture", map[string]interface{}{"success": true, "message": notice})
+	if err != nil || got != notice {
+		t.Fatalf("partial keep = %q, %v", got, err)
 	}
 }

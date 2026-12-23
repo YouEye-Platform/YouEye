@@ -7,21 +7,25 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 )
 
-// A swap of a live shared folder is written down before it changes anything the folder's apps see, so a Spine that
-// stops halfway (a crash, a restart, power lost) leaves a record that the next Spine puts right: the household's
-// files are never left under a one-use name, and the apps get their disk device back. One record per folder, under
-// the backup workspace.
+// A swap of a live shared folder (or Home) is written down before it changes anything the instances on it see, so a
+// Spine that stops halfway (a crash, a restart, power lost) leaves a record that the next Spine puts right: the
+// household's files are never left under a one-use name, and the instances get their disk device back. One record
+// per folder, under the backup workspace; shared folders and Homes each have their own folder of records.
 const sharedRestoreJournalSchema = "youeye.backup.shared-restore.v1"
+const homeRestoreJournalSchema = "youeye.backup.home-restore.v1"
 
 type sharedRestoreJournal struct {
 	Schema string `json:"schema"`
 	Pool   string `json:"pool"`
-	Group  string `json:"group"`
+	// Group names a shared folder's record, Person a Home's; never both.
+	Group  string `json:"group,omitempty"`
+	Person string `json:"person,omitempty"`
 	// Replaced is the name the live folder has while the restored copy takes its name; Temporary the import's.
 	Replaced  string         `json:"replaced"`
 	Temporary string         `json:"temporary"`
@@ -30,43 +34,90 @@ type sharedRestoreJournal struct {
 	Placed bool `json:"placed"`
 }
 
-// sharedRestoreMu keeps a swap and the putting right of an interrupted one apart.
+// folderKind is what a restore swaps in: a shared folder (`ye-shared-<group>`, mounted by apps and Drive) or a
+// person's Home (`ye-home-<person>`, mounted only by Drive). Both swap the same way; each kind keeps its own records.
+type folderKind struct {
+	prefix string
+	// what names the kind in messages; users says what is stopped for its restore.
+	what, users string
+	journalDir  string
+	schema      string
+	home        bool
+}
+
+var sharedFolderKind = &folderKind{prefix: "ye-shared-", what: "shared folder", users: "the apps on the shared folder",
+	journalDir: ".shared-restore", schema: sharedRestoreJournalSchema}
+
+var homeFolderKind = &folderKind{prefix: "ye-home-", what: "Home", users: "Drive",
+	journalDir: ".home-restore", schema: homeRestoreJournalSchema, home: true}
+
+// sharedRestoreMu keeps a swap and the putting right of an interrupted one apart (of either kind).
 var sharedRestoreMu sync.Mutex
 
-func sharedRestoreJournalDir() string {
-	return filepath.Join(backupRoot, ".shared-restore")
+func (kind *folderKind) subject(journal sharedRestoreJournal) string {
+	if kind.home {
+		return journal.Person
+	}
+	return journal.Group
+}
+
+// journal is a new record of this kind for one folder.
+func (kind *folderKind) journal(pool, subject string) sharedRestoreJournal {
+	if kind.home {
+		return sharedRestoreJournal{Pool: pool, Person: subject}
+	}
+	return sharedRestoreJournal{Pool: pool, Group: subject}
+}
+
+func (kind *folderKind) kept(cause error, replaced string, detail error) error {
+	if kind.home {
+		return &HomeFolderKeptError{Cause: cause, Replaced: replaced, Detail: detail}
+	}
+	return &SharedFolderKeptError{Cause: cause, Replaced: replaced, Detail: detail}
+}
+
+func (kind *folderKind) dir() string {
+	return filepath.Join(backupRoot, kind.journalDir)
+}
+
+func (kind *folderKind) journalPath(subject string) string {
+	return filepath.Join(kind.dir(), subject+".json")
 }
 
 func sharedRestoreJournalPath(group string) string {
-	return filepath.Join(sharedRestoreJournalDir(), group+".json")
+	return sharedFolderKind.journalPath(group)
 }
 
 func writeSharedRestoreJournal(journal sharedRestoreJournal) error {
-	journal.Schema = sharedRestoreJournalSchema
+	return sharedFolderKind.writeJournal(journal)
+}
+
+func (kind *folderKind) writeJournal(journal sharedRestoreJournal) error {
+	journal.Schema = kind.schema
 	encoded, err := json.Marshal(journal)
 	if err != nil {
 		return err
 	}
-	directory := sharedRestoreJournalDir()
+	directory := kind.dir()
 	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("record the shared folder restore: %w", err)
+		return fmt.Errorf("record the %s restore: %w", kind.what, err)
 	}
-	target := sharedRestoreJournalPath(journal.Group)
+	target := kind.journalPath(kind.subject(journal))
 	temporary := target + ".tmp"
 	file, err := os.OpenFile(temporary, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return fmt.Errorf("record the shared folder restore: %w", err)
+		return fmt.Errorf("record the %s restore: %w", kind.what, err)
 	}
 	_, writeErr := file.Write(encoded)
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		_ = os.Remove(temporary)
-		return fmt.Errorf("record the shared folder restore: %w", err)
+		return fmt.Errorf("record the %s restore: %w", kind.what, err)
 	}
 	if err := os.Rename(temporary, target); err != nil {
 		_ = os.Remove(temporary)
-		return fmt.Errorf("record the shared folder restore: %w", err)
+		return fmt.Errorf("record the %s restore: %w", kind.what, err)
 	}
 	if dir, err := os.Open(directory); err == nil {
 		_ = dir.Sync()
@@ -75,14 +126,15 @@ func writeSharedRestoreJournal(journal sharedRestoreJournal) error {
 	return nil
 }
 
-func readSharedRestoreJournal(group string) (sharedRestoreJournal, error) {
+func (kind *folderKind) readJournal(subject string) (sharedRestoreJournal, error) {
 	var journal sharedRestoreJournal
-	encoded, err := os.ReadFile(sharedRestoreJournalPath(group))
+	encoded, err := os.ReadFile(kind.journalPath(subject))
 	if err != nil {
 		return journal, err
 	}
-	if len(encoded) > 1024*1024 || json.Unmarshal(encoded, &journal) != nil || journal.Schema != sharedRestoreJournalSchema ||
-		journal.Group != group || !incusNamePattern.MatchString(journal.Pool) ||
+	if len(encoded) > 1024*1024 || json.Unmarshal(encoded, &journal) != nil || journal.Schema != kind.schema ||
+		kind.subject(journal) != subject || (kind.home && journal.Group != "") || (!kind.home && journal.Person != "") ||
+		!incusNamePattern.MatchString(journal.Pool) ||
 		!strings.HasPrefix(journal.Replaced, replacedSharedFolderPrefix) || !incusNamePattern.MatchString(journal.Replaced) ||
 		(journal.Temporary != "" && (!strings.HasPrefix(journal.Temporary, "ye-restore-") || !incusNamePattern.MatchString(journal.Temporary))) {
 		return journal, fmt.Errorf("unreadable record")
@@ -95,8 +147,8 @@ func readSharedRestoreJournal(group string) (sharedRestoreJournal, error) {
 	return journal, nil
 }
 
-func removeSharedRestoreJournal(group string) error {
-	if err := os.Remove(sharedRestoreJournalPath(group)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+func (kind *folderKind) removeJournal(subject string) error {
+	if err := os.Remove(kind.journalPath(subject)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -108,46 +160,104 @@ func removeSharedRestoreJournal(group string) error {
 func RecoverSharedFolderRestores(ctx context.Context) error {
 	sharedRestoreMu.Lock()
 	defer sharedRestoreMu.Unlock()
-	return recoverSharedRestores(ctx, "")
+	return sharedFolderKind.recover(ctx, "")
 }
 
-// recoverSharedRestores puts right the recorded swaps (of one folder, when group is set). The caller holds
+// RecoverHomeFolderRestores does the same for the Homes: Drive gets its device on each Home back, and no Home is left
+// under a one-use name. A Home's import cut off before its swap was recorded (Spine stopped mid-import) leaves only a
+// one-use volume marked as a Home, which the Control Panel counts as a Home held aside: those go too, in every pool.
+// Only a Home's restore makes such a volume, and it holds sharedRestoreMu; a server restore's one-use imports (app
+// volumes, not marked as a Home) are never touched here.
+func RecoverHomeFolderRestores(ctx context.Context) error {
+	sharedRestoreMu.Lock()
+	defer sharedRestoreMu.Unlock()
+	if err := homeFolderKind.recover(ctx, ""); err != nil {
+		return err
+	}
+	var pools []string
+	if _, err := incusQuery(ctx, "/1.0/storage-pools", &pools); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(pools))
+	for _, pool := range pools {
+		if name := path.Base(pool); incusNamePattern.MatchString(name) {
+			names = append(names, name)
+		}
+	}
+	removeLeftoverHomeImports(ctx, names)
+	return nil
+}
+
+// removeLeftoverHomeImports deletes the one-use volumes (ye-restore-<16 hex>) marked as a Home in the pools.
+func removeLeftoverHomeImports(ctx context.Context, pools []string) {
+	for _, pool := range pools {
+		listCtx, cancel := context.WithTimeout(ctx, stepCleanupLimit)
+		output, err := stepOutput(listCtx, stepCommand(listCtx, "incus", "storage", "volume", "list", pool, "--format", "json"), true)
+		cancel()
+		var volumes []struct {
+			Name string `json:"name"`
+			Type string `json:"type"`
+		}
+		if err != nil || json.Unmarshal(output, &volumes) != nil {
+			continue
+		}
+		for _, volume := range volumes {
+			if volume.Type != "custom" || !temporaryIncusVolumePattern.MatchString(volume.Name) {
+				continue
+			}
+			var found struct {
+				Config map[string]string `json:"config"`
+			}
+			queryCtx, cancel := context.WithTimeout(ctx, stepCleanupLimit)
+			absent, err := incusQuery(queryCtx, "/1.0/storage-pools/"+pool+"/volumes/custom/"+volume.Name, &found)
+			cancel()
+			if err != nil || absent || found.Config["user.youeye.kind"] != "home" {
+				continue
+			}
+			deleteCtx, cancel := context.WithTimeout(ctx, stepCleanupLimit)
+			_, _ = runStep(deleteCtx, "incus", "storage", "volume", "delete", pool, volume.Name)
+			cancel()
+		}
+	}
+}
+
+// recover puts right this kind's recorded swaps (of one folder, when subject is set). The caller holds
 // sharedRestoreMu.
-func recoverSharedRestores(ctx context.Context, group string) error {
-	entries, err := os.ReadDir(sharedRestoreJournalDir())
+func (kind *folderKind) recover(ctx context.Context, subject string) error {
+	entries, err := os.ReadDir(kind.dir())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read the shared folder restore records: %w", err)
+		return fmt.Errorf("read the %s restore records: %w", kind.what, err)
 	}
 	failed := []string{}
 	for _, entry := range entries {
 		name, ok := strings.CutSuffix(entry.Name(), ".json")
-		if !ok || !incusNamePattern.MatchString(name) || (group != "" && name != group) {
+		if !ok || !incusNamePattern.MatchString(name) || (subject != "" && name != subject) {
 			continue
 		}
-		journal, err := readSharedRestoreJournal(name)
+		journal, err := kind.readJournal(name)
 		if err == nil {
-			err = putSharedRestoreRight(ctx, journal)
+			err = kind.putRight(ctx, journal)
 		}
 		if err == nil {
-			err = removeSharedRestoreJournal(name)
+			err = kind.removeJournal(name)
 		}
 		if err != nil {
 			failed = append(failed, fmt.Sprintf("%s (%v)", name, err))
 		}
 	}
 	if len(failed) > 0 {
-		return fmt.Errorf("an interrupted restore of the shared folder %s could not be put right yet", strings.Join(failed, ", "))
+		return fmt.Errorf("an interrupted restore of the %s %s could not be put right yet", kind.what, strings.Join(failed, ", "))
 	}
 	return nil
 }
 
-// putSharedRestoreRight finishes or undoes one recorded swap, from what Incus has now: each step looks first, so it
-// can run again after it stopped anywhere.
-func putSharedRestoreRight(ctx context.Context, journal sharedRestoreJournal) error {
-	volumeName := "ye-shared-" + journal.Group
+// putRight finishes or undoes one recorded swap, from what Incus has now: each step looks first, so it can run again
+// after it stopped anywhere.
+func (kind *folderKind) putRight(ctx context.Context, journal sharedRestoreJournal) error {
+	volumeName := kind.prefix + kind.subject(journal)
 	look := func(name string) (bool, error) {
 		known, absent := incusLooks(ctx, "storage", "volume", "show", journal.Pool, name)
 		if !known && !absent {
@@ -167,7 +277,7 @@ func putSharedRestoreRight(ctx context.Context, journal sharedRestoreJournal) er
 		return err
 	}
 	if journal.Placed && live {
-		// Finished: the apps mount the restored folder, and only then does the old one go.
+		// Finished: the instances mount the restored folder, and only then does the old one go.
 		if err := ensureSharedDevices(ctx, journal, volumeName); err != nil {
 			return err
 		}
@@ -215,7 +325,7 @@ func removeSharedDevices(ctx context.Context, journal sharedRestoreJournal, volu
 		if err != nil {
 			return err
 		}
-		if current, has := instance.Devices[device.Name]; !gone && has && current["source"] == volumeName && current["pool"] == journal.Pool {
+		if current, has := instance.Devices[device.Name]; !gone && has && mountsVolume(current, journal.Pool, volumeName) {
 			if err := runIncus(ctx, "config", "device", "remove", device.Instance, device.Name); err != nil {
 				return err
 			}
@@ -237,7 +347,7 @@ func ensureSharedDevices(ctx context.Context, journal sharedRestoreJournal, volu
 			continue
 		}
 		if current, has := instance.Devices[device.Name]; has {
-			if current["source"] == volumeName && current["pool"] == journal.Pool {
+			if mountsVolume(current, journal.Pool, volumeName) {
 				continue
 			}
 			return fmt.Errorf("%s has another device named %s", device.Instance, device.Name)

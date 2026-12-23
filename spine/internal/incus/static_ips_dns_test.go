@@ -13,8 +13,10 @@ func TestSystemDNSKeepsTheIdentityRecordAndOtherLines(t *testing.T) {
 	}, "\n")
 	got := SystemDNS(current, "10.2.2")
 	want := strings.Join([]string{
+		"host-record=youeye-api.youeye,10.2.2.19",
 		"host-record=youeye-caddy.youeye,10.2.2.13",
 		"host-record=youeye-control.youeye,10.2.2.16",
+		"host-record=youeye-drive.youeye,10.2.2.20",
 		"host-record=youeye-id.youeye,10.2.2.18",
 		"host-record=youeye-pihole.youeye,10.2.2.14",
 		"host-record=youeye-pointer.youeye,10.2.2.17",

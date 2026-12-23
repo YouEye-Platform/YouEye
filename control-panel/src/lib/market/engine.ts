@@ -40,6 +40,7 @@ import path from 'path';
 import { resolveVariables, resolveEnvironment } from './variables';
 import { resolveCommand } from './app-format/command';
 import { usesInput } from './app-format/inputs';
+import { unprotectedConfigPath } from './app-format/oci';
 import { deepestConfigStorageMount, enforceAllConfigFilePermissions, writeAllConfigFiles } from './config-writer';
 import {
   listInstalledApps,
@@ -55,6 +56,8 @@ import { deployOCIContainer, startOCIContainer } from '../infrastructure/oci-dep
 import type { AppDevicePlan } from './app-devices';
 import { joinHomeNetworkAndWait } from './home-network-join';
 import type { InstallInputPlan } from './app-inputs';
+import { appSignInStore, assertKeptSignIn, planInstallSignIn, settleKeptSignIn, type InstallSignInPlan } from './app-sign-in';
+import { usesRestartSignIn } from './app-format/sign-in';
 import { usbDevicesFor } from './usb-devices';
 import { containerImage, gpuDevicesFor, gpuPlacementRecord, gpuVariables, recordedGpuPlacement } from './gpu';
 import { adoptRestoredLXDContainer, deployMarketLXDContainer } from '../infrastructure/lxd-deployer';
@@ -66,6 +69,7 @@ import {
   generatePassword,
   readAppSecret,
   writeAppSecret,
+  deleteAppSecret,
   deleteAllAppSecrets,
 } from '../infrastructure/secrets';
 import {
@@ -76,7 +80,8 @@ import { addRoute, getRoutes, removeRoute, migrateSystemUpstreamsToIPv4, resolve
 import { waitForHealthCheck } from './health';
 import { applyAppPorts, keptPortsOf, planAppPorts, withConnect, withPortReservation, type PortPlan } from './app-ports';
 import { installBundleField, uiRegistrationExtras, type UIRegistrationExtras } from './ui-registration';
-import { installSetupPlan, runSetup, setupFor } from './setup-runner';
+import { installSetupPlan, runSetup, setupFor, SetupStepError } from './setup-runner';
+import type { SsoClient } from './setup-context';
 import {
   createOAuthClient,
   getIdentityProviderConfig,
@@ -183,10 +188,17 @@ interface RollbackContext {
    */
   inputsBefore?: Record<string, string | null>;
   /**
+   * The chosen sign-in this install wrote over kept values (a restore or a reinstall from kept data): each user name
+   * and password secret with the value it had before (null: none). A rollback that keeps the data puts these back.
+   */
+  signInBefore?: { usernames: Record<string, string | null>; passwords: Record<string, string | null> };
+  /**
    * The secrets a restore generated because no YouEye ever wrote them (see the restore's secrets step). A rollback that
    * keeps the data deletes them, so a retry finds them missing again and marks them late again.
    */
   restoreGeneratedSecrets?: string[];
+  /** Takes the household folders this install recorded out of the box's record again (household-folders.ts). */
+  forgetHouseholdFolders?: () => Promise<void>;
 }
 
 interface RollbackResult {
@@ -211,6 +223,11 @@ async function rollbackInstall(
     errors.push(message);
     console.error(`[engine] Rollback failed for ${message}: ${describeErrorChainForLog(error)}`);
   };
+
+  // A folder is recorded for an app that is installed: one only this install declared is forgotten.
+  if (ctx.forgetHouseholdFolders) {
+    try { await ctx.forgetHouseholdFolders(); } catch (error) { recordFailure('household folders record', error); }
+  }
 
   // Deny the installation generation before removing its runtime/registration.
   // A failed bridge delivery retains a tombstone/outbox for later repair.
@@ -376,6 +393,21 @@ async function rollbackInstall(
       }
     } catch (err) {
       recordFailure('app inputs', err);
+    }
+  }
+  if (ctx.preserveData && ctx.signInBefore) {
+    try {
+      const { appSignInStore } = await import('./app-sign-in');
+      for (const [id, value] of Object.entries(ctx.signInBefore.usernames)) {
+        if (value === null) await appSignInStore.remove(ctx.appId, id);
+        else await appSignInStore.write(ctx.appId, id, value);
+      }
+      for (const [name, value] of Object.entries(ctx.signInBefore.passwords)) {
+        if (value === null) await deleteAppSecret(ctx.appId, name);
+        else await writeAppSecret(ctx.appId, name, value);
+      }
+    } catch (err) {
+      recordFailure('chosen sign-in', err);
     }
   }
   if (ctx.preserveData && ctx.restoreGeneratedSecrets?.length) {
@@ -860,6 +892,7 @@ function buildInstallRecoveryMetadata(
     appId: manifest.metadata.id,
     installationId: config.admissionInstallationId,
     sharedFolders: sharedFoldersOf(manifest),
+    ...(config.householdFolders?.length ? { householdFolders: config.householdFolders } : {}),
     lifecycleState: 'installing',
     recoveryPreserveData: Boolean(restoreOptions),
     catalogKey: config.catalogKey || (config.sourceId ? `${config.sourceId}:app:${manifest.metadata.id}` : undefined),
@@ -958,6 +991,15 @@ export function preflightManifestStorage(manifest: AppManifest): void {
     if (!match.relativePath) throw new Error('App configuration must target a file inside declared app storage');
     if (match.mount.readOnly) throw new Error('App configuration cannot target read-only storage');
     if (match.mount.ephemeral) throw new Error('App configuration cannot target ephemeral cache storage');
+    const mounts = container.volumes.map(volume => {
+      const owner = volume.sourceVolume
+        ? containers.get(volume.sourceContainer ?? container.name)?.volumes.find(v => v.name === volume.sourceVolume)
+        : volume;
+      return { path: volume.container, excluded: owner?.backup === false };
+    });
+    if (unprotectedConfigPath(target, manifest.metadata.id, mounts)) {
+      throw new Error('Generated files need a backed-up folder for restore and rollback.');
+    }
   }
 }
 
@@ -980,8 +1022,8 @@ async function preflightInstallResources(
     const mode = removalModeOf((await getAppNetworkLease(appId).catch(() => null))?.failure?.stage);
     throw new AppNetworkOperationConflictError(`The removal of ${appId} did not finish; finish it first: `
       + (mode === 'keep-data' ? `youeye app remove ${appId} --keep-data`
-        : mode === 'delete-data' ? `youeye app remove ${appId}`
-          : `youeye app remove ${appId} (add --keep-data to keep its data)`));
+        : mode === 'delete-data' ? `youeye app remove ${appId} --delete-data`
+          : `youeye app remove ${appId} (add --delete-data to delete its data)`));
   }
   if (durable) {
     throw new AppNetworkOperationConflictError(`App ${appId} already has durable install metadata`);
@@ -1067,7 +1109,7 @@ async function preflightInstallResources(
       if (leftovers.length) {
         throw new AppNetworkOperationConflictError(
           `Data of an earlier ${appId} installation is still on this box (${leftovers.map((volume) => volume.name).join(', ')}); `
-          + `a new install would take it over. Finish its removal first: youeye app remove ${appId} --force (deletes it)`,
+          + `a new install would take it over. Finish its removal first: youeye app remove ${appId} --force --delete-data (deletes it)`,
         );
       }
     }
@@ -1087,8 +1129,10 @@ async function preflightInstallResources(
     if (!identifierPattern.test(database.name) || !identifierPattern.test(database.user)) {
       throw new Error('Shared database name and user must be safe PostgreSQL identifiers');
     }
-    const durableDatabaseCollision = durableApps.find((metadata) =>
-      metadata.databaseMode === 'shared'
+    // A partial keep can have only a role or credential left. Reserve the
+    // original pair so a later app cannot be mistaken for a survivor.
+    const durableDatabaseCollision = [...durableApps, ...await listRetainedApps()].find((metadata) =>
+      metadata.appId !== appId && metadata.databaseMode === 'shared'
       && (metadata.databaseName === database.name || metadata.databaseUser === database.user),
     );
     if (durableDatabaseCollision) {
@@ -1485,6 +1529,15 @@ export async function installApp(
   await withAppInventory(() => withAppLifecycle(appId, () => withPortReservation(appId, () => withAppNetworkOperationLock(appId, 'install', async () => {
     // An app that needs a newer YouEye is refused before anything is created.
     await assertYouEyeRequirement(manifest);
+    // Household folders: refused here with their sentences (a kind no dictionary knows, a whole space not granted);
+    // each path folder points at its place in its space's volume. A restore, and a reinstall over kept data (whose
+    // adoption below checks it is this app's), keep what the app had. New folders are recorded once nothing refuses.
+    const { keptFoldersOf, prepareHouseholdFolders } = await import('./household-folders');
+    const { OFFICIAL_MARKET_SOURCE_ID } = await import('./source');
+    const household = await prepareHouseholdFolders(manifest, config.sourceId ?? OFFICIAL_MARKET_SOURCE_ID, restoreOptions
+      ? { folders: restoreOptions.keptHouseholdFolders, whole: restoreOptions.keptWholeSpaces }
+      : keptFoldersOf(await import('./metadata').then((metadata) => metadata.readRetainedInstallMetadata(appId)).catch(() => null)));
+    config.householdFolders = household.installed.length ? household.installed : undefined;
     const restoringBackup = Boolean(restoreOptions);
     if (!restoreOptions) {
       const { prepareRetainedAdoption } = await import('@/lib/admission/retained-data');
@@ -1528,6 +1581,21 @@ export async function installApp(
     if (rollbackCtx.preserveData) {
       rollbackCtx.inputsBefore = Object.fromEntries(Object.keys(inputPlan.write).map((name) => [name, storedInputs[name] ?? null]));
     }
+    // The sign-in the owner chose (`credentials[].choose`): an unknown entry, a field that cannot be chosen or a bad
+    // value is refused before anything is created; over kept data, also a value for an account the app keeps itself.
+    const signInPlan = planInstallSignIn(manifest, config.signIn);
+    if (restoreOptions) {
+      assertKeptSignIn(manifest, signInPlan);
+      if (restoreOptions.skipSecrets) {
+        await settleKeptSignIn(appId, restoreOptions.keptInstallationId ?? restoreOptions.restoredIdentity?.installationId);
+      }
+      rollbackCtx.signInBefore = {
+        usernames: Object.fromEntries(await Promise.all(Object.keys(signInPlan.usernames)
+          .map(async (id) => [id, await appSignInStore.read(appId, id)] as const))),
+        passwords: Object.fromEntries(await Promise.all(Object.keys(signInPlan.passwords)
+          .map(async (name) => [name, await readAppSecret(appId, name)] as const))),
+      };
+    }
     assertPrivateCredentialConfig(manifest.configFiles);
     await preflightManagedAISelection(manifest, config);
     rollbackCtx.aiExternalInstallationId = config.aiSettings?.externalInstallationId;
@@ -1557,6 +1625,20 @@ export async function installApp(
       restoring: Boolean(restoreOptions?.restoredIdentity),
       retainedHwaddr: restoreOptions?.retainedRuntimes ? await retainedLanHwaddr(appId) : undefined,
     });
+    for (const spec of manifest.containers) {
+      if (spec.type !== 'oci' || !manifest.configFiles.some(file => file.container === spec.name)) continue;
+      const name = getContainerName(appId, spec.name, manifest.containers.length);
+      // A kept runtime is restored as-is without consulting its former registry.
+      if (restoreOptions?.retainedRuntimes?.[name]) continue;
+      const image = containerImage(spec, recordedGpuPlacement({ gpu: devicePlan.gpuRecord }));
+      const file = fileImageOf(spec, image);
+      const fingerprint = restoreOptions?.runtimeImages?.[name]
+        ?? (file ? (await stageFileImage(file, { what: `the image of ${manifest.metadata.name}` })).fingerprint : undefined);
+      const imageConfig = fingerprint ? await (await import('./app-image-file')).localImageConfig(fingerprint)
+        : await (await import('@/lib/incus/oci-image-volumes')).imageConfigFor(image);
+      const { checkConfigAccess } = await import('./app-format/oci');
+      checkConfigAccess(manifest, spec.name, imageConfig.user);
+    }
     // Ports on the box's address: decided (and reserved) here, opened after the health checks. A restore opens the
     // backup's ports again; a reinstall from kept data opens the kept ones (with the owner's ports) where the request
     // chose nothing else. One another app took meanwhile stays closed, with a warning.
@@ -1615,6 +1697,7 @@ export async function installApp(
         await prepareAppEgressAcl(appId, {
           needsSharedDb: dbMode === 'shared',
           needsSSO,
+          opensWopi: Boolean(manifest.opens?.wopi),
           needsAI: usesManagedAI(manifest, config),
           ...installReach(manifest, config).installing,
         });
@@ -1628,7 +1711,13 @@ export async function installApp(
           ssoEnabled,
           restoreOptions,
         );
+        rollbackCtx.forgetHouseholdFolders = await household.record();
         const storageVolumes = await ensureAppStorage(manifest, config);
+        if (config.householdFolders) {
+          // Incus mounts a place only where it exists: made before any container (never through a link).
+          const { makeHouseholdPlaces } = await import('./household-folders');
+          await makeHouseholdPlaces(config.householdFolders, storageVolumes);
+        }
         recoveryMetadata.storageVolumes = storageVolumes.map(({ created: _created, ...volume }) => volume);
         rollbackCtx.storageVolumes = recoveryMetadata.storageVolumes;
         rollbackCtx.createdStorageVolumes = new Set(
@@ -1660,6 +1749,7 @@ export async function installApp(
           inputPlan,
           portPlan,
           restoringBackup,
+          signInPlan,
         );
       } catch (error) {
         if (error instanceof AppServiceIntegrationPending) throw error;
@@ -1682,6 +1772,9 @@ export async function installApp(
       await stagedNativeArtifacts.cleanup();
     }
   }))));
+  // Pi-hole answers the new app's names for IPv6 too (no data, not the upstream NXDOMAIN): best effort, never fails
+  // the install (the health pass writes them too).
+  await import('../apps/box-names-dns').then((dns) => dns.refreshBoxHostRecords(`the install of ${appId}`)).catch(() => undefined);
 }
 
 /**
@@ -1703,7 +1796,7 @@ export async function connectInstalledApp(
   try {
     const { finishInstallConnections } = await import('./install-connections');
     await withUserOperationLockWait(() => finishInstallConnections(appId, config.customName || manifest.metadata.name || appId,
-      config.connections ?? [], send, { bundle: config.bundleWiring }));
+      config.connections ?? [], send, { bundle: config.bundleWiring, ...(config.connectionsPerson ? { person: config.connectionsPerson } : {}) }));
   } catch (error) {
     logOperationFailure(`Connecting ${appId} after its install`, error);
     if (config.connections?.length) {
@@ -1739,6 +1832,8 @@ async function installAppLocked(
   portPlan: PortPlan,
   /** A backup restore (not a fresh install, nor a reinstall that takes over kept data). */
   restoringBackup: boolean,
+  /** The sign-in the owner chose (`credentials[].choose`), checked before anything was created. */
+  signInPlan: InstallSignInPlan,
 ): Promise<void> {
   const appId = manifest.metadata.id;
 
@@ -1793,11 +1888,23 @@ async function installAppLocked(
   } else {
     emit(onEvent, step, totalSteps, 'running', 'Generating secrets...');
     for (const secret of manifest.secrets) {
+      // A password the owner chose is written below instead.
+      if (Object.hasOwn(signInPlan.passwords, secret.name)) continue;
       const generator = secretGenerator(secret.generator, secret.length);
       secrets[secret.name] = await getOrCreateAppSecret(appId, secret.name, generator);
     }
     emit(onEvent, step, totalSteps, 'success', 'Secrets generated');
   }
+  // The sign-in the owner chose: a password in its secret file (over the generated or restored one), a user name in
+  // the sign-in store. The event says that it was saved, never a value.
+  const chosenPasswords = Object.entries(signInPlan.passwords);
+  const chosenUsernames = Object.entries(signInPlan.usernames);
+  for (const [name, value] of chosenPasswords) {
+    await writeAppSecret(appId, name, value);
+    secrets[name] = value;
+  }
+  for (const [id, value] of chosenUsernames) await appSignInStore.write(appId, id, value);
+  if (chosenPasswords.length || chosenUsernames.length) emit(onEvent, step, totalSteps, 'success', 'Saved the sign-in you chose');
   // The values the owner gave (`inputs:`), beside the secrets; the event names how many, never a value.
   const givenInputs = Object.entries(inputPlan.write);
   if (givenInputs.length) {
@@ -1862,7 +1969,7 @@ async function installAppLocked(
 
   let ssoSlug: string | undefined;
   let ssoClientId: string | undefined;
-  let ssoResult: { clientId: string; clientSecret: string; slug: string } | undefined;
+  let ssoResult: SsoClient | undefined;
 
   if (ssoEnabled && manifest.sso) {
     checkCancelled();
@@ -1894,10 +2001,11 @@ async function installAppLocked(
           ? `${appUrl}${manifest.sso.backchannel_logout_path}` : undefined,
         scopes: oauthScopesForManifest(manifest),
         roleClaim: manifest.sso.role_claim ?? null,
+        publicIssuer: manifest.sso.public_issuer === true,
       });
 
       ssoClientId = result.clientId;
-      ssoResult = { clientId: result.clientId, clientSecret: result.clientSecret, slug: ssoSlug };
+      ssoResult = { clientId: result.clientId, clientSecret: result.clientSecret, slug: ssoSlug, callbackUrl: redirectUris[0] };
 
       emit(onEvent, step, totalSteps, 'success', `${identityConfig.name} SSO client created`);
     } catch (err) {
@@ -2160,12 +2268,21 @@ async function installAppLocked(
         }
 
         const containerConfigFiles = manifest.configFiles.filter((item) => item.container === containerSpec.name);
-        // Kept or restored configuration stays as it is, except the files that use a value the owner typed for this
-        // install: those are written again, so they agree with the app's environment.
+        // Kept or restored configuration stays as it is, except the files that use an input or a sign-in YouEye keeps
+        // (change: restart): those are written again from the stores, so they agree with the app's environment and
+        // its secret files, also after an earlier install over this data failed and put the old values back.
         const configFilesToWrite = restoreOptions?.skipConfigFiles
-          ? containerConfigFiles.filter((item) => usesInput(item.template, Object.keys(inputPlan.write)))
+          ? containerConfigFiles.filter((item) => usesInput(item.template)
+            || usesRestartSignIn(item.template, manifest.credentials))
           : containerConfigFiles;
         if (containerConfigFiles.length > 0) {
+          if (restoreOptions?.retainedRuntimes?.[containerName] && containerSpec.type === 'oci'
+            && (await import('./update-operations')).getAppUpdateOperation(appId)?.errorCode === 'ended-by-removal') {
+            const { repairKeptScript } = await import('./config-writer');
+            for (const file of containerConfigFiles) {
+              await repairKeptScript(containerName, file, ctx, volumesForContainer(storageVolumes, containerName));
+            }
+          }
           if (configFilesToWrite.length < containerConfigFiles.length) {
             emit(onEvent, step, totalSteps, 'skipped', `Kept restored configuration for ${containerName}`);
           }
@@ -2276,6 +2393,7 @@ async function installAppLocked(
       const egressNeeds = {
         needsSharedDb: (manifest.database?.mode ?? 'none') === 'shared',
         needsSSO: ssoEnabled || nativeIdentityIntegrationPlanned,
+        opensWopi: Boolean(manifest.opens?.wopi),
         needsAI: usesManagedAI(manifest, config),
       };
       finalEgress = { ...egressNeeds, ...reach.record };
@@ -2356,8 +2474,12 @@ async function installAppLocked(
         step,
         totalSteps,
         status: 'error',
-        message: `${file.name} failed`,
+        message: (err instanceof SetupStepError && err.safeHttpMessage) || `${file.name} failed`,
         detail: err instanceof Error ? err.message : 'Setup file failed',
+        errorContext: err instanceof SetupStepError && err.httpFailure ? {
+          method: err.httpFailure.method,
+          statusCode: err.httpFailure.statusCode,
+        } : undefined,
       });
       throw err;
     }
@@ -2484,6 +2606,7 @@ async function installAppLocked(
     appId,
     installationId: config.admissionInstallationId,
     sharedFolders: sharedFoldersOf(manifest),
+    ...(config.householdFolders?.length ? { householdFolders: config.householdFolders } : {}),
     lifecycleState: 'installing',
     recoveryPreserveData: Boolean(restoreOptions),
     storageVolumes,

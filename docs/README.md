@@ -19,10 +19,12 @@ wording about YouEye must match it; a change that adds or limits a fact updates 
 | Spine (`youeye` CLI and API) | host | `spine/` | [Spine](spine.md) |
 | Control Panel and YouEye ID | Incus containers `youeye-control` and `youeye-id` | `control-panel/` | [Control Panel](control-panel.md), [YouEye ID](youeye-id.md) |
 | Dashboard UI | Incus container `youeye-ui` | `ui/` | [Control Panel](control-panel.md) (dashboard section) |
+| youeye-api (AI agents' `/mcp`) | Incus container `youeye-api` | `api/` | [youeye-api](youeye-api.md) |
 | Market apps | one network and container set per app | `YE-AppMarket` repo (published at `market.youeye.me`), `control-panel/src/lib/market/` | [Market](market.md), [Market format](market-format.md) |
 | Native apps | Incus system containers | `YE-App-*` repos, `YouEye-Canvas` | [Native apps](native-apps.md) |
 | Pointer (AI) | Incus container `youeye-pointer` | `Pointer` repo | [Pointer runtime](pointer-runtime.md) |
 | YouEye Names | Control Panel, plus the Names service | `control-panel/src/lib/youeye-names/` | [YouEye Names](youeye-names.md) |
+| Drive (SMB and WebDAV) | Incus container `youeye-drive` | `api/internal/drive/`, `control-panel/src/lib/drive/` | [Drive](drive.md) |
 
 ## Pages
 
@@ -36,8 +38,10 @@ wording about YouEye must match it; a change that adds or limits a fact updates 
 | [Spine](spine.md) | The `youeye` CLI, the API socket, the Spine selection and Spine updates |
 | [Control Panel](control-panel.md) | The CP container, deploy job, settings, updates, backups and restore, the dashboard |
 | [YouEye ID](youeye-id.md) | The OIDC provider, clients, claims and admin group, sessions and logout, who may open an app |
+| [youeye-api](youeye-api.md) | AI agents on the box: signing in with YouEye ID to `/mcp`, personal keys, the tools and scopes, the container |
 | [YouEye Names](youeye-names.md) | The Names setup flow, maintenance, saved Names and the recovery bundle |
 | [Away from home](away-from-home.md) | Reaching the box from outside home with Tailscale, NetBird or Pangolin: setup, the switches, names on other networks |
+| [Drive](drive.md) | Each person's Home with a limit, shared and app folders over SMB and WebDAV, device passwords, the `youeye-drive` container |
 
 **Releases and updates**
 

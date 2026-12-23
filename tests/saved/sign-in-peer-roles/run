@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Sign-in's peer roles (which peer is a client, read from kept network reads): saved tests (cases.md) and the specs
+# of the roles, the kept network reads and the IPv6 gate that shares them. From the repository root:
+#   tests/saved/sign-in-peer-roles/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$(git -C "$here" rev-parse --show-toplevel)/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test "$here"/*.spec.ts tests/auth-client-address.spec.ts tests/caddy-client-address.spec.ts \
+  tests/kept-networks.spec.ts

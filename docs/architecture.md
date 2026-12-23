@@ -11,6 +11,7 @@ containers. This page says what lives where and how the parts talk. Install and 
  Browser ──HTTPS──▶ host :443/:80 ──▶ youeye-caddy ──┬─▶ youeye-ui        (dashboard, :3000)
                                                      ├─▶ youeye-control   (Control Panel :3000)
                                                      ├─▶ youeye-id        (YouEye ID :3001)
+                                                     ├─▶ youeye-api       (AI agents' /mcp :3005, with a YouEye Name)
                                                      ├─▶ youeye-pihole    (web UI :80)
                                                      ├─▶ youeye-pointer   (AI inference :4002)
                                                      └─▶ app-<id>         (one or more containers per app)
@@ -23,6 +24,7 @@ containers. This page says what lives where and how the parts talk. Install and 
 | **Spine** | on the host, `youeye.service` (`youeye api serve`) | `spine/` |
 | **Control Panel** | Incus OCI container `youeye-control`, made by Spine from the release's Control Panel image (`/opt/app`, run by its own Node), port 3000 | `control-panel/` |
 | **YouEye ID** | Incus OCI container `youeye-id`, made by Spine from the same image, port 3001: the Control Panel's code in identity mode, with no Incus certificate, no Control Panel data and only Spine's narrow door ([youeye-id.md](youeye-id.md#where-it-runs)). Its data is its own database `youeye_id` in PostgreSQL, reached with a rows-only login; the Control Panel reaches it only through YouEye ID's internal API ([youeye-id.md](youeye-id.md#its-database)). Boxes before 0.8.0 ran it in a system container, or beside the Control Panel on tables in the platform database | `control-panel/` |
+| **youeye-api** | Incus OCI container `youeye-api`, made by Spine from youeye-id's image, port 3005: AI agents' `/mcp`, checked by YouEye ID at each call; no state, no certificate, no Spine socket; the people's app keys read-only ([youeye-api.md](youeye-api.md)) | `api/` |
 | **Dashboard UI** | Incus OCI container `youeye-ui`, made by Spine from the release's dashboard image, port 3000 | `ui/` |
 | **Caddy** | OCI container `youeye-caddy`; host ports 80 and 443 | image pinned in the Control Panel |
 | **PostgreSQL** | OCI container `youeye-postgres`; no host port. Databases `youeye` (the Control Panel), `youeye_ui` (the dashboard), `youeye_id` (YouEye ID), `pointer`, and the apps' own | image pinned in the Control Panel |
@@ -30,6 +32,10 @@ containers. This page says what lives where and how the parts talk. Install and 
 | **Pointer** (AI) | Incus OCI container `youeye-pointer`, made by the Control Panel from the image of Pointer's release, Bun, ports 4001 and 4002 ([pointer-runtime.md](pointer-runtime.md)) | Pointer repository |
 | **Apps** | `app-<id>` or `app-<id>-<container>`, one network per app | native app repos, YE-AppMarket |
 
+- On the home network adapter only, `youeye mdns run` runs Avahi (IPv4 mDNS, UDP 5353) and, while Drive
+  serves SMB, WS-Discovery (IPv4 multicast 239.255.255.250 on UDP 3702, device metadata on TCP 5357).
+  Both follow the box name; Windows gets it only while Avahi holds its address record, else Avahi's own name. The Windows endpoint ID stays the same across a rename and reboot.
+  Container bridges carry neither service. File transfers still use SMB on TCP 445.
 - Spine creates Incus storage and makes the core containers from the release's images (`youeye deploy`,
   `spine/internal/corepart/`): `youeye-control` first, then `youeye-id` once its database is there and `youeye-ui`
   when the Control Panel asks (`POST /api/core/ui`). A System update replaces them the same way
@@ -47,7 +53,7 @@ containers. This page says what lives where and how the parts talk. Install and 
   `https://market.youeye.me/`, or `/dev/` on the dev and alpha channels) and keeps a checked copy in
   `/var/lib/youeye/markets/` ([market.md](market.md), [market-format.md](market-format.md)). Native apps and Pointer
   come from the channel index through Spine. No box path calls a release-listing or GitHub API.
-- Both web apps are Next.js 16 and ship with their own Node runtime (Node 26.15.0, copied in by
+- Both web apps are Next.js 16 and ship with their own Node runtime (Node 26.15.1, copied in by
   `scripts/bundle-node-runtime.mjs` in each app). Their images' command is that runtime,
   `/opt/app/.youeye-runtime/node`, on the bundle's launcher `server.js`; nothing installs Node from a package
   repository. Native apps that still run as system containers carry their Node.js the same way and their unit starts
@@ -122,9 +128,15 @@ The image also carries what ordinary hardware needs (since 0.6.16): early CPU mi
 Intel CPU (`amd64-microcode`, `intel-microcode`; the initrd starts with it, and the build refuses an initrd without
 both), device firmware under `/usr/lib/firmware` (`firmware-amd-graphics`, `firmware-intel-graphics`,
 `firmware-misc-nonfree`, `firmware-realtek`, `firmware-bnx2`, `firmware-bnx2x`, `wireless-regdb`) and
-`/etc/locale.conf` with `LANG=C.UTF-8` (`/etc/default/locale`, which pam_env reads at login, links to it). NVIDIA GPU and Wi-Fi-only firmware are not in the image. The firmware
-lets the hardware start (a GPU initialises, a Realtek NIC loads its blob); GPU drivers load from the System root,
-not the initrd. Apps whose manifest asks (`gpu:`) get the render node of the box's AMD or Intel GPU, never more
+`/etc/locale.conf` with `LANG=C.UTF-8` (`/etc/default/locale`, which pam_env reads at login, links to it). The installed image omits NVIDIA GPU firmware.
+The development ISO and System include the Wi-Fi and Bluetooth firmware for radios with in-kernel drivers:
+`firmware-iwlwifi` (Intel), `firmware-realtek`, `firmware-mediatek`, `firmware-atheros` (Qualcomm Atheros and
+Killer), `firmware-ath9k-htc` and `firmware-carl9170` (Atheros USB sticks), `firmware-brcm80211` (Broadcom),
+`firmware-libertas` (Marvell) and `firmware-ti-connectivity` (TI). Any adapter the kernel shows as wireless is
+offered; the build refuses a System without one of each package's driver files. Firmware for chips found only on
+routers and ARM boards is left out of both, and the installer's live system also leaves out Bluetooth firmware,
+which keeps the ISO under the 2 GiB a release file may have. The interactive ISO and System use wpa_supplicant for association and systemd-networkd for
+IPv4 DHCP. Stable and unattended installations require Ethernet. GPU drivers load from the System root. Apps whose manifest asks (`gpu:`) get the render node of the box's AMD or Intel GPU, never more
 of `/dev/dri` ([app-manifest.md](app-manifest.md#the-gpu-gpu)).
 
 **State.** The initramfs mounts it and bind-mounts these into the read-only root
@@ -143,12 +155,13 @@ do). `/etc/shadow` is not kept: at every boot Spine builds it (with `passwd`, `g
 | `core-update/` | the System update journal, receipt, frozen targets and version floor |
 | `boot/` | the last boot blessing |
 | `recovery/` | a queued Recovery reset |
+| `offline/` | an offline installer's files, only from the installation until first deployment moves them to Data ([install.md](install.md#the-offline-installer)) |
 
 **Data.** Spine creates the ZFS pool `default` on the Data partition (`spine/internal/storage/pool.go`):
 
 | Dataset | Mounted at | What |
 |---|---|---|
-| `default/data` | `/var/lib/youeye` | all YouEye data: `config/youeye.yaml` (platform config), `postgres/`, `caddy/`, `pihole/`, `ui-data/`, `pointer/`, app data, and the update download cache `cache/core-update/` |
+| `default/data` | `/var/lib/youeye` | all YouEye data: `config/youeye.yaml` (platform config), `postgres/`, `caddy/`, `pihole/`, `ui-data/`, `pointer/`, app data, the update download cache `cache/core-update/`, and on a box from the offline installer `offline/` (its files, read by Spine and the Control Panel as a second release cache until the first update to another release removes them) |
 | `default/incus-state` | `/var/lib/incus` | the Incus database and host-side Incus state |
 | `default/incus` | (Incus manages it) | the Incus storage pool for containers and volumes |
 
@@ -214,6 +227,10 @@ starts Pi-hole (`spine/internal/cmd/hostipcheck.go`). Pi-hole has autostart off 
 | `youeye-control` | `.16` |
 | `youeye-pointer` | `.17` |
 | `youeye-id` | `.18` |
+| `youeye-api` | `.19` |
+| `youeye-drive` | `.20` (Drive: SMB, which the host forwards from its LAN port 445, and WebDAV behind Caddy) |
+
+The system containers' range is `.10`–`.29`; DHCP hands out only `.100`–`.254`.
 
 Container names resolve under the `youeye` DNS domain (for example `youeye-ui.youeye`).
 
@@ -243,9 +260,12 @@ and checks are in `control-panel/src/lib/incus/app-network-ipam.ts` and `app-net
   at once, without a restart. The app reconciler rebuilds the rules on every pass (so a new box address is picked up
   when the Control Panel restarts with it) and sets the bridge's NAT from the record when it holds `internet`.
 - **Connections** between two apps add a second, filtered NIC on the peer's bridge (see [market.md](market.md)).
-- DNS for apps goes to the bridge's dnsmasq, which forwards to Pi-hole. A bridge hands its DNS server only to the
-  app's own containers, never to a connected app's NIC or Caddy's, so a container with several NICs resolves through
-  its own bridge alone ([market.md](market.md)).
+- DNS for apps goes to the bridge's dnsmasq, which forwards to Pi-hole. A bridge hands its DNS server only to the app's
+  own containers, never to a connected app's NIC or Caddy's, so a container with several NICs resolves through its own
+  bridge alone ([market.md](market.md)). The bridge answers the box's own names itself (the domain, and the identity
+  host whole), and Pi-hole has host records for the identity host, the box's own pages and the apps' addresses, so their
+  AAAA get an empty answer instead of the upstream's NXDOMAIN, which musl-based apps take as "no such name"
+  ([youeye-id.md](youeye-id.md), "Issuer and the app network").
 
 **The home network (`yelan`, 0.6.21).** An app whose manifest asks for it (`lan:`) and whose owner left
 "Join your home network" on gets a second NIC, `lan0`, on `yelan`: an Incus macvlan network on the box's wired
@@ -326,6 +346,18 @@ app and YouEye ID in `X-Forwarded-For`. The fix came in two releases:
   - loopback (the Control Panel, Spine's `port3000` device, health checks), no peer, or Caddy's addresses unreadable
     from Incus: no client. Keying an unknown peer on itself would put every browser behind Caddy into one count.
 
+  These roles are kept and refreshed behind the requests every minute. A request waits for a refresh when they are
+  over 5 minutes old, for a peer no role knows, at most every 5 seconds (Caddy restarted with a new address), and,
+  in the Control Panel only, after a network or Caddy change the Control Panel makes (an app install or removal).
+  YouEye ID runs apart and does not hear of those changes: it uses roles up to 5 minutes old without waiting. Such a
+  wait reads networks not read before for at most 3 seconds: the roles then go without the rest (partial, read again 5 seconds later, the
+  last shared addresses kept), and while they are partial a peer no role knows gets no address of its own. The
+  networks come from the kept network reads (`lib/incus/kept-networks.ts`:
+  the list of names, each network read once), never Incus's whole recursive list, which costs Incus about a second
+  of CPU on a box with fifty apps. YouEye ID in its own container asks Spine's door (`/api/identity/peers`), which
+  reads them the same way, and takes a managed bridge's addresses live from the host's interface on each ask (the
+  Control Panel's changes do not reach Spine).
+
   YouEye ID's sign-in, the Control Panel's PAM login, the appliance claim and the owner reset key their locks per
   (username, client address) and their per-address limits on it, an IPv6 client by its /64. Without a client the
   attempt has one shared source, which is only slowed down, never locked ([youeye-id.md](youeye-id.md)). So an
@@ -361,6 +393,7 @@ Control Panel adds them per app (`addSystemProxyDevices` in `app-network.ts`):
 | `:5432` | PostgreSQL (`youeye-postgres:5432`) | the app uses the shared database |
 | `:3002` | YouEye ID (`youeye-id:3001`; `youeye-control:3001` on a box not yet moved) | the app uses sign-in |
 | `:3003` | Pointer inference (`youeye-pointer:4002`) | the app uses AI |
+| `:3004` | Drive (`youeye-drive:8093`), kept by Drive's keeper | the app is an office app that opens files from Drive ([Open with](drive.md#open-with)) |
 | `:2375` | Spine's Docker API stand-in (not a proxy device: Spine listens there itself) | the app has `exec:` (0.6.21 on) |
 
 The variables apps get for these are in [app-environment.md](app-environment.md).
@@ -406,7 +439,16 @@ Incus `forkproxy` loses the stream when the Docker CLI half-closes after stdin (
   routes with a shared bridge token. The UI does not call the Control Panel. An app's registration also says whether
   it is a new Market install and which bundle it came with, so the dashboard places it in each person's All apps
   ([control-panel.md](control-panel.md#apps-the-drawer-and-all-apps)); what a person pins and arranges stays in the
-  dashboard's database.
+  dashboard's database. Drive's keeper tells it whether Drive's pages are set up and for whom
+  (`/api/ui-bridge/drive`, [Drive](drive.md#the-dashboard-and-drive)).
+- **youeye-drive → the dashboard:** Drive's server reads a signed-in person's header (`/api/v1/header/config`,
+  `/api/v1/notifications`) on port 3000 with Drive's own key; its ACL allows only that and YouEye ID out.
+- **youeye-api → YouEye ID, the dashboard and the apps:** only these (`ye-api` ACL). YouEye ID's internal API answers
+  it four operations (the credential check, the apps a grant reaches, an activity line, the box's address); the
+  dashboard's agent bridge (`/api/agent-bridge/*`) answers the person's apps and notifications. Each with a key of its
+  own Spine makes. The apps (TCP to the apps' networks, never their gateways) only for the tools of an app the person allowed the
+  agent, with the person's own key from the vault, which youeye-api mounts read-only
+  ([youeye-api.md](youeye-api.md#where-it-runs)).
 - **Control Panel → Caddy:** Caddy's admin API on `.13:2019`. App egress refuses that address.
 - **Apps → core:** only through the doorways above.
 

@@ -2,6 +2,8 @@
  * Installed-app records, ownership tags and the Market security fixes.
  */
 import assert from 'node:assert/strict';
+import * as missingData from '../src/lib/market/missing-data';
+import * as retainedAnswer from '../src/lib/admission/retained-answer';
 import * as platformAutorestart from '../src/lib/incus/platform-autorestart';
 import { mkdir, mkdtemp, rm, stat, writeFile, chmod, readdir } from 'node:fs/promises';
 import { mkdtempSync, readFileSync } from 'node:fs';
@@ -22,6 +24,11 @@ import * as appRoutes from '../src/lib/market/app-routes';
 import * as marketSource from '../src/lib/market/source';
 import * as inputFormat from '../src/lib/market/app-format/inputs';
 import { installInputsRefusal } from '../src/lib/market/app-inputs';
+import * as signInFormat from '../src/lib/market/app-format/sign-in';
+import { installSignInRefusal } from '../src/lib/market/app-sign-in';
+import { fixture as postgresFixture } from './fixtures/app-update-postgres';
+import * as postgresUpdate from '../src/lib/market/update-postgres';
+import { AppUpdateWorkspace, updateDigest } from '../src/lib/market/update-workspace';
 import { appFixture } from './fixtures/app-format';
 import { freeLifecycle } from './fixtures/free-lifecycle';
 import * as queue from '../src/lib/market/app-queue';
@@ -179,6 +186,10 @@ function uninstallFixture(options: {
   keepAfterInstances?: boolean;
   /** The keep request came in before the container step (while this removal waited or unwired). */
   keepBeforeInstances?: boolean;
+  duringRelease?: () => Promise<void>;
+  duringRoutes?: () => Promise<void>;
+  duringVerification?: () => Promise<void>;
+  recoveryModules?: Record<string, unknown>;
 } = {}) {
   const incus = fakeIncus({
     'app-foo': tags('foo', INSTALLATION),
@@ -202,15 +213,22 @@ function uninstallFixture(options: {
   const uninstaller = loadModule('lib/market/uninstaller.ts', {
     // The app's web addresses (its own and its other ones) are the real module's.
     './app-routes': appRoutes,
+    './missing-data': missingData,
+    './removal-inventory': { inspectRemovalInventory: async () => undefined },
+    './update-provider': { clearRecoveryLabels: async () => {} },
+    './update-removal': { removeAfterFailedRecovery: async (_: string, id: string, work: (recovery: unknown) => unknown) => {
+      if (id === 'waiting') throw new Error('executor busy');
+      return work({ id, begin() {}, prepareDatabase: async () => {}, beforeDrop() {}, missingRoots: async () => new Map(), releaseCheckpoints: options.duringRelease });
+    } },
     '../incus/image-prune-trigger': { requestImagePrune: () => {} },
-    '../incus/server': { execCommand: async (_container: string, args: string[]) => { sql.push(args); return { exitCode: 0, stdout: '' }; } },
+    '../incus/server': { execCommand: async (_container: string, args: string[]) => { sql.push(args); return { exitCode: 0, stdout: '0' }; } },
     '../infrastructure/oci-deployer': { containerExists: async (name: string) => name === 'app-foo-bar'
       // With connections, foo runs until its container is deleted (so the uninstall stops it first).
       || (options.bridges !== undefined && name === 'app-foo'
         && !incus.effects.some((effect) => effect.method === 'DELETE' && effect.route === '/1.0/instances/app-foo')) },
     '../caddy/client': {
       getRoutes: async () => routes.filter((route) => !removedRoutes.includes(route.id)),
-      removeRoute: async (id: string) => { removedRoutes.push(id); },
+      removeRoute: async (id: string) => { removedRoutes.push(id); await options.duringRoutes?.(); },
     },
     './metadata': {
       readInstallMetadata: async () => metadata,
@@ -227,14 +245,14 @@ function uninstallFixture(options: {
     '../incus/app-network': {
       withAppNetworkOperationLock: async (_id: string, _op: string, fn: () => unknown) => fn(),
       removeSystemProxyDevices: async () => { calls.push('network-attachments'); }, removeCaddyFromAppNetwork: async () => {},
-      deleteAppNetwork: async () => { lease = null; }, getAppNetworkLease: async () => lease,
+      deleteAppNetwork: async () => { lease = null; }, getAppNetworkLease: async () => { if (!lease) await options.duringVerification?.(); return lease; },
       markAppNetworkCleanupPending: async () => { calls.push('lease-cleanup-pending'); },
       removalStage: (stage: string, keepData: boolean) => `${stage}-${keepData ? 'keep-data' : 'delete-data'}`,
       recordRemovalMode: async (_appId: string, keepData: boolean) => { calls.push(`mode:${keepData ? 'keep' : 'delete'}`); return true; },
       withRemovalRequest: async (_appId: string, work: () => unknown) => work(),
       keepAskedSince: async (_appId: string, startedAt: number) => {
         assert.equal(typeof startedAt, 'number');
-        const asked = options.keepBeforeInstances === true || options.keepAfterInstances === true
+        const asked = calls.includes('mode:keep') || options.keepBeforeInstances === true || options.keepAfterInstances === true
           && incus.effects.some((effect) => effect.method === 'DELETE' && effect.route === '/1.0/instances/app-foo');
         calls.push(`keep-asked:${asked}`);
         return asked;
@@ -262,7 +280,7 @@ function uninstallFixture(options: {
       if (options.revokeFails) throw Error('YouEye ID unreachable');
     } },
     '../apps/service-credential-probe': { quiesceAppCredentialRuntime: async () => { calls.push(`stop:${incus.effects.length}`); } },
-    '@/lib/admission/retained-data': { cleanupAdoptedRetainedCopies: async () => { calls.push('retained-copies'); return false; } },
+    '@/lib/admission/retained-data': { stageRemovalRoots: async () => {}, cleanupAdoptedRetainedCopies: async () => { calls.push('retained-copies'); return false; } },
     '@/lib/admission/lifecycle': {
       verifyAdmissionCleanup: async () => { if (options.refused) throw Error('admission cleanup refused'); },
       retainAdmissionOnUninstall: async () => {},
@@ -293,6 +311,7 @@ function uninstallFixture(options: {
     '../apps/pihole-api': { getCNAMERecords: async () => [], getDNSRecords: async () => [] },
     '../incus/container-ip': { getContainerIP: async () => '192.0.2.1' },
     '@/lib/identity/store': { getClient: async () => null },
+    ...options.recoveryModules,
     fs: { readFileSync: () => { throw Error('No fixture token file'); } },
   }, { process: { env: { UI_BRIDGE_TOKEN: 'fixture-only' } }, fetch: async () => ({ ok: true, status: 200 }) });
   return { uninstaller, incus, calls, saved, sql, removedRoutes, metadata: () => metadata };
@@ -461,7 +480,7 @@ test('a keep asked while a delete-data uninstall runs stops its data steps', asy
   const f = uninstallFixture({ keepAfterInstances: true });
   const result = await f.uninstaller.uninstallApp('foo', { keepData: false });
   assert.equal(result.success, false, 'the removal stays pending');
-  assert.ok(result.errors.includes('The app data is kept: a keep request came in during the removal'), result.errors.join('; '));
+  assert.ok(result.errors.includes('A keep request stopped further deletion. Retry removal to keep what remains.'), result.errors.join('; '));
   assert.ok(!f.sql.some((args) => args.some((arg) => /DROP (DATABASE|ROLE)/.test(arg))), 'no database dropped');
   assert.ok(!f.calls.includes('storage'), 'no volume deleted');
   assert.ok(!f.calls.includes('secrets:foo'), 'no secret deleted');
@@ -474,8 +493,8 @@ test('a keep asked while a delete-data uninstall runs stops its data steps', asy
   const plain = uninstallFixture();
   const done = await plain.uninstaller.uninstallApp('foo', { keepData: false });
   assert.equal(done.success, true, done.errors.join('; '));
-  assert.deepEqual(plain.calls.filter((call) => call.startsWith('keep-asked:')),
-    ['keep-asked:false', 'keep-asked:false', 'keep-asked:false']);
+  assert.ok(plain.calls.filter(call => call === 'keep-asked:false').length >= 5);
+  assert.ok(plain.calls.indexOf('keep-asked:false', plain.calls.indexOf('storage')) < plain.calls.indexOf('secrets:foo'));
   assert.ok(plain.calls.indexOf('keep-asked:false') < plain.calls.indexOf('storage'));
   assert.ok(plain.incus.effects.some((effect) => effect.method === 'DELETE' && effect.route === '/1.0/instances/app-foo'));
   // A keep that came in before the container step: the containers (the app's root data) stay too, so
@@ -483,7 +502,7 @@ test('a keep asked while a delete-data uninstall runs stops its data steps', asy
   const early = uninstallFixture({ keepBeforeInstances: true });
   const kept = await early.uninstaller.uninstallApp('foo', { keepData: false });
   assert.equal(kept.success, false);
-  assert.ok(kept.errors.includes('The app data is kept: a keep request came in during the removal'), kept.errors.join('; '));
+  assert.ok(kept.errors.includes('A keep request stopped further deletion. Retry removal to keep what remains.'), kept.errors.join('; '));
   assert.ok(!early.incus.effects.some((effect) => effect.method === 'DELETE' && effect.route.startsWith('/1.0/instances/')),
     'no container deleted');
   assert.ok(!early.sql.some((args) => args.some((arg) => /DROP (DATABASE|ROLE)/.test(arg))));
@@ -726,6 +745,8 @@ function routeModule(file: string, setups: Array<{ name: string; for: string }>,
     '@/lib/market/source': marketSource,
     '@/lib/market/app-format/inputs': inputFormat,
     '@/lib/market/app-inputs': { installInputsRefusal: options.inputs ? installInputsRefusal : async () => null },
+    '@/lib/market/app-format/sign-in': signInFormat,
+    '@/lib/market/app-sign-in': { installSignInRefusal },
     // Port clashes have their own spec (app-ports); these apps open none.
     '@/lib/market/app-ports': { installPortRefusal: async () => null, keptPortsOf: async () => undefined },
     // Away-from-home apps have their own spec (remote-access).
@@ -990,4 +1011,853 @@ test('turning sign-in back on binds the new OAuth client to the app\'s admission
   });
   await signIn.setAppSignIn('immich', true);
   assert.deepEqual(calls, ['client youeye-app-immich', 'admission youeye-app-immich photos.box.test true', 'setup', 'saved']);
+});
+
+test('failed recovery records a concurrent keep before waiting and checks again after checkpoint cleanup', async () => {
+  const f = uninstallFixture({ duringRelease: async () => {
+    await assert.rejects(f.uninstaller.uninstallApp('foo', { recoveryId: 'waiting' }), /executor busy/);
+    assert.ok(f.calls.includes('mode:keep'));
+  } });
+  const result = await f.uninstaller.uninstallApp('foo', { keepData: false, recoveryId: 'deleting' });
+  assert.equal(result.keptForKeepRequest, true);
+  assert.ok(!f.incus.effects.some(effect => effect.method === 'DELETE'));
+  assert.ok(!f.calls.includes('storage') && !f.calls.includes('secrets:foo'));
+  assert.ok(!f.sql.some(args => args.some(arg => /DROP (DATABASE|ROLE)/.test(arg))));
+});
+
+for (const scenario of ['intact', 'volume', 'keep during volume', 'database', 'keep during verification', 'explicit delete',
+  'failed drop', 'failed import', 'failed create', 'failed security', 'lost import acknowledgement', 'delete after failed create',
+  'keep before drop', 'keep during drop', 'committed', 'rolled back'] as const)
+test(`failed recovery removal through the route, restart and whole-box restore: ${scenario}`, async t => {
+  const { AppUpdateJournalStore, updateResourceKey } = await import('../src/lib/market/update-journal');
+  const { removeAfterFailedRecovery } = await import('../src/lib/market/update-removal');
+  const directory = await mkdtemp(path.join(tmpdir(), 'market-late-keep-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = new AppUpdateJournalStore(directory);
+  const hash = 'a'.repeat(64);
+  const resource = { kind: 'container' as const, scope: 'incus', name: 'app-foo', ownerAppId: 'foo', mutable: true };
+  const source = { manifestSHA256: hash, artifactSHA256: [hash] };
+  const actual = !['intact', 'volume', 'keep during volume', 'database', 'keep during verification', 'explicit delete'].includes(scenario);
+  const canonical = scenario === 'failed import';
+  const deleting = ['delete after failed create', 'keep before drop', 'keep during drop'].includes(scenario);
+  const db = { kind: 'database' as const, name: 'foo', scope: 'youeye-postgres', ownerAppId: 'foo', mutable: true };
+  const resourcesBefore = [{ kind: 'app' as const, scope: 'market', name: 'foo', ownerAppId: 'foo', mutable: false },
+    resource, ...(actual ? [db] : [])];
+  const config = { ...tags('foo', INSTALLATION), 'volatile.uuid': 'source', 'user.youeye.data_owner_id': FOREIGN };
+  const manifest = { metadata: { id: 'foo' }, database: { mode: 'shared', name: 'foo', user: 'foo' } };
+  const { operationId: _, ...scope } = postgresFixture('foo').scope;
+  const plan = Buffer.from(JSON.stringify({ manifest, metadata: { appId: 'foo', installationId: INSTALLATION },
+    inventory: { resources: resourcesBefore }, instances: [{ name: 'app-foo', config }], postgres: scope }));
+  const held = store.create({ appId: 'foo', source, target: source, metadataBeforeSHA256: updateDigest(plan),
+    resources: resourcesBefore, originalRunning: { 'app-foo': true } });
+  const id = held.snapshot().id;
+  const pg = postgresFixture('foo', id);
+  const row = 'item 42: original';
+  const workspace = new AppUpdateWorkspace(directory, id);
+  const point = 'ye-rollback-' + id.replaceAll('-', '').slice(0, 12) + '-';
+  const copies = new Set([point + '0', point + '1']);
+  held.transition('quiescing');
+  held.intent('quiesce-writers');
+  held.complete('quiesce-writers');
+  held.transition('checkpointing');
+  held.checkpoint({ resource: updateResourceKey(resource), method: 'runtime-copy', reference: point + '0',
+    sha256: updateDigest(JSON.stringify(['source', 'app-foo', id])), verifiedAt: new Date().toISOString() });
+  if (actual) {
+    workspace.put('plan', plan);
+    pg.state.data = row;
+    pg.state.dumped = Buffer.from('PGDMP' + pg.state.data);
+    const { f: fence, cp } = await pg.checkpoint();
+    const { bytes, ...header } = cp;
+    workspace.put('postgres-dump', bytes);
+    workspace.put('postgres-header', Buffer.from(JSON.stringify(header)));
+    workspace.put('postgres-fence', Buffer.from(JSON.stringify(fence)));
+    held.checkpoint({ resource: updateResourceKey(db), method: 'logical-postgres', reference: 'postgres-dump',
+      sha256: cp.sha256, verifiedAt: new Date().toISOString() });
+    pg.state.data = 'newer data';
+    if (!['committed', 'rolled back'].includes(scenario)) {
+      if (scenario.includes('create')) pg.state.failSql = sql => sql.startsWith('CREATE DATABASE');
+      else if (scenario === 'failed drop') pg.state.failSql = sql => sql.startsWith('DROP DATABASE');
+      else pg.state.failScript = script => script.includes(scenario === 'failed security' ? "current-security.sql' >/" : '--single-transaction');
+      // A rename failure can precede the first permission capture. Let
+      // removal take it in the DROP case, and exercise legacy pairs elsewhere.
+      if (scenario !== 'failed drop') await assert.rejects(pg.provider.restore(fence, cp, { persistSecurity: async security => {
+        const { bytes, ...header } = security;
+        workspace.put('postgres-security-bytes', bytes);
+        workspace.put('postgres-security', Buffer.from(JSON.stringify(header)));
+      } }));
+      assert.equal(pg.state.exists, !scenario.includes('create'));
+      if (scenario === 'failed drop') assert.equal(pg.state.data, 'newer data');
+      else if (pg.state.exists && scenario !== 'failed security') assert.equal(pg.state.data, '');
+    }
+  }
+  held.transition('prepared');
+  held.transition('applying');
+  held.intent('apply');
+  held.complete('apply');
+  if (scenario === 'committed') {
+    held.transition('verifying');
+    held.commit(hash);
+  } else {
+    held.transition('recovering');
+    if (scenario === 'rolled back') held.rolledBack();
+    else held.recoveryRequired('start-failed');
+  }
+  held.failedRecovery('start');
+  held.release();
+
+  let current: any;
+  let retained: any;
+  let copy: string | undefined;
+  let released = 0;
+  let issue = '';
+  let interrupt = true;
+  const dbApp = actual || scenario === 'intact' || scenario === 'database';
+  const volumes = ['first', 'second'].map(name => ({ name, logicalName: name, appId: 'foo',
+    pool: 'default', installationId: INSTALLATION, dataOwnerId: FOREIGN, type: 'data', backup: true }));
+  const bytes = new Map(volumes.map(v => [v.name, 'original-' + v.name]));
+  let fault = '';
+  let database = dbApp;
+  let role = dbApp;
+  let allowFinalDelete = actual || scenario === 'keep during verification';
+  const postgres = { PLATFORM_DATABASES: ['youeye'], PLATFORM_POSTGRES_CONTAINER: 'youeye-postgres',
+    PLATFORM_POSTGRES_ADMIN: 'youeye' };
+  const server = {
+    incusRequest: async (method: string, route: string) => {
+      const name = route.split('/').at(-1)!;
+      if (route.endsWith('/resources')) return fault === 'pool' ? { type: 'error' } : { type: 'sync', metadata: {} };
+      if (name === 'default') return { type: 'sync', metadata: { status: 'Created' } };
+      if (!bytes.has(name)) return { type: 'error', error_code: 404 };
+      if (method === 'DELETE') {
+        if (name === 'second' && !allowFinalDelete) throw Error('second volume busy');
+        bytes.delete(name);
+        if (scenario === 'keep during volume') await waitingKeep();
+        return { type: 'sync' };
+      }
+      return { type: 'sync', metadata: { name, type: 'custom', content_type: 'filesystem', config: {
+        'user.youeye.kind': 'app', 'user.youeye.app_id': 'foo', 'user.youeye.logical_name': name,
+        'user.youeye.volume_type': 'data', 'user.youeye.installation_id': INSTALLATION,
+        'user.youeye.data_owner_id': fault === 'owner' ? INSTALLATION : FOREIGN,
+      } } };
+    },
+    execCommand: async (_: string, args: string[]) => {
+      const query = args.at(-1)!;
+      if (query.includes('WITH d AS')) return { exitCode: fault === 'catalog' ? 1 : 0,
+        stdout: fault === 'foreign' ? 'foreign' : (actual ? pg.state.exists : database) ? 'owned' : role ? 'role' : 'absent' };
+      if (query.startsWith('DROP DATABASE')) {
+        database = false;
+        pg.state.exists = false;
+        pg.state.data = '';
+        if (scenario === 'keep during drop') await waitingKeep();
+        if (scenario === 'database') await waitingKeep();
+      }
+      if (query.startsWith('DROP ROLE')) role = false;
+      return { exitCode: 0, stdout: query.includes('::text') ? 'true' : '0' };
+    },
+  };
+  const storage = loadModule('lib/market/storage.ts', {
+    '../incus/server': server, '../incus/operations': { waitForIncusOperation: async () => {} },
+    './update-admission': freeLifecycle,
+  });
+  const inspection = loadModule('lib/market/removal-inventory.ts', {
+    '../backup/postgres': postgres, '../incus/server': server, './storage': storage,
+    '../infrastructure/secrets': { appSecretNameFromFile, readAppSecret: async () => 'fixture' },
+  });
+  const io = {
+    readInstallMetadata: async () => structuredClone(current),
+    saveInstallMetadata: async (value: unknown) => { current = structuredClone(value); },
+    readRetainedInstallMetadata: async () => structuredClone(retained),
+    saveRetainedInstallMetadata: async (value: any) => {
+      retained = structuredClone(value);
+      if (interrupt && value.retainedRoots.state !== 'preparing') {
+        interrupt = false;
+        throw Error('interrupted after publishing retained map');
+      }
+    },
+    removeInstallMetadataRecord: async () => { current = null; },
+    removeInstallMetadata: async () => { current = null; },
+    listRetainedApps: async () => [structuredClone(retained)],
+  };
+  const policy = { state: 'ready', installationId: INSTALLATION, ownerId: FOREIGN };
+  const resources = ['runtime:app-foo', 'database:foo', 'volume:first', 'volume:second'].map(resource_id =>
+    ({ resource_id, owner_id: FOREIGN, declaration: { appId: 'foo', installationId: INSTALLATION, ownerId: FOREIGN } }));
+  const ops = {
+    'admission.runtimeOwners': async () => ({ 'runtime:app-foo': FOREIGN }),
+    'admission.retainedResources': async () => resources,
+    'admission.installationResources': async () => resources,
+    'admission.retainAdmissionOnUninstall': async (_app: string, keep: boolean) => {
+      policy.state = keep ? 'retained' : 'deleted';
+    },
+  };
+  const runtime = {
+    runtimeExists: async () => !gone(),
+    runtimeRootPool: async () => 'default',
+    retainRuntime: async (binding: any) => {
+      if (!copy) assert.ok(!gone() || (actual && copies.has(point + '0')), 'the only copy was lost before staging');
+      copy = binding.retainedName;
+    },
+    verifyRetainedRuntime: async (binding: any) => { assert.ok(copy && binding.retainedName === copy); },
+    deleteRetainedRuntime: async () => { copy = undefined; },
+  };
+  const admission = {
+    '@/lib/market/metadata': io, './store': { getAdmissionPolicy: async () => policy,
+      getAdmissionSnapshot: async () => ({ policy, principals: [{ id: FOREIGN, active: true }] }) },
+    '@/lib/identity/internal-api': { identityOperation: (name: keyof typeof ops) => ops[name] },
+    './retained-runtime': runtime, './retained-answer': retainedAnswer,
+    '../market/removal-inventory': inspection, '../market/missing-data': missingData,
+    '@/lib/incus/server': server, '@/lib/identity/store': { identitySql: (s: string) => s },
+    '@/lib/market/engine-helpers': { getContainerName },
+    '../../../../shared/admission': require('../../shared/admission'),
+    './runtime-ownership': { verifyRuntimeOwnership: async (binding: any, allowAbsent: boolean) => assert.ok(!gone() || copies.has(binding.name) || allowAbsent) },
+    '@/lib/market/storage': storage,
+  };
+  const data = loadModule('lib/admission/retained-data.ts', admission);
+  const lifecycle = loadModule('lib/admission/lifecycle.ts', { ...admission, './retained-data': data });
+  let warning = '';
+  const operations = loadModule('lib/market/update-operations.ts', {
+    '@/lib/health/issues': { observeIssue: async (issue: any) => { warning = issue.body; } },
+  });
+  const provider = loadModule('lib/market/update-provider.ts', {
+    './metadata': { ...io, listInstalledApps: async () => [current] },
+    './update-workspace': { updateDigest, AppUpdateWorkspace },
+    './update-journal': { updateResourceKey },
+    './frozen-manifest': { readFrozenUpdateManifest: async () => manifest },
+    './update-postgres': { ...postgresUpdate, incusAppUpdatePostgresIO: (runtime: any) => ({ ...pg.io, runtime }) },
+    '@/lib/caddy/servers': { routeServers: () => [] }, '@/lib/caddy/client': { getConfig: async () => ({}) },
+    '@/lib/caddy/serial': { withCaddyMutation: (work: any) => work() },
+    '@/lib/incus/snapshot': {
+      containerState: async (name: string) => name === db.scope || (fault === 'running original' && name === 'app-foo') || (fault === 'running' && name === point + '1') ? 'Running' : 'Stopped',
+      deleteInstance: async (name: string) => {
+        assert.ok(copies.delete(name));
+        if (!copies.size) {
+          released++;
+          if (scenario.includes('failed create')) throw Error('lost cleanup acknowledgement');
+        }
+      },
+    },
+    '@/lib/incus/server': { incusRequest: async (_method: string, route: string) => {
+      const name = route.split('/').at(-1)!;
+      if (fault === 'timeout') throw Error('timeout');
+      if (name === 'app-foo' && canonical && !gone()) return { type: 'sync', metadata: { name,
+        config: fault === 'foreign original' ? { ...config, 'user.youeye.installation_id': FOREIGN } : config } };
+      if (!copies.has(name)) return { type: 'error', error_code: 404 };
+      return { type: 'sync', metadata: { name, expanded_devices: {}, config: { ...config,
+        'user.youeye.update_source': 'app-foo', 'user.youeye.update_operation': id,
+        ...(fault === 'foreign copy' && name === point + '1' ? { 'user.youeye.installation_id': FOREIGN } : {}) } } };
+    } },
+  });
+  const realRemoval = loadModule('lib/market/update-removal.ts', {
+    '../vault/store': { VAULT_BASE_DIR: '/fixture-only', vaultStoreAt: () => ({ removeApp: async () => {} }) },
+    './update-provider': provider, './update-operations': operations, './metadata': io,
+    './update-admission': await import('../src/lib/market/update-admission'),
+    '../health/issues': { resolveIssue: async (name: string) => { issue = name; } },
+    '../admission/retained-data': data, '../admission/lifecycle': lifecycle,
+    '../health/incomplete-data': { reportIncompleteData: async () => {} },
+  });
+  const { finishVerifiedRemoval } = loadModule('lib/market/update-removal.ts', {
+    '../vault/store': { VAULT_BASE_DIR: '/fixture-only', vaultStoreAt: () => ({ removeApp: async () => {} }) },
+    '../admission/retained-data': data, '../admission/lifecycle': lifecycle, '../health/incomplete-data': { reportIncompleteData: async () => {} },
+  });
+  const waitingKeep = async () => {
+    assert.ok(gone() && copy && released === 1);
+    await assert.rejects(f.uninstaller.uninstallApp('foo', { recoveryId: 'waiting' }), /executor busy/);
+  };
+  const f = uninstallFixture({
+    duringRoutes: scenario === 'intact' || scenario === 'keep before drop' ? waitingKeep : undefined,
+    duringVerification: scenario === 'keep during verification' ? async () => {
+      if (!retained) await waitingKeep();
+    } : undefined,
+    recoveryModules: {
+      './metadata': io, '@/lib/admission/retained-data': data, '@/lib/admission/lifecycle': lifecycle,
+      './storage': storage, '../incus/server': server, './removal-inventory': inspection,
+      './update-removal': { removeAfterFailedRecovery: async (app: string, op: string, work: any) => {
+        if (op === 'waiting') throw Error('executor busy');
+        if (actual) return realRemoval.removeAfterFailedRecovery(app, op, work, new AppUpdateJournalStore(directory));
+        return removeAfterFailedRecovery(app, op, recovery => work({ ...recovery, missingRoots: async () => new Map() }),
+          new AppUpdateJournalStore(directory), async () => { released++; }, async name => { issue = name; },
+          lease => finishVerifiedRemoval(lease, async () => io));
+      } },
+    },
+  });
+  function gone() { return (actual && !canonical) || f.incus.effects.some(effect => effect.method === 'DELETE' && effect.route.endsWith('/app-foo')); }
+  current = { ...f.metadata(), storageVolumes: volumes, installedVersion: '1', databaseMode: dbApp ? 'shared' : 'none',
+    databasePasswordFile: 'secrets/db_password' };
+  const route = loadModule('app/api/market/uninstall/route.ts', {
+    'next/server': { NextResponse: { json: Response.json } },
+    '@/lib/auth/rbac': { requireAdmin: async () => ({}) }, '@/lib/auth/session': { verifyCSRFToken: async () => true },
+    '@/lib/market/uninstaller': f.uninstaller, '@/lib/events/emitter': { emitEvent() {} },
+    '@/lib/market/install-tracker': { logOperationFailure() {} }, '@/lib/market/update-admission': freeLifecycle,
+    '@/lib/http/lifecycle-busy': { isLifecycleBusy: () => false },
+    '@/lib/market/app-queue': { holdAppJobs: () => ({ cancel: () => [], release() {} }) },
+    '@/lib/market/update-removal': { pendingRemovalUpdate: () => store.read(id) },
+  }, { Error });
+  async function remove(keep = true) {
+    const result = await route.POST(new Request('https://example.test', { method: 'POST',
+      body: JSON.stringify({ appId: 'foo', ...(!keep ? { keepData: false } : {}) }) }));
+    return result.json();
+  }
+  await assert.rejects(inspection.inspectRemovalInventory({ ...current,
+    storageVolumes: [...volumes, { ...volumes[0], pool: 'other' }] }), /ambiguous/);
+  if (!actual) pg.state.data = row;
+  async function interruptCleanup(keep: boolean) {
+    const interrupted = await remove(keep);
+    assert.match(interrupted.errors.join(), /lost cleanup acknowledgement/);
+    assert.equal(store.read(id).steps.find(s => s.id === 'remove-checkpoints')?.state, 'intent');
+    assert.ok(store.isReserved(db) && copy && !copies.size);
+    assert.deepEqual(workspace.get('postgres-dump'), pg.state.dumped);
+  }
+  const expected = ['committed', 'rolled back'].includes(scenario) ? 'newer data' : row;
+  if (actual) {
+    if (scenario === 'failed create' || canonical) {
+      for (fault of canonical ? ['running original', 'foreign original'] : ['timeout', 'foreign copy', 'running', 'catalog']) {
+        const drops = pg.state.dropCount;
+        const refused = await remove();
+        assert.equal(pg.state.dropCount, drops);
+        assert.ok(!refused.success && !retained && store.isReserved(db), JSON.stringify(refused));
+        assert.equal(copies.size, 2);
+      }
+      fault = '';
+    }
+    if (!deleting && expected === row) {
+      const refused = await remove();
+      assert.equal(refused.code, 'recovery_required', JSON.stringify(refused));
+      assert.match(refused.error, /PostgreSQL.*remove foo --keep-data/);
+      assert.equal(warning, refused.error);
+      assert.ok(!retained && store.isReserved(db) && !store.read(id).cleanupComplete);
+      assert.deepEqual(workspace.get('postgres-dump'), pg.state.dumped);
+      if (scenario === 'failed drop') {
+        const bundle = workspace.get('postgres-security-bundle');
+        assert.deepEqual(bundle.subarray(bundle.indexOf(10) + 1), pg.securitySql);
+      } else assert.deepEqual(workspace.get('postgres-security-bytes'), pg.securitySql);
+    }
+    if (deleting) {
+      if (scenario === 'delete after failed create') await interruptCleanup(false);
+      const result = await remove(false);
+      if (scenario === 'delete after failed create') {
+        assert.ok(result.success && !role && !pg.state.exists && !copy && !copies.size, JSON.stringify(result));
+        assert.ok(!store.isReserved(db) && store.read(id).cleanupComplete);
+        assert.throws(() => workspace.get('postgres-dump'));
+        return;
+      }
+      assert.ok(result.keptForKeepRequest && store.isReserved(db) && role, JSON.stringify(result));
+      assert.deepEqual(workspace.get('postgres-dump'), pg.state.dumped);
+    }
+    pg.state.failScript = undefined;
+    pg.state.failSql = undefined;
+    if (canonical) {
+      const saved = workspace.get('postgres-security');
+      const drops = pg.state.dropCount;
+      await rm(path.join(workspace.directory, 'postgres-security'));
+      assert.equal((await remove()).code, 'recovery_required');
+      workspace.put('postgres-security', Buffer.from('null'));
+      assert.equal((await remove()).code, 'recovery_required');
+      assert.equal(pg.state.dropCount, drops);
+      assert.deepEqual(workspace.get('postgres-security-bytes'), pg.securitySql);
+      workspace.put('postgres-security', saved);
+    }
+    if (scenario === 'lost import acknowledgement') {
+      pg.state.failSql = sql => sql.includes('DO $clear$');
+      assert.equal((await remove()).code, 'recovery_required');
+      assert.equal(pg.state.data, row);
+      assert.ok(!retained && store.isReserved(db));
+      pg.state.failSql = undefined;
+    }
+  } else {
+    const first = await remove(false);
+    assert.equal(first.success, false, JSON.stringify(first));
+    if (!['volume', 'explicit delete'].includes(scenario)) assert.equal(first.keptForKeepRequest, true);
+    assert.ok(store.isReserved(resource));
+    assert.ok(current.removalRoots.map.state === 'ready' && !retained);
+    assert.ok(!f.calls.includes('secrets:foo'));
+    assert.equal(bytes.get('second'), scenario === 'keep during verification' ? undefined : 'original-second');
+    assert.equal(role, dbApp);
+    if (scenario === 'explicit delete') {
+      allowFinalDelete = true;
+      const retried = await remove(false);
+      assert.equal(retried.success, true, JSON.stringify(retried));
+      assert.equal(bytes.size, 0);
+      assert.ok(!current && !retained && !copy && !store.isReserved(resource));
+      assert.equal(store.read(id).verifiedRemoval?.keepData, false);
+      return;
+    }
+    for (fault of ['pool', ...(bytes.size ? ['owner'] : []), ...(dbApp ? ['catalog', 'foreign'] : [])]) {
+      const refused = await remove();
+      assert.ok(!refused.success && !retained && policy.state === 'ready', JSON.stringify(refused));
+      assert.ok(store.isReserved(resource));
+    }
+    fault = '';
+  }
+  const interrupted = await remove();
+  assert.match(interrupted.errors.join(), /interrupted after publishing/);
+  const imports = pg.state.restoreCount;
+  if (actual && scenario !== 'keep during drop') {
+    assert.equal(pg.state.data, expected);
+    assert.ok(pg.catalog.allowConnections && pg.catalog.connectionLimit === -1);
+    assert.ok(store.read(id).steps.some(s => s.id === 'keep-postgres' && s.state === 'completed'));
+    if (expected === row) assert.equal(pg.state.currentSecurity, pg.securitySql.toString());
+    else assert.equal(imports, 0);
+  }
+  assert.ok(store.isReserved(resource));
+  if (scenario === 'failed create') await interruptCleanup(true);
+  const result = await remove();
+  assert.equal(result.success, true, JSON.stringify(result));
+  assert.equal(current, null);
+  assert.equal(retained.removalRoots, undefined);
+  assert.equal(pg.state.restoreCount, imports);
+  if (actual) {
+    assert.equal(copies.size, 0);
+    assert.throws(() => workspace.get('postgres-dump'));
+    assert.ok(!store.isReserved(db));
+  }
+  const lost = scenario === 'intact' || (actual && scenario !== 'keep during drop') ? undefined : dbApp ? { volumes: [], database: true } : { volumes: scenario === 'keep during verification' ? ['first', 'second'] : ['first'] };
+  assert.deepEqual(retained.missingData, lost);
+  assert.equal(retained.retainedRoots.state, lost ? 'incomplete' : 'ready');
+  assert.equal(retained.retainedRoots.roots[0].retainedName, copy);
+  assert.equal(released, 1);
+  assert.equal(issue, 'app.foo.update-recovery');
+  const receipt = store.read(id);
+  assert.ok(receipt.verifiedRemoval?.keepData && receipt.cleanupComplete && receipt.endedByRemovalAt);
+  assert.deepEqual(receipt.verifiedRemoval.missingData, lost);
+  assert.equal(receipt.phase, 'cleanup');
+  assert.equal(store.isReserved(resource), false);
+  const adopt = () => data.prepareRetainedAdoption({ metadata: { id: 'foo' }, integration: 'basic', version: '1',
+    containers: [{ name: 'main', type: 'oci' }], database: dbApp ? { mode: 'shared', name: 'foo', user: 'foo' } : undefined },
+  { adoptRetainedData: true, admissionActorId: FOREIGN });
+  if (!lost) {
+    assert.equal((await adopt()).retainedRuntimes['app-foo'].name, copy);
+  } else {
+    assert.match(result.message, dbApp ? /missing: database/ : /missing: volume first/);
+    await assert.rejects(adopt(), /whole-box backup/);
+  }
+  const archive = loadModule('lib/backup/retained-apps.ts', {
+    '@/lib/market/metadata': io, '@/lib/admission/retained-data': data,
+    '@/lib/admission/retained-runtime': { ...runtime, runtimeExists: async () => false },
+    '@/lib/admission/lookups': { retainedPolicyApps: async () => ['foo'] },
+    '@/lib/market/storage': { listStorageLocations: async () => [{ id: 'default' }] },
+    './storage-connected': { assertStorageConnected: async () => {} },
+    '../market/removal-inventory': inspection,
+    'node:fs/promises': { ...require('node:fs/promises'), readFile: async (file: string, encoding: string) =>
+      file.endsWith('secrets/db_password') ? 'fixture' : require('node:fs/promises').readFile(file, encoding) },
+    './postgres': { ...postgres, dumpPostgresDatabase: async () => {
+        assert.ok(!lost && pg.state.exists && role && pg.catalog.allowConnections);
+        return Buffer.from(pg.state.data);
+      }, replacePlatformAppDatabase: async ({ dump }: any) => {
+        pg.state.data = dump.toString();
+        pg.state.exists = role = true;
+      },
+      restoreIncompleteAppDatabase: async (options: any) => {
+        assert.equal(options.dump, undefined);
+        assert.equal(options.password, 'fixture');
+        role = true;
+      } },
+    '@/lib/spine/client': { spineClient: {
+      prepareIncusRecovery: async () => {
+        for (const [name, value] of saved) bytes.set(name, value);
+        return { status: 'prepared', runtimes: [{ name: copy, type: 'lxd', archive_path: 'root.tar' }] };
+      }, importIncusInstance: async ({ name }: any) => assert.equal(name, copy),
+    } },
+  });
+  const staged = await archive.stageRetainedApps(directory);
+  const saved = new Map<string, string>(staged.volumes.map((v: any) => [v.name, bytes.get(v.name)]));
+  assert.deepEqual([...saved], [...bytes]);
+  assert.equal(saved.size, dbApp ? 2 : scenario === 'keep during verification' ? 0 : 1);
+  await mkdir(path.join(directory, 'incus'));
+  await writeFile(path.join(directory, 'incus/recovery.json'), JSON.stringify({
+    schema: 'youeye.backup.incus.v1', runtimes: staged.runtimes, volumes: staged.volumes }));
+  bytes.clear();
+  role = false;
+  pg.state.exists = false;
+  pg.state.data = '';
+  retained = null;
+  await archive.restoreRetainedApps(directory, await archive.readRetainedAppInventory(directory));
+  assert.deepEqual([...bytes], [...saved]);
+  assert.equal(role, dbApp);
+  assert.deepEqual(retained.missingData, lost);
+  if (lost) {
+    assert.equal(retained.retainedRoots.state, 'incomplete');
+    await assert.rejects(adopt(), /whole-box backup/);
+  } else {
+    assert.ok((await adopt()).skipDatabase);
+    assert.equal(pg.state.data, expected);
+  }
+  await archive.stageRetainedApps(directory);
+});
+
+test('Health rebuilds the incomplete-data warning after restore and clears only a resolved loss', async () => {
+  let inventory = [{ appId: 'demo', retainedRoots: { state: 'incomplete' }, missingData: { volumes: ['demo-data'], database: true } }];
+  const issues = new Map<string, any>([['app.other.update-recovery', { id: 'app.other.update-recovery' }]]);
+  const health = loadModule('lib/health/incomplete-data.ts', {
+    '../market/metadata': { listRetainedApps: async () => inventory },
+    '../market/missing-data': missingData,
+    './issues': {
+      observeIssue: async (issue: any) => issues.set(issue.id, issue),
+      listIssues: async () => [...issues.values()],
+      resolveIssue: async (id: string) => issues.delete(id),
+    },
+  });
+  await health.syncIncompleteDataIssues();
+  const warning = issues.get('market.incomplete-data.demo');
+  assert.equal(warning.severity, 'warning');
+  assert.match(warning.body, /volume demo-data, database/);
+  assert.match(warning.body, /whole-box backup/);
+  inventory = [];
+  await health.syncIncompleteDataIssues();
+  assert.deepEqual([...issues.keys()], ['app.other.update-recovery']);
+});
+
+for (const scenario of ['snapshot failure', 'stopped database', 'attached keep', 'attached delete',
+  'keep before volume', 'keep during volume', 'unknown delete', 'delete still present', 'committed', 'rolled back'] as const)
+test(`app-owned PostgreSQL removal, restart and whole-box restore: ${scenario}`, async t => {
+  const { AppUpdateJournalStore, updateResourceKey } = await import('../src/lib/market/update-journal');
+  const { DB, VOLUME, movingApp } = await import('./fixtures/moving-app');
+  const { DATABASE_MOVE_STAGES, DATABASE_MOVE_STAGING_DEVICE } = await import('../src/lib/market/update-database-move');
+  const { loadUpdateProvider, realOperations } = await import('./fixtures/update-provider-harness');
+  const directory = await mkdtemp(path.join(tmpdir(), 'market-engine-removal-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = new AppUpdateJournalStore(directory);
+  const hash = 'b'.repeat(64);
+  const source = { manifestSHA256: hash, artifactSHA256: [hash] };
+  let held!: ReturnType<typeof store.create>;
+  const committed = scenario === 'committed';
+  const rolledBack = scenario === 'rolled back';
+  const attached = !(committed || rolledBack || scenario === 'snapshot failure' || scenario === 'stopped database');
+  const deleting = ['attached delete', 'keep before volume', 'keep during volume', 'unknown delete', 'delete still present'].includes(scenario);
+  const row = 'rows-1|items=42';
+  const app = await movingApp({ faults: new Set(committed ? [] : ['restore']) }, f => {
+    f.incus.volumes.get(VOLUME)!.data = row;
+    for (const r of f.record.resources) Object.assign(r, { ownerAppId: 'fixture' });
+    f.record.resources.push({ kind: 'app', scope: 'market', name: 'fixture', mutable: false, ownerAppId: 'fixture' } as any);
+    if (scenario === 'stopped database') {
+      f.record.originalRunning[DB] = false;
+      f.incus.instances.get(DB)!.status = 'Stopped';
+    }
+    const plan = Buffer.from(JSON.stringify(f.plan));
+    f.payloads.set('plan', plan);
+    held = store.create({ appId: 'fixture', source, target: source, metadataBeforeSHA256: updateDigest(plan),
+      resources: f.record.resources as any, originalRunning: f.record.originalRunning });
+    f.record.id = held.snapshot().id;
+  });
+  const { incus, staging, record, engine } = app;
+  const { id } = record;
+  const workspace = new AppUpdateWorkspace(directory, id);
+  const resource = held.snapshot().resources.find(r => r.name === VOLUME)!;
+  const pgdata = incus.volumes.get(VOLUME)!;
+  const originalImage = 'image-' + DB;
+  const dump = () => incus.volumes.get(staging)?.data;
+  held.intent('initialize-recovery-plan');
+  held.complete('initialize-recovery-plan');
+  held.transition('quiescing');
+  held.transition('checkpointing');
+  for (const point of record.checkpoints) held.checkpoint(point);
+  held.transition('prepared');
+  held.transition('applying');
+  for (const stage of DATABASE_MOVE_STAGES) {
+    held.intent('database-move-' + stage);
+    if (stage === 'restore' && !committed) {
+      await assert.rejects(app.stage(stage), /simulated restore failure/);
+      break;
+    }
+    await app.stage(stage);
+    held.complete('database-move-' + stage);
+  }
+  for (const [key, bytes] of app.payloads) workspace.put(key, bytes);
+  assert.equal(dump(), row);
+  assert.equal(pgdata.data, committed ? 'pg18:' + row : 'pg18:fresh');
+  let fault = attached ? 'copy' : 'snapshot';
+  let warning = '';
+  let resolved = '';
+  let current: any = structuredClone(app.plan.metadata);
+  let retained: any;
+  let interruptClosure = true;
+  let interruptUnlink = true;
+  const unlink = async () => {
+    current = null;
+    if (interruptUnlink) { interruptUnlink = false; throw Error('after unlink'); }
+  };
+  const io = {
+    readInstallMetadata: async () => structuredClone(current),
+    saveInstallMetadata: async (m: any) => { current = structuredClone(m); },
+    readRetainedInstallMetadata: async () => structuredClone(retained),
+    saveRetainedInstallMetadata: async (m: any) => { retained = structuredClone(m); },
+    removeInstallMetadataRecord: unlink, removeInstallMetadata: unlink,
+    listRetainedApps: async () => retained ? [structuredClone(retained)] : [],
+  };
+  const send = incus.incusRequest;
+  const askKeep = async () => {
+    await assert.rejects(f.uninstaller.uninstallApp('fixture', { recoveryId: 'waiting' }), /executor busy/);
+  };
+  incus.incusRequest = async (method, url, body) => {
+    const stageDisk = url.endsWith('/' + staging);
+    const dataDisk = url.endsWith('/' + VOLUME);
+    if (fault === 'copy' && method === 'POST' && url === '/1.0/instances') throw Error('copy failed');
+    if (fault === 'snapshot' && dataDisk && body?.restore) throw Error('snapshot failed');
+    if (fault === 'timeout' && stageDisk) throw Error('staging unreachable');
+    if (fault === 'delete still present' && dataDisk && method === 'DELETE') throw Error('volume busy');
+    const result = await send(method, url, body);
+    if (fault === 'foreign user' && stageDisk) result.metadata.used_by.push('/1.0/instances/foreign');
+    if (fault === 'foreign label' && stageDisk) result.metadata.config['user.youeye.installation_id'] = FOREIGN;
+    if (fault === 'lost detach' && method === 'PUT' && url.endsWith('/' + DB)
+      && !body.devices[DATABASE_MOVE_STAGING_DEVICE]) throw Error('lost detach acknowledgement');
+    if (fault === 'lost restore' && dataDisk && body?.restore) throw Error('lost restore acknowledgement');
+    if (fault === 'keep before volume' && method === 'PUT' && url.endsWith('/' + DB) && !body.devices.pgdata) await askKeep();
+    if (method === 'DELETE' && dataDisk) {
+      if (fault === 'keep during volume') await askKeep();
+      if (fault === 'unknown delete') throw Error('lost delete acknowledgement');
+    }
+    if (method === 'DELETE' && stageDisk && fault === 'lost cleanup') throw Error('lost cleanup acknowledgement');
+    return result;
+  };
+  // Route, provider and retained roots see the same Incus. Only the transport
+  // and external services are faked. Reopen the on-disk receipt on each request.
+  const server = { incusRequest: incus.incusRequest, execShell: async (name: string, script: string) => {
+    const answer = await engine.execShell(name, script);
+    if (fault === 'empty snapshot' && script.includes('global/pg_control')) answer.stdout = '';
+    if (fault === 'different cluster' && script.includes('pg_control_system()')) answer.stdout = '7532842719100000002';
+    if (fault === 'wrong version') answer.stdout = answer.stdout.replace('version|140019', 'version|180001');
+    if (fault === 'missing row') answer.stdout = answer.stdout.replace('public.albums|1', 'public.albums|0');
+    return answer;
+  } };
+  const storage = loadModule('lib/market/storage.ts', {
+    '../incus/server': server, '../incus/operations': { waitForIncusOperation: async () => {} }, './update-admission': freeLifecycle,
+  });
+  const inspection = loadModule('lib/market/removal-inventory.ts', { './storage': storage });
+  const provider = loadUpdateProvider(incus, {
+    './metadata': io, './update-workspace': { updateDigest, AppUpdateWorkspace }, './update-journal': { updateResourceKey },
+    './storage': storage, '@/lib/incus/server': server, './health': { waitForPostgresHealth: async () => true },
+    '@/lib/caddy/servers': { routeServers: () => [] }, '@/lib/caddy/client': { getConfig: async () => ({}) },
+    '@/lib/caddy/serial': { withCaddyMutation: (work: any) => work() },
+    './installed-apps': { restoreInstalledAppUpdateState: async () => {} }, './ui-manifest-sync': { syncAppManifestObjectToUI: async () => {} },
+  });
+  const rollback = new provider.IncusAppUpdateProvider(undefined, directory);
+  rollback.ingress = async () => {};
+  if (committed) {
+    held.transition('verifying');
+    held.commit(hash);
+    current.installedVersion = app.target.version;
+  } else {
+    held.transition('recovering');
+    if (rolledBack) {
+      fault = '';
+      await rollback.restore(held.snapshot());
+      held.complete('database-move-restore');
+      held.rolledBack();
+      pgdata.data = 'rows-after-rollback|items=43';
+    } else {
+      await assert.rejects(rollback.restore(held.snapshot()), attached ? /copy failed/ : /snapshot failed/);
+      held.recoveryRequired('restore-failed');
+    }
+  }
+  held.failedRecovery('restore');
+  held.release();
+  for (const instance of incus.instances.values()) instance.status = 'Stopped';
+  app.events.length = 0;
+  const policy = { state: 'ready', installationId: INSTALLATION, ownerId: FOREIGN };
+  const owners = Object.fromEntries(app.containers.map(name => ['runtime:' + name, FOREIGN]));
+  const resources = [...Object.keys(owners), ...app.plan.metadata.storageVolumes.map(v => 'volume:' + v.name)]
+    .map(resource_id => ({ resource_id, owner_id: FOREIGN, declaration: { appId: 'fixture', installationId: INSTALLATION } }));
+  const ops = {
+    'admission.runtimeOwners': async () => owners,
+    'admission.retainedResources': async () => resources,
+    'admission.installationResources': async () => resources,
+    'admission.retainAdmissionOnUninstall': async (_app: string, keep: boolean) => { policy.state = keep ? 'retained' : 'deleted'; },
+  };
+  const runtime = loadModule('lib/admission/retained-runtime.ts', {
+    '@/lib/incus/server': server, '../../../../shared/admission': require('../../shared/admission'),
+  });
+  const admission = {
+    '@/lib/market/metadata': io, './store': { getAdmissionPolicy: async () => policy,
+      getAdmissionSnapshot: async () => ({ policy, principals: [{ id: FOREIGN, active: true }] }) },
+    '@/lib/identity/internal-api': { identityOperation: (name: keyof typeof ops) => ops[name] },
+    './retained-runtime': runtime, './retained-answer': retainedAnswer,
+    '../market/removal-inventory': inspection, '../market/missing-data': missingData,
+    '@/lib/market/engine-helpers': { getContainerName }, '../../../../shared/admission': require('../../shared/admission'),
+    './runtime-ownership': loadModule('lib/admission/runtime-ownership.ts', { '@/lib/incus/server': server, '../../../../shared/admission': require('../../shared/admission') }),
+    '@/lib/market/storage': storage,
+  };
+  const data = loadModule('lib/admission/retained-data.ts', admission);
+  const lifecycle = loadModule('lib/admission/lifecycle.ts', { ...admission, './retained-data': data });
+  const operations = loadModule('lib/market/update-operations.ts', {
+    '@/lib/health/issues': { observeIssue: async (issue: any) => { warning = issue.body; } },
+  });
+  const removal = loadModule('lib/market/update-removal.ts', {
+    '../vault/store': { VAULT_BASE_DIR: '/fixture-only', vaultStoreAt: () => ({ removeApp: async () => {} }) },
+    './update-provider': provider, './update-operations': operations, './metadata': io,
+    './update-admission': await import('../src/lib/market/update-admission'),
+    '../health/issues': { resolveIssue: async (name: string) => { resolved = name; } },
+    '../admission/retained-data': data, '../admission/lifecycle': lifecycle, '../health/incomplete-data': { reportIncompleteData: async () => {} },
+  });
+  const f = uninstallFixture({ recoveryModules: {
+    '../bridges/suggestions': { forgetSuggestionsForApp: async () => {} },
+    '@/lib/bridges/link-manager': { requestLinkReconcile() {} },
+    '@/lib/pointer/app-providers': { requestAppProviderReconcile() {} },
+    './metadata': io, './instance-ownership': loadModule('lib/market/instance-ownership.ts', {
+      '../incus/server': server, '../incus/operations': realOperations(server),
+    }),
+    '../infrastructure/oci-deployer': { containerExists: async (name: string) => incus.instances.has(name) },
+    './update-provider': provider, '@/lib/admission/retained-data': data, '@/lib/admission/lifecycle': lifecycle,
+    './storage': storage, './removal-inventory': inspection,
+    './update-removal': { removeAfterFailedRecovery: async (name: string, op: string, work: any) => {
+      if (op === 'waiting') throw Error('executor busy');
+      return removal.removeAfterFailedRecovery(name, op, work, new AppUpdateJournalStore(directory),
+        undefined, undefined, async (lease: any) => {
+          if (interruptClosure) { interruptClosure = false; throw Error('before closure'); }
+          return removal.finishVerifiedRemoval(lease);
+        });
+    } },
+  } });
+  const route = loadModule('app/api/market/uninstall/route.ts', {
+    'next/server': { NextResponse: { json: Response.json } },
+    '@/lib/auth/rbac': { requireAdmin: async () => ({}) }, '@/lib/auth/session': { verifyCSRFToken: async () => true },
+    '@/lib/market/uninstaller': f.uninstaller, '@/lib/events/emitter': { emitEvent() {} },
+    '@/lib/market/install-tracker': { logOperationFailure() {} }, '@/lib/market/update-admission': freeLifecycle,
+    '@/lib/http/lifecycle-busy': { isLifecycleBusy: () => false },
+    '@/lib/market/app-queue': { holdAppJobs: () => ({ cancel: () => [], release() {} }) },
+    '@/lib/market/update-removal': { pendingRemovalUpdate: () => store.read(id) },
+  }, { Error });
+  const remove = async (keep = true) => (await route.POST(new Request('https://example.test', { method: 'POST',
+    body: JSON.stringify({ appId: 'fixture', ...(!keep ? { keepData: false } : {}) }) }))).json();
+  const saved = () => {
+    assert.equal(dump(), row);
+    assert.equal(pgdata.snapshots.get('update-' + id)?.data, row);
+    assert.ok(store.isReserved(resource) && !store.read(id).verifiedRemoval && !resolved);
+  };
+  const refused = async (keep = true) => {
+    const result = await remove(keep);
+    assert.equal(result.code, 'recovery_required', JSON.stringify(result));
+    assert.match(result.error, /PostgreSQL.*remove fixture --keep-data/);
+    assert.equal(warning, result.error);
+    assert.ok(!retained && policy.state === 'ready');
+    saved();
+  };
+  if (attached) {
+    const db = incus.instances.get(DB)!;
+    assert.ok(db.expanded_devices[DATABASE_MOVE_STAGING_DEVICE]);
+    if (scenario === 'attached keep') {
+      incus.volumes.get('ye-fixture-main-data')!.data = 'photos-2';
+      db.status = 'Running';
+      await refused();
+      db.status = 'Stopped';
+      const device = db.expanded_devices[DATABASE_MOVE_STAGING_DEVICE];
+      device.pool = 'foreign';
+      await refused();
+      device.pool = 'default';
+    }
+    for (fault of ['timeout', 'foreign label', 'foreign user']) await refused(!deleting);
+    assert.ok(db.expanded_devices[DATABASE_MOVE_STAGING_DEVICE]);
+    fault = 'lost detach';
+    await refused(!deleting);
+    assert.ok(!db.expanded_devices[DATABASE_MOVE_STAGING_DEVICE]);
+    assert.equal(store.read(id).steps.find(s => s.id === 'detach-move-staging')?.state, 'intent');
+  } else if (!committed && !rolledBack) {
+    await refused();
+    assert.equal(pgdata.data, 'pg18:fresh');
+    fault = 'lost restore';
+    await refused();
+    assert.equal(pgdata.data, row);
+    assert.equal(store.read(id).steps.find(s => s.id === 'keep-own-postgres')?.state, 'intent');
+    if (scenario === 'snapshot failure') {
+      for (fault of ['different cluster', 'wrong version', 'missing row']) await refused();
+      // Restart while an isolated verification runtime was still running.
+      const probe = [...incus.instances.values()].find(i => i.config['user.youeye.removal_probe'] === id)!;
+      assert.equal(probe.status, 'Stopped');
+      probe.status = 'Running';
+    } else {
+      // A legacy receipt has no stored counts. Never let initdb run on an
+      // empty snapshot, and verify the original image and cluster on retry.
+      workspace.put('database-move', Buffer.from(JSON.stringify({ schema: 'youeye.app-database-move.v1' })));
+      incus.instances.delete(DB);
+      fault = 'empty snapshot';
+      await refused();
+      assert.equal(app.events.filter(e => e.startsWith('start:')).length, 1, 'only the idle check ran');
+    }
+  }
+  const lost = scenario === 'keep during volume' || scenario === 'unknown delete';
+  const keep = scenario !== 'attached delete';
+  if (deleting && keep) {
+    fault = scenario;
+    const attempt = await remove(false);
+    assert.ok(!attempt.success && !retained && current.removalRoots?.map.state === 'ready', JSON.stringify(attempt));
+    assert.equal(incus.volumes.has(VOLUME), !lost);
+    assert.equal(dump(), row);
+    if (!lost) saved();
+    if (scenario === 'delete still present') {
+      // An older interrupted deletion staged the new root before reverting.
+      const root = current.removalRoots.map.roots.find((r: any) => r.sourceName === DB);
+      const stale = incus.instances.get(root.retainedName)!;
+      stale.config['image.id'] = stale.config['volatile.base_image'] = 'rebuilt-' + DB;
+    }
+  }
+  if (scenario.startsWith('attached')) {
+    fault = 'lost cleanup';
+    const failed = await remove(keep);
+    assert.equal(failed.code, 'recovery_required', JSON.stringify(failed));
+    assert.ok(!incus.volumes.has(staging) && store.isReserved(resource));
+    assert.equal(store.read(id).steps.find(s => s.id === 'remove-checkpoints')?.state, 'intent');
+  }
+  fault = '';
+  const open = await remove(keep);
+  assert.match(open.errors.join(), /before closure/);
+  assert.ok(store.isReserved(resource) && store.read(id).verifiedRemoval && !resolved);
+  const unlinked = await remove(keep);
+  assert.match(unlinked.errors.join(), /after unlink/);
+  assert.ok(!current && store.isReserved(resource) && !resolved);
+  const done = await remove(keep);
+  assert.ok(done.success, JSON.stringify(done));
+  assert.ok(!current && !store.isReserved(resource) && store.read(id).endedByRemovalAt && store.read(id).cleanupComplete);
+  assert.equal(resolved, 'app.fixture.update-recovery');
+  assert.ok(!incus.volumes.has(staging) && ![...incus.instances.keys()].some(n => n.startsWith('ye-rollback')));
+  assert.throws(() => workspace.get('plan'));
+  if (!keep) {
+    assert.ok(!retained && !incus.volumes.size && !incus.instances.size);
+    return;
+  }
+  assert.equal(retained.retainedRoots.state, lost ? 'incomplete' : 'ready');
+  if (lost) assert.deepEqual(retained.missingData.volumes, [VOLUME]);
+  const expected = committed ? 'pg18:' + row : rolledBack ? 'rows-after-rollback|items=43' : row;
+  if (!lost) assert.equal(incus.volumes.get(VOLUME)?.data, expected);
+  assert.equal(incus.volumes.get('ye-fixture-main-data')?.data, 'photos-1');
+  assert.ok(app.events.filter(e => e.startsWith('start:')).every(e => e.startsWith('start:ye-rollback-')));
+  if (committed || rolledBack || lost) assert.ok(!app.events.some(e => e.startsWith('restore:')));
+  else assert.ok(app.events.includes('restore:' + VOLUME) && store.read(id).steps.some(s => s.id === 'keep-own-postgres' && s.state === 'completed'));
+  const manifest = committed ? app.target : app.plan.manifest;
+  const adopt = () => data.prepareRetainedAdoption(manifest, { adoptRetainedData: true, admissionActorId: FOREIGN });
+  const archive = loadModule('lib/backup/retained-apps.ts', {
+    '@/lib/market/metadata': io, '@/lib/admission/retained-data': data, '@/lib/admission/retained-runtime': runtime,
+    '@/lib/admission/lookups': { retainedPolicyApps: async () => ['fixture'] },
+    '@/lib/market/storage': { listStorageLocations: async () => [{ id: 'default' }] },
+    './storage-connected': { assertStorageConnected: async () => {} },
+    '@/lib/spine/client': { spineClient: {
+      prepareIncusRecovery: async () => {
+        for (const v of volumes) incus.volumes.set(v.name, v);
+        return { status: 'prepared', runtimes: roots.map(r => ({ name: r.name, type: 'lxd', archive_path: r.name })) };
+      },
+      importIncusInstance: async ({ name }: any) => incus.instances.set(name, roots.find(r => r.name === name)!),
+    } },
+  });
+  const staged = await archive.stageRetainedApps(directory);
+  const volumes = staged.volumes.map((v: any) => structuredClone(incus.volumes.get(v.name)!));
+  const roots: Array<NonNullable<ReturnType<typeof incus.instances.get>>> = staged.runtimes.map((r: any) => structuredClone(incus.instances.get(r.name)!));
+  await mkdir(path.join(directory, 'incus'));
+  await writeFile(path.join(directory, 'incus/recovery.json'), JSON.stringify({ schema: 'youeye.backup.incus.v1', ...staged }));
+  incus.instances.clear();
+  incus.volumes.clear();
+  retained = undefined;
+  await archive.restoreRetainedApps(directory, await archive.readRetainedAppInventory(directory));
+  if (lost) {
+    await assert.rejects(adopt(), /whole-box backup/);
+    assert.ok(!incus.volumes.has(VOLUME));
+  } else {
+    const adopted = await adopt();
+    const root = retained.retainedRoots.roots.find((r: any) => r.sourceName === DB);
+    assert.equal(adopted.retainedRuntimes[DB].name, root.retainedName);
+    await runtime.copyRetainedRuntime(data.retainedBinding(retained, root), {
+      devices: { pgdata: { type: 'disk', pool: 'default', source: VOLUME, path: '/var/lib/postgresql/data' } },
+    });
+    assert.equal(incus.instances.get(DB)?.config['image.id'], committed ? 'rebuilt-' + DB : originalImage);
+    assert.equal(incus.volumes.get(VOLUME)?.data, expected);
+    assert.equal(incus.instances.get(DB)?.expanded_devices.pgdata?.source, VOLUME);
+    incus.instances.get(DB)!.status = 'Running';
+    const result = await engine.execShell(DB, "psql -d fixture -c 'SELECT n FROM items'");
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout, rolledBack ? '43' : '42');
+  }
 });

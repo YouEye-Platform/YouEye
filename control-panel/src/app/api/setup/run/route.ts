@@ -29,8 +29,9 @@ import { getContainerIP } from '@/lib/incus/container-ip';
 import * as caddy from '@/lib/caddy/client';
 import { withCaddyMutation } from '@/lib/caddy/serial';
 import { isReservedSetupDomain, RESERVED_SETUP_DOMAIN_ERROR } from '@/lib/auth/setup-names';
+import { normalizeDomainName, domainNameProblem } from '@/lib/domain-name';
 import { recordSetupRouteResult } from '@/lib/caddy/setup-result';
-import { setDomainDNS, setIdentityHostDNS } from '@/lib/apps/pihole-api';
+import { writeBoxNamesDns } from '@/lib/apps/box-names-dns';
 import { getIdentityConfig } from '@/lib/identity/config';
 import {
   configureControlPanelIdentitySSO,
@@ -188,10 +189,12 @@ export async function POST(request: NextRequest) {
     if (body.branding_revision !== null && (typeof body.branding_revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.branding_revision))) return new Response('An appearance revision is required', { status: 400 });
     body.site_name_style.mytitle = design.data;
   }
-  // Sanitize domain: strip trailing dots (e.g. "potemk." → "potemk")
-  // Trailing dots produce invalid service URLs like "https://control.potemk."
-  if (body.domain) {
-    body.domain = body.domain.replace(/\.+$/, '');
+  // The server name as it is stored (trimmed, lower-cased, no trailing dots: "home.example." would make service URLs
+  // like "https://control.home.example."), checked as every address change checks it (lib/domain-name.ts).
+  if (typeof body.domain === 'string' && body.domain) {
+    body.domain = normalizeDomainName(body.domain);
+    const domainProblem = domainNameProblem(body.domain);
+    if (domainProblem) return new Response(domainProblem, { status: 400 });
     if (isReservedSetupDomain(body.domain)) return new Response(RESERVED_SETUP_DOMAIN_ERROR, { status: 400 });
   }
   const retryStep = body.retry_step;
@@ -599,11 +602,8 @@ export async function POST(request: NextRequest) {
             try {
               await withRetry(
                 async () => {
-                  await setDomainDNS(domain, hostIP);
                   const identityHost = new URL((await getIdentityConfig()).issuer).hostname;
-                  if (identityHost !== domain && !identityHost.endsWith(`.${domain}`)) {
-                    await setIdentityHostDNS(identityHost, hostIP);
-                  }
+                  await writeBoxNamesDns(domain, hostIP, { identityHost });
                 },
                 3, [0, 2000, 5000],
                 'Pi-Hole DNS'

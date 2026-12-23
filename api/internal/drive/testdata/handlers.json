@@ -1,0 +1,726 @@
+{
+ "people": [
+  "11111111-1111-4111-8111-111111111111",
+  "22222222-2222-4222-8222-222222222222"
+ ],
+ "takes": [
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  {
+   "app": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  {
+   "app": "office",
+   "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://o.example.com:8443",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:65535/a%20b/%C3%A9",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/16"
+   }
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.4/32"
+   }
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/?u=${open.read}"
+    }
+   ]
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "t0",
+      "t1",
+      "t2",
+      "t3",
+      "t4",
+      "t5",
+      "t6",
+      "t7",
+      "t8",
+      "t9",
+      "t10",
+      "t11",
+      "t12",
+      "t13",
+      "t14",
+      "t15",
+      "t16",
+      "t17",
+      "t18",
+      "t19",
+      "t20",
+      "t21",
+      "t22",
+      "t23",
+      "t24",
+      "t25",
+      "t26",
+      "t27",
+      "t28",
+      "t29",
+      "t30",
+      "t31"
+     ],
+     "url": "/?u=${open.read}"
+    }
+   ]
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "c++",
+      "x_1-2"
+     ],
+     "url": "/?u=${open.read}"
+    }
+   ]
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ]
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    }
+   ]
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/?u=${open.read}",
+     "name": "éééééééééééééééééééééééééééééééé",
+     "write": true
+    }
+   ]
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/a?x=${open.save}&n=${open.name}&t=${open.type}"
+    }
+   ]
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/?u=${open.read}",
+     "by": "message",
+     "message": {
+      "ready": {
+       "e": 1
+      },
+      "load": {
+       "t": "<${open.text}> "
+      }
+     }
+    }
+   ]
+  },
+  {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/0"
+    },
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/1"
+    },
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/2"
+    },
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/3"
+    },
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/4"
+    },
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/5"
+    },
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/6"
+    },
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/7"
+    }
+   ]
+  }
+ ],
+ "refuses": {
+  "id": {
+   "app": "Bad App",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "long_id": {
+   "app": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabc",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "http": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "http://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "policy": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com; script-src *",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "nothing": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ]
+  },
+  "discovery_name": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://office:9980/a",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "discovery_query": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/a?b",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "discovery_escape": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/100%/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "discovery_half_escape": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/a%2",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "port": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:99999/a",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "wide": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.0.0.0/8"
+   }
+  },
+  "no_net": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "10.76.0.1",
+    "clients": "10.76.0.0"
+   }
+  },
+  "gateway": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "wopi": {
+    "discovery": "http://10.76.0.5:9980/hosting/discovery",
+    "gateway": "gateway",
+    "clients": "10.76.0.0/27"
+   }
+  },
+  "type": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "T.XT"
+     ],
+     "url": "/?u=${open.read}"
+    }
+   ]
+  },
+  "long_type": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     ],
+     "url": "/?u=${open.read}"
+    }
+   ]
+  },
+  "no_types": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [],
+     "url": "/?u=${open.read}"
+    }
+   ]
+  },
+  "long_url": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ]
+  },
+  "long_bytes": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    }
+   ]
+  },
+  "other_host": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "//evil.example.com/"
+    }
+   ]
+  },
+  "fragment": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/#a"
+    }
+   ]
+  },
+  "variable": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/${open.token}"
+    }
+   ]
+  },
+  "no_messages": {
+   "app": "office",
+   "name": "Office",
+   "icon": "file-text",
+   "origin": "https://office.example.com",
+   "people": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+   ],
+   "files": [
+    {
+     "types": [
+      "txt"
+     ],
+     "url": "/?u=${open.read}",
+     "by": "message"
+    }
+   ]
+  }
+ }
+}

@@ -18,21 +18,26 @@ import * as publicAccess from '../../src/lib/market/public-access';
 import * as usbDevices from '../../src/lib/market/usb-devices';
 import * as gpu from '../../src/lib/market/gpu';
 import * as updateStages from '../../src/lib/market/update-stages';
+import * as householdLines from '../../src/lib/market/household-lines';
 import * as sources from '../../src/lib/market/source';
 import * as routing from '../../src/lib/market/update-routing';
 import * as realVersion from '../../src/lib/version';
 import * as publicAddress from '../../../shared/public-address';
 import type { AppManifest } from '../../src/lib/market/types';
 import { fakeMarketHosts } from './market';
+import * as householdDictionary from '../../src/lib/market/household-dictionary';
 import * as realLog from '../../src/lib/log';
 import * as inputRules from '../../src/lib/market/app-format/inputs';
 import * as appInputs from '../../src/lib/market/app-inputs';
+import * as signInRules from '../../src/lib/market/app-format/sign-in';
+import * as appSignIn from '../../src/lib/market/app-sign-in';
 import * as candidateSeen from '../../src/lib/market/auto-update/seen';
 import * as imageStoreUse from '../../src/lib/incus/image-store-use';
 import * as appRoutes from '../../src/lib/market/app-routes';
 import * as signsOut from '../../src/lib/market/signs-out';
 import * as managedAIRefusal from '../../src/lib/market/managed-ai-refusal';
 import * as installConnectionPairs from '../../src/lib/market/install-connection-pairs';
+import * as bridgeEnvironment from '../../src/lib/bridges/environment';
 
 export const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..', '..');
 const nodeRequire = createRequire(import.meta.url);
@@ -65,6 +70,7 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
   const mod = { exports: {} as Record<string, any> };
   new Function('require', 'exports', 'module', output)((name: string) => {
     if (name in mocks) return mocks[name];
+    if (name === './environment' && file === 'src/lib/bridges/manager.ts') return bridgeEnvironment;
     if (name === '@/lib/log') return realLog; // log-line helpers (who, safeUrl): pure
     if (/^(node:)?(fs|fs\/promises|path|crypto)$/.test(name)) return nodeRequire(name);
     // The shared address checks are pure (node:net only): the real ones, as in production.
@@ -72,8 +78,13 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     // The rules for the values the owner types are pure; the store is read only for kept data (absent here).
     if (/(^|\/)app-format\/inputs$/.test(name)) return inputRules;
     if (/(^|\/)market\/app-inputs$/.test(name)) return appInputs;
+    // So are the rules for the sign-in the owner chooses; its store is read only for a chosen user name.
+    if (/(^|\/)app-format\/sign-in$/.test(name)) return signInRules;
+    if (/(^|\/)market\/app-sign-in$/.test(name)) return appSignIn;
     // An app update's stages and their words: pure.
     if (/(^|\/)market\/update-stages$/.test(name) || name === './update-stages') return updateStages;
+    // What an app sees of the household folders, in words: pure.
+    if (/(^|\/)household-lines$/.test(name)) return householdLines;
     // When the box first saw an update is pure bookkeeping on the record.
     if (/(^|\/)auto-update\/seen$/.test(name)) return candidateSeen;
     // Who holds the image store is in-process bookkeeping (the image pruning reads it).
@@ -108,7 +119,9 @@ export function loadSuggestionsRoute(mocks: Record<string, unknown>): Record<str
   const approve = load('src/lib/bridges/approve.ts', {
     './manager': mocks['@/lib/bridges/manager'], './suggestions': mocks['@/lib/bridges/suggestions'],
   });
-  return load('src/app/api/suggestions/route.ts', { ...mocks, '@/lib/bridges/approve': approve });
+  return load('src/app/api/suggestions/route.ts', {
+    '@/lib/vault/http': { sessionPerson: async () => null }, ...mocks, '@/lib/bridges/approve': approve,
+  });
 }
 
 /** A temporary state directory (`YOUEYE_MARKET_STATE_DIR`) and a clean store memory for one test. */
@@ -199,6 +212,7 @@ export function marketWorld(sites: Record<string, Map<string, Buffer>>, options:
     './gpu': gpu,
     './source': sourceModule,
     './platform-env': { getPlatformContext: async () => ({ version: options.boxVersion ?? '0.6.11' }) },
+    './household-dictionary': householdDictionary,
   });
   return { hosts, sites, store, catalog, sources: sourceModule, routing };
 }

@@ -1,6 +1,7 @@
 'use client';
 
 import { randomBrowserUUID } from '../browser-random';
+import { namesCsrfPath } from './csrf-path';
 
 export type NamesEnrollmentPurpose = 'install_register' | 'lease_claim';
 
@@ -28,7 +29,7 @@ type PopupResult = {
 };
 
 async function csrfToken(): Promise<string> {
-  const response = await fetch('/api/auth/csrf', { cache: 'no-store' });
+  const response = await fetch(namesCsrfPath(), { cache: 'no-store' });
   const body = await response.json().catch(() => ({})) as { csrfToken?: unknown };
   if (!response.ok || typeof body.csrfToken !== 'string') throw new Error('Setup session expired. Refresh setup and sign in again.');
   return body.csrfToken;

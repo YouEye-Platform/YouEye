@@ -37,6 +37,9 @@ type CorePruneResult struct {
 	SystemUpdateFolders int `json:"system_update_folders"`
 	BootBackups         int `json:"boot_backups"`
 	SpineBinaries       int `json:"spine_binaries"`
+	// OfflineInstaller: the offline installer's files went, the box having
+	// updated past their release.
+	OfflineInstaller bool `json:"offline_installer_files,omitempty"`
 	// Left: what could not be removed or identified; it is tried again after
 	// the next request.
 	Left []string `json:"left,omitempty"`
@@ -45,7 +48,11 @@ type CorePruneResult struct {
 }
 
 func (r CorePruneResult) removed() int {
-	return r.FileSnapshots + r.Archives + r.Receipts + r.Blobs + r.SystemUpdateFolders + r.BootBackups + r.SpineBinaries
+	offline := 0
+	if r.OfflineInstaller {
+		offline = 1
+	}
+	return r.FileSnapshots + r.Archives + r.Receipts + r.Blobs + r.SystemUpdateFolders + r.BootBackups + r.SpineBinaries + offline
 }
 
 // Changed: something was removed, or something is left for the next time.
@@ -58,6 +65,9 @@ func (r CorePruneResult) String() string {
 	}
 	line := fmt.Sprintf("pruned %d finished request(s): %d file snapshot(s), %d database archive set(s), %d receipt(s), %d cached release file(s), %d System update folder(s), %d boot backup(s), %d Spine payload(s)",
 		len(r.Pruned), r.FileSnapshots, r.Archives, r.Receipts, r.Blobs, r.SystemUpdateFolders, r.BootBackups, r.SpineBinaries)
+	if r.OfflineInstaller {
+		line += "; removed the offline installer's files (the box updated past their release)"
+	}
 	if len(r.Kept) > 0 {
 		line += "; kept the checkpoint of " + strings.Join(r.Kept, ", ")
 	}
@@ -254,6 +264,13 @@ func (r NativeCoreRuntime) pruneNext(ctx context.Context, out *CorePruneResult, 
 		}
 	}
 	out.Blobs += r.pruneCache(blobs, out)
+	if r.RemoveOffline != nil {
+		removed, err := r.RemoveOffline(receipt.ManifestSHA256)
+		out.OfflineInstaller = out.OfflineInstaller || removed
+		if err != nil {
+			out.Left = append(out.Left, "the offline installer's files ("+err.Error()+")")
+		}
+	}
 	r.pruneHostLeftovers(out)
 	return false
 }

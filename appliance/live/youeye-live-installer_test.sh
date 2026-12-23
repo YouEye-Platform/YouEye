@@ -103,6 +103,7 @@ launch() {
     YOUEYE_LIVE_TTY="$T/tty" \
     YOUEYE_LIVE_RUN_DIR="$T/run" \
     YOUEYE_LIVE_MEDIUM="$T/medium" \
+    YOUEYE_LIVE_OFFLINE_MEDIUM="$T/offline-medium" \
     YOUEYE_LIVE_KIOSK_GRACE_SECONDS=1 \
     YOUEYE_LIVE_SERVE_READY_SECONDS=1 \
     YOUEYE_LIVE_UI_READY_SECONDS=4 \
@@ -241,6 +242,16 @@ lacks 'cog '
 has 'live power-off for install --silent: unset'
 last_is_poweroff
 [ "$(readlink "$T/run/artifacts")" = "$T/medium" ] || fail "$name: artifacts link is missing"
+[ ! -e "$T/run/offline" ] && [ ! -L "$T/run/offline" ] || fail "$name: an ordinary ISO got an offline link"
+
+name="offline ISO: the installer finds its files"
+setup answer-disk
+printf '/dev/sdb\n' > "$T/answer-device"
+mkdir -p "$T/offline-medium"
+printf '{}\n' > "$T/offline-medium/bundle.json"
+launch
+has "installer install --silent --yes --answer $T/run/answer/appliance-answer.json"
+[ "$(readlink "$T/run/offline")" = "$T/offline-medium" ] || fail "$name: offline link is missing"
 
 grep -Fq 'YOUEYE_LIVE_KIOSK_GRACE_SECONDS:-20' "$script" || fail 'cog must get 20 seconds before the text fallback'
 grep -Fq 'tee "$serial"' "$script" || fail 'silent installs must copy progress to the serial console'

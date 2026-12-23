@@ -63,12 +63,19 @@ A fresh box can be set up from a backup drive (`POST /api/setup/restore`; `lib/s
 - The restore journal is `/var/lib/youeye/backups/.setup-restore/` (`youeye.setup-restore/1`). It binds the owner,
   browser session, machine credential digest, operation UUID, drive, recovery point, selected apps and a
   fingerprint of the encrypted input.
+- `GET /api/setup/restore` (no `operationId`) lists the attached drives' recovery points and, in
+  `unreadableDrives`, the drives whose list of recovery points can't be read or lacks some (lost or damaged, e.g. by a power cut).
+  The wizard says so and offers "Read the drive" once the recovery key is typed: `POST /api/setup/restore/drive`
+  (`mediaId`, `passphrase`) reads the points back from the drive, writes its list again and answers them as the
+  wizard offers them (`foundOnDrive: true`; 422 `wrong-key`, 409 `busy`). See [control-panel.md](control-panel.md)
+  (Backups).
 - New requests use `action: start` (the default). Only `action: resume` with the same operation UUID, drive,
   recovery point, app selection and recovery key (in the body) continues retained work. Both need the claimed
   owner's session and CSRF token.
 - `GET /api/setup/restore?operationId=<uuid>` (no-store) returns `status`, `phase`, `active`, `recovery`,
   `messageCode`, `message`, the original `mediaId`, `backupId` and `appIds`, and `sharedFoldersNotRestored`
-  (`[{ group, reason }]`, empty when every shared folder came back; since 0.6.22).
+  (`[{ group, reason }]`, empty when every shared folder came back; since 0.6.22), and `homeFoldersNotRestored`
+  (`[{ person, reason }]`, only when a Home did not come back).
   - A running operation reports `status: running`, `recovery: none`; keep polling.
   - An interrupted one reports `status: failed` with `recovery: resume`, `finalize` or `operator-required`.
 - A wrong recovery key fails validation and can be resumed with the right key.
@@ -85,6 +92,12 @@ A fresh box can be set up from a backup drive (`POST /api/setup/restore`; `lib/s
   picked. Anything that stops one folder, the installed-app list unreadable included, counts against that folder
   (`failed`). Only a stop of the step itself (the journal unwritable, the service stopped) leaves it unfinished, and
   `resume` runs it again, skipping the apps already restored.
+- After the shared folders, the restore gives back every Home the recovery point holds (`youeye/home/<person>/`,
+  listed in `backup-set.json` `homeFolders`), as its own step (`home-folders`), each swapped in as on Settings →
+  Backup. Drive is held from its keeper from the core's restore on, so the keeper makes no empty Home (with an owner
+  uid of its own) before the people's Homes are back. A Home that can't be restored never holds up setup either: it
+  is kept in the journal with a reason code (`homeFoldersNotRestored`: `no-space`, `no-copy` or `failed`), and the
+  wizard says how many and waits for Continue; the owner restores it later from Settings → Backup.
 - Finishing records completion before removing the marker and never re-applies a completed restore.
 - A setup restore whose operation ID already has a normal backup-restore status is refused (`409`,
   `operator-required`).

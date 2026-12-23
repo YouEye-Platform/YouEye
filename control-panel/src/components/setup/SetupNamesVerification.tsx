@@ -19,6 +19,7 @@ export default function SetupNamesVerification({
   useVerifiedSetup = false,
   claiming = false,
   claimError = '',
+  settings,
 }: {
   name: string;
   fqdn: string;
@@ -29,6 +30,8 @@ export default function SetupNamesVerification({
   claiming?: boolean;
   /** Claiming failed; the owner runs a new check. */
   claimError?: string;
+  /** In Settings (a box set up long ago): its own heading level, lead and button words instead of setup's. */
+  settings?: { title: string; lead: string; verify: string };
 }) {
   const translateInterface = useInterfaceTranslations("interface");
 
@@ -85,7 +88,12 @@ export default function SetupNamesVerification({
 
   return (
     <div>
-      <FirstRunHeader title={translateInterface("mfbb2288ca6b6")} lead={translateInterface("m4029c23fa6cb")} />
+      {settings ? (
+        <div className="mb-4">
+          <h3 className="text-sm font-semibold">{settings.title}</h3>
+          <p className="mt-1 max-w-[65ch] text-sm text-muted-foreground">{settings.lead}</p>
+        </div>
+      ) : <FirstRunHeader title={translateInterface("mfbb2288ca6b6")} lead={translateInterface("m4029c23fa6cb")} />}
       <div className="first-run-body">
         <p className="text-muted-foreground">
           {useVerifiedSetup ? verifiedText("explanation") : translateInterface("m9df877e8ce4b")}</p>
@@ -123,7 +131,7 @@ export default function SetupNamesVerification({
           <ArrowLeft className="h-4 w-4" /> {" "}{translateInterface("m76900f1bfd16")}</Button>
         <Button onClick={() => void verify()} disabled={loading || claiming} className="first-run-primary gap-2">
           {loading ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" /> : <ShieldCheck className="h-4 w-4" />}
-          {loading ? translateInterface("m2b69f6c546fd") : challenge ? verifiedText("retry") : translateInterface("m637845e0d3dc")}
+          {loading ? translateInterface("m2b69f6c546fd") : challenge ? verifiedText("retry") : settings?.verify ?? translateInterface("m637845e0d3dc")}
         </Button>
       </FirstRunActions>
     </div>

@@ -92,7 +92,7 @@ test('App detail keeps the install machinery; uninstall lives in Settings; no fa
   const manage = read('src/components/market/app-management.tsx');
   assert.match(manage, /<UninstallDialog app=\{app\} onUninstall=\{uninstall\}/);
   assert.match(manage, /authenticatedFetch\('\/api\/market\/uninstall'/);
-  assert.match(read('src/components/settings-shell/apps-client.tsx'), /<AppUninstall appId=\{appId\} appName=\{title\} \/>/);
+  assert.match(read('src/components/settings-shell/apps-client.tsx'), /<AppUninstall appId=\{appId\} appName=\{title\}\s[^]{0,200}onLeft=/);
   assert.doesNotMatch(d, /youeye\.local/);
 });
 

@@ -80,7 +80,30 @@ test('retained roots require exact ownership, isolation, provider convergence an
     assert.equal(mutations.length, mutationCount, 'no-op readback must not duplicate a copy');
     await assert.rejects(copyRetainedRuntime(binding), /already exists/);
     assert.equal(mutations.length, mutationCount);
+    const partial = { ...binding, retainedName: 'ye-retained-interrupted' };
+    converge = false;
+    await assert.rejects(retainRuntime(partial), /isolated/);
+    converge = true;
+    await retainRuntime(partial);
+    await verifyRetainedRuntime(partial);
+    await deleteRetainedRuntime(partial);
+    const checkpoint = structuredClone(instances.get(binding.sourceName));
+    checkpoint.name = 'ye-rollback-abc-0';
+    checkpoint.config['user.youeye.update_operation'] = 'operation';
+    checkpoint.config['user.youeye.update_source'] = binding.sourceName;
+    instances.set(checkpoint.name, checkpoint);
     instances.delete(binding.sourceName); // model removal only after verified copy
+    const fallback = { ...binding, retainedName: 'ye-retained-fallback' };
+    converge = false;
+    await assert.rejects(retainRuntime(fallback, checkpoint.name), /isolated/);
+    converge = true;
+    await retainRuntime(fallback, checkpoint.name);
+    await verifyRetainedRuntime(fallback);
+    assert.equal(instances.get(fallback.retainedName).data, 'original private content');
+    assert.equal(instances.get(fallback.retainedName).config['user.youeye.update_operation'], undefined);
+    await deleteRetainedRuntime(fallback);
+    checkpoint.config['user.youeye.update_source'] = 'other';
+    await assert.rejects(retainRuntime(fallback, checkpoint.name), /no longer safe/);
     await copyRetainedRuntime(binding, { devices: {
       eth0: { type: 'nic', network: 'new-app-net' },
       root: { type: 'disk', path: '/', pool: 'manifest-default-pool' },

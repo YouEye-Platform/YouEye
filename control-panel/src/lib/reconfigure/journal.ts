@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { decryptTLSSecret, encryptTLSSecret, isEncryptedTLSSecret } from '@/lib/acme/secret-crypto';
@@ -46,6 +47,26 @@ export interface SavedReconfigureRequest {
   request: Record<string, unknown>;
 }
 
+function validJournal(value: ReconfigureJournal): boolean {
+  return Boolean(value && value.oldDomain && value.newDomain && value.oldIdentityOrigin && Number.isFinite(value.processStartedAt)
+    && value.oldSubdomains && value.newSubdomains
+    && ['applying', 'restart-pending', 'restart-scheduled'].includes(value.phase)
+    && (value.stage === undefined || ['identity', 'apps'].includes(value.stage)));
+}
+
+/** The change finished and its Control Panel restart was made: this process runs on the new address. */
+function restartMade(value: ReconfigureJournal): boolean {
+  const identity = `https://${value.newSubdomains.identity}.${value.newDomain}`;
+  const control = `https://${value.newSubdomains.control || 'control'}.${value.newDomain}`;
+  return value.phase !== 'applying' && value.processStartedAt !== processStartTime && process.env.IDENTITY_URL === identity
+    && process.env.CONTROL_EXTERNAL_URL === control;
+}
+
+/** A restart that was scheduled but did not come within 30 s: the change counts as unfinished again. */
+function restartLost(value: ReconfigureJournal): boolean {
+  return value.phase === 'restart-scheduled' && Date.now() - (value.scheduledAt || 0) > 30_000;
+}
+
 export async function readReconfigureJournal(): Promise<ReconfigureJournal | null> {
   let value: ReconfigureJournal;
   try { value = JSON.parse(await readFile(JOURNAL, 'utf8')); }
@@ -53,25 +74,34 @@ export async function readReconfigureJournal(): Promise<ReconfigureJournal | nul
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
-  if (!value.oldDomain || !value.newDomain || !value.oldIdentityOrigin || !Number.isFinite(value.processStartedAt) || !value.oldSubdomains || !value.newSubdomains
-    || !['applying', 'restart-pending', 'restart-scheduled'].includes(value.phase)
-    || (value.stage !== undefined && !['identity', 'apps'].includes(value.stage))) throw new Error('Invalid server URL change journal');
+  if (!validJournal(value)) throw new Error('Invalid server URL change journal');
   // The persisted restart receipt is reconciled against the actual new process,
   // rather than a timer or a successful scheduling HTTP response.
-  const identity = `https://${value.newSubdomains.identity}.${value.newDomain}`;
-  const control = `https://${value.newSubdomains.control || 'control'}.${value.newDomain}`;
-  if (value.phase !== 'applying' && value.processStartedAt !== processStartTime && process.env.IDENTITY_URL === identity
-    && process.env.CONTROL_EXTERNAL_URL === control) {
+  if (restartMade(value)) {
     await rm(JOURNAL);
     await rm(REQUEST, { force: true });
     return null;
   }
   // An acknowledged restart that never recovers must be retryable after its
   // bounded recovery window; never schedule overlapping restarts immediately.
-  if (value.phase === 'restart-scheduled' && Date.now() - (value.scheduledAt || 0) > 30_000) {
+  if (restartLost(value)) {
     return { ...value, phase: 'applying' };
   }
   return value;
+}
+
+/**
+ * Is a change left unfinished on disk (phase `applying`: stopped at its first stage, the box puts the old address
+ * back; past it, the box runs it again to the new one)? The app queue waits meanwhile (market/app-queue.ts): a job
+ * started then would read the address as the change left it. A change that finished, waiting for its Control Panel
+ * restart, has moved every name and does not count; nor does a journal that cannot be read, which nothing settles.
+ * Synchronous and small, as the queue's runner asks on each look; it removes nothing (readReconfigureJournal does).
+ */
+export function addressChangeUnfinished(): boolean {
+  let value: ReconfigureJournal;
+  try { value = JSON.parse(readFileSync(JOURNAL, 'utf8')); } catch { return false; }
+  if (!validJournal(value) || restartMade(value)) return false;
+  return value.phase === 'applying' || restartLost(value);
 }
 
 /** The change is over (put back or finished): nothing is left to retry. */

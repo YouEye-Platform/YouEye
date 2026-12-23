@@ -69,8 +69,12 @@ fs.writeFileSync(
   { mode: 0o600 },
 );
 
+// Node takes its heap limit from the machine's memory (about 2 GB on one with 8 GB), and webpack needs more than that
+// for this app. A caller's own limit comes later on the line, so it wins.
+const heapLimitMB = 2560;
 const env = {
   ...process.env,
+  NODE_OPTIONS: [`--max-old-space-size=${heapLimitMB}`, process.env.NODE_OPTIONS].filter(Boolean).join(' '),
   YOUEYE_BUILD_ID: commit,
   NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: actionKey,
 };

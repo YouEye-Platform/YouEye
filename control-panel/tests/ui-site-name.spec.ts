@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { designSchema } from '../../packages/branding/lib/design';
 import * as siteName from '../src/lib/ui/site-name';
 import * as identityName from '../src/lib/identity/name';
+import * as domainName from '../src/lib/domain-name';
 import {
   brandingUpdate,
   siteNameProblem,
@@ -163,6 +164,7 @@ function reconfigureRoute() {
     '@/lib/reconfigure': { reconfigure: async (request: Record<string, unknown>) => { applied.push(request); return { newUrl: 'https://example.test' }; } },
     '@/lib/ui/site-name': siteName,
     '@/lib/identity/name': identityName,
+    '@/lib/domain-name': domainName,
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- a module's exports, loaded without its types
   const exports: Record<string, any> = {};

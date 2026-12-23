@@ -25,6 +25,7 @@ function installer(installs: Array<Record<string, unknown>>, alreadyInstalled: s
       manifest: { metadata: { id, name: id } }, reference: { path: `apps/${id}`, repo: 'r', branch: 'main', digest: 'sha256:x' },
       source: { id: 'official', name: 'YouEye Market', url: '' } }) },
     './metadata': { listInstalledApps: async () => alreadyInstalled.map((appId) => ({ appId })) },
+    './household-folders': { previewBundleFolders: async () => [] },
     '../bridges/manager': { connectApps: async () => ({ activated: true }) },
     '../bridges/suggestions': { forgetBridgeSuggestion: async () => {} },
     '../settings': { settingsService: { getRaw: async () => ({ domain: 'box.example.test' }) } },

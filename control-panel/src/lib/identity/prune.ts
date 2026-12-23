@@ -1,4 +1,5 @@
 import { identityStatementRows } from './store';
+import { AGENT_PRUNE_CTES } from './agents-schema';
 import { identityOperation } from './internal-api';
 import { identityStandalone } from './standalone';
 
@@ -19,6 +20,8 @@ import { identityStandalone } from './standalone';
  * - Revoked access tokens past their own expiry: they are refused by their expiry from then on.
  * - Back-channel sign-out notices older than two days: they are sent for 23 hours at most.
  * - Admission's sign-out queue rows already handed to that queue, for sessions that are gone.
+ * - AI agents (lib/identity/agents-schema.ts): codes and refresh tokens that can no longer be used, activity older
+ *   than 90 days, grants removed or expired 90 days ago, and registered agents no grant names a day on.
  */
 export const IDENTITY_PRUNE_CTES = `
   ended_families AS MATERIALIZED (
@@ -54,7 +57,7 @@ export const IDENTITY_PRUNE_CTES = `
       AND (o.session_id IN (SELECT id FROM pruned_sessions)
         OR NOT EXISTS (SELECT 1 FROM identity_sessions s WHERE s.id = o.session_id))
     RETURNING 1
-  )`;
+  ),${AGENT_PRUNE_CTES}`;
 
 export const IDENTITY_PRUNE_COUNTS = `SELECT
   (SELECT count(*) FROM pruned_auth_codes)::int AS auth_codes,
@@ -63,7 +66,13 @@ export const IDENTITY_PRUNE_COUNTS = `SELECT
   (SELECT count(*) FROM pruned_refresh_families)::int AS refresh_families,
   (SELECT count(*) FROM pruned_revoked_access_tokens)::int AS revoked_access_tokens,
   (SELECT count(*) FROM pruned_logout_deliveries)::int AS logout_deliveries,
-  (SELECT count(*) FROM pruned_logout_outbox)::int AS logout_outbox`;
+  (SELECT count(*) FROM pruned_logout_outbox)::int AS logout_outbox,
+  (SELECT count(*) FROM pruned_agent_codes)::int AS agent_codes,
+  (SELECT count(*) FROM pruned_agent_refresh_tokens)::int AS agent_refresh_tokens,
+  (SELECT count(*) FROM pruned_agent_activity)::int AS agent_activity,
+  (SELECT count(*) FROM pruned_agent_timeline)::int AS agent_timeline,
+  (SELECT count(*) FROM pruned_agent_grants)::int AS agent_grants,
+  (SELECT count(*) FROM pruned_agent_clients)::int AS agent_clients`;
 
 export interface IdentityPruneCounts {
   auth_codes: number;
@@ -73,6 +82,12 @@ export interface IdentityPruneCounts {
   revoked_access_tokens: number;
   logout_deliveries: number;
   logout_outbox: number;
+  agent_codes: number;
+  agent_refresh_tokens: number;
+  agent_activity: number;
+  agent_timeline: number;
+  agent_grants: number;
+  agent_clients: number;
 }
 
 /** One prune, in one statement: what it removed, by kind. */

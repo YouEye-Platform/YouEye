@@ -2,14 +2,14 @@
 
 import { useTranslations as useInterfaceTranslations, useFormatter, useTranslations } from "next-intl";
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
-import { Cable, Loader2, WifiOff, X } from "lucide-react";
+import { Cable, Loader2, Wifi, WifiOff, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   addressOnly, checkIpv4Draft, toSpineIpv4, type Ipv4Draft, type Ipv4Field, type Ipv4Problem,
 } from "@/lib/host-network/ipv4-setting";
 import { changeInProgress, keepSecondsLeft, minutesSeconds, NETWORK_CHANGE_POLL_MS } from "@/lib/host-network/change";
-import type { SpineHostNetworkStatus, SpineNetworkChange } from "@/lib/spine/client";
+import type { SpineHostNetworkStatus, SpineNetworkChange, WiFiJoin, WiFiScan } from "@/lib/spine/client";
 
 /** What the Control Panel's route answers: Spine's status and the box's clock (`now`) for the Keep countdown. */
 export type HostNetworkView = SpineHostNetworkStatus & { now?: string };
@@ -47,6 +47,10 @@ async function send(path: string, method: "PUT" | "POST", body: Record<string, u
 /** The form starts from the live values (the saved ones where the live ones are missing). */
 export function draftFrom(status: SpineHostNetworkStatus | null): Ipv4Draft {
   const saved = status?.saved_ipv4;
+  if (status?.kind === "wifi") {
+    return { mode: saved?.mode ?? "dhcp", address: addressOnly(saved?.address), subnet: saved?.address?.split("/")[1] ?? "",
+      gateway: saved?.gateway ?? "", dns: saved?.dns ?? "" };
+  }
   const savedPrefix = saved?.address?.split("/")[1] ?? "";
   return {
     mode: status?.ipv4_mode === "static" ? "static" : "dhcp",
@@ -129,7 +133,7 @@ export function NetworkChangeForm({ draft, onDraft, fieldErrors, formError, busy
 /** Words for why a change went back: the Control Panel's own, else Spine's, else a plain fallback. */
 function useReason() {
   const t = useTranslations("hostNetwork");
-  return (change: SpineNetworkChange) => (change.error_code && KNOWN_REASONS.has(change.error_code)
+  return (change: SpineNetworkChange) => change.error_code === "wifi_failed" ? t("wifiFailed") : (change.error_code && KNOWN_REASONS.has(change.error_code)
     ? t(`reasons.${change.error_code}`)
     : change.detail || t("reasons.unknown"));
 }
@@ -185,6 +189,7 @@ export function NetworkChangeProgress({ change, secondsLeft, busy, error, unreac
       {change.phase === "waiting_keep" && (
         <>
           <p className="text-sm text-muted-foreground">{t("waitingHint")}</p>
+          {change.wifi && !change.wifi_both_slots && <p className="text-sm font-medium">{t("fallback")}</p>}
           <div className="flex flex-wrap gap-2">
             <Button size="sm" disabled={Boolean(busy)} onClick={onKeep}>{busy === "keep" && <Loader2 className="size-4 animate-spin" />}{t("keep")}</Button>
             <Button size="sm" variant="outline" disabled={Boolean(busy)} onClick={onUndo}>{busy === "undo" && <Loader2 className="size-4 animate-spin" />}{t("undo")}</Button>
@@ -263,6 +268,7 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
   const [error, setError] = useState("");
   const [unreachable, setUnreachable] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
+  const [wireless, setWireless] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [draft, setDraft] = useState<Ipv4Draft>(() => draftFrom(initial ?? null));
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
@@ -333,7 +339,8 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
 
   const canChange = isAdmin && Boolean(status?.saved_ipv4) && !unsupported && !running;
 
-  function openSheet() {
+  function openSheet(wifi = false) {
+    setWireless(wifi);
     setDraft(draftFrom(status));
     setFieldErrors({});
     setFormError("");
@@ -342,10 +349,10 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
 
   const problemText = (problem: Ipv4Problem) => t(`problems.${problem}`);
 
-  async function apply(event: FormEvent) {
+  async function apply(event: FormEvent, wifi?: WiFiJoin) {
     event.preventDefault();
     const checked = checkIpv4Draft(draft);
-    if (!checked.ok) {
+    if (!wifi && !checked.ok) {
       setFieldErrors({ [checked.field]: problemText(checked.problem) });
       setFormError("");
       return;
@@ -355,7 +362,7 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
     setFormError("");
     try {
       const ipv4 = draft.mode === "dhcp" ? { mode: "dhcp" } : { ...draft };
-      const response = await send(API, "PUT", { ipv4 });
+      const response = await send(API, "PUT", wifi ? { wifi } : { ipv4 });
       const body = await response.json().catch(() => ({}));
       if (response.status === 404 || response.status === 405) {
         // A Spine without the change: Change goes away.
@@ -407,6 +414,8 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
 
   const healthy = status?.phase === "ready";
   const rows = [
+    { label: t("connection"), value: status?.kind === "wifi" ? "Wi-Fi" : t("ethernet") },
+    ...(status?.kind === "wifi" && status.ssid ? [{ label: t("ssid"), value: status.ssid }] : []),
     { label: translateInterface("m0252b8490103"), value: status?.adapter || translateInterface("m87504d17e5c1") },
     { label: "IPv4", value: status?.ipv4_address || translateInterface("m13075c233611") },
     { label: translateInterface("mb332c3492d5e"), value: status?.ipv4_mode === "static" ? translateInterface("m7e1077448b4c") : translateInterface("mdf7c8f177d2e") },
@@ -417,8 +426,8 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
     <section id="network" className="scroll-mt-20">
       <div className="mb-2 flex items-start justify-between gap-4 px-1">
         <div className="min-w-0">
-          <h2 className="flex items-center gap-2 text-[15px] font-semibold"><Cable className="size-4 shrink-0" aria-hidden="true" />{translateInterface("m21496cdb9d67")}</h2>
-          <p className="mt-1 text-sm text-muted-foreground">{translateInterface("me113781dfa0f")}</p>
+          <h2 className="flex items-center gap-2 text-[15px] font-semibold">{status?.kind === "wifi" ? <Wifi className="size-4" aria-hidden="true" /> : <Cable className="size-4 shrink-0" aria-hidden="true" />}{translateInterface("m21496cdb9d67")}</h2>
+          {!status?.wifi_supported && status?.kind !== "wifi" && <p className="mt-1 text-sm text-muted-foreground">{translateInterface("me113781dfa0f")}</p>}
         </div>
         {loading ? <Loader2 className="size-4 shrink-0 animate-spin text-muted-foreground" /> : (
           <span className="flex shrink-0 items-center gap-1.5 text-sm text-muted-foreground" role="status">
@@ -434,10 +443,16 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
             <span className="min-w-0 break-all text-right font-medium tabular-nums">{row.value}</span>
           </li>
         ))}
+        {canChange && status?.wifi_supported && (
+          <li className="flex min-h-12 items-center justify-between gap-4 px-4 py-2">
+            <span className="text-sm text-muted-foreground">{t("personal")}</span>
+            <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={() => openSheet(true)}>{t("join")}</Button>
+          </li>
+        )}
         {canChange && (
           <li className="flex min-h-12 items-center justify-between gap-4 px-4 py-2">
-            <span className="min-w-0 text-sm text-muted-foreground">{t("changeHint")}</span>
-            <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={openSheet}>{t("change")}</Button>
+            <span className="min-w-0 text-sm text-muted-foreground">{status?.kind === "wifi" ? t("ethernetHint") : t("changeHint")}</span>
+            <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={() => openSheet()}>{status?.kind === "wifi" ? t("ethernet") : t("change")}</Button>
           </li>
         )}
       </ul>
@@ -450,16 +465,85 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
       <div className="mt-2 space-y-1.5 px-1 text-xs text-muted-foreground">
         {status?.detail && <p className={status.phase === "needs_attention" ? "text-destructive" : undefined}>{status.detail}</p>}
         {error && <p className="text-destructive" role="alert">{error}</p>}
-        <p className="flex items-start gap-2"><WifiOff className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />{canChange ? t("wiredOnly") : translateInterface("ma3f089766734")}</p>
+        {!status?.wifi_supported && status?.kind !== "wifi" && <p className="flex items-start gap-2"><WifiOff className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />{canChange ? t("wiredOnly") : translateInterface("ma3f089766734")}</p>}
       </div>
       {isAdmin && (
         <ChangeSheet open={sheetOpen} onClose={() => { if (!submitting) setSheetOpen(false); }} closeLabel={t("close")}
-          title={t("sheetTitle")} description={t("sheetDescription")}>
+          title={wireless ? t("join") : t("sheetTitle")} description={t("sheetDescription")}>
+          {wireless ? <WiFiForm busy={submitting} error={formError} onApply={apply} onCancel={() => setSheetOpen(false)} /> :
           <NetworkChangeForm draft={draft} onDraft={(next) => { setDraft(next); setFieldErrors({}); setFormError(""); }}
             fieldErrors={fieldErrors} formError={formError} busy={submitting}
-            currentAddress={addressOnly(status?.ipv4_address)} onSubmit={(event) => void apply(event)} onCancel={() => setSheetOpen(false)} />
+            currentAddress={addressOnly(status?.ipv4_address)} onSubmit={(event) => void apply(event)} onCancel={() => setSheetOpen(false)} />}
         </ChangeSheet>
       )}
     </section>
+  );
+}
+
+function WiFiForm({ busy, error, onApply, onCancel }: {
+  busy: boolean;
+  error: string;
+  onApply: (event: FormEvent, credentials: WiFiJoin) => void;
+  onCancel: () => void;
+}) {
+  const t = useTranslations("hostNetwork");
+  const [scanning, setScanning] = useState(false);
+  const [result, setResult] = useState<WiFiScan>();
+  const [ssid, setSSID] = useState("");
+  const [selected, setSelected] = useState(-1);
+  const password = useRef<HTMLInputElement>(null);
+  const network = result?.networks?.[selected];
+
+  async function scan() {
+    if (scanning) return;
+    setScanning(true);
+    setResult(undefined);
+    setSelected(-1);
+    if (password.current) password.current.value = "";
+    try {
+      const response = await send(API + "/scan", "POST", {});
+      setResult(response.ok ? await response.json() : { state: "scan-failed" });
+    } catch {
+      setResult({ state: "scan-failed" });
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  return (
+    <form className="space-y-4" onSubmit={(event) => {
+      event.preventDefault();
+      if (!password.current || busy || scanning) return;
+      const value = password.current.value;
+      password.current.value = "";
+      onApply(event, { ssid: network?.ssid ?? ssid, security: network?.security ?? "", password: value });
+    }}>
+      <Button type="button" variant="outline" disabled={busy || scanning} onClick={() => void scan()}>{scanning ? t("scanning") : t("scan")}</Button>
+      {result && result.state !== "ready" && <p role="status" className="text-sm">{t(`scanState.${result.state}`)}</p>}
+      {result?.networks?.length ? (
+        <label className="block space-y-1.5">
+          <span className={FIELD_LABEL}>{t("ssid")}</span>
+          <select className="w-full min-w-0 rounded-lg border bg-background p-2" value={selected} disabled={busy}
+            onChange={(event) => { setSelected(Number(event.target.value)); if (password.current) password.current.value = ""; }}>
+            <option value="-1">{t("hidden")}</option>
+            {result.networks.map((n, i) => <option key={i} value={i}>{n.ssid} ({n.security}, {t("strength", { signal: n.signal })})</option>)}
+          </select>
+        </label>
+      ) : null}
+      {!network && <label className="block space-y-1.5">
+        <span className={FIELD_LABEL}>{t("ssid")}</span>
+        <Input value={ssid} required disabled={busy} autoComplete="off" spellCheck={false} onChange={(event) => setSSID(event.target.value)} />
+      </label>}
+      <label className="block space-y-1.5">
+        <span className={FIELD_LABEL}>{t("wifiPassword")}</span>
+        <Input type="password" ref={password} required disabled={busy} autoComplete="new-password" minLength={8} maxLength={63} />
+      </label>
+      <p className="text-sm text-muted-foreground">{t("consequenceDhcp")}</p>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>{t("cancel")}</Button>
+        <Button type="submit" disabled={busy || scanning}>{t("join")}</Button>
+      </div>
+    </form>
   );
 }

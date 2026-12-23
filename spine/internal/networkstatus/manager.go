@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"io"
 	"net"
 	"os"
@@ -23,10 +24,11 @@ const (
 )
 
 type profile struct {
-	Schema string `json:"schema"`
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	IPv4   struct {
+	Schema     string `json:"schema"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	AdapterMAC string `json:"adapter_mac,omitempty"`
+	IPv4       struct {
 		Mode    string   `json:"mode"`
 		Address string   `json:"address,omitempty"`
 		Gateway string   `json:"gateway,omitempty"`
@@ -57,6 +59,7 @@ type Status struct {
 	ErrorCode         string `json:"error_code,omitempty"`
 	Detail            string `json:"detail,omitempty"`
 	UpdatedAt         string `json:"updated_at,omitempty"`
+	SSID              string `json:"ssid,omitempty"`
 	WiFiSupported     bool   `json:"wifi_supported"`
 	CanConfigureLocal bool   `json:"can_configure_locally"`
 	// The live prefix, default gateway and first DNS server of the box's
@@ -70,6 +73,7 @@ type Status struct {
 }
 
 type Manager struct {
+	Radio     func(string) wifi.Result
 	Root      string
 	Addresses func(string) ([]net.Addr, error)
 	// RouteFile is /proc/net/route; ResolvFile is systemd-resolved's uplinks.
@@ -78,7 +82,11 @@ type Manager struct {
 }
 
 func NewDefault() *Manager {
-	return &Manager{Root: DefaultRoot, Addresses: interfaceAddresses, RouteFile: "/proc/net/route", ResolvFile: dnscheck.ResolvedUplinks}
+	m := &Manager{Root: DefaultRoot, Addresses: interfaceAddresses, RouteFile: "/proc/net/route", ResolvFile: dnscheck.ResolvedUplinks}
+	if wifi.Supported() {
+		m.Radio = wifi.Radio
+	}
+	return m
 }
 
 func interfaceAddresses(name string) ([]net.Addr, error) {
@@ -114,20 +122,43 @@ func (manager *Manager) Status() (Status, error) {
 		}
 	}
 	result.SavedIPv4 = &saved
+	wireless := false
+	var radio wifi.Result
+	if manager.Radio != nil {
+		radio = manager.Radio("")
+		result.WiFiSupported = radio.State != "no-radio"
+		if p, err := wifi.Load(root); err == nil {
+			wireless = true
+			radio = manager.Radio(p.MAC)
+			result.Kind, result.SSID, result.IPv4Mode, result.Adapter = "wifi", p.SSID, "dhcp", radio.Adapter
+		}
+	}
 	if change, changeErr := networkchange.ReadRecord(root); changeErr == nil {
 		view := change.View()
 		result.Change = &view
 	}
-	statusRaw, err := os.ReadFile(filepath.Join(root, "network-status.json"))
-	if errors.Is(err, os.ErrNotExist) {
+	statusName := "network-status.json"
+	if wireless {
+		statusName = "wifi-status.json"
+	}
+	statusRaw, err := os.ReadFile(filepath.Join(root, statusName))
+	if errors.Is(err, os.ErrNotExist) && !wireless {
 		return result, nil
 	}
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		return Status{}, fmt.Errorf("read applied host network status: %w", err)
 	}
 	var applied appliedStatus
-	if err := readJSON(statusRaw, &applied); err != nil || applied.Schema != "youeye.bootstrap-network.v1" || !validAppliedStatus(applied) {
+	if len(statusRaw) > 0 && (readJSON(statusRaw, &applied) != nil || applied.Schema != "youeye.bootstrap-network.v1" || !validAppliedStatus(applied)) {
 		return Status{}, errors.New("applied host network status is invalid")
+	}
+	if wireless {
+		applied.Interface, applied.IPv4Mode = radio.Adapter, "dhcp"
+		if applied.Kind != "wifi" {
+			applied.Phase, applied.Detail, applied.ErrorCode = "starting", "", ""
+		}
+	} else if applied.Kind == "wifi" {
+		applied = appliedStatus{Phase: "starting", IPv4Mode: desired.IPv4.Mode}
 	}
 	result.Phase = applied.Phase
 	result.Adapter = applied.Interface
@@ -153,6 +184,15 @@ func (manager *Manager) Status() (Status, error) {
 			}
 		}
 		result.IPv4Gateway = defaultGateway(manager.RouteFile, applied.Interface)
+	}
+	if wireless {
+		if result.IPv4Address != "" && result.IPv4Gateway != "" && radio.State == "ready" {
+			if result.Phase == "starting" || result.ErrorCode == "wifi_failed" || result.ErrorCode == "link_down" {
+				result.Phase, result.ErrorCode, result.Detail = "ready", "", ""
+			}
+		} else if result.Phase != "checking" {
+			result.Phase, result.ErrorCode, result.Detail = "needs_attention", "wifi_failed", networkchange.Reason("wifi_failed")
+		}
 	}
 	if manager.ResolvFile != "" {
 		if servers, err := dnscheck.ReadResolvers(manager.ResolvFile); err == nil {
@@ -193,7 +233,7 @@ func defaultGateway(routeFile, adapter string) string {
 }
 
 func validAppliedStatus(status appliedStatus) bool {
-	if !regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,32}$`).MatchString(status.Interface) || status.Kind != "ethernet" || (status.IPv4Mode != "dhcp" && status.IPv4Mode != "static") || status.Attempt < 1 || status.Attempt > 20 || status.Percent < 0 || status.Percent > 100 {
+	if status.Interface != "" && !regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,32}$`).MatchString(status.Interface) || (status.Kind != "ethernet" && status.Kind != "wifi") || (status.IPv4Mode != "dhcp" && status.IPv4Mode != "static") || status.Attempt < 1 || status.Attempt > 20 || status.Percent < 0 || status.Percent > 100 {
 		return false
 	}
 	switch status.Phase {

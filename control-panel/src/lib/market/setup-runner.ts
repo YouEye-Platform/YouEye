@@ -14,16 +14,26 @@
  */
 
 import { isIP } from 'node:net';
+import { Agent, interceptors } from 'undici';
 import { stringify as stringifyYAML } from 'yaml';
 import { isAbsolutePath, isRelativeHttpPath } from './app-format/schema';
+import { variableReferences } from './app-format/variables';
 import { describeErrorChainForLog } from './install-tracker';
-import { secretTerms, SetupOutputError, setupOutputTail } from './setup-output';
+import { secretTerms, SetupHttpFailure, SetupOutputError, setupOutputTail, SetupStepError } from './setup-output';
 import { withIntendedRestart } from '../apps/intended-restarts';
-import type { SetupStep } from './app-format/schema';
+import type { KeepSpec, SetupStep } from './app-format/schema';
 import type { AppManifest, SetupFile, VariableContext } from './types';
 
-/** What a setup file is for: `sso`, `install`, `url-change` or `connect:<app>`. */
-export type SetupPurpose = 'sso' | 'install' | 'url-change' | 'gpu' | `connect:${string}` | `connect-type:${string}`;
+export { SetupStepError } from './setup-output';
+
+/** What a setup file is for: `sso`, `install`, `url-change`, `gpu`, `api-user` or `connect:<app>`/`connect-type:<type>`. */
+export type SetupPurpose = 'sso' | 'install' | 'url-change' | 'gpu' | 'api-user' | `connect:${string}` | `connect-type:${string}`;
+
+/** What a run's `keep:` steps got back (`SetupRunContext.onKept`): app secrets and the person's vault values, by name. */
+export interface SetupKept {
+  secret: Record<string, string>;
+  vault: Record<string, string>;
+}
 
 // ─── Limits ───────────────────────────────────────────────
 
@@ -32,7 +42,7 @@ export const SETUP_LIMITS = {
   fileMs: 20 * 60_000,
   /** Largest HTTP response body the runner reads. */
   responseBytes: 4 * 1024 * 1024,
-  /** One HTTP request, connect to last byte. */
+  /** Default HTTP request time, from connect to last byte. */
   requestMs: 30_000,
   /** Default `exec` timeout (a step may set `timeout:`). */
   execMs: 60_000,
@@ -80,37 +90,62 @@ export interface SetupTransport {
   now?(): number;
 }
 
-/** fetch() for the runner: `redirect: 'manual'`, a deadline, and a body size cap. */
+class SetupTransportError extends Error {
+  constructor(readonly kind: 'timeout' | 'too-large' | 'incomplete', message: string, readonly statusCode?: number) {
+    super(message);
+  }
+}
+
+// The abort timer below bounds headers and body together, including for steps longer than five minutes.
+const setupHttpAgent = new Agent({ headersTimeout: 0, bodyTimeout: 0 }).compose(
+  interceptors.decompress({ skipErrorResponses: false, maxSize: SETUP_LIMITS.responseBytes }),
+);
+
+/** A single HTTP request, with a deadline and a body size cap. */
 export async function cappedFetch(url: string, request: SetupHttpRequest): Promise<SetupHttpResponse> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('request timed out')), request.timeoutMs);
+  const timer = setTimeout(() => controller.abort(), request.timeoutMs);
+  const tooLarge = (status: number) => new SetupTransportError('too-large', `response is larger than ${request.maxBytes} bytes`, status);
+  let statusCode: number | undefined;
   try {
-    const response = await fetch(url, {
+    const target = new URL(url);
+    target.hash = '';
+    const headers = new Headers(request.headers);
+    if (!headers.has('accept')) headers.set('accept', '*/*');
+    if (!headers.has('accept-encoding')) headers.set('accept-encoding', 'gzip, deflate');
+    if (request.body !== undefined && !headers.has('content-type')) headers.set('content-type', 'text/plain;charset=UTF-8');
+    // The Fetch API can resend on HTTP 421. Only the runner decides when to retry a setup request.
+    const response = await setupHttpAgent.request({
+      origin: target.origin,
+      path: target.href.slice(target.origin.length),
       method: request.method,
-      headers: request.headers,
+      headers: Object.fromEntries(headers),
       body: request.body,
-      redirect: 'manual',
+      idempotent: false,
       signal: controller.signal,
     });
-    const declared = Number(response.headers.get('content-length') ?? '0');
+    statusCode = response.statusCode;
+    const declared = Number(response.headers['content-length'] ?? '0');
     if (declared > request.maxBytes) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new Error(`response is larger than ${request.maxBytes} bytes`);
+      response.body.destroy();
+      throw tooLarge(statusCode);
     }
     const chunks: Uint8Array[] = [];
     let size = 0;
-    const reader = response.body?.getReader();
-    while (reader) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > request.maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new Error(`response is larger than ${request.maxBytes} bytes`);
-      }
-      chunks.push(value);
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > request.maxBytes) throw tooLarge(statusCode);
+      chunks.push(chunk);
     }
-    return { status: response.status, body: Buffer.concat(chunks).toString('utf8') };
+    return { status: statusCode, body: Buffer.concat(chunks).toString('utf8') };
+  } catch (error) {
+    // Undici reports an abort while reading the body as a stream error.
+    if (controller.signal.aborted) throw new SetupTransportError('timeout', 'request timed out', statusCode);
+    if (statusCode !== undefined && !(error instanceof SetupTransportError)) {
+      if (requestErrorCode(error) === 'UND_ERR_RES_EXCEEDED_MAX_SIZE') throw tooLarge(statusCode);
+      throw new SetupTransportError('incomplete', 'the response did not finish', statusCode);
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -172,6 +207,12 @@ export interface SetupRunContext {
    */
   signal?: AbortSignal;
   /**
+   * What the run's `keep:` steps got back, once every step has succeeded (a failed run keeps nothing). Without it a
+   * kept secret is written to the app's secret store here, and a run that kept vault values fails: only a person's
+   * run (`for: api-user`, `lib/vault/`) has an entry to keep them in.
+   */
+  onKept?: (kept: SetupKept) => Promise<void>;
+  /**
    * Containers known to be stopped when the run starts (a `remove:` run for a connection of an app that is off): a
    * `wait:` on one fails at once instead of polling an app that cannot answer for its whole timeout (minutes, during
    * which a Disconnect holds the app).
@@ -188,6 +229,9 @@ export interface SetupAllowedFailure {
   output?: string;
 }
 
+/** A step that ends with less than this left was cut at the file's deadline: timers end a little early by the clock. */
+const DEADLINE_MARGIN_MS = 25;
+
 /** The setup file ran past `SETUP_LIMITS.fileMs`; never skipped by `allow_failure`. */
 export class SetupDeadlineError extends Error {
   constructor(limitMs: number = SETUP_LIMITS.fileMs) {
@@ -203,19 +247,6 @@ export class SetupAbortedError extends Error {
   constructor() {
     super('the setup file was cancelled');
     this.name = 'SetupAbortedError';
-  }
-}
-
-export class SetupStepError extends Error {
-  /** The redacted tail of what the step printed (`setup-output.ts`), when it printed something. */
-  readonly output?: string;
-  /** What went wrong in the step, without the file and step number (a failed connection shows it). */
-  readonly detail: string;
-  constructor(readonly file: string, readonly step: number, readonly kind: string, message: string, output?: string) {
-    super(`${file} step ${step} (${kind}): ${message}`);
-    this.name = 'SetupStepError';
-    this.detail = message;
-    if (output) this.output = output;
   }
 }
 
@@ -261,6 +292,9 @@ export function installSetupPlan(
     ...(afterDatabase ? { afterDatabase } : {}) });
   return plan;
 }
+
+/** Longest value `keep:` takes (an API key or its id, never a document). */
+export const MAX_KEPT_LENGTH = 4096;
 
 // ─── Safe data ────────────────────────────────────────────
 
@@ -418,6 +452,27 @@ type HttpStep = Extract<SetupStep, { http: unknown }>['http'];
 /** `network`: the app whose network the container's address must lie in. */
 type Endpoint = { container: string; network: string; port: number; label: string };
 
+/**
+ * What a command printed on stdout, for `save:`: the whole output (trimmed) as JSON when it is a JSON object, array or
+ * string, else its last non-empty line (a tool that logs before its answer) as JSON when it is, else as text, trimmed.
+ * Never stderr.
+ */
+export function commandOutput(stdout: string): unknown {
+  const text = stdout.trim();
+  if (text === '') return undefined;
+  // Only an object, an array or a quoted string: a key of digits (or `12e45`) stays the text, never a rounded number.
+  const json = (candidate: string) => {
+    if (!/^[[{"]/.test(candidate)) return undefined;
+    try {
+      return { value: JSON.parse(candidate) as unknown };
+    } catch {
+      return undefined;
+    }
+  };
+  const last = text.split('\n').map((line) => line.trim()).filter(Boolean).pop() ?? '';
+  return (json(text) ?? json(last) ?? { value: last }).value;
+}
+
 function stepKind(step: SetupStep): string {
   return Object.keys(step)[0];
 }
@@ -426,11 +481,21 @@ function pathForMessage(path: string): string {
   return path.split(/[?#]/, 1)[0];
 }
 
+function requestErrorCode(error: unknown): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  // Node fetch reports connection errors in the cause, rather than in its own message.
+  return (error.cause as NodeJS.ErrnoException | undefined)?.code ?? (error as NodeJS.ErrnoException).code;
+}
+
 class Run {
   private readonly vars: Data = Object.create(null);
+  /** Values `keep:` took, by where they go; written by the caller once the whole run has succeeded. */
+  readonly kept: SetupKept = { secret: Object.create(null), vault: Object.create(null) };
   /** Checked container addresses for this run (cleared by `restart`). */
   private readonly addresses = new Map<string, string>();
   private readonly base: Data = Object.create(null);
+  /** `${vars.<name>}` a `keep` step keeps: secret before they are kept too (redacted in what a step printed). */
+  private readonly keptVars = new Set<string>();
   private readonly deadline: number;
   private readonly limitMs: number;
 
@@ -446,7 +511,14 @@ class Run {
       assertSafeKey(key, 'variables');
       this.base[key] = value;
     }
+    // A kept value is in `${secret.<name>}` and `${vault.<name>}` for the steps after it: copies, never the caller's.
+    this.base.secret = Object.assign(Object.create(null), isObject(this.base.secret) ? this.base.secret : {});
+    if (file.for === 'api-user') this.base.vault = Object.assign(Object.create(null), isObject(this.base.vault) ? this.base.vault : {});
     this.base.vars = this.vars;
+    for (const step of file.steps) {
+      if (!('keep' in step)) continue;
+      for (const name of variableReferences(step.keep.value)) if (name.startsWith('vars.')) this.keptVars.add(name.split('.')[1]);
+    }
     this.limitMs = Math.min(SETUP_LIMITS.fileMs, Math.max(1, context.deadlineMs ?? SETUP_LIMITS.fileMs));
     this.deadline = this.now() + this.limitMs;
   }
@@ -525,10 +597,24 @@ class Run {
   // ── HTTP ──
 
   /** The only place a setup URL is built. */
-  private async url(endpoint: Endpoint, path: string, template: string): Promise<string> {
+  private async url(endpoint: Endpoint, path: string, template: string, method: string, deadline: number): Promise<string> {
     if (!isRelativeHttpPath(path)) throw new Error(`"${pathForMessage(template)}" is not a path on the app`);
     const key = `${endpoint.network}/${endpoint.container}`;
-    const address = this.addresses.get(key) ?? await this.cut(this.io.address(endpoint.container, endpoint.network));
+    let address = this.addresses.get(key);
+    if (!address) {
+      const timeoutMs = Math.min(deadline - this.now(), this.remaining());
+      const target = `${method} ${pathForMessage(template)}`;
+      if (timeoutMs <= 0) throw new SetupHttpFailure(method, `${target}: the step ran out of time before the request`);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeout = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new SetupHttpFailure(method, `${target}: finding the app address timed out`)), timeoutMs);
+        });
+        address = await this.cut(Promise.race([timeout, this.io.address(endpoint.container, endpoint.network)]));
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     const family = isIP(address);
     if (!family) throw new Error(`no IP address for ${endpoint.label}`);
     const origin = `http://${family === 6 ? `[${address}]` : address}:${endpoint.port}`;
@@ -539,11 +625,48 @@ class Run {
   }
 
   /** `template`: the path as the file wrote it, for messages (the substituted one may hold secrets). */
-  private async send(endpoint: Endpoint, method: string, path: string, template: string, headers: Record<string, string>, body?: string, timeoutMs: number = SETUP_LIMITS.requestMs) {
-    const url = await this.url(endpoint, path, template);
-    const request = this.io.fetch(url, { method, headers, body, timeoutMs: Math.min(timeoutMs, this.remaining()), maxBytes: SETUP_LIMITS.responseBytes });
-    // A request that may write finishes even when the run is cancelled meanwhile: the next step boundary ends the run.
-    return method === 'GET' || method === 'HEAD' ? this.cut(request) : request;
+  private async send(
+    endpoint: Endpoint, method: string, path: string, template: string, headers: Record<string, string>,
+    body?: string, deadline = this.now() + SETUP_LIMITS.requestMs,
+  ): Promise<SetupHttpResponse> {
+    const url = await this.url(endpoint, path, template, method, deadline);
+    const requestName = `${method} ${pathForMessage(template)}`;
+    const until = Math.min(deadline, this.deadline);
+    const refused = () => new SetupHttpFailure(method, `${requestName}: the connection was refused`);
+    const cancelRead = method === 'GET' || method === 'HEAD';
+    const firstTimeout = Math.min(until - this.now(), this.remaining());
+    if (firstTimeout <= 0) throw new SetupHttpFailure(method, `${requestName}: the step ran out of time before the request`);
+    let timeoutMs = firstTimeout;
+    for (;;) {
+      try {
+        const request = this.io.fetch(url, { method, headers, body, timeoutMs, maxBytes: SETUP_LIMITS.responseBytes });
+        // A request that may write finishes even when the run is cancelled meanwhile.
+        return await (cancelRead ? this.cut(request) : request);
+      } catch (error) {
+        if (error instanceof SetupAbortedError) throw error;
+        if (error instanceof SetupTransportError) {
+          const seconds = Math.ceil(timeoutMs / 1000);
+          if (error.kind === 'timeout' && error.statusCode === undefined) {
+            throw new SetupHttpFailure(method, `no answer from ${requestName} within ${seconds} s`);
+          }
+          const reason = error.kind === 'timeout' ? `the response did not finish within ${seconds} s` : error.message;
+          throw new SetupHttpFailure(method, `${requestName} returned HTTP ${error.statusCode}, but ${reason}`, error.statusCode);
+        }
+        const code = requestErrorCode(error);
+        if (code === 'UND_ERR_CONNECT_TIMEOUT') throw new SetupHttpFailure(method, `${requestName}: the connection timed out`);
+        if (code === 'UND_ERR_SOCKET' || code === 'ECONNRESET' || code === 'EPIPE') {
+          throw new SetupHttpFailure(method, `${requestName}: the app closed the connection before it answered`);
+        }
+        if (code !== 'ECONNREFUSED') throw new SetupHttpFailure(method, `${requestName}: the HTTP request failed`);
+        // Refusal means the connection never opened. A timeout or a lost connection could follow a completed write.
+        const remaining = until - this.now();
+        if (remaining <= 0) throw refused();
+        await this.cut(this.io.sleep(Math.min(SETUP_LIMITS.waitIntervalMs, remaining)));
+        if (this.context.signal?.aborted) throw new SetupAbortedError();
+        timeoutMs = until - this.now();
+        if (timeoutMs <= 0) throw refused();
+      }
+    }
   }
 
   private headers(step: HttpStep, scope: Data): Record<string, string> {
@@ -593,11 +716,11 @@ class Run {
   }
 
   /** An unexpected status, with the end of the response's body (redacted) when it has one. */
-  private failure(method: string, path: string, status: number, body?: string, scope?: Data): Error {
+  private failure(method: string, path: string, status: number, body?: string, scope?: Data): SetupHttpFailure {
     const redirect = status >= 300 && status < 400 ? ' (redirects are not followed)' : '';
     const message = `${method} ${pathForMessage(path)} returned HTTP ${status}${redirect}`;
-    const output = body && !redirect ? setupOutputTail({ stdout: body }, secretTerms(scope ?? this.scope())) : '';
-    return output ? new SetupOutputError(message, output) : new Error(message);
+    const output = body && !redirect ? setupOutputTail({ stdout: body }, this.terms(scope ?? this.scope())) : '';
+    return new SetupHttpFailure(method, message, status, output);
   }
 
   private parseJSON(body: string, where: string): unknown {
@@ -611,8 +734,9 @@ class Run {
   private async http(step: HttpStep): Promise<void> {
     const endpoint = this.endpoint(step);
     const method = step.method ?? 'GET';
+    const deadline = step.timeout === undefined ? undefined : this.now() + step.timeout * 1000;
     let items: unknown[] = [undefined];
-    if (step.for_each) items = await this.listItems(step, endpoint);
+    if (step.for_each) items = await this.listItems(step, endpoint, deadline);
     for (const item of items) {
       this.remaining();
       const scope = this.scope(item);
@@ -620,27 +744,51 @@ class Run {
       const path = interpolate(step.path, scope);
       const headers = this.headers(step, scope);
       const body = method === 'GET' || method === 'HEAD' ? undefined : this.body(step, scope, headers);
-      const response = await this.send(endpoint, method, path, step.path, headers, body);
+      const response = await this.send(endpoint, method, path, step.path, headers, body, deadline);
       if (!this.okStatus(step, response.status)) throw this.failure(method, step.path, response.status, response.body, scope);
-      if (step.save) this.save(step.save, response.body);
+      if (step.save) this.save(step.save, this.parseJSON(response.body, 'save'), 'the response');
     }
   }
 
-  private save(save: Record<string, string>, body: string): void {
-    const json = this.parseJSON(body, 'save');
+  /** Every secret value a step could print: the scope's (`secretTerms`) and the saved values a `keep` step keeps. */
+  private terms(scope: Data): string[] {
+    const saved: Data = Object.create(null);
+    for (const name of this.keptVars) if (hasOwn(this.vars, name)) saved[name] = this.vars[name];
+    return [...new Set([...secretTerms(scope), ...secretTerms({ secret: saved })])].sort((x, y) => y.length - x.length);
+  }
+
+  /**
+   * A `keep` step: its value (one line of text), for after the run and for the steps after this one
+   * (`${secret.<name>}`, `${vault.<name>}`). Skipped when its `if:` does not hold.
+   */
+  private keep(keep: KeepSpec): void {
+    assertSafeKey(keep.name, 'keep');
+    if (keep.into === 'vault' && this.file.for !== 'api-user') throw new Error('keep into: vault is only for a for: api-user file');
+    if (keep.into === 'secret' && this.file.for === 'api-user') throw new Error('a for: api-user file never keeps an app secret');
+    const scope = this.scope();
+    if (keep.if && !conditionHolds(keep.if, scope)) return;
+    const text = interpolate(keep.value, scope);
+    if (text === '' || text.length > MAX_KEPT_LENGTH || /[\0\r\n]/.test(text)) {
+      throw new Error(`keep ${keep.name}: the value is empty, longer than ${MAX_KEPT_LENGTH} characters or has a line break`);
+    }
+    this.kept[keep.into][keep.name] = text;
+    (this.base[keep.into] as Data)[keep.name] = text;
+  }
+
+  private save(save: Record<string, string>, json: unknown, from: string): void {
     for (const [name, path] of Object.entries(save)) {
       assertSafeKey(name, 'save');
       const value = path === '$' ? json : safeLookup(json, responseSegments(path), `save ${name}`);
-      if (value === undefined) throw new Error(`save ${name}: the response has no "${path}"`);
+      if (value === undefined) throw new Error(`save ${name}: ${from} has no "${path}"`);
       this.vars[name] = safeClone(value, `save ${name}`);
     }
   }
 
-  private async listItems(step: HttpStep, endpoint: Endpoint): Promise<unknown[]> {
+  private async listItems(step: HttpStep, endpoint: Endpoint, deadline?: number): Promise<unknown[]> {
     const forEach = step.for_each!;
     const scope = this.scope();
     const path = interpolate(forEach.path, scope);
-    const response = await this.send(endpoint, 'GET', path, forEach.path, this.headers(step, scope));
+    const response = await this.send(endpoint, 'GET', path, forEach.path, this.headers(step, scope), undefined, deadline);
     if (response.status < 200 || response.status >= 300) throw this.failure('GET', forEach.path, response.status, response.body, scope);
     const json = this.parseJSON(response.body, 'for_each');
     const list = forEach.items ? safeLookup(json, responseSegments(forEach.items), 'for_each.items') : json;
@@ -666,25 +814,25 @@ class Run {
     if (this.context.stopped?.includes(endpoint.container)) throw new Error(`${endpoint.label} is stopped`);
     const path = interpolate(step.http, this.scope());
     const deadline = Math.min(this.deadline, this.now() + (step.timeout ? step.timeout * 1000 : SETUP_LIMITS.waitMs));
-    let last = 'no response';
-    for (;;) {
+    let last: SetupHttpFailure;
+    do {
       this.remaining();
       try {
-        const remaining = Math.max(1, deadline - this.now());
-        const response = await this.send(endpoint, 'GET', path, step.http, {}, undefined, Math.min(SETUP_LIMITS.requestMs, remaining));
+        const response = await this.send(endpoint, 'GET', path, step.http, {}, undefined,
+          Math.min(this.now() + SETUP_LIMITS.requestMs, deadline));
         if (response.status >= 200 && response.status < 300) return;
-        last = `HTTP ${response.status}`;
+        last = this.failure('GET', step.http, response.status);
       } catch (error) {
-        if (error instanceof SetupAbortedError) throw error;
+        if (error instanceof SetupAbortedError || error instanceof SetupDeadlineError) throw error;
         if (error instanceof Error && /not a path|not a container|has no port/.test(error.message)) throw error;
-        last = error instanceof Error ? error.message : String(error);
+        last = error instanceof SetupHttpFailure ? error
+          : new SetupHttpFailure('GET', `could not reach GET ${pathForMessage(step.http)}`);
       }
-      if (this.now() >= deadline) {
-        this.remaining();
-        throw new Error(`${pathForMessage(step.http)} was not ready in time (${last})`);
-      }
-      await this.cut(this.io.sleep(Math.min(SETUP_LIMITS.waitIntervalMs, Math.max(0, deadline - this.now()))));
-    }
+      const remaining = deadline - this.now();
+      if (remaining > 0) await this.cut(this.io.sleep(Math.min(SETUP_LIMITS.waitIntervalMs, remaining)));
+    } while (this.now() < deadline);
+    const limit = this.now() >= this.deadline ? `; ${new SetupDeadlineError(this.limitMs).message}` : '';
+    throw new SetupHttpFailure(last.method, `${pathForMessage(step.http)} was not ready in time (${last.reason}${limit})`, last.statusCode);
   }
 
   private async fileStep(step: Extract<SetupStep, { file: unknown }>['file']): Promise<void> {
@@ -710,7 +858,12 @@ class Run {
     const result = await this.io.exec(container, argv, Math.min(step.timeout ? step.timeout * 1000 : SETUP_LIMITS.execMs, this.remaining()));
     // The last lines of its output say why, redacted: they may repeat the secrets the command was given.
     if (result.exitCode !== 0) {
-      throw new SetupOutputError(`${step.run[0]} exited with ${result.exitCode}`, setupOutputTail(result, secretTerms(scope)));
+      throw new SetupOutputError(`${step.run[0]} exited with ${result.exitCode}`, setupOutputTail(result, this.terms(scope)));
+    }
+    if (step.save) {
+      const output = commandOutput(result.stdout);
+      if (output === undefined) throw new Error(`save: ${step.run[0]} printed nothing`);
+      this.save(step.save, output, `what ${step.run[0]} printed`);
     }
   }
 
@@ -719,6 +872,7 @@ class Run {
     if ('http' in step) return this.http(step.http);
     if ('file' in step) return this.fileStep(step.file);
     if ('exec' in step) return this.exec(step.exec);
+    if ('keep' in step) return this.keep(step.keep);
     if ('restart' in step) {
       this.addresses.clear();
       const container = this.ownContainer(step.restart);
@@ -745,7 +899,8 @@ class Run {
         if (error instanceof SetupAbortedError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const output = error instanceof SetupOutputError && error.output ? error.output : undefined;
-        const allowFailure = !(error instanceof SetupDeadlineError)
+        // (A step cut at the file's deadline may end a few milliseconds before it by the clock.)
+        const allowFailure = !(error instanceof SetupDeadlineError) && this.deadline - this.now() > DEADLINE_MARGIN_MS
           && (('http' in step && step.http.allow_failure) || ('exec' in step && step.exec.allow_failure));
         // The journal gets the step's output line by line, allowed failures too.
         const printed = output ? `; its output ended with:\n${output.split('\n').map((line) => `  ${line}`).join('\n')}` : '';
@@ -760,7 +915,8 @@ class Run {
           continue;
         }
         if (printed) console.error(`[setup] ${this.context.appId} ${this.file.name} step ${index + 1} (${kind}) failed: ${(error as SetupOutputError).reason}${printed}`);
-        throw new SetupStepError(this.file.name, index + 1, kind, message, output);
+        throw new SetupStepError(this.file.name, index + 1, kind, message, output,
+          error instanceof SetupHttpFailure ? error : undefined);
       }
     }
   }
@@ -782,6 +938,21 @@ export async function runSetup(
   const steps = context.remove ? file.remove ?? [] : file.steps;
   if (steps.length === 0) return false;
   const io = context.transport ?? await defaultTransport();
-  await new Run(manifest, file, purpose, context, io).run(steps);
+  const run = new Run(manifest, file, purpose, context, io);
+  await run.run(steps);
+  // A person's run that made no key (its checks did not let any keep step through) failed: the person adds one.
+  if (file.for === 'api-user' && !context.remove && !hasOwn(run.kept.vault, 'key')) {
+    throw new Error(`${file.name} kept no key for the person`);
+  }
+  const keptSecrets = Object.keys(run.kept.secret).length > 0;
+  const keptVault = Object.keys(run.kept.vault).length > 0;
+  if (context.onKept && (keptSecrets || keptVault)) {
+    await context.onKept({ secret: { ...run.kept.secret }, vault: { ...run.kept.vault } });
+  } else if (keptVault) {
+    throw new Error(`${file.name} kept a person's key, but this run is for no person`);
+  } else if (keptSecrets) {
+    const { writeAppSecret } = await import('@/lib/infrastructure/secrets');
+    for (const [name, value] of Object.entries(run.kept.secret)) await writeAppSecret(context.appId, name, value);
+  }
   return true;
 }

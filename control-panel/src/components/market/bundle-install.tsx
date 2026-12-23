@@ -1,11 +1,15 @@
 'use client';
 
+import { IncompleteData } from './incomplete-data';
+import type { MissingAppData } from '@/lib/market/missing-data';
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useCallback, useState } from 'react';
 import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { authenticatedFetch } from '@/lib/api-client';
+import { HouseholdFolderLines, useFolderRefusals } from '@/components/market/household-folder-lines';
+import type { BundleMemberFolders } from '@/lib/market/household-folders';
 import type { MarketApp, MarketBundle } from '@/lib/market/types';
 import { bundleInstalledMembers, bundleProblems, type BundleProblem } from '@/components/market/bundle-outcome';
 import { PinToDrawer } from '@/components/market/pin-to-drawer';
@@ -21,18 +25,24 @@ export interface BundleResult {
   installed: string[];
 }
 
-/** A bundle whose members kept data from an earlier install: the single install's adoption question, per member. */
+/**
+ * What a bundle asks before it installs, as the single install's dialog does: the household folders its members would
+ * see (`folders`; null when that could not be read, and then nothing is installed), and per member with data kept from
+ * an earlier install the adoption question (`members`).
+ */
 export interface BundleAdoptionQuestion {
   bundleId: string;
   sourceId?: string;
   adopt: string[];
-  members: { id: string; name: string; version?: string; native?: boolean; canAdopt: boolean }[];
+  folders: BundleMemberFolders[] | null;
+  members: { id: string; name: string; version?: string; native?: boolean; canAdopt: boolean; missingData?: MissingAppData }[];
 }
 
 /**
  * Installing a bundle from the Market (its home and an app's page): POST `/api/market/bundles/<id>/install` and read
- * its progress stream, showing the latest message. A member removed with its data kept first asks the single
- * install's adoption question (`bundleAdoption`); the bundle installs once it is answered. `onFinished` runs when the
+ * its progress stream, showing the latest message. A bundle whose members see household folders shows them first, and
+ * a member removed with its data kept asks the single install's adoption question (both `bundleAdoption`); the bundle
+ * installs once that is answered. `onFinished` runs when the
  * stream ends, failed or not, so the page reads the apps' state again; `bundleResult` says how it ended, with what
  * it left undone (`problems`: a member, a connection, a connection whose setup failed) kept beside the bundle until
  * the next install, never replaced by "Done — wired and ready."
@@ -114,15 +124,19 @@ export function useBundleInstall(onFinished: () => Promise<unknown> | void) {
     }
   }, [onFinished, translateInterface]);
 
-  // Before a bundle installs: a member removed with its data kept asks the single install's adoption question.
+  // Before a bundle installs: the household folders its members would see, and the single install's adoption question
+  // for a member removed with its data kept.
   const startBundleInstall = useCallback(async (bundle: MarketBundle, memberApps: MarketApp[]) => {
     setInstallingBundle(bundle.id);
+    setBundleMsg('');
+    setBundleResult(null);
+    const foldersRead = readBundleFolders(bundle);
     const retained = await Promise.all(bundle.members.map(async (id) => {
       try {
         const response = await fetch(`/api/market/app/${encodeURIComponent(id)}/retained`);
         if (!response.ok) return { id, retained: true, canAdopt: false };
         const data = await response.json();
-        return { id, retained: data.retained === true, canAdopt: data.canAdopt === true, version: data.version as string | undefined };
+        return { id, retained: data.retained === true, canAdopt: data.canAdopt === true, missingData: data.missingData, version: data.version as string | undefined };
       } catch {
         return { id, retained: true, canAdopt: false };
       }
@@ -130,15 +144,28 @@ export function useBundleInstall(onFinished: () => Promise<unknown> | void) {
     const members = retained.filter((member) => member.retained).map((member) => ({ ...member,
       name: memberApps.find((app) => app.id === member.id)?.name ?? member.id,
       native: memberApps.find((app) => app.id === member.id)?.integration === 'native' }));
-    if (members.length === 0) return handleInstallBundle(bundle.id, bundle.sourceId);
+    const folders = await foldersRead;
+    if (members.length === 0 && folders?.length === 0) return handleInstallBundle(bundle.id, bundle.sourceId);
     setInstallingBundle(null);
-    setBundleAdoption({ bundleId: bundle.id, sourceId: bundle.sourceId, adopt: [], members });
+    setBundleAdoption({ bundleId: bundle.id, sourceId: bundle.sourceId, adopt: [], folders, members });
   }, [handleInstallBundle]);
 
   return { installingBundle, bundleMsg, bundleResult, bundleAdoption, setBundleAdoption, startBundleInstall, handleInstallBundle };
 }
 
-/** The adoption question of a bundle (`useBundleInstall().bundleAdoption`), with Install and Cancel. */
+/** What the members a bundle would install see of the household folders, or null when it could not be read. */
+async function readBundleFolders(bundle: MarketBundle): Promise<BundleMemberFolders[] | null> {
+  try {
+    const query = bundle.sourceId ? `?source=${encodeURIComponent(bundle.sourceId)}` : '';
+    const response = await fetch(`/api/market/bundles/${encodeURIComponent(bundle.id)}/folders${query}`);
+    const data = response.ok ? await response.json() : null;
+    return Array.isArray(data?.apps) ? data.apps : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What a bundle asks before it installs (`useBundleInstall().bundleAdoption`), with Install and Cancel. */
 export function BundleAdoption({ adoption, onChange, onInstall, onCancel }: {
   adoption: BundleAdoptionQuestion;
   onChange: (next: BundleAdoptionQuestion) => void;
@@ -147,27 +174,45 @@ export function BundleAdoption({ adoption, onChange, onInstall, onCancel }: {
 }) {
   const translateInterface = useInterfaceTranslations("interface");
   const common = useInterfaceTranslations("common");
+  const household = useInterfaceTranslations("householdFolders");
+  const folderRefusals = useFolderRefusals();
+  const foldersStop = adoption.folders === null || adoption.folders.some((entry) => entry.problems.length > 0);
   return (
     <Alert className="basis-full">
-      <AlertTitle>{translateInterface("m9d7821eaa7d7")}</AlertTitle>
+      {adoption.folders?.length !== 0 && <>
+        <AlertTitle>{household("title")}</AlertTitle>
+        <AlertDescription className="mb-3 space-y-1">
+          {adoption.folders === null ? <p role="alert" className="text-destructive">{household("bundleUnread")}</p>
+            : adoption.folders.map((entry) => entry.problems.length > 0 ? (
+              <p key={entry.appId} role="alert" className="text-destructive [overflow-wrap:anywhere]">
+                {household("refused", { app: entry.name, reason: folderRefusals(entry.refusals) })}</p>
+            ) : (
+              <HouseholdFolderLines key={entry.appId} app={entry.name} view={entry.view} internet={entry.internet} tense="install"
+                className="space-y-1" />
+            ))}
+        </AlertDescription>
+      </>}
+      {adoption.members.length > 0 && <AlertTitle>{translateInterface("m9d7821eaa7d7")}</AlertTitle>}
       <AlertDescription className="space-y-3">
         {adoption.members.map((member) => (
           <div key={member.id}>
             <p className="font-medium text-foreground">{member.name}</p>
-            <p>{translateInterface("m502211a79754", { version: member.version ? displayAppVersion(member.version, !!member.native) : translateInterface("ma191bf55dd89") })}</p>
-            {member.canAdopt ? (
-              <label className="mt-2 flex items-center gap-2">
-                <input type="checkbox" checked={adoption.adopt.includes(member.id)}
-                  onChange={(event) => onChange({ ...adoption, adopt: event.target.checked
-                    ? [...adoption.adopt, member.id]
-                    : adoption.adopt.filter((id) => id !== member.id) })} />
-                {translateInterface("mc6c504da789d")}</label>
-            ) : <p className="mt-2">{translateInterface("mb6d7676c3f6f")}</p>}
+            {member.missingData ? <IncompleteData missing={member.missingData} /> : <>
+              <p>{translateInterface("m502211a79754", { version: member.version ? displayAppVersion(member.version, !!member.native) : translateInterface("ma191bf55dd89") })}</p>
+              {member.canAdopt ? (
+                <label className="mt-2 flex items-center gap-2">
+                  <input type="checkbox" checked={adoption.adopt.includes(member.id)}
+                    onChange={(event) => onChange({ ...adoption, adopt: event.target.checked
+                      ? [...adoption.adopt, member.id]
+                      : adoption.adopt.filter((id) => id !== member.id) })} />
+                  {translateInterface("mc6c504da789d")}</label>
+              ) : <p className="mt-2">{translateInterface("mb6d7676c3f6f")}</p>}
+            </>}
           </div>
         ))}
         <div className="flex gap-2">
           <Button className="rounded-full"
-            disabled={adoption.members.some((member) => !member.canAdopt || !adoption.adopt.includes(member.id))}
+            disabled={foldersStop || adoption.members.some((member) => !member.canAdopt || !adoption.adopt.includes(member.id))}
             onClick={onInstall}>
             <Download />{translateInterface("me860b43c8a66")}
           </Button>

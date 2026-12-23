@@ -13,6 +13,12 @@ const (
 	Control  = "youeye-control"
 	Identity = "youeye-id"
 	UI       = "youeye-ui"
+	// AgentServer is youeye-api, the box's API for AI agents (/mcp): made from the Control Panel's image after a System
+	// update commits and at Spine's start (spine/internal/apihost), never inside an update.
+	AgentServer = "youeye-api"
+	// Drive is youeye-drive (the people's files over WebDAV, SMB and drive.<domain>): the Control Panel's keeper makes
+	// it, Spine only knows its name.
+	Drive = "youeye-drive"
 )
 
 // Host folders. Each core container's own files live on the host and are mounted read-only; nothing is written
@@ -36,8 +42,18 @@ func ControlSelection() string { return filepath.Join(StateRoot, "control", "sel
 // IdentityEtc is YouEye ID's /etc/youeye-id: id.env, database.url, service-token, control-address.
 func IdentityEtc() string { return filepath.Join(StateRoot, "id", "etc") }
 
-// UIEtc is the dashboard's /etc/youeye: ui.env, ui-bridge-token, core-component.json, release.json.
+// UIEtc is the dashboard's /etc/youeye: ui.env, ui-bridge-token, agent-bridge-token, core-component.json, release.json.
 func UIEtc() string { return filepath.Join(DataRoot, "ui", "etc") }
+
+// APIEtc is youeye-api's /etc/youeye-api: api.env and its keys for YouEye ID and the dashboard.
+func APIEtc() string { return filepath.Join(StateRoot, "api", "etc") }
+
+// VaultDir is the people's app keys (one folder per app, one file per person), which the Control Panel writes;
+// youeye-api reads it at APIVault, so an agent's call to an app carries the person's own key.
+var VaultDir = "/var/lib/youeye/vault"
+
+// APIVault is where youeye-api reads the vault.
+const APIVault = "/var/lib/youeye-api/vault"
 
 // Paths inside the containers.
 const (
@@ -59,6 +75,9 @@ const (
 	SSOEnv      = "/etc/youeye/sso.env"
 	IdentityEnv = "/etc/youeye-id/id.env"
 	UIEnv       = "/etc/youeye/ui.env"
+	// APIEnv is youeye-api's env file; APIBinary the static binary the Control Panel's image carries beside its Node.js.
+	APIEnv    = "/etc/youeye-api/api.env"
+	APIBinary = AppDir + "/.youeye-runtime/youeye-api"
 )
 
 func nodeCommand(envFiles ...string) string {
@@ -74,6 +93,7 @@ var (
 	ControlCommand  = nodeCommand(ControlEnv, SSOEnv)
 	IdentityCommand = nodeCommand(IdentityEnv)
 	UICommand       = nodeCommand(UIEnv)
+	APICommand      = APIBinary + " serve --config " + APIEnv
 )
 
 func readOnly(source, path string) map[string]string {
@@ -131,6 +151,21 @@ func IdentitySpec(image Image, ip, hostDoor, acl string) Spec {
 			"youeye-run": runDir(),
 			"spine-door": {"type": "proxy", "bind": "container", "connect": "unix:" + hostDoor,
 				"listen": "unix:" + DoorSocket, "uid": "0", "gid": "0", "mode": "0600"},
+		},
+	}
+}
+
+// APISpec is youeye-api: its own folder and the people's app keys, both read-only (no Incus certificate, no Spine
+// socket, no other data), behind its network rules (acl).
+func APISpec(image Image, ip, acl string) Spec {
+	return Spec{
+		Name: AgentServer, Fingerprint: image.Fingerprint, Digest: image.Digest, IP: ip, Command: APICommand,
+		Config: map[string]string{"limits.memory": "128MiB", "limits.cpu.priority": "5"},
+		NIC: map[string]string{"security.acls": acl,
+			"security.acls.default.ingress.action": "reject", "security.acls.default.egress.action": "reject"},
+		Devices: map[string]map[string]string{
+			"youeye-etc":   readOnly(APIEtc(), "/etc/youeye-api"),
+			"youeye-vault": readOnly(VaultDir, APIVault),
 		},
 	}
 }

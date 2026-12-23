@@ -337,14 +337,17 @@ export async function restartContainer(
   await repairRouteAfterStart(name, options.reason ?? 'restart');
 }
 
-/** Start a container and wait for Incus's start operation; the default route is repaired after it (below). */
-export async function startContainer(name: string, options: { reason?: string } = {}): Promise<void> {
+/**
+ * Start a container and wait for Incus's start operation (60 s, or `waitSec`); the default route is repaired after it
+ * (below).
+ */
+export async function startContainer(name: string, options: { reason?: string; waitSec?: number } = {}): Promise<void> {
   const resp = await incusRequest<Record<string, unknown>>(
     'PUT', `/1.0/instances/${name}/state`,
     { action: 'start' }
   );
   if (resp.type === 'error') throw new Error(`Container ${name} could not start: ${resp.error || resp.status}`);
-  await waitForIncusOperation(resp, 60);
+  await waitForIncusOperation(resp, options.waitSec ?? 60);
   await repairRouteAfterStart(name, options.reason ?? 'start');
 }
 
@@ -627,12 +630,12 @@ export function buildImageRebuildRequest(local: LocalImage) {
   return { source: { type: 'image', fingerprint: local.fingerprint } };
 }
 
-/** Whether the store still holds this image. A store that cannot be read fails the rebuild: it is not a "no". */
-async function imageInStore(fingerprint: string): Promise<boolean> {
+/** Whether the store still holds this image. A store that cannot be read throws: it is not a "no". */
+export async function imageInStore(fingerprint: string): Promise<boolean> {
   const resp = await incusRequest<Record<string, unknown>>('GET', `/1.0/images/${encodeURIComponent(fingerprint)}`);
   if (resp.status_code === 404 || resp.error_code === 404) return false;
   if (resp.type === 'error' || resp.status_code >= 400) {
-    throw new Error(`Rebuild failed: the image store could not be read (${resp.error || resp.status_code})`);
+    throw new Error(`the image store could not be read (${resp.error || resp.status_code})`);
   }
   return true;
 }

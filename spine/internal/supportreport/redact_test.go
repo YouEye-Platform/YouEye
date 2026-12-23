@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func testRedactor() *Redactor {
@@ -369,6 +370,34 @@ func TestRedactorLongSecretLineIsLinear(t *testing.T) {
 		}
 		if strings.Contains(out, "abcd") {
 			t.Errorf("a token value is left in the long line")
+		}
+	}
+}
+
+// A value that holds another "=" is removed whole, and the scan goes on after it (it once cut the line out of range).
+func TestRedactorCodeValueHoldingAnEquals(t *testing.T) {
+	r := NewRedactor()
+	for _, line := range []string{"GET /cb?state=code=abcdefghij 200", "sid=sid=abcdefghi", "session=a=b=c=d=e=f=g=h=i next=1"} {
+		got := r.Text(line)
+		for _, secret := range []string{"abcdefghij", "abcdefghi", "a=b=c=d"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("%q: %q is still there in %q", line, secret, got)
+			}
+		}
+	}
+}
+
+// Offsets found in the lowered line are the line's own, also after letters whose lower case is longer (İ).
+func TestRedactorNameValuesAfterLettersThatLowerLonger(t *testing.T) {
+	r := NewRedactor()
+	for _, line := range []string{
+		strings.Repeat("İ", 20) + " state=abcdefghijklmnopqrstuvwxyz",
+		"İİİİ code=abcdefghijklmnop",
+		"İİİİ Cookie: youeye_session=abcdefghijklmnop",
+	} {
+		got := r.Text(line)
+		if strings.Contains(got, "abcdefghijklmnop") || !utf8.ValidString(got) || !strings.HasPrefix(got, "İİİİ") {
+			t.Errorf("%q became %q", line, got)
 		}
 	}
 }

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import * as storagePlaces from '../src/lib/storage-places';
 
 // A restore gives a shared folder back only when it is picked: from the recovery point's own copy, or for a point
 // made before shared folders had one, from the first backup of an app that used it whose install record lists it.
@@ -30,6 +31,8 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
     if (name.startsWith('node:')) return nodeRequire(name);
     // Spine's free space outside the system reserve: here, what statfs says.
     if (name === '@/lib/spine/free-space') return { stagingFreeBytes: statfsFreeBytes };
+    // Where Homes and shared folders are; no record on this machine unless a test makes one.
+    if (/(^|\/)storage-places$/.test(name)) return storagePlaces;
     throw new Error(`Unexpected import: ${name}`);
   }, exports);
   return exports;
@@ -41,7 +44,8 @@ const JELLYFIN = app('jellyfin', ['media']);
 const QBITTORRENT = app('qbittorrent', ['media']);
 const NOTES = app('notes', []);
 
-async function world(t: test.TestContext, options: { failSwap?: boolean; unmounted?: boolean; reserved?: boolean } = {}) {
+async function world(t: test.TestContext, options: { failSwap?: boolean; left?: Record<string, unknown>; reserved?: boolean; away?: boolean;
+  installed?: unknown[]; devices?: Record<string, unknown>; placeRefused?: string } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'shared-folder-restore-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const staging = path.join(dir, 'staging');
@@ -77,8 +81,8 @@ async function world(t: test.TestContext, options: { failSwap?: boolean; unmount
     },
     '@/lib/market/update-executor-lock': { isAppUpdateExecutorLockBusy: () => false },
     // After a failed swap: whether the apps still have their device on the folder.
-    '@/lib/incus/server': { incusRequest: async () => ({ type: 'sync', metadata: { devices: options.unmounted ? {}
-      : { media: { type: 'disk', pool: 'tank', source: 'ye-shared-media', path: '/data' } } } }) },
+    '@/lib/incus/server': { incusRequest: async () => ({ type: 'sync', metadata: { devices: calls.some(call => call.startsWith('swap')) && options.left ? options.left
+      : options.devices ?? { media: { type: 'disk', pool: 'tank', source: 'ye-shared-media', path: '/data' } } } }) },
     './workspace': {
       BACKUP_STAGING_ROOT: staging,
       runningContainers: async (names: string[]) => names.filter(name => running.has(name)).sort(),
@@ -87,14 +91,23 @@ async function world(t: test.TestContext, options: { failSwap?: boolean; unmount
     '@/lib/admission/lookups': {
       currentShare: async (group: string) => group === 'media' ? { id: 'share-1', ownerId: 'owner-1' } : null,
     },
-    '@/lib/market/metadata': { listInstalledApps: async () => [JELLYFIN, QBITTORRENT, NOTES] },
+    '@/lib/market/metadata': { listInstalledApps: async () => options.installed ?? [JELLYFIN, QBITTORRENT, NOTES] },
+    // Spine makes the places the apps mount alone (tests/household-folders.spec.ts).
+    '@/lib/market/household-folders': {
+      makeHouseholdPlaces: async (folders: Array<{ kind: string }>, volumes: Array<{ pool: string; name: string; sharedGroup: string }>) => {
+        calls.push(`places ${folders.map(folder => folder.kind).join(',')} in ${volumes.map(volume => `${volume.pool}/${volume.name}`).join(',')}`);
+        if (options.placeRefused) throw Object.assign(new Error(options.placeRefused), /is a link/.test(options.placeRefused) ? { name: 'HouseholdPlaceRefusedError' } : {});
+      },
+    },
     '@/lib/market/storage': {
-      listSharedFolderVolumes: async () => [{ group: 'media', pool: 'tank', name: 'ye-shared-media', usedBy: ['app-jellyfin', 'app-qbittorrent'], sizeBytes: 1 }],
+      listSharedFolderVolumes: async () => [{ group: 'media', pool: 'tank', name: 'ye-shared-media', usedBy: ['app-jellyfin', 'app-qbittorrent'], sizeBytes: 1,
+        ...(options.away ? { available: false } : {}) }],
       bindSharedVolumeOwnership: async (volume: { pool: string; name: string }, id: string) => { calls.push(`bind ${volume.pool}/${volume.name} ${id}`); },
     },
     './shared-backup': {
       sharedFolderContainers: (folder: { usedBy: string[] }) => [...folder.usedBy].sort(),
     },
+    '@/lib/drive/keeper': { holdDrive: async () => { calls.push('drive held'); return () => { calls.push('drive let go'); }; } },
     '@/lib/maintenance/container-maintenance': {
       withContainerMaintenance: async (names: string[], work: () => Promise<unknown>) => {
         calls.push(`hold ${names.join(',')}`);
@@ -170,6 +183,20 @@ test('an older set gives the folder from the first app backup that lists it', as
   assert.deepEqual(await readdir(path.join(staging, 'restore')), []);
 });
 
+test('a folder on storage that isn\'t connected refuses before anything is decrypted', async t => {
+  const { restore, calls, set, addArchive, recovery } = await world(t, { away: true });
+  await mkdir(set, { recursive: true });
+  await writeFile(path.join(set, 'backup-set.json'), JSON.stringify({ schema: 'youeye.backup.set.v1', apps: [], sharedFolders: ['media'] }));
+  await addArchive('youeye/shared/media/shared-media-1.tar.enc', {
+    'shared-meta.json': { schema: 'youeye.backup.shared-meta.v1', group: 'media' },
+    'incus/recovery.json': recovery(['ye-shared-media']),
+  });
+  await assert.rejects(restore.prepareSharedFolderCopies({ backupPath: set, passphrase: 'p', groups: ['media'], installed: [] }, () => undefined),
+    (error: Error & { code?: string }) => error.code === 'not-connected'
+      && error.message === "The shared folder media is on storage that isn't connected; connect it first");
+  assert.deepEqual(calls, []);
+});
+
 test('a set with its own copy uses it; a set that holds none refuses before anything changes', async t => {
   const { restore, calls, set, staging, addArchive, appArchive, recovery } = await world(t);
   await mkdir(set, { recursive: true });
@@ -205,10 +232,66 @@ test('the swap stops the apps on the folder, gives it the box\'s share identity 
   const stagingDir = path.join(staging, 'shared-media-x');
   await mkdir(stagingDir, { recursive: true });
   await restore.restoreSharedFolders([{ group: 'media', stagingDir, from: { kind: 'shared' } }], () => undefined);
-  assert.deepEqual(calls, ['lifecycles jellyfin,qbittorrent', 'hold app-jellyfin,app-qbittorrent', 'reserved? volume tank/ye-shared-media',
+  // Drive is held from its keeper around the whole swap.
+  assert.deepEqual(calls, ['drive held', 'lifecycles jellyfin,qbittorrent', 'hold app-jellyfin,app-qbittorrent', 'reserved? volume tank/ye-shared-media',
     'stop app-jellyfin', 'stop app-qbittorrent',
     'swap media tank share-1 staged', 'bind tank/ye-shared-media share-1', 'start app-jellyfin', 'start app-qbittorrent',
-    'household access tank/ye-shared-media', 'release']);
+    'household access tank/ye-shared-media', 'release', 'drive let go']);
+});
+
+// Jellyfin mounts Movies alone: its device's source is the volume and one folder in it.
+const movie = (space: string, kind: string) => ({ kind, container: 'main', access: 'read', space, at: `media/${kind}` });
+const JELLYFIN_MOVIES = { ...JELLYFIN, householdFolders: [movie('media', 'movies'), movie('personal', 'photos')] };
+const MOVIES_DEVICE = { movies: { type: 'disk', pool: 'tank', source: 'ye-shared-media/media/movies', path: '/movies' } };
+
+test('the folders an app mounts alone are made in the restored copy before the app starts', async t => {
+  const { restore, calls, staging } = await world(t, { installed: [JELLYFIN_MOVIES, QBITTORRENT, NOTES] });
+  const stagingDir = path.join(staging, 'shared-media-x');
+  await mkdir(stagingDir, { recursive: true });
+  await restore.restoreSharedFolders([{ group: 'media', stagingDir, from: { kind: 'shared' } }], () => undefined);
+  assert.deepEqual(calls.slice(6, 11), ['swap media tank share-1 staged', 'bind tank/ye-shared-media share-1',
+    'places movies in tank/ye-shared-media', 'start app-jellyfin', 'start app-qbittorrent']);
+});
+
+test('an app whose folder is a link in the restored copy stays off with the reason; the others start', async t => {
+  const { restore, calls, staging } = await world(t, { installed: [JELLYFIN_MOVIES, QBITTORRENT, NOTES],
+    placeRefused: 'movies in media/movies is a link, not a folder' });
+  const stagingDir = path.join(staging, 'shared-media-x');
+  await mkdir(stagingDir, { recursive: true });
+  await assert.rejects(restore.restoreSharedFolders([{ group: 'media', stagingDir, from: { kind: 'shared' } }], () => undefined),
+    /app-jellyfin \(movies in media\/movies is a link, not a folder\)/);
+  assert.ok(!calls.includes('start app-jellyfin'));
+  assert.ok(calls.includes('start app-qbittorrent'));
+});
+
+test('after a failed swap an app that mounts one folder of the space has it back and starts', async t => {
+  const { restore, calls, staging } = await world(t, { failSwap: true, installed: [JELLYFIN_MOVIES, QBITTORRENT, NOTES], devices: MOVIES_DEVICE,
+    placeRefused: 'Spine did not answer' });
+  const stagingDir = path.join(staging, 'shared-media-x');
+  await mkdir(stagingDir, { recursive: true });
+  await assert.rejects(restore.restoreSharedFolders([{ group: 'media', stagingDir, from: { kind: 'shared' } }], () => undefined),
+    /the shared folder media was not restored and is as it was \(import failed\)/);
+  assert.deepEqual(calls.filter(call => /^(start|places)/.test(call)), ['places movies in tank/ye-shared-media', 'start app-jellyfin', 'start app-qbittorrent']);
+  // A folder whose name only begins the same is another volume.
+  const other = await world(t, { failSwap: true, left: { x: { type: 'disk', pool: 'tank', source: 'ye-shared-media-old/media/movies', path: '/m' } } });
+  await mkdir(path.join(other.staging, 'shared-media-y'), { recursive: true });
+  await assert.rejects(other.restore.restoreSharedFolders([{ group: 'media', stagingDir: path.join(other.staging, 'shared-media-y'), from: { kind: 'shared' } }], () => undefined),
+    /stay off until then/);
+});
+
+test('after a failed swap an app with only some of its folders back stays off; one over a link is named with the reason', async t => {
+  const both = { ...MOVIES_DEVICE, tv: { type: 'disk', pool: 'tank', source: 'ye-shared-media/media/tv', path: '/tv' } };
+  const half = await world(t, { failSwap: true, installed: [JELLYFIN_MOVIES, NOTES], devices: both, left: MOVIES_DEVICE });
+  await mkdir(path.join(half.staging, 'shared-media-x'), { recursive: true });
+  await assert.rejects(half.restore.restoreSharedFolders([{ group: 'media', stagingDir: path.join(half.staging, 'shared-media-x'), from: { kind: 'shared' } }], () => undefined),
+    /its files are kept whole .* and app-jellyfin, app-qbittorrent stay off until then/);
+  assert.ok(!half.calls.some(call => call.startsWith('start')), half.calls.join('\n'));
+
+  const link = await world(t, { failSwap: true, installed: [JELLYFIN_MOVIES, QBITTORRENT, NOTES], placeRefused: 'movies in media/movies is a link, not a folder' });
+  await mkdir(path.join(link.staging, 'shared-media-y'), { recursive: true });
+  await assert.rejects(link.restore.restoreSharedFolders([{ group: 'media', stagingDir: path.join(link.staging, 'shared-media-y'), from: { kind: 'shared' } }], () => undefined),
+    /is as it was \(import failed; app-jellyfin \(movies in media\/movies is a link, not a folder\) did not start again\)/);
+  assert.deepEqual(link.calls.filter(call => call.startsWith('start')), ['start app-qbittorrent']);
 });
 
 test('a swap that fails starts the apps again and says the folder is as it was', async t => {
@@ -218,11 +301,11 @@ test('a swap that fails starts the apps again and says the folder is as it was',
   await mkdir(stagingDir, { recursive: true });
   await assert.rejects(restore.restoreSharedFolders([{ group: 'media', stagingDir, from: { kind: 'app', appId: 'qbittorrent' } }], () => undefined),
     /the shared folder media was not restored and is as it was \(import failed\)/);
-  assert.deepEqual(calls.slice(3), ['stop app-qbittorrent', 'swap media tank share-1 staged', 'start app-qbittorrent', 'release']);
+  assert.deepEqual(calls.slice(4), ['stop app-qbittorrent', 'swap media tank share-1 staged', 'start app-qbittorrent', 'release', 'drive let go']);
 });
 
 test('a swap whose folder Spine could not put back yet leaves the apps off and says the files are kept', async t => {
-  const { restore, calls, staging } = await world(t, { failSwap: true, unmounted: true });
+  const { restore, calls, staging } = await world(t, { failSwap: true, left: {} });
   const stagingDir = path.join(staging, 'shared-media-x');
   await mkdir(stagingDir, { recursive: true });
   await assert.rejects(restore.restoreSharedFolders([{ group: 'media', stagingDir, from: { kind: 'shared' } }], () => undefined),
@@ -299,6 +382,10 @@ async function restoreRoute(t: test.TestContext, options: { failShared?: boolean
       },
       discardSharedFolderCopies: async (copies: Array<{ group: string }>) => { calls.push(`discard ${copies.length}`); },
     },
+    '@/lib/backup/home-restore': {
+      parseHomeFolderSelection: () => [], restorableHomeFolders: () => [], prepareHomeFolderCopies: async () => [],
+      restoreHomeFolders: async () => {}, discardHomeFolderCopies: async () => {},
+    },
   });
   const post = async (body: Record<string, unknown>) => {
     const response: Response = await route.POST(new Request('https://cp.example.test/api/backup/restore', {
@@ -318,7 +405,7 @@ test('the restore request checks the picked shared folders before anything happe
   assert.match(foreign.text, /does not hold/);
   const none = await post({ sharedFolders: [] });
   assert.equal(none.status, 400);
-  assert.match(none.text, /at least one app or shared folder/);
+  assert.match(none.text, /at least one app, shared folder or Home folder/);
   assert.deepEqual(calls, []);
 });
 

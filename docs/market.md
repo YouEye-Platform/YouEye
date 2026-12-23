@@ -67,6 +67,14 @@ The box keeps an accepted copy of each market in `/var/lib/youeye/markets/<sourc
   state, after it the new one. Nothing under `h/` changes before the commit, so after a failed attempt `h/` holds
   only what the accepted state names (nothing when there is none). An attempt directory older than 10 minutes that
   no running refresh owns (a process that ended under it) is removed by the next refresh.
+- **From the offline installer** (`market-offline.ts`): a box set up from the
+  [offline installer](install.md#the-offline-installer) carries the official Market as it was when the installer was
+  made. While the box's copy of the official Market is empty and market.youeye.me gives no answer at all (no name
+  lookup, no connection; an HTTP answer is always the Market's own), each file the refresh needs is read from those
+  files instead, and accepted the usual way (every hash, the sequence floor). Pictures the store lacks come from them
+  the same way. The first refresh with internet replaces the copy with the Market's newer state; any other market, and
+  every refresh once the box holds a copy, reads only the network. The native apps' image files come from the
+  installer's files too (the release cache), so they install offline.
 - **One refresh at a time** per source id **and** address. One refresh ends within 3 minutes
   (`MARKET_REFRESH_DEADLINE_MS`), successful or not. A refresh whose source was removed, or whose source id now
   names another address, commits nothing. Removing a source stops its running refresh and waits for it (5 s at
@@ -254,7 +262,9 @@ used as given.
 <a id="apps-from-a-file"></a>
 **Apps from a file.** An app handed over as a `.youeye-app` file ([app-manifest.md](app-manifest.md#an-app-as-a-file-youeye-app))
 is installed from Market → Sources → "Install from a file" (admins), or with
-`youeye app install-file <path> --i-trust-this-file [--allow-setup] [--set name=value …] [--port …] [--public-access]`.
+`youeye app install-file <path> --i-trust-this-file [--allow-setup] [--allow-folders] [--set name=value …] [--port …] [--public-access]`.
+For a file without setup steps, `youeye app install <id> --source file:<id> --i-trust-this-publisher` uses the saved copy.
+When it has setup steps, run `youeye app install-file <path> --i-trust-this-file --allow-setup` to approve them.
 
 - **Upload** (`POST /api/market/app-file/upload?name=<file name>`, the file as the raw body with `Content-Length`):
   the body is written to `/var/lib/youeye/cache/app-files/<token>/` as it arrives, never held in memory. The route
@@ -313,7 +323,11 @@ preview (`/api/market/add/preview`), are public-only whatever the request says.
 | `publisher-not-trusted` | an app added by URL without `acceptUnverifiedPublisher: true` | 403 (install, switch) |
 | `setup-not-allowed` | an app added by URL with setup files, without `allowSetup: true`; `setups` lists them | 403 (install, switch); 400 (`install-url`) |
 | `setup-changed` | an update of an app added by URL whose setup files changed, without `allowSetup: true` | 409 JSON with `setups`, or an SSE `failed` event with `code` and `setups` |
+| `folders-widened` | an update to a version that wants more of the household folders, without `allowFolders: true`; `householdFolders` lists what it would newly see or change, and `manifestDigest` names the manifest it was read from | 409 JSON, or an SSE `failed` event with `code`, `householdFolders` and `manifestDigest` |
+| `folders-refused` | an update to a version whose household folders this box can't give ([Household folders](#household-folders)); `allowFolders` does not change it; `householdRefusals` holds the reasons as codes with names | 409 JSON, or an SSE `failed` event with `code` and `householdRefusals` |
 | `source-changed` | an update of an app whose source id now names another market address than the app recorded | 403 JSON, or an SSE `failed` event with `code` |
+| `draft-needs-request` | an update of an app installed from a draft without the draft's digest (`expectManifestDigest`; an AI agent's request the person allowed sends it): a plain Update, the nightly updates | 409 JSON, or an SSE `failed` event with `code` |
+| `app_changed` | an install or update queued for one manifest (`expectManifestDigest` on the update; an AI agent's request the person allowed, [youeye-api.md](youeye-api.md#waiting-for-the-person)) whose source gives another by the job's turn: nothing changes | the job ends failed with the code |
 
 On the SSE update routes a `source-not-accepted` or `source-unavailable` update ends with a `failed` event whose
 message names the cause. An update whose new version needs a newer YouEye fails with `requires-newer-youeye` and
@@ -329,6 +343,7 @@ stale offer. Settings → Apps (the list and the app's Updates section) and the 
 | `source-not-accepted` | its custom market is not accepted | `youeye market accept <id>` or Accept on the sources page |
 | `source-changed` | its source id now names another address than the app recorded | Change in Settings → Apps → the app → Updates, if you want its updates from there |
 | `requires-newer-youeye` | the market's new version needs a newer YouEye | update YouEye; the offer then appears |
+| `draft-needs-request` | a newer draft of an app installed from a draft was saved (an admin's AI agent, [youeye-api.md](youeye-api.md#drafts)): nothing offers it, the nightly updates skip it, and a plain Update is refused (409, nothing changes) | the agent's `update_app` asks the person; Allow in Settings → Keys and access installs that draft |
 
 **The source changed.** An app records the market address of its source at install (custom markets only). A source
 id can come to name another address: a removed market's id taken again, or a market's address edited. The app
@@ -410,9 +425,18 @@ to 30 s for the lifecycle lock and then failed with `operation_in_progress`.
   update, no unfinished update; for an install the market and the manifest again, the box's address now, and that
   whoever asked is still an administrator) and runs as an install or update always has. A job holds the platform
   lifecycle only while it runs, never while it waits, and the next one starts 2 s after the last ended, so a System
-  update or a Control Panel restart (which only tries the locks, once a second) gets in between two jobs. While a backup or a restore runs, the queue waits for it.
+  update or a Control Panel restart (which only tries the locks, once a second) gets in between two jobs. While a
+  backup or a restore runs, the queue waits for it; so it does while the box's address changes (a job started then
+  would read the old names: an install its domain at its start) and while a change is left unfinished on disk (its
+  journal in phase `applying`, after a power cut or a crash: the box puts the old address back or runs the change
+  again once it has finished starting, and the queue starts before that; a change the box no longer runs by itself
+  holds the queue until the owner runs it again: Retry in Settings → Network, or the same address applied again
+  when the change kept no request; docs/control-panel.md). A change that
+  finished and waits for its Control Panel restart, or a journal that cannot be read, does not hold the queue. A new
+  address change is refused while an install or a bundle runs (one that stopped half-way is not checked again and
+  goes on: docs/app-environment.md).
 - **Seeing it.** `GET /api/market/queue` (admins) lists every job that waits or runs, and those that ended in the
-  last hour, with each waiting job's place (`position`, `after`), `blockedBy` (`backup`, `system`, or
+  last hour, with each waiting job's place (`position`, `after`), `blockedBy` (`backup`, `system`, `address`, or
   `starting`: the next install waits for Pi-hole right after a boot) and a running
   job's progress. Settings → Apps, the Market's app page and cards and the dashboard's Apps panel read it, so a page
   opened later shows the same: "Waiting, after Immich" with Cancel, or "Updating Immich… 40%". A dropped stream does
@@ -432,6 +456,11 @@ to 30 s for the lifecycle lock and then failed with `operation_in_progress`.
   are checked again at their turn; one that no longer holds (the app was removed meanwhile, its market changed) ends
   `failed` with the reason ([troubleshooting](troubleshooting.md#an-install-or-update-that-waited-failed-after-a-restart)).
   The night's waiting updates and the GPU watch's end `cancelled`: they ask again on their next pass.
+- **While the Control Panel starts**, jobs wait in the queue. The update journal check waits up to two minutes
+  for Spine. Connection failures and an unavailable database or Incus trigger retries after 5, 10, 20 and then
+  every 30 seconds for up to ten minutes. A damaged record that names no app stops the queue immediately.
+  Health reports `market.app-queue.stopped` with the cause once the database answers. After correcting the
+  problem, restart the Control Panel from Settings → System → Services. A successful start clears the warning.
 - **When the queue can't start.** The queue starts after the Control Panel has looked at unfinished app updates.
   When that look fails (an update record that names no app is damaged; Health shows it as critical), or the queue's
   own start fails (the reason then points to the Control Panel log), nothing would ever run a job: a job the stopped
@@ -498,6 +527,32 @@ being refused:
   Control Panel deletes the app images no instance, kept-data copy or snapshot uses, with no alias and more than an
   hour old; an image another app (or the kept copy of this one) still uses stays. The rules are in
   [app-update-transactions.md](app-update-transactions.md#phases), "Unused images".
+- **Changing to keep during an interrupted removal.** After failed update recovery, run
+  `youeye app remove <id> --keep-data` to keep what remains. A delete already in progress may finish.
+  YouEye checks the isolated roots, each storage location and the app’s PostgreSQL database, role and
+  credential. If a drive is offline or ownership cannot be verified, reconnect the drive or resolve the
+  ownership problem and retry. The update stays open until removal is verified.
+  When rollback of a shared PostgreSQL database is uncertain, YouEye stops the app's writers and
+  restores the database from its pre-update dump with its saved permissions. An empty replacement
+  database with the right owner does not qualify as kept data. If verification fails, Health tells
+  you to check PostgreSQL and the app containers and retry `youeye app remove <id> --keep-data`.
+  The recovery files stay reserved until removal succeeds. An explicit `--delete-data` can finish
+  without recreating a database that rollback left absent.
+
+  If an upgrade of the app's own PostgreSQL engine failed, YouEye checks the restored files with
+  the original engine before offering the data for reuse. If this check fails, YouEye keeps the
+  recovery copies. Check the app's storage and PostgreSQL containers, then retry
+  `youeye app remove <id> --keep-data`. An explicit deletion that already removed the database
+  volume leaves the other files available for recovery, with the volume listed as missing.
+
+  If all the data remains, install the same version in Market and choose to use its kept data.
+  Otherwise the removal result, Health and Market list the missing items. Market blocks reuse of this
+  incomplete set. The remaining data keeps its original owners.
+  Make a whole-box backup before manual recovery. Its retained inventory lists the surviving volumes
+  and offline roots, with the app directory and any surviving database dump in the core archive.
+  Folders excluded from backups still follow their backup setting. Restoring this backup preserves
+  the incomplete status. To recover the original app, restore a whole-box backup taken before the
+  deletion on a clean box. Keep the current box intact until you have checked the recovered files.
 - **Kept data is never deleted by a forced or delete-data removal**, with or without an install record: when
   the app has `retained.json`, or its admission policy is `retained` or `quarantined` (or either cannot be read), every
   `--force`, every delete-data uninstall and every delete-data cleanup (also the reconcile pass) refuses before it
@@ -531,13 +586,38 @@ being refused:
   required) before anything is saved or installed. Listings (`MarketApp.inputs`, `validate-url`, the add preview)
   carry the declarations, never a value. A URL install that fails after the
   base install is uninstalled again with delete-data.
+- **A sign-in the owner chooses** (`credentials[].choose`,
+  [app-manifest.md](app-manifest.md#a-sign-in-the-owner-chooses-credentialschoose)): both install routes take
+  `signIn: { <entry id>: { username?, password? } }` (at most 16 entries; an empty value keeps the default name or a
+  generated password). The install dialog's Sign-in section fills in the default user name, leaves the password
+  empty ("Leave empty for a strong generated password") and shows the rules under each field; it sends a user name
+  only when it differs from the default. `youeye app install <id> --sign-in <entry id>.username=<name> --sign-in
+  <entry id>.password=-` reads the password from standard input (hidden on a terminal); a password on the command
+  line is refused, and only one value (a `--set name=-` or a `--sign-in …=-`) comes from standard input.
+  `youeye market info <id>` names the entry ids. A value the entry cannot take answers 400 `sign-in-invalid`, naming
+  the entry and field (never the value), before the install is queued; the engine checks again before it creates
+  anything. Over kept data (a restore, `adoptRetainedData`) a value for a `change: none` entry is refused: the app
+  keeps that account in its own data. The values travel only in the request and the queued job's 0600 file, like
+  `inputs`, never in `install.json`, events or logs. Listings (`MarketApp.signIn`, the add preview's `sign_in`)
+  carry each entry's id, label, default user name and rules, never a value. Bundles install with the defaults.
 - **By URL in the Market page:** "Install from URL" calls `POST /api/market/validate-url` with `manifestUrl` and `addToMarket` (and
   `allowSetup` when the app has setup files), which adds the app as an "Added" entry; its install dialog then shows
   one confirmation listing the host, the images and the setup files. Its tick sends both
   `acceptUnverifiedPublisher` and `allowSetup` to `POST /api/market/install`.
 
 `youeye app credentials <id>` reads `GET /api/market/credentials?app=<id>` (administrators only) and prints each
-default account the manifest declares (`credentials:`).
+default account the manifest declares (`credentials:`). For an entry the owner may choose it answers the user name
+the entry has now (the chosen one), its `id`, `choose`, `canChange` (a `change: restart` entry that was set up on
+this box) and `rewires: true` when a new password also reaches the app's connections (below). Settings → Apps → the
+app shows a Change button for it: the user name filled in, the password empty ("Leave empty to keep the current
+password"), Save restarts the app, and says before Save that connected apps are set up again when a typed password
+reaches them (`PUT /api/apps/<id>/sign-in`; `youeye app sign-in <id> <entry id> [--username <name>] [--password -]`,
+which `youeye app credentials` suggests). A `change: none` entry says "Chosen at install. To change it, use <app>'s
+own settings; YouEye keeps showing the one chosen here." When the changed password is the app's API key
+(`api_key:`), or one of the app's own network connect files (`for: connect:…`, `connect-type:…`; not a link's)
+uses its secret, every active network connection of the app, on either side, is marked to be wired
+again (`rewirePending`, deferred like an address change: it runs once both apps run), so a connected app such as
+Sonarr takes the new key, and YouEye AI re-reads an app that serves it models.
 
 **AI Settings.** For an app with `ai:` the install screen offers "Use AI Settings" (on by default when a YouEye ID
 user installs). The installer picks one of their Pointer model groups; the CP creates a managed Pointer
@@ -572,7 +652,9 @@ on, a failure rolls the install back (`rollbackInstall`).
 5. **Network.** The app gets its own Incus bridge `yeapp<N>` with a /27 subnet, NAT on for the install, and an
    egress ACL (which keeps the home network out unless the install allows it: below). Custom volumes are created. `install.json` is written now as the recovery map.
 6. **Secrets** are generated and stored in `/var/lib/youeye/app-<id>/secrets/<name>` (directory 0700, files 0600).
-   Existing secrets are kept, so a reinstall reuses them.
+   Existing secrets are kept, so a reinstall reuses them. A password the owner chose (`signIn`, below) is written
+   there instead of a generated one, and a chosen user name to `app-<id>/sign-in/<entry id>` ("Saved the sign-in
+   you chose"). Over kept data the values the app had are put back when the install fails.
 7. **Pointer key** (apps with `ai:` and AI Settings on), then the **database**: with `database: postgres` the CP
    creates the database and role in the shared YouEye PostgreSQL.
 8. **YouEye ID client** (apps with `sso:` and sign-in on): OAuth client `youeye-app-<id>`, redirect URIs from
@@ -665,7 +747,9 @@ keep both of its switches (install.json `remoteAccess`).
 
 An app signs in with YouEye ID in one of three ways:
 
-- **Env:** `sso.env` passes `${sso.client_id}`, `${sso.discovery_url}` and so on. Sign-in is always on.
+- **Env:** `sso.env` passes `${sso.client_id}`, `${sso.discovery_url}` and so on. Sign-in is always on. An app whose
+  OIDC library refuses an http issuer sets `sso.public_issuer: true` (0.11.0+) and gets the box's https issuer
+  ([youeye-id.md](youeye-id.md), "Issuer and the app network").
 - **Setup file:** `setup/sso.yaml` configures the app through its API, CLI or a config file. Sign-in is a choice
   at install (on by default) and can be changed later: Settings → Apps → the app, or
   `GET`/`PUT /api/market/app/<id>/sign-in`. Turning it on creates the client and runs `steps:`; off runs `remove:`
@@ -747,7 +831,11 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   `connections: [{ from, to }]` (at most 64, each with the app being installed on one side; anything else is a 400)
   and are made at the end of the install (step 18 above). The ones left off stay suggestions, as before. The CLI's
   `youeye app install` sends none: its last line says how many connections wait to be approved (in Settings, or
-  with `youeye app connect`).
+  with `youeye app connect`). The connections an install, a bundle or a Connect makes are the asking YouEye ID
+  person's (`Bridge.person`; none for the CLI); one whose file needs that person's own key for the other app and has
+  none that works says "Connected <from> → <to>, but it needs a key for <app>: <reason>", and the app's Market page
+  then asks for it ("Connect ImmichFrame to Immich", the key field with where to find it, Skip for now and Connect;
+  [app-manifest.md](app-manifest.md#connections-that-carry-a-persons-key)).
   An update drops the suggestions its new release no longer asks for and adds the new ones, and each start of
   the CP drops what installed apps no longer ask for (`dropSuggestionsOfDroppedWants`; an update before 0.6.15
   kept them). What an app wants and what a target provides are both read from the installed copy (the frozen
@@ -776,9 +864,10 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   `code: previous_still_connected`, both connections stay and the old one can be disconnected by hand. The new
   provider must fill every want the old one filled (a provider can fill a want by type and one naming it, or two
   types); otherwise the switch is refused, and the section offers only providers that do. A want naming an app
-  (`appId`) has one provider and no switch. Connect files (`setup:`, `for: connect:<app>`) run only for a want naming
-  the app, so a switch by type runs none. No catalog app has a want by type today; the switch is there
-  for those that add one.
+  (`appId`) has one provider and no switch. The new connection runs the consumer's connect file for it (a type
+  entry's `for: connect-type:<type>` file, since 0.6.24) and keeps the old connection's person (the switching
+  person's when it had none): a file that needs that person's key for the new provider and has none fails the switch
+  like any failed setup, answered with `needsKey` and the old provider kept ([app-manifest.md](app-manifest.md#connections-that-carry-a-persons-key)).
 - **Approval** (a suggestion, `youeye app connect`, a bundle: `connectApps` in `lib/bridges/manager.ts`) creates a
   connection record, or reuses the pair's, and activates it when the target is installed: the consumer gets a second network interface on the
   peer's app bridge, or, for a `proxy:` connection, a scoped grant through the UI gateway. That interface's ACL
@@ -955,6 +1044,12 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
     away. It waits until no operation holds the app, then restarts it like the owner's Restart; it skips a container
     that is not running or has restarted since (its init PID changed: that start already had the rule). One repair
     per app at a time, in the whole process.
+- **Connection environment.** A scoped proxy grant reads the consumer's app token from its primary container.
+  OCI apps keep it in Incus instance configuration (`environment.YOUEYE_APP_TOKEN`). A system container uses
+  its app's environment file. Existing connection records with environment mappings use the same storage for
+  their resolved values. The connection restarts a running OCI consumer to apply changes. Its app update
+  reapplies active mappings after rendering the new environment. Disconnect restores any value the last
+  active OCI mapping replaced, or removes the key if the app had no value of its own.
 - **What each side's dashboard row lists** (`pushConnectionsToUI`, `lib/bridges/manager.ts`; the UI keeps it in
   `apps.connections`, read by the gateway's proxy route and `my-connections`). A connection appears on its consumer's
   row (the `from` app), with the managed-proxy transport for a `proxy:` connection. It appears on the provider's row
@@ -1056,14 +1151,18 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
     official Market when it lists it; an app no market of the box lists, and an app added by URL, is left out. The
     section is hidden when empty.
   - **Add to <app>:** every bundle the app is a member of, with the members the box does not have and one button
-    that installs the bundle (as on the Market's home: the kept-data question first, then the progress); it adds
+    that installs the bundle (as on the Market's home: the question about household folders and kept data first, then the progress); it adds
     only those members and wires the bundle's connections. Hidden once every member is installed; a bundle just
     installed from the page stays there with its result until the page is left. What an install left undone (a
     member that failed, a connection not made, a connection whose setup failed, with the reason) is listed under the
     bundle, here and on the Market's home, until the next install. A pack for an app is a bundle that contains the
     app.
 - **Bundles.** `POST /api/market/bundles/<id>/install[?source=<id>]` installs the missing members in the listed
-  order, then approves and wires the bundle's `connections`. The bundle comes from the named source, else the
+  order, then approves and wires the bundle's `connections`. When members use household folders, the Market first shows
+  what each would see, with the warning about private folders and the internet, as the install dialog does
+  (`GET /api/market/bundles/<id>/folders[?source=<id>]`, admins only: `{ apps: [{ appId, name, view, internet,
+  problems, refusals }] }`). A member whose folders this box can't give holds the Install button, and the install
+  itself refuses the whole bundle before any member is installed. The bundle comes from the named source, else the
   official Market; a custom source must be accepted. Every member installs from the bundle's source and is recorded
   with it, household-only (no public access). It is safe to run again. A connection whose member is not
   installed (its install failed) is reported as pending and not recorded; running the bundle install again
@@ -1130,9 +1229,9 @@ the consumer's file configures the consumer alone, for example a menu entry that
 ## Updates
 
 `GET /api/market/updates` lists apps with a newer version.
-`youeye app update <id> [-y] [--allow-setup] [--set name=value …]` calls `POST /api/apps/<id>/update`; `--all`
-reads `GET /api/market/updates` and calls the same route for each app with an update (without `--allow-setup` or
-`--set`, which are only for one named app). `youeye app check-updates` calls `POST /api/apps/check-updates`. `POST /api/market/update`
+`youeye app update <id> [-y] [--allow-setup] [--allow-folders] [--set name=value …]` calls `POST /api/apps/<id>/update`; `--all`
+reads `GET /api/market/updates` and calls the same route for each app with an update (without `--allow-setup`,
+`--allow-folders` or `--set`, which are only for one named app). `youeye app check-updates` calls `POST /api/apps/check-updates`. `POST /api/market/update`
 (SSE, used by Settings → Apps) and `POST /settings/api/apps/<id>/update` (JSON for a Market app, used by the
 dashboard's Apps panel) end in the same `updateMarketApp`.
 
@@ -1187,6 +1286,9 @@ Control Panel reads).
   update panel says "Setup steps changed" and asks). Nothing is changed before that: the answer is 409
   `setup-changed` (JSON) or an SSE `failed` event with `code: "setup-changed"`, both listing `setups`. The Added
   entry's stored manifest is replaced only after a successful update.
+- **A new version that wants more of the household folders** waits for an admin (`folders-widened`, `allowFolders`,
+  `--allow-folders`), and one whose folders this box can't give is refused (`folders-refused`): see
+  [Household folders](#updates-and-household-folders).
 - **A new version that adds a required input** (`inputs:`) waits for its value: nothing is changed, and the answer
   is 409 `input-required` (JSON) or an SSE `failed` event with `code: "input-required"`, both with `inputs` (help
   filled in with the app's address). Settings → Apps asks for them and updates again with `inputs`; the dashboard's
@@ -1206,6 +1308,14 @@ Control Panel reads).
   started: the new version could not be downloaded."); there is no journal operation, and the nightly update counts
   it as a skipped night. Since 0.6.22; before, the image was pulled during the rebuild, with the app already stopped. The images stay in the store until the box's image pruning removes those no container
   uses.
+- A pin names the repository and digest alone. Put the version tag in a comment above the image. Catalog
+  validation and the runtime both reject a combined tag and digest and show the corrected reference. Before
+  the update opens a journal or stops the app, it checks the image user's access to the generated files.
+- Generated files must stay in backed-up folders, including when mounted through an alias.
+- An app or sidecar can mark a private download folder `backup: false` (YouEye 0.11.0). An Ollama model store
+  containing only downloads is one example. Neither app nor whole-box backups include its contents. A restore
+  recreates the folder empty. Update checkpoints reserve no space for it and a rollback leaves it untouched.
+  An update can change the setting without replacing the volume. Removing the app with kept data keeps it.
 - Before the change the update takes a checkpoint: scoped metadata, a stopped runtime copy of each container,
   Incus volume snapshots and a logical dump of the app's PostgreSQL database. Containers are then stopped, rebuilt
   from the downloaded image by its fingerprint (no registry is read while the app is down; env and `files:` written
@@ -1264,6 +1374,18 @@ Control Panel reads).
   starts; a rollback writes the URI from before (kept in the recovery plan; an unreadable identity database only
   warns). An app with sign-in off gets it when sign-in is turned on. A release older than 0.6.24 that recovers such
   an update does not know the step: the client keeps the new URI until the next update or a sign-in change.
+- **Sign-in added by an update** (0.11.0+): a release that adds `sso:` to an app installed without it, whose sign-in
+  needs no `setup/sso.yaml`, gives the app what an install with sign-in gives it, in journal steps before the new
+  release starts (`update-sign-in.ts`): the YouEye ID client and its admission binding (`create-sso-client`), the
+  box's CA bundle mounted read-only with `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`
+  (`stage-identity-trust`, `attach-identity-trust`), and the path to YouEye ID with its egress rule
+  (`open-identity-path`). The new release then starts with its `sso.env` filled in. A rollback removes the client,
+  the bundle the update staged and the path, and restores the egress rule and the app's recorded sign-in settings.
+  If a client already exists, the update refuses to replace it. An app whose sign-in needs a setup file keeps it off
+  after the update; the owner turns it on in Settings → Apps. A release that sets or clears `sso.public_issuer`
+  changes the issuer of the app's existing client (`set-sso-issuer`); a rollback writes the old one back. If any of
+  these sign-in changes cannot be undone, the app stays in maintenance and keeps its recovery points until
+  `youeye app recover <id>` can finish the rollback.
 - Setup files do not run. Existing secrets, volumes, the YouEye ID client and the Pointer key are kept. A database
   sidecar keeps its running PostgreSQL (it is not rebuilt). The new manifest becomes the frozen copy, so changed
   setup files run later, from that copy: when sign-in is turned on or off, after an address change, and when a
@@ -1310,7 +1432,7 @@ window ([The System's parts at night](#the-systems-parts-at-night)). Code: `cont
 - **Held** (one bell notice to admins; never tried again until the owner updates the app or the market offers another
   version): the catalog says the update needs a person (`manual_update:` with the installed version below its
   `before`, [app-manifest.md](app-manifest.md#updates-that-need-a-person-manual_update)), or the update needs
-  something from the owner (`input-required`, `setup-changed`, `source-changed`).
+  something from the owner (`input-required`, `setup-changed`, `folders-widened`, `folders-refused`, `source-changed`).
 - **Skipped** (tried again the next night, no notice): the update could not start or failed before its apply phase,
   mostly because there was no room for the download and the restore point (`insufficient-recovery-capacity`) or the
   new version could not be downloaded (`image-download-failed`); nothing was changed. After
@@ -1368,28 +1490,33 @@ An app whose manifest has `provides: - { type: ai-models, port: N }` (Ollama, Li
 [app-manifest.md](app-manifest.md#apps-that-serve-ai-models-provides---type-ai-models)) serves an OpenAI-compatible
 API. Once it is installed, its models are a provider in YouEye AI (Settings → AI → Providers, "From the <app> app")
 for **everyone the app lets in**: the people its access admits ("Who can use it"; Only me is the owner alone). Nobody
-types its address or key.
+types its address or key. An app such as Ollama can have an API address and no web page. Its Settings → Apps page
+has no **Open** action, and the dashboard's drawer and All apps lead to its connection instructions.
 
 - **What the Control Panel sends** (`src/lib/pointer/app-providers.ts`): one record per app on Pointer's platform API,
   `PUT /api/platform/v1/app-providers/market:<appId>` as the lifecycle actor, with the app's name and icon as its
-  dashboard registration holds them (the name given in the install dialog, else the manifest's; a person's own
+  dashboard registration holds them. The provider list and detail use a same-origin URL for the installed image or
+  named Lucide icon, with a letter when neither is available. Pointer supplies those URLs separately from the v1
+  catalog and model group responses. The name comes from the install dialog or the manifest. A person's own
   rename in Settings → Apps is theirs alone and stays out of YouEye AI, whose list is the box's; a failed read of the
-  registration keeps what YouEye AI already has), `provider: { api: openai-chat, base_url: http://<the main container's address>:<port>/v1,
+  registration keeps what YouEye AI already has. The record also includes `provider: { api: openai-chat, base_url: http://<the main container's address>:<port>/v1,
   key }` (the key is the app's `api_key:` secret, none without one), `state: running | stopped`, and `people`: every
   active YouEye ID person the app's access policy admits, each as the YouEye ID subject their management assertion
   carries. An app no longer installed, or whose release dropped the entry, is `DELETE`d. The install record keeps
   nothing: Pointer's table is the record. Pointer reaches the app at its address on the app's own network
   ([pointer-runtime.md](pointer-runtime.md)).
-- **When:** after an install commits (and after its rollback), an update, an uninstall, a restore, an app start or
-  stop (a recreated app's new address reaches Pointer), an access change, and a person added, removed, disabled,
-  restored or moved between groups; at Control Panel start, and hourly. Passes run one at a time. A pass that cannot
-  read every fact (YouEye ID or YouEye AI not answering, as at boot) changes nothing in YouEye AI, is logged once, and
-  is tried again at the next of these or after 1, 5 and then every 15 minutes, until one succeeds. An app whose own facts can't be read (its key secret missing, no address) is left as
-  YouEye AI has it, with one log line. An app being installed or removed is left until that ends. A YouEye AI
+- **When:** after an install commits (and after its rollback), an update, an uninstall, a restore, an app start,
+  stop or restart, an access change, and a person added, removed, disabled, restored or moved between groups. The
+  Control Panel also checks all app providers when YouEye AI starts, restarts or updates, at Control Panel start,
+  and hourly. Passes run one at a time. If YouEye ID or YouEye AI cannot provide the facts, the pass leaves the
+  providers as they are. Failures are logged once per cause. A failed provider write names the app separately, even
+  when another app fails with the same error. Failed passes retry at the next change or after 1, 5 and then every
+  15 minutes. When an app's own facts cannot be read (for example, its key or address is missing), the pass leaves
+  its provider as it is and logs why. An app being installed or removed is left until that ends. A YouEye AI
   release without app providers (no `appProviders` in its capabilities) is skipped with one log line.
 - **A stopped app** keeps its people; YouEye AI says "The app is stopped" and offers none of its models until it
   runs again.
-- **What a person can do:** pause and resume it. They can't edit or remove it: it goes when the app is removed in
+- **What a person can do:** use **Test model** as soon as their models are available, or pause and resume the provider. They can't edit or remove it: it goes when the app is removed in
   the Market. Its models are read from the app every few minutes, so models pulled later (Ollama) appear on their
   own. A person who had no working provider gets one of its models picked for them.
 
@@ -1423,8 +1550,21 @@ containers and record the wanted state, so a stopped app stays stopped. Shared s
 ## Uninstall
 
 `POST /api/market/uninstall` with `{ appId, keepData }` (in the UI: Settings → Apps → the app → Uninstall, also for an
-app its market no longer lists). **The API keeps data by default; the CLI
-`youeye app remove <id>` deletes it unless `--keep-data` is given.**
+app its market no longer lists). **The API and `youeye app remove <id>` keep data by default.**
+Use `--delete-data` to delete the app's own data. Before YouEye 0.11.0 the CLI required `--keep-data` to keep it.
+
+An unfinished update blocks removal (409 `recovery_required`), even with `--force`. Try `youeye app recover <id>`.
+After a failed recovery, Health and the app's detail page offer a way out. Remove the app, then open Market
+as its owner, install the same version and choose to use its kept data. When adopting that data, YouEye restores the permissions of a generated
+start script if its contents still match the manifest. It leaves edited files alone.
+A repair interrupted after the original file was removed can resume from the kept record.
+If rollback lost a container during replacement, a verified copy from its update supplies the missing root.
+The removal records its verified outcome before retiring the install record. A restart can finish this step
+even when that record is gone. A later keep request stops pending deletion before the next container or data step.
+Even an explicit deletion after failed recovery temporarily saves isolated copies of the app's roots.
+A keep request during route cleanup can still use them after the containers are gone. Otherwise the
+copies are removed once deletion is verified. Under the app lock and journal executor, removal frees the checkpoints
+and records the outcome in the update history. The support report keeps the cause and time of the failed attempts.
 
 The uninstaller decides only from `install.json`. It first runs its connections' `remove:` steps while the app
 still runs (see above; a failure never blocks the uninstall, also one of a step with `allow_failure` against the
@@ -1455,9 +1595,10 @@ The back-off and the requests are one state per process (`Symbol.for('youeye.bri
 `globalThis`: Next bundles the module more than once), and a start during a failing try wins over that try's back-off.
 Retrying the uninstall deletes them as usual.
 
-- **Delete data:** also removes the volumes, the secrets and `/var/lib/youeye/app-<id>/`, and drops the shared
-  database and role, but only if this installation created them.
-- **Keep data:** volumes, database and secrets stay; the admission record becomes `retained`. A later install
+- **Delete data:** also removes the volumes, the secrets and `/var/lib/youeye/app-<id>/` (its `inputs/` and the
+  chosen sign-in in `sign-in/` with it), and drops the shared database and role, but only if this installation
+  created them.
+- **Keep data:** volumes, database, secrets, inputs and a chosen sign-in stay; the admission record becomes `retained`. A later install
   can adopt the data only through the app's active owner (`adoptRetainedData`).
 - **Shared folders** (`shared:` in the manifest, the Incus volume `ye-shared-<group>`) belong to the household, not
   to one app: no removal deletes one, in either mode and also when the last app on it goes, and neither does a
@@ -1488,8 +1629,14 @@ marked deleted can't be made again, so a later install of an app on that folder 
 same share. Settings → Apps offers Delete only on an unused folder, behind a confirmation that names it and its
 size and says it cannot be undone.
 
+Each folder's `available` is false while its storage location can't be read (an unplugged drive): it stays in the list
+as "not connected", and can't be deleted then ([control-panel.md](control-panel.md#where-homes-and-shared-folders-are)).
+A folder that is a space of the [household folders](#household-folders) is listed by its name with its folders by name,
+and deleting it deletes those folders too.
+
 Each app's page in Settings → Apps lists the shared folders it uses ("Uses the shared folder media", under its
-version; from its install record's `sharedFolders`, given by `GET /api/apps/unified`). Main and its sidecars may name
+version; from its install record's `sharedFolders`, given by `GET /api/apps/unified`). For a space of the household
+folders it says what the app sees and changes instead. Main and its sidecars may name
 shared folders (`shared:`; a sidecar since 0.9.0). An app update may add one (since 0.9.0): the app uses it at once,
 the update's result says so ("Update complete; the app's data was kept. Audiobookshelf now uses the shared folder media."), an automatic
 update's history entry does too, and its page lists it; a rollback unmounts it and the page no longer lists it
@@ -1541,7 +1688,8 @@ with opens nothing new to others.
   creates a file or folder with a narrower mode of its own (0644, 0755) instead of leaving it to its umask, as the
   apps in the Market do: the new entry inherits the household entry, but its mode limits it (POSIX ACLs). The hourly pass does
   not walk a folder marked done; run `youeye shared-folders access <name>` to give it again, and leave such an option
-  off.
+  off. In the folders Drive shows, Drive lets the inherited entry through again by itself while a computer is
+  connected ([drive.md](drive.md#the-library), Files).
 
 If any step fails, `install.json` stays with `cleanupPending: true`, the network lease is kept, and the next uninstall
 or cleanup retries. Since 0.6.20:
@@ -1578,11 +1726,11 @@ or cleanup retries. Since 0.6.20:
   --force --keep-data" (the background cleanup leaves it the same way). That keeps the volumes for manual recovery
   only: no record of them is kept (no `retained.json`, no install record), so a later install does not adopt them and
   is refused while they are there. One without a recorded mode (failed before this) is never finished on its own: it is left
-  for `youeye app remove <id>` (with `--keep-data` to keep its data). Until it finishes, an install of that app is
+  for `youeye app remove <id>` (with `--delete-data` to delete its data). Until it finishes, an install of that app is
   refused ("The removal of <id> did not finish; finish it first: …", the command following the mode);
 - a fresh install refuses when this app's own volumes of an earlier installation are still there (and it is not a
   retained, keep-data app): "Data of an earlier <id> installation is still on this box (…); finish its removal
-  first: youeye app remove <id> --force (deletes it)". It never takes such data over.
+  first: youeye app remove <id> --force --delete-data (deletes it)". It never takes such data over.
 
 **A removal that stops after the revocation**: the uninstall marks the record's service credential pending,
 stops the app and revokes its credential before it deletes anything, so a failure from there on (the dashboard down, so
@@ -1590,9 +1738,8 @@ the revocation can't be published; a connection or container that won't go) leav
 revoked credential. Revocation is final: a credential reconcile can't bring it back, and a new generation would need the
 very dashboard publication that failed. Running the removal again finishes it, so that is what the app says: a start
 answers "The removal of <id> did not finish and its service access is already revoked: remove it again to finish: youeye
-app remove <id> --keep-data if you chose to keep its data, youeye app remove <id> to delete it (or Remove in Settings,
-which asks)"; both forms, because the CLI deletes the data unless `--keep-data` is given and the stopped removal may
-have kept it, the credential reconcile (`POST /api/market/credentials/<id>` with `reconcile` or `provision`) answers 409
+app remove <id> --keep-data if you chose to keep its data, youeye app remove <id> --delete-data to delete it (or Remove in Settings,
+which asks)"; the credential reconcile (`POST /api/market/credentials/<id>` with `reconcile` or `provision`) answers 409
 `removal-unfinished` with the same text, and Settings shows that state instead of the Reconcile button (the Remove
 section stays). It is recognised as the record pending while the store's credential was revoked by a revocation
 (`operationKind` `revoke`, `lib/apps/unfinished-removal.ts`, read without the store's lock): only the uninstall and an
@@ -1600,7 +1747,105 @@ install's rollback leave that pair. A failed server restore also leaves a pendin
 its fence is `operationKind` `restore` and Reconcile recovers it, so it gets the ordinary Reconcile; a deliberate revoke
 records `revoked`.
 
+### Household folders
+
+Apps that work on the same files (Movies, Music, Photos) name them the same way: a **folder kind** such as `movies`.
+Each kind has a place in a **space**, which is a shared folder: `movies` is `media/movies` in Media (`ye-shared-media`).
+An app sees only the folders it declares, read-only unless it writes.
+
+**The dictionary.** The spaces and kinds come from the Market's `catalog.yaml` (`spaces:` and `folders:`,
+[market-format.md](market-format.md#household-folders)), with their names in the five languages. Nothing about them is
+fixed in YouEye itself. An app's kinds resolve through the dictionary of its own market (`householdDictionaryFor`,
+`lib/market/catalog.ts`):
+
+- the official Market's definition of an id always wins; another market may add kinds and spaces of its own, but a kind
+  whose place is on, inside or above an official one is left out;
+- the right to mount a space whole (`whole:`) comes only from the app's own market, and never for a private space;
+- an app added by URL or from a file resolves its kinds through the official Market and gets no such right.
+
+**The manifest.** `folders:` on main and on sidecars ([app-manifest.md](app-manifest.md#household-folders)). A folder
+with a path becomes an Incus disk device of its space's volume at the folder's place (`source: ye-shared-media/media/movies`),
+read-only unless `write: true`; a folder with parts becomes one per part. A container that mounts the whole space
+(`shared: { media: /data }`) has every folder at its place inside that mount.
+
+**The record.** `config/household-folders.json` (`youeye.household-folders.v1`, `lib/market/household-folders.ts`) holds
+the spaces and folders this box has. A folder is recorded when the first app that declares it is installed (just before
+its place is made; an install or update that fails takes back what it added, unless another app uses it). From then on its
+space, its place (or parts) and whether the space is private never change on this box, whatever the dictionary says
+later. Its names, icon, people's access and `working` follow the official Market at each catalog read. Removing an app
+never forgets a folder; deleting the space in Settings → Apps → Shared folders does. At its start the Control Panel adds
+what the installed apps' records know and the file lacks, so a settings restore from before the file loses nothing. The
+app's own record (`install.json` `householdFolders`) says, per container, each kind with its access (`read`, `write` or
+`whole`), the place it resolved to, and whether its space is private.
+
+**What an app has, it keeps.** An update, a GPU switch, a restore and a reinstall over kept data look at the app with what
+its record says it had: a space it mounts whole stays allowed, and a folder this box doesn't know comes back at its old
+place, also while the Market can't be read or no longer names it. Never a private space whole, and never a place on,
+inside or above another folder of the box. A restore checks this before it removes the installed app.
+
+**What an install refuses** (nothing is made):
+
+| Sentence | When |
+|---|---|
+| "Uses a folder the Market doesn't know yet: films" | no dictionary of the app's market has the kind |
+| "No app may change all of Personal" | the app mounts a private space whole |
+| "Only apps the Market lets change all of Media may use it whole" | the app's market does not name it in the space's `whole` |
+| "Books would be media/books on this box, where Ebooks is media/books/ebooks" | a new folder on, inside or above a folder the box has |
+| "This app needs a newer YouEye" | the box's Spine can't make places yet |
+
+The install dialog says these in the reader's language (`refusals`: a code with the names, beside the English `problems`).
+
+A shared folder no dictionary names stays a plain [shared folder](#shared-folders), with none of these rules.
+
+**Making the places.** Incus mounts a place only when it exists, and makes a missing one closed to everyone but root. So
+before the containers of an app with household folders are made, updated, restored or started (from Settings, by the
+watchdog, by an automatic restart, or after a shared folder restore), the Control Panel asks Spine to make them
+(`POST /api/appliance/shared-folders/places`, [spine.md](spine.md#the-api)). At its own start the Control Panel does the
+same for every installed app, and starts again one that should run and did not start.
+
+A place a container mounts alone that became a link or a file refuses the start, naming it (`folder-place`, 409). When
+the Control Panel finds it at its own start, it turns the app off and keeps the place in its record (`install.json`
+`refusedPlace`, cleared by the next start or stop); the app's page in Settings then says which folder it is and what to
+do. An app that mounts the whole space runs whatever is at a kind's place, since its mount is the space itself: its
+places are made one by one, and one that can't be made is only logged.
+
+**Moving files between folders.** Two folders mounted alone are two mounts, even in one space: a rename or hard link
+between them fails with `EXDEV`, and the app copies. An app that hands files from Downloads to Movies with instant moves
+therefore needs the whole space.
+
+#### What an admin reads
+
+The install dialog, the Market's question before a bundle installs ([Bundles](#connections-and-bundles)) and the app's page in Settings → Apps say it in the reader's language (`household-lines.ts`): "Jellyfin
+will see Movies and TV shows (can't change them)", "Radarr can change Movies", "qBittorrent can change everything in
+Media". When the app sees a folder of a private space and may reach the internet, a warning follows: "Immich can see
+Photos and can reach the internet".
+
+#### Updates and household folders
+
+An app keeps the mounts it has until its own update. The update then changes them to what the new version declares:
+
+- **It goes through** when the app gets no more than it had, or a folder of a space that is not private: such a folder
+  added, a folder dropped, a whole mount replaced by folders of the same space (`/data` becoming `/data/media/movies` and
+  `/data/media/tv`, read-only). The result says what is new: "Jellyfin now sees Music (can't change it)."
+- **It waits for an admin** when it adds a folder of a private space, turns read-only into writing, or adds a whole mount.
+  Nothing is changed; the answer is `folders-widened` with the new lines. Settings → Apps shows them with "Allow and
+  update", which updates to the version shown or to nothing (`expectManifestDigest`); the CLI takes `youeye app update
+  <app> --allow-folders` (`app install-file` too), the API `allowFolders: true`. Automatic updates hold that version with
+  one notice. When an admin's AI agent asks to update an app added by address, from a file or as a draft, its request
+  shows every folder the new version would use, also a shared folder of no kind by its own name, and Allow there allows
+  those: when it would use one the request did not show, nothing is updated, and a version whose folders are refused asks
+  nobody. A market app's update asked for by an agent is queued at once, like Update in the Market: here it ends with
+  `folders-widened`, and an admin allows it in Settings → Apps.
+- **It is refused** (`folders-refused`) for the reasons an install is, whether allowed or not.
+
+An update that fails puts the earlier mounts back with the rest of the app. A folder a version drops stays on the box,
+with its files and in the record.
+
 ## When something fails
+
+The Control Panel shares one Pi-hole API login across concurrent requests and signs out after a second
+of inactivity. This frees the session for later installs across Control Panel restarts. If Pi-hole already
+has no free sessions, wait a few minutes for an old session to expire and try again.
 
 - The full error chain is logged once to the CP's log (`youeye logs control -n N`, its console output) as
   `[Market] Install of <id> failed: …`, with credentials, bearer tokens, app tokens and URL queries redacted.

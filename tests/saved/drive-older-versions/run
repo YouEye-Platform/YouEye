@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Older versions in Drive: their saved tests (cases.md). When versions are made and deleted early, what the pages and
+# Settings are told of them, and Spine's mounts and names of them. From the repository root:
+#   tests/saved/drive-older-versions/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/drive-versions.spec.ts tests/drive-versions-route.spec.ts tests/drive-web-older.spec.ts
+if [[ ${YOUEYE_BROWSER_TEST:-} == 1 ]]; then node --test tests/drive-older.browser.mjs; fi
+
+(cd "$top/spine" && go test ./internal/driveversions -count=1)

@@ -31,3 +31,10 @@ test('platform inventory survives native JSON key ordering and rejects changed s
  expect(()=>readCopyPlatformInventory({...source,sourceDomain:'different.example.test',sha256})).toThrow('binding');
  expect(()=>readCopyPlatformInventory({...source,privateKey:'unsupported',sha256})).toThrow('inventory');
 });
+
+test('platform inventory takes a full box: the six native apps and Drive\'s pages\' client',()=>{
+ const apps=COPY_NATIVE_APPS.map((appId,i)=>({appId,installationId:`00000000-0000-4000-8000-00000000000${i}`,clientId:`youeye-app-${appId}`,manifestSHA256:'c'.repeat(64),containers:[`app-${appId}`],desiredState:'running' as const,serviceCredential:{installationId:`00000000-0000-4000-8000-00000000000${i}`,revision:1}}));
+ const source={schema:'youeye.copy-platform-inventory.v1',sourceDomain:'source.example.test',apps,clientIds:['youeye-control','youeye-ui','youeye-drive',...apps.map(a=>a.clientId)],pointer:'local-data-without-provider-authority',names:null};
+ expect(source.clientIds.length).toBe(9);
+ expect(readCopyPlatformInventory({...source,sha256:copyPlatformDigest(source)}).clientIds).toHaveLength(9);
+});

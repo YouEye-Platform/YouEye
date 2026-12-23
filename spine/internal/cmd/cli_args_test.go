@@ -19,6 +19,7 @@ func TestValidateAppInstallArgs(t *testing.T) {
 	}{
 		{[]string{"notes"}, "", false, false, ""},
 		{[]string{"notes"}, "", false, false, "example-source"},
+		{[]string{"notes"}, "", true, false, "file:notes"},
 		{nil, "https://example.com/youeye-app.yaml", true, false, ""},
 		{nil, "https://example.com/youeye-app.yaml", true, true, ""},
 	}
@@ -36,6 +37,7 @@ func TestValidateAppInstallArgs(t *testing.T) {
 		{nil, "", false, false, ""},
 		{[]string{"notes"}, "", false, true, ""},
 		{[]string{"notes"}, "", true, false, ""},
+		{[]string{"notes"}, "", true, false, "file:another"},
 		{[]string{"notes"}, "https://example.com/youeye-app.yaml", true, false, ""},
 		{nil, "https://example.com/youeye-app.yaml", true, false, "example-source"},
 	}
@@ -85,20 +87,29 @@ func TestAppUpdateArgsAndPayload(t *testing.T) {
 	if err := validateAppUpdateArgs([]string{"notes"}, false, true, 1); err != nil {
 		t.Errorf("update notes --allow-setup --set refused: %v", err)
 	}
-	if appUpdatePayload(false, false, nil) != nil {
+	if appUpdatePayload(false, false, false, nil) != nil {
 		t.Error("a plain update sends no body")
 	}
-	payload, _ := appUpdatePayload(false, true, nil).(map[string]interface{})
+	payload, _ := appUpdatePayload(false, true, false, nil).(map[string]interface{})
 	if payload["allowSetup"] != true || payload["confirm_switch"] != nil || payload["inputs"] != nil {
 		t.Errorf("--allow-setup payload: %v", payload)
 	}
-	payload, _ = appUpdatePayload(true, true, nil).(map[string]interface{})
+	payload, _ = appUpdatePayload(true, true, false, nil).(map[string]interface{})
 	if payload["allowSetup"] != true || payload["confirm_switch"] != true {
 		t.Errorf("-y --allow-setup payload: %v", payload)
 	}
-	payload, _ = appUpdatePayload(false, false, map[string]interface{}{"api_key": "k"}).(map[string]interface{})
+	payload, _ = appUpdatePayload(false, false, false, map[string]interface{}{"api_key": "k"}).(map[string]interface{})
 	if inputs, _ := payload["inputs"].(map[string]interface{}); inputs["api_key"] != "k" || payload["allowSetup"] != nil {
 		t.Errorf("--set payload: %v", payload)
+	}
+	payload, _ = appUpdatePayload(false, false, true, nil).(map[string]interface{})
+	if payload["allowFolders"] != true || payload["allowSetup"] != nil {
+		t.Errorf("--allow-folders payload: %v", payload)
+	}
+	appUpdateAllowFolders = true
+	defer func() { appUpdateAllowFolders = false }()
+	if err := validateAppUpdateArgs(nil, true, false, 0); err == nil {
+		t.Error("--all --allow-folders accepted")
 	}
 }
 

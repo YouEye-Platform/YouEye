@@ -9,6 +9,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { getDNSRecords, addDNSRecord, removeDNSRecord } from '@/lib/apps/pihole-api';
 import { who } from "@/lib/log";
+import { normalizeDomainName, recordNameProblem } from '@/lib/domain-name';
 
 /**
  * GET - List custom DNS records
@@ -49,11 +50,14 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid CSRF token' }, { status: 403 });
     }
 
-    const { domain, ip } = await request.json();
+    const body = await request.json();
+    const ip = body.ip;
 
-    if (!domain || typeof domain !== 'string') {
+    if (!body.domain || typeof body.domain !== 'string') {
       return NextResponse.json({ error: 'Domain is required' }, { status: 400 });
     }
+    // Stored as the box's own names are (lower-cased, no trailing dot), so the exact compares that find it later match.
+    const domain = normalizeDomainName(body.domain);
 
     if (!ip || typeof ip !== 'string') {
       return NextResponse.json({ error: 'IP address is required' }, { status: 400 });
@@ -75,13 +79,13 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Validate domain format
-    const domainRegex = /^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$/;
-    if (!domainRegex.test(domain)) {
-      return NextResponse.json({ error: 'Invalid domain format' }, { status: 400 });
+    // A record's name may be one label (a LAN host such as `nas`); otherwise the box domain rules (lib/domain-name.ts).
+    const domainProblem = recordNameProblem(domain);
+    if (domainProblem) {
+      return NextResponse.json({ error: domainProblem }, { status: 400 });
     }
 
-    await addDNSRecord(domain, ip);
+    await addDNSRecord(ip, domain);
 
     console.log(`[Pi-Hole] DNS record added: ${domain} → ${ip} by ${who(session.username)}`);
     return NextResponse.json({
@@ -122,7 +126,7 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Domain and IP are required' }, { status: 400 });
     }
 
-    await removeDNSRecord(domain, ip);
+    await removeDNSRecord(ip, domain);
 
     console.log(`[Pi-Hole] DNS record removed: ${domain} → ${ip} by ${who(session.username)}`);
     return NextResponse.json({

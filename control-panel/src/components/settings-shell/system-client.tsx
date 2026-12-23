@@ -17,6 +17,7 @@ import {
   Cpu,
   Gpu,
   Database,
+  Bot,
   HardDrive,
   HeartPulse,
   KeyRound,
@@ -208,6 +209,7 @@ async function systemUpdateCsrfToken(): Promise<string> {
  */
 export function SystemClient({ release, view = "overview" }: { release?: string; view?: "overview" | "services" }) {
   const systemPages = useInterfaceTranslations("systemPages");
+  const agentAccess = useInterfaceTranslations("agentAccess");
   const locale = useLocale();
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsSystem");
@@ -510,7 +512,7 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
     const usage = memory && cpu !== null ? t("services.usage", { memory, cpu }) : memory || (cpu !== null ? t("services.cpuOnly", { cpu }) : "");
     return {
       id, icon: meta?.icon ?? Server, name, desc, note, version, status, usage,
-      restartSlug: live?.restartable ? live.slug : null,
+      restartSlug: id === "control-panel" ? id : live?.restartable ? live.slug : null,
       href: component ? `/settings/apps/${encodeURIComponent(id)}?from=system` : null,
     };
   });
@@ -534,6 +536,7 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
       ...(isAppliance ? [{ href: "/settings/system/ssh", icon: KeyRound, title: t("ssh.title"), hint: systemPages("ssh.hint") }] : []),
       ...(isAppliance ? [{ href: "/settings/system/machine", icon: Monitor, title: systemPages("machine.title"), hint: systemPages("machine.hint") }] : []),
       { href: "/settings/system/ai", icon: Sparkles, title: translateInterface("mb535945fa809"), hint: systemPages("ai.hint") },
+      { href: "/settings/system/agents", icon: Bot, title: agentAccess("activityTitle"), hint: systemPages("agents.hint") },
     ] as Array<{ href: string; icon: LucideIcon; title: string; hint: string; value?: string; attention?: boolean }>;
     return (
       <div className="space-y-6">

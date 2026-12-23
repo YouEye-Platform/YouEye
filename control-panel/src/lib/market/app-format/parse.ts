@@ -10,10 +10,12 @@
 import { isMap, isScalar, isSeq, parseDocument, type Node as YAMLNode } from 'yaml';
 import type { z } from 'zod/v4';
 import {
-  AppSchema, BundleSchema, CatalogSchema, PINNED_IMAGE, SetupSchema,
-  type AppDocument, type BundleDocument, type CatalogDocument, type SetupDocument,
+  API_AUTH, API_TOOL_CHANGE_METHODS, AppSchema, FrozenAppSchema, MAX_AGENT_TOOL_NAME, MAX_API_TOOLS_BYTES, BundleSchema, CatalogSchema, PINNED_IMAGE, SetupSchema,
+  type AppDocument, type BundleDocument, type CatalogDocument, type KeepSpec, type SetupDocument, type SetupStep,
 } from './schema';
 import { checkVariable, isConnectPurpose, variableReferences, type VariableScope } from './variables';
+import { MIN_PASSWORD_LENGTH } from './sign-in';
+import { driveProblems } from './drive';
 
 export const MAX_DOCUMENT_BYTES = 1024 * 1024;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -76,7 +78,10 @@ function validate<T>(schema: z.ZodType<T>, raw: unknown, what: string): T {
   return result.data;
 }
 
-/** Every string value under `value`, with its path; `x-` keys and the listing are skipped. */
+/**
+ * Every string value under `value`, with its path; `x-` keys, the listing and `drive:` (its own variables, checked by
+ * `driveProblems`) are skipped.
+ */
 function* strings(value: unknown, path: string): Generator<[string, string]> {
   if (typeof value === 'string') {
     yield [path, value];
@@ -84,7 +89,7 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
     for (const [index, item] of value.entries()) yield* strings(item, `${path}[${index}]`);
   } else if (value && typeof value === 'object') {
     for (const [key, item] of Object.entries(value)) {
-      if (key.startsWith('x-') || (path === '' && key === 'listing')) continue;
+      if (key.startsWith('x-') || (path === '' && (key === 'listing' || key === 'drive'))) continue;
       // Keys of free-form maps may hold variables too (rare, but checked).
       yield* strings(key.includes('${') ? key : undefined, path ? `${path}.${key}` : key);
       yield* strings(item, path ? `${path}.${key}` : key);
@@ -98,12 +103,14 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
  */
 const INPUT_PLACES = /^(?:(?:sso|ai|smtp)\.)?env\.[^.[]+$|^(?:(?:sidecars|jobs)\[\d+\]\.)?(?:env\.[^.[]+|command\[\d+\])$|^files\[\d+\]\.template$/;
 
-/** Names a change in Settings (or of the box's address) renders again: only in INPUT_PLACES. */
-const RENDERED_AGAIN = /^(input|access|remote_access)\.|^platform\.lan_/;
+/** Names a change in Settings (or of the box's address) renders again, and Drive's address for an office app: only in INPUT_PLACES. */
+const RENDERED_AGAIN = /^(input|access|remote_access|credential|opens)\.|^platform\.lan_/;
 
 function checkVariables(value: unknown, scope: VariableScope): string[] {
   const issues: string[] = [];
   for (const [path, text] of strings(value, '')) {
+    // Drive's schema checks the per-file placeholders in their own fields, including messages.
+    if (scope.setupFor === undefined && path.startsWith('opens.')) continue;
     for (const name of variableReferences(text)) {
       if (scope.setupFor === undefined && /^remote_access\./.test(path)) {
         issues.push(`${path}: remote_access: is read as written, with no variables`);
@@ -146,11 +153,13 @@ export function variableScope(app: AppDocument, setupFor?: string, name?: string
     smtp: Boolean(app.smtp),
     ai: Boolean(app.ai),
     exec: Boolean(app.exec?.length),
+    opensWopi: Boolean(app.opens?.wopi),
     gateBypass: Boolean(app.gate_bypass?.length),
     ...(app.remote_access ? { remoteAccess: { exitNode: app.remote_access.exit_node === true } } : {}),
     gpu: appAsksGpu(app),
     inputs: new Set(Object.keys(app.inputs ?? {})),
     routes: new Set((app.routes ?? []).map((route) => route.name)),
+    credentials: new Set((app.credentials ?? []).flatMap((credential) => credential.id ? [credential.id] : [])),
     setupFor,
     ...(entry ? { connect: { link: entry.link === true, ...(entry.type ? { type: entry.type } : {}) } } : {}),
   };
@@ -159,7 +168,7 @@ export function variableScope(app: AppDocument, setupFor?: string, name?: string
 // ─── Public parsers ───────────────────────────────────────
 
 export function parseApp(text: string, options: ParseOptions = {}): AppDocument {
-  const app = validate(AppSchema, readYAML(text, 'youeye-app.yaml'), 'youeye-app.yaml');
+  const app = validate(options.lenient ? FrozenAppSchema : AppSchema, readYAML(text, 'youeye-app.yaml'), 'youeye-app.yaml');
   if (options.lenient) return app;
   const issues: string[] = [];
   const images: Array<[string, string | undefined]> = [
@@ -187,8 +196,161 @@ export function parseApp(text: string, options: ParseOptions = {}): AppDocument 
   if (app.api_key && !appSecretNames(app).has(app.api_key.secret)) {
     issues.push(`api_key.secret: "${app.api_key.secret}" is not a secret of this app (declare it under secrets: or use \${secret.${app.api_key.secret}})`);
   }
+  issues.push(...chooseProblems(app));
+  issues.push(...apiAuthProblems(app));
+  issues.push(...apiToolProblems(app));
+  issues.push(...driveProblems(app));
   if (issues.length > 0) throw new AppFormatError('youeye-app.yaml', issues);
   return app;
+}
+
+/** The app's `api.auth[]` entry for a person's own key (`principal: user`, made by YouEye or pasted), if any. */
+export function personKeyAuth(app: Pick<AppDocument, 'api'>): NonNullable<NonNullable<AppDocument['api']>['auth']>[number] | undefined {
+  return app.api?.auth?.find((entry) => entry.principal === 'user' && (entry.provision === 'setup' || entry.provision === 'manual'));
+}
+
+/** YouEye makes each person's key in the app (`setup/api-user.yaml`). */
+export function appMakesPersonKeys(app: Pick<AppDocument, 'api'>): boolean {
+  return personKeyAuth(app)?.provision === 'setup';
+}
+
+/**
+ * `api.auth[]` values the strict parser refuses: an unknown principal, scheme or provision; more than one entry for a
+ * person's own key (the vault keeps one key per person and app); a hint or check on an entry no person adds a key for.
+ */
+function apiAuthProblems(app: AppDocument): string[] {
+  const issues: string[] = [];
+  const entries = app.api?.auth ?? [];
+  const ids = new Set<string>();
+  entries.forEach((entry, index) => {
+    const at = `api.auth[${index}]`;
+    if (ids.has(entry.id)) issues.push(`${at}.id: "${entry.id}" is listed twice`);
+    ids.add(entry.id);
+    if (!(API_AUTH.principal as readonly string[]).includes(entry.principal)) {
+      issues.push(`${at}.principal: "${entry.principal}" is not one of ${API_AUTH.principal.join(', ')}`);
+    }
+    if (!(API_AUTH.provision as readonly string[]).includes(entry.provision)) {
+      issues.push(`${at}.provision: "${entry.provision}" is not one of ${API_AUTH.provision.join(', ')}`);
+    }
+    if (!API_AUTH.scheme.test(entry.scheme)) issues.push(`${at}.scheme: "${entry.scheme}" is not bearer, basic, token or header:<Name>`);
+    const personKey = entry.principal === 'user' && (entry.provision === 'setup' || entry.provision === 'manual');
+    if (!personKey && entry.hint !== undefined) issues.push(`${at}.hint: a hint is for a person's own key (principal: user, provision: setup or manual)`);
+    if (!personKey && entry.check !== undefined) issues.push(`${at}.check: a check is for a person's own key (principal: user, provision: setup or manual)`);
+  });
+  const personKeys = entries.filter((entry) => entry.principal === 'user' && (entry.provision === 'setup' || entry.provision === 'manual'));
+  if (personKeys.length > 1) issues.push('api.auth: one entry for a person\'s own key (principal: user with provision: setup or manual); YouEye keeps one key per person and app');
+  return issues;
+}
+
+/** The entry agents' calls into the app use: the person's own key, or a YouEye ID token (`provision: identity`). */
+export function agentAuth(app: Pick<AppDocument, 'api'>): NonNullable<NonNullable<AppDocument['api']>['auth']>[number] | undefined {
+  return personKeyAuth(app) ?? app.api?.auth?.find((entry) => entry.principal === 'user' && entry.provision === 'identity');
+}
+
+const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+/**
+ * `api.tools` and `api.mcp` that could not work: no entry for the person's key or token, a tool name listed twice or
+ * too long for agents as `<app>__<name>`, `{name}` places in a path without their `in: path` input (or the other way
+ * round), a body on a method that sends none, an input that a fixed value already sets, and an MCP server in a
+ * container the app does not have or without a port.
+ */
+function apiToolProblems(app: AppDocument): string[] {
+  const issues: string[] = [];
+  const tools = app.api?.tools ?? [];
+  const mcp = app.api?.mcp;
+  if ((tools.length > 0 || mcp) && !agentAuth(app)) {
+    issues.push('api: tools and mcp act as the person: they need an api.auth entry with principal: user (provision: setup, manual or identity)');
+  }
+  if (JSON.stringify(tools).length > MAX_API_TOOLS_BYTES) {
+    issues.push(`api.tools: ${MAX_API_TOOLS_BYTES / 1024} KiB at most altogether (shorter descriptions, fewer fixed values)`);
+  }
+  const names = new Set<string>();
+  tools.forEach((tool, index) => {
+    const at = `api.tools[${index}]`;
+    if (names.has(tool.name)) issues.push(`${at}.name: "${tool.name}" is listed twice`);
+    names.add(tool.name);
+    if (`${app.id}__${tool.name}`.length > MAX_AGENT_TOOL_NAME) {
+      issues.push(`${at}.name: agents see it as "${app.id}__${tool.name}", longer than ${MAX_AGENT_TOOL_NAME} characters`);
+    }
+    const inputs = Object.entries(tool.input ?? {});
+    const places = [...tool.path.matchAll(/\{([a-z][a-z0-9_]*)\}/g)].map((match) => match[1]);
+    for (const place of places) {
+      const input = tool.input?.[place];
+      if (!input || input.in !== 'path') issues.push(`${at}.path: {${place}} needs an input "${place}" with in: path`);
+      else if (input.required === false) issues.push(`${at}.input.${place}: a path input is always required (leave out required, or write required: true)`);
+    }
+    if (new Set(places).size !== places.length) issues.push(`${at}.path: a place is named twice`);
+    for (const [name, input] of inputs) {
+      if (input.in === 'path' && !places.includes(name)) issues.push(`${at}.input.${name}: in: path, but the path has no {${name}}`);
+      if (input.in === 'body' && !BODY_METHODS.has(tool.method)) issues.push(`${at}.input.${name}: in: body, but ${tool.method} sends no body`);
+      if (input.in === 'query' && tool.query && Object.hasOwn(tool.query, name)) issues.push(`${at}.input.${name}: query already sets ${name}`);
+      if (input.in === 'body' && tool.body && Object.hasOwn(tool.body, name)) issues.push(`${at}.input.${name}: body already sets ${name}`);
+    }
+    if (tool.body && !BODY_METHODS.has(tool.method)) issues.push(`${at}.body: ${tool.method} sends no body`);
+    if (tool.access === 'read' && API_TOOL_CHANGE_METHODS.has(tool.method)) {
+      issues.push(`${at}.access: ${tool.method} changes things: a ${tool.method} tool is access: change`);
+    }
+  });
+  if (mcp) {
+    const container = mcp.container ?? 'main';
+    const sidecar = (app.sidecars ?? []).find((entry) => entry.name === container);
+    if (container !== 'main' && !sidecar) issues.push(`api.mcp.container: "${container}" is not a container of this app (main or a sidecar's name)`);
+    if (mcp.port === undefined && (container === 'main' ? app.port === undefined : sidecar?.port === undefined)) {
+      issues.push(`api.mcp.port: ${container} has no port of its own: say which port serves the MCP server`);
+    }
+  }
+  return issues;
+}
+
+/**
+ * `credentials[].choose` that could not work: a user name chosen for an app whose password is its API key (connected
+ * apps sign in with the fixed user name), a chosen user name nothing uses, and `change: restart` where a restart would
+ * change nothing (what may be chosen is in no env value, `command` or file template).
+ */
+function chooseProblems(app: AppDocument): string[] {
+  const issues: string[] = [];
+  // What a restart applies: the containers' env, command and files; a job runs once and is not run again by a change.
+  const rendered = [...strings(app, '')].filter(([path]) => INPUT_PLACES.test(path) && !path.startsWith('jobs['))
+    .map(([, text]) => text);
+  (app.credentials ?? []).forEach((entry, index) => {
+    const { choose, id } = entry;
+    if (!choose || !id) return;
+    const at = `credentials[${index}].choose`;
+    if (choose.password && entry.password === 'db_password') {
+      issues.push(`${at}.password: db_password is the app database's own password, which YouEye sets in the database; `
+        + 'an app account the owner chooses needs a secret of its own');
+    }
+    if (choose.password) {
+      (app.credentials ?? []).forEach((other, otherIndex) => {
+        if (otherIndex === index || other.password !== entry.password) return;
+        if (!other.choose?.password || (other.choose.change ?? 'none') !== (choose.change ?? 'none')) {
+          issues.push(`${at}.password: credentials[${otherIndex}] uses the same secret (${entry.password}) without the same `
+            + 'choose.password and change, so choosing or changing this password would change that account\'s too');
+        } else if ((other.choose.min_length ?? MIN_PASSWORD_LENGTH) !== (choose.min_length ?? MIN_PASSWORD_LENGTH)
+          || other.choose.password_chars !== choose.password_chars) {
+          issues.push(`${at}.password: credentials[${otherIndex}] shares this secret and must use the same min_length and password_chars`);
+        }
+      });
+    }
+    const usesName = (text: string) => variableReferences(text).includes(`credential.${id}.username`);
+    if (choose.username && app.api_key?.secret === entry.password) {
+      issues.push(`${at}.username: the password is the app's API key (api_key.secret), and connected apps sign in with the `
+        + `fixed user name "${entry.username}"; only the password may be chosen`);
+    }
+    if (choose.change === 'restart') {
+      const usesPassword = (text: string) => variableReferences(text).includes(`secret.${entry.password}`);
+      if (choose.password && !rendered.some(usesPassword)) {
+        issues.push(`${at}.change: restart: \${secret.${entry.password}} is in no env value, command or files[].template, so a restart `
+          + 'would not apply a new password (use change: none for an account the app keeps in its own database)');
+      }
+      if (choose.username && !rendered.some(usesName)) {
+        issues.push(`${at}.change: restart: \${credential.${id}.username} is in no env value, command or files[].template, so a restart `
+          + 'would not apply a new user name (use change: none for an account the app keeps in its own database)');
+      }
+    }
+  });
+  return issues;
 }
 
 /** The secrets a manifest declares (`secrets:`, `credentials[].password`) or uses (`${secret.<name>}`). */
@@ -235,6 +397,8 @@ export function parseSetup(text: string, options: ParseSetupOptions = {}): Setup
       }
     }
   }
+  issues.push(...keepProblems(setup, what, options.app));
+  issues.push(...personTextProblems(setup, what));
   for (const step of [...setup.steps, ...(setup.remove ?? [])]) {
     if ('http' in step && typeof step.http.body === 'string' && step.http.body.includes('${')) {
       // Raw interpolation into a text body breaks it when a value holds " or \ (a generated password can).
@@ -243,6 +407,70 @@ export function parseSetup(text: string, options: ParseSetupOptions = {}): Setup
   }
   if (issues.length > 0) throw new AppFormatError(what, issues);
   return setup;
+}
+
+/** The `keep` steps of a list of steps. */
+export function keepsOf(steps: readonly SetupStep[]): KeepSpec[] {
+  return steps.flatMap((step) => ('keep' in step ? [step.keep] : []));
+}
+
+/** Person values the person (or an admin) can change: free text, so never in a command, a path, a header or a file. */
+const PERSON_TEXT = /^person\.(username|email|name)$/;
+
+/**
+ * A `for: api-user` file may send the person's user name, email and display name only as JSON or form values (`body`,
+ * `form`, `set`), which are encoded, and compare them in `if:`. In a command, a path, a header or a file they could
+ * change what the step does (a name with a quote in an SQL line); `${person.sub}` (a UUID) may go anywhere.
+ */
+function personTextProblems(setup: SetupDocument, what: string): string[] {
+  if (setup.for !== 'api-user') return [];
+  const issues: string[] = [];
+  const check = (value: unknown, where: string) => {
+    for (const [, text] of strings(value, '')) {
+      const name = variableReferences(text).find((reference) => PERSON_TEXT.test(reference));
+      if (name) issues.push(`${what}: \${${name}} in ${where}: use it only in body, form or set (encoded), or use \${person.sub}`);
+    }
+  };
+  for (const step of [...setup.steps, ...(setup.remove ?? [])]) {
+    if ('http' in step) {
+      const encoded = new Set(['body', 'form', 'set', 'if']);
+      check(Object.fromEntries(Object.entries(step.http).filter(([key]) => !encoded.has(key))), 'an http step\'s path, headers or for_each');
+    } else if ('exec' in step) check(step.exec, 'a command');
+    else if ('file' in step) check(step.file, 'a file');
+    else if ('wait' in step) check(step.wait, 'a wait');
+  }
+  // A kept value (`keep`'s `value`) and a condition (`if:`) are compared and stored, never run: any person value may go there.
+  return issues;
+}
+
+/**
+ * `keep:` where it could not work: in `remove:` steps (nothing is kept from an undo), into the vault outside a
+ * `for: api-user` file (only a person's run has a vault entry), into a secret from a person's run (one person's run
+ * never changes the app for everyone) or into a secret the app does not declare, and an api-user file that keeps no key.
+ */
+function keepProblems(setup: SetupDocument, what: string, app?: AppDocument): string[] {
+  const issues: string[] = [];
+  if (keepsOf(setup.remove ?? []).length > 0) issues.push(`${what}: keep is for steps:, not remove:`);
+  const personRun = setup.for === 'api-user';
+  const secrets = app ? appSecretNames(app) : undefined;
+  const names = new Set<string>();
+  const unguarded = new Set<string>();
+  for (const keep of keepsOf(setup.steps)) {
+    if (keep.into === 'vault' && !personRun) issues.push(`${what}: keep into: vault is only for a for: api-user file`);
+    if (keep.into === 'secret' && personRun) issues.push(`${what}: a for: api-user file keeps into: vault (the person's key), never an app secret`);
+    if (keep.into === 'secret' && secrets && !secrets.has(keep.name)) {
+      issues.push(`${what}: keep into: secret names "${keep.name}", which is not a secret of this app (declare it under secrets:)`);
+    }
+    // The same value from two steps only as alternatives: each with its own if:.
+    const id = `${keep.into}:${keep.name}`;
+    if (names.has(id) && (unguarded.has(id) || !keep.if)) issues.push(`${what}: ${keep.name} is kept into ${keep.into} by two steps without if:`);
+    names.add(id);
+    if (!keep.if) unguarded.add(id);
+  }
+  if (personRun && !names.has('vault:key')) {
+    issues.push(`${what}: a for: api-user file keeps the person's key: - keep: { into: vault, name: key, value: \${vars.<saved>} }`);
+  }
+  return issues;
 }
 
 export function parseBundle(text: string): BundleDocument {
@@ -274,6 +502,8 @@ export interface ParsedApp {
 export const PURPOSE_SETUP_FILES = ['setup/sso.yaml', 'setup/install.yaml', 'setup/url-change.yaml'] as const;
 /** `for: gpu`: only for an app whose manifest has `gpu:` (an older box never fetches it). */
 export const GPU_SETUP_FILE = 'setup/gpu.yaml';
+/** `for: api-user`: only for an app whose `api.auth[]` has YouEye make each person's key (an older box never fetches it). */
+export const API_USER_SETUP_FILE = 'setup/api-user.yaml';
 
 /** The app or one of its sidecars says `gpu:`. */
 export function appAsksGpu(app: Pick<AppDocument, 'gpu' | 'sidecars'>): boolean {
@@ -287,6 +517,7 @@ export function appAsksGpu(app: Pick<AppDocument, 'gpu' | 'sidecars'>): boolean 
 export function setupFileNames(app: AppDocument): string[] {
   const names = new Set<string>(PURPOSE_SETUP_FILES);
   if (appAsksGpu(app)) names.add(GPU_SETUP_FILE);
+  if (appMakesPersonKeys(app)) names.add(API_USER_SETUP_FILE);
   for (const connect of app.connects ?? []) if (connect.setup) names.add(connect.setup);
   return [...names];
 }
@@ -322,17 +553,45 @@ export function parseAppSource(source: AppSource, options: ParseOptions = {}): P
       issues.push(`${name}: a for: ${setup.for} file is named setup/${setup.for}.yaml`);
     } else if (setup.for === 'gpu' && !appAsksGpu(app)) {
       issues.push(`${name}: a for: gpu file needs gpu: in the manifest (on the app or a sidecar)`);
+    } else if (setup.for === 'api-user' && !appMakesPersonKeys(app)) {
+      issues.push(`${name}: a for: api-user file needs an api.auth entry with principal: user and provision: setup`);
     }
     setups.push({ name, setup, raw: readYAML(setupTexts[name], name) });
+  }
+  if (!options.lenient && appMakesPersonKeys(app) && !setups.some((item) => item.name === API_USER_SETUP_FILE)) {
+    issues.push(`api.auth: provision: setup for a person's key needs ${API_USER_SETUP_FILE} (for: api-user), which makes it`);
   }
   for (const [index, connect] of (app.connects ?? []).entries()) {
     if (connect.setup && !setups.some((item) => item.name === connect.setup)) {
       issues.push(`connects[${index}].setup: ${connect.setup} does not exist`);
     }
+    // `key: person` hands the person's key to the entry's file as ${peer.api_key}: an entry without a file that uses
+    // it would make a key in the other app for nothing.
+    if (!options.lenient && connect.key !== undefined) {
+      const file = setups.find((item) => item.name === connect.setup);
+      if (connect.key !== 'person') issues.push(`connects[${index}].key: "${connect.key}" is not person`);
+      else if (!connect.setup) issues.push(`connects[${index}].key: person needs a setup file, which gets the key as \${peer.api_key}`);
+      else if (file && ![...strings((file.raw as { steps?: unknown } | null)?.steps, '')].some(([, text]) => variableReferences(text).includes('peer.api_key'))) {
+        issues.push(`connects[${index}].key: person gives ${connect.setup} the person's key as \${peer.api_key}, which it does not use`);
+      }
+    }
     // One file per entry: a file's checks (a link's file has no network path) follow the entry that names it.
     if (!options.lenient && connect.setup && (app.connects ?? []).findIndex((other) => other.setup === connect.setup) !== index) {
       issues.push(`connects[${index}].setup: ${connect.setup} is named by another connects entry too`);
     }
+  }
+  // A user name the owner may choose reaches the app only through ${credential.<id>.username} (manifest or setup file).
+  if (!options.lenient) {
+    (app.credentials ?? []).forEach((entry, index) => {
+      if (!entry.choose?.username || !entry.id) return;
+      const name = `credential.${entry.id}.username`;
+      const used = [...strings(app, ''), ...setups.flatMap((item) => [...strings(item.raw, '')])]
+        .some(([, text]) => variableReferences(text).includes(name));
+      if (!used) {
+        issues.push(`credentials[${index}].choose.username: \${${name}} is used nowhere (env, command, files[].template or a setup file), `
+          + 'so a chosen user name would reach no app');
+      }
+    });
   }
   if (issues.length > 0) throw new AppFormatError(app.id, issues);
   return { app, raw, setups, source: { manifest: source.manifest, setups: { ...setupTexts } } };

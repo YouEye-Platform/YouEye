@@ -37,7 +37,7 @@ const service = {
 };
 
 type Calls = Record<string, unknown[][]>;
-function fakeBroker(options: { readyAfterPolls?: number; neverReady?: boolean; issued?: boolean; claimError?: unknown; onPoll?: () => Promise<void> } = {}) {
+function fakeBroker(options: { readyAfterPolls?: number; neverReady?: boolean; issued?: boolean; claimError?: unknown; onPoll?: () => Promise<void>; keepsApart?: boolean; releaseOnKeep?: boolean } = {}) {
   const calls: Calls = {};
   const record = (name: string, ...args: unknown[]) => { (calls[name] ??= []).push(args); };
   let polls = 0;
@@ -74,6 +74,13 @@ function fakeBroker(options: { readyAfterPolls?: number; neverReady?: boolean; i
     loadIntoCaddy: async (cert, key, domains) => { record('caddy', key, domains); },
     store: async (cert) => { record('store', cert.keyPem); stored = cert; },
     storedCertificate: async () => stored,
+    keepsApart: async (fqdn) => { record('keepsApart', fqdn); return options.keepsApart ?? false; },
+    keep: async (cert) => {
+      record('keep', cert.keyPem, cert.domains);
+      // The owner releases the name while its certificate is being kept.
+      if (options.releaseOnKeep) await state.updateNamesLifecycleState((current) => ({ ...current, status: 'released' }));
+    },
+    dropKept: async () => { record('dropKept'); },
     heartbeat: async (name) => { record('heartbeat', name); },
     delay: async () => undefined,
     exclusive: (work) => work(),
@@ -127,6 +134,30 @@ test('start claims and requests once; the background job installs the certificat
   assert.equal(broker.count('generateCsr'), 1);
   assert.ok(broker.calls.request.every(([, csr]) => csr === CSR));
   assert.equal((await provision.namesJobStatus()).stage, 'ready');
+});
+
+test('a name got after setup on another address: its certificate is kept apart, the box’s own stays in Caddy', async () => {
+  const broker = fakeBroker({ keepsApart: true });
+  await provision.startNamesJob(startInput, broker.io);
+  await provision.followNamesJob(broker.io);
+  const healthy = await state.readNamesLifecycleState();
+  assert.equal(healthy?.status, 'healthy');
+  assert.equal(healthy?.certificate?.expiresAt, EXPIRES);
+  assert.deepEqual(broker.calls.keepsApart, [[FQDN]]);
+  assert.deepEqual(broker.calls.keep, [[KEY, [FQDN, `*.${FQDN}`]]]);
+  assert.equal(broker.count('caddy'), 0, 'Caddy keeps the box’s own certificate');
+  assert.equal(broker.count('store'), 0, 'the box’s own certificate is not replaced');
+  assert.equal(broker.count('heartbeat'), 1);
+});
+
+test('a name released while its certificate was being kept leaves no kept copy', async () => {
+  const broker = fakeBroker({ keepsApart: true, releaseOnKeep: true });
+  await provision.startNamesJob(startInput, broker.io);
+  await provision.followNamesJob(broker.io).catch(() => undefined);
+  assert.equal((await state.readNamesLifecycleState())?.status, 'released');
+  assert.equal(broker.count('keep'), 1);
+  assert.equal(broker.count('dropKept'), 1, 'the kept copy goes with the name');
+  assert.equal(broker.count('heartbeat'), 0);
 });
 
 test('starting the same name twice never claims or requests again', async () => {

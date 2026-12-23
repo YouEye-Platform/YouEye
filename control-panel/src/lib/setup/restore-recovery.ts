@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import type { SetupRestoreCheckpoint, SharedFolderNotRestored } from '../backup/types';
+import type { HomeFolderNotRestored, SetupRestoreCheckpoint, SharedFolderNotRestored } from '../backup/types';
 import { AppUpdateExecutorLock } from '../market/update-executor-lock';
 
 const OPERATION = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -10,12 +10,19 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const APP = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const SCHEMA = 'youeye.setup-restore/1';
 const GROUP = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const NOT_RESTORED_REASONS = ['no-space', 'no-copy', 'failed'] as const;
+const NOT_RESTORED_REASONS = ['no-space', 'no-copy', 'not-connected', 'failed'] as const;
+const PERSON = /^[a-z0-9][a-z0-9-]{0,54}$/;
 
 
 function validNotRestored(value: unknown): value is SharedFolderNotRestored[] {
   return Array.isArray(value) && value.length <= 1000 && value.every(entry => !!entry && typeof entry === 'object'
     && typeof entry.group === 'string' && GROUP.test(entry.group)
+    && (NOT_RESTORED_REASONS as readonly string[]).includes(entry.reason));
+}
+
+function validHomesNotRestored(value: unknown): value is HomeFolderNotRestored[] {
+  return Array.isArray(value) && value.length <= 1000 && value.every(entry => !!entry && typeof entry === 'object'
+    && typeof entry.person === 'string' && PERSON.test(entry.person)
     && (NOT_RESTORED_REASONS as readonly string[]).includes(entry.reason));
 }
 
@@ -49,6 +56,8 @@ export interface SetupRestoreRecord {
   operatorRequired?: boolean;
   /** The set's shared folders this restore did not give back, and why (since 0.6.22; absent when none). */
   sharedFoldersNotRestored?: SharedFolderNotRestored[];
+  /** The set's Homes this restore did not give back, and why (absent when none). */
+  homeFoldersNotRestored?: HomeFolderNotRestored[];
   startedAt: string;
   updatedAt: string;
 }
@@ -150,6 +159,7 @@ export class SetupRestoreStore {
           || !['pending', 'requested', 'acknowledged'].includes(record.restart)
           || (record.operatorRequired !== undefined && typeof record.operatorRequired !== 'boolean')
           || (record.sharedFoldersNotRestored !== undefined && !validNotRestored(record.sharedFoldersNotRestored))
+          || (record.homeFoldersNotRestored !== undefined && !validHomesNotRestored(record.homeFoldersNotRestored))
           || !record.steps || typeof record.steps !== 'object' || Array.isArray(record.steps)
           || Object.entries(record.steps).some(([name, step]) => !/^[a-z][a-z0-9:-]{0,127}$/.test(name)
             || !step || !['started', 'completed'].includes(step.state) || !['replace', 'never'].includes(step.retry))
@@ -201,6 +211,9 @@ export function setupRestoreStatus(record: SetupRestoreRecord, active = false) {
     messageCode,
     // Shared folders the restore went on without; the owner restores them from Settings → Backup.
     sharedFoldersNotRestored: (record.sharedFoldersNotRestored ?? []).map(entry => ({ ...entry })),
+    // Homes the restore went on without (only when there are some); restored later from Settings → Backup too.
+    ...(record.homeFoldersNotRestored?.length
+      ? { homeFoldersNotRestored: record.homeFoldersNotRestored.map(entry => ({ ...entry })) } : {}),
     message: completed ? 'Restore complete. Sign in with a restored account.'
       : active ? 'Restoring your platform…' : uncertain ? 'Restore needs operator reconciliation before continuing.'
       : 'The original restore can be resumed.',
@@ -307,6 +320,12 @@ async function runUnderLock(
           if (!validNotRestored(entries)) throw new SetupRestoreError('state-unavailable');
           if (entries.length) state.sharedFoldersNotRestored = entries.map(entry => ({ group: entry.group, reason: entry.reason }));
           else delete state.sharedFoldersNotRestored;
+          await save();
+        },
+        rememberHomeFoldersNotRestored: async entries => {
+          if (!validHomesNotRestored(entries)) throw new SetupRestoreError('state-unavailable');
+          if (entries.length) state.homeFoldersNotRestored = entries.map(entry => ({ person: entry.person, reason: entry.reason }));
+          else delete state.homeFoldersNotRestored;
           await save();
         },
       };

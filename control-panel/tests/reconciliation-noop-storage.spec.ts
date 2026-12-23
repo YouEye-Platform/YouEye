@@ -5,11 +5,12 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { connectionPort } from '../src/lib/market/connection-port';
 import { sameConnectionProjection } from '../src/lib/bridges/connection-projection';
+import * as bridgeEnvironment from '../src/lib/bridges/environment';
 
 function load(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText, {
-    exports, console, process: { env: {} }, ...globals, require: (name: string) => mocks[name] ?? {},
+    exports, console, process: { env: {} }, ...globals, require: (name: string) => mocks[name] ?? (name === './environment' ? bridgeEnvironment : {}),
   });
   return exports;
 }

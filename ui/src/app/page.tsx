@@ -13,6 +13,7 @@ import { getBranding } from "@/lib/db/queries/branding";
 import { findUserById, hasCompletedOnboarding } from "@/lib/db/queries/users";
 import { getUserAssets } from "@/lib/db/queries/user-assets";
 import { WALLPAPER_ASSET_TYPE, newestWallpaper } from "@/lib/wallpaper-upload";
+import { Walkthrough } from "@/components/walkthrough/walkthrough";
 import { WidgetGrid } from "@/components/dashboard/widget-grid";
 import { Navbar } from "@/components/layout/navbar";
 import { FontPreloadLink } from "@/components/layout/font-preload";
@@ -65,9 +66,11 @@ export default async function HomePage() {
           username={greetingName}
           initialBackground={background}
           initialPhoneHome={phoneHome}
+          isAdmin={session.isAdmin}
           initialWallpaperPhoto={newestWallpaper(wallpaperPhotos.map((a) => ({ id: a.id, storagePath: a.storagePath, createdAt: a.createdAt ?? null })))?.storagePath ?? null}
         />
       </main>
+      <Walkthrough name={greetingName} isAdmin={session.isAdmin} unseen={user?.walkthroughSeenAt === null} />
     </div>
   );
 }

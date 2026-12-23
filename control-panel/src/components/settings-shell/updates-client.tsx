@@ -134,10 +134,12 @@ export function UpdatesClient({ initial = null, appsSection }: { initial?: Updat
                 <span className="settings-item-label" id="updates-window-label">{t("window.label")}</span>
                 <span className="settings-item-hint">{t("window.hint", { zone: zoneCity(settings.timezone) })}</span>
               </span>
+              {/* w-32 holds a 12-hour browser's "03:00 AM" beside its clock icon; both times and the dash fit sm:w-72, and Save
+                  wraps below them. */}
               <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-72" role="group" aria-labelledby="updates-window-label">
-                <Input type="time" className="w-28" aria-label={t("window.start")} value={start} disabled={saving !== null} onChange={(event) => setStart(event.target.value)} />
+                <Input type="time" className="w-32" aria-label={t("window.start")} value={start} disabled={saving !== null} onChange={(event) => setStart(event.target.value)} />
                 <span aria-hidden="true" className="text-muted-foreground">–</span>
-                <Input type="time" className="w-28" aria-label={t("window.end")} value={end} disabled={saving !== null} onChange={(event) => setEnd(event.target.value)} />
+                <Input type="time" className="w-32" aria-label={t("window.end")} value={end} disabled={saving !== null} onChange={(event) => setEnd(event.target.value)} />
                 {windowChanged && (
                   <Button variant="outline" size="sm" disabled={!windowValid || saving !== null}
                     onClick={() => void save({ window: { start, end } }, "window", t("window.saved"))}>

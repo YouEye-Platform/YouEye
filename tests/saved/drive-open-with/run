@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Open with: their saved tests (cases.md). The Go tests of files open in apps (links, messages and office apps), then
+# the Control Panel specs of the pages' side and of the office apps' way to Drive.
+# From the repository root:
+#   tests/saved/drive-open-with/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/drive -count=1 \
+  -run 'TestOpen|TestWopi|TestLockEnds|TestSave|TestRestoreUnder|TestTwo|TestOnePersons|TestRightsEnd|TestDiscovery|TestHandlers|TestConfigOfAnother')
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/drive-web-openwith.spec.ts tests/drive-web-exchange.spec.ts tests/app-egress-home-network.spec.ts

@@ -8,6 +8,7 @@
 import { readInstalledAppManifest } from '../market/frozen-manifest';
 import { listReadableInstalledApps } from '../market/metadata';
 import type { InstallMetadata, WantSpec } from '../market/types';
+import { personHasKeys } from '../vault/keys';
 import { connectApps, deleteBridge } from './manager';
 import { loadBridges } from './store';
 import { installedProvides, installedWants, removeSuggestion, suggestAgainAfterDisconnect, wantResolvesToApp } from './suggestions';
@@ -80,8 +81,8 @@ export type ProviderSwitch =
   | { outcome: 'switched'; bridgeId: string; suggested: boolean }
   /** Nothing was changed: the request names no switch this app can make. */
   | { outcome: 'refused'; status: 400 | 404 | 409; error: string }
-  /** The new connection could not be made; the old one is untouched. */
-  | { outcome: 'not-connected'; error: string; cause: unknown }
+  /** The new connection could not be made; the old one is untouched. `needsKey`: the person's key for it is missing. */
+  | { outcome: 'not-connected'; error: string; cause: unknown; needsKey?: string }
   /** The new connection is made, but the old one could not be removed: both are there now. */
   | { outcome: 'previous-kept'; bridgeId: string; error: string; cause: unknown };
 
@@ -91,9 +92,13 @@ export type ProviderSwitch =
  * which also runs `from`'s connect file); only then is the old one deleted (its `remove:` steps run). A new
  * connection that fails, its connect file included (the app would not use the new provider, and the old one's
  * `remove:` steps would leave it with none), is deleted again unless it was there before, so the app keeps the
- * provider it had; the answer says why (the file's redacted reason).
+ * provider it had; the answer says why (the file's redacted reason). A file that needs the person's key for the new
+ * provider and has none fails the same way (`needsKey`): the old connection stays, and the person adds their key in
+ * Settings → Keys and access and switches again.
  */
-export async function switchProvider(from: string, replaces: string, to: string): Promise<ProviderSwitch> {
+export async function switchProvider(
+  from: string, replaces: string, to: string, options: { person?: string } = {},
+): Promise<ProviderSwitch> {
   if (to === replaces) return { outcome: 'refused', status: 400, error: `${from} already uses ${to}.` };
   const installed = await listReadableInstalledApps();
   const meta = (id: string) => installed.find((m) => m.appId === id);
@@ -120,13 +125,20 @@ export async function switchProvider(from: string, replaces: string, to: string)
   const existed = bridges.some((b) => b.from === from && b.to === to);
   let bridgeId = `${from}-to-${to}`;
   let setupReason: string | undefined;
+  let needsKey: string | undefined;
   try {
-    const { bridge, activated, waitingFor, setupFailed } = await connectApps(from, to, 'settings');
+    // The new connection is the old one's person's (whose key it carries does not change with the provider); a
+    // connection that had none, or whose person has no keys any more (removed or turned off), becomes the switching
+    // person's.
+    const kept = previous.person && (!options.person || await personHasKeys(previous.person).catch(() => true)) ? previous.person : undefined;
+    const person = kept ?? options.person;
+    const { bridge, activated, waitingFor, setupFailed } = await connectApps(from, to, 'settings', person ? { person } : {});
     bridgeId = bridge.id;
     // A stopped provider is still the owner's choice: the connection is active and wired when it starts.
     if (!activated && !waitingFor) throw new Error(`Connection ${bridge.id} did not become active`);
     if (setupFailed) {
       setupReason = setupFailed.reason;
+      needsKey = setupFailed.needsKey;
       throw new Error(`Connection ${bridge.id}'s setup failed${setupFailed.step ? ` at ${setupFailed.step}` : ''}: ${setupFailed.reason}`);
     }
   } catch (cause) {
@@ -145,6 +157,7 @@ export async function switchProvider(from: string, replaces: string, to: string)
         + (leftover ? ` The unfinished connection to ${toName} is still listed: disconnect it here.` : '')
         + (setupReason ? ` Its setup failed: ${setupReason}` : ' The cause is in the Control Panel log.'),
       cause,
+      ...(needsKey ? { needsKey } : {}),
     };
   }
   // The pair is connected now: its suggestion, if one waited, is decided.

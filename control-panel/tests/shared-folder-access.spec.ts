@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import * as storagePlaces from '../src/lib/storage-places';
 import { withRealOperations } from './fixtures/update-provider-harness';
 
 // Household access: every file in a shared folder can be changed by every app that uses it. Spine's pass gives the
@@ -22,6 +23,7 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
   new Function('require', 'exports', output)(withRealOperations((name: string): any => {
     if (name in mocks) return mocks[name];
     if (name.startsWith('node:')) return nodeRequire(name);
+    if (/(^|\/)storage-places$/.test(name)) return storagePlaces;
     throw new Error(`Unexpected import: ${name}`);
   }), exports);
   return exports;
@@ -313,8 +315,8 @@ test('the marker is a user key on the folder\'s volume: set and taken off alone,
           return { type: 'sync', metadata: {} };
         }
         if (url === '/1.0/storage-pools/default/volumes/custom/ye-shared-media') {
-          return { type: 'sync', metadata: { name: 'ye-shared-media', type: 'custom', content_type: 'filesystem', config: { ...config },
-            created_at: CREATED } };
+          return { type: 'sync', metadata: { name: 'ye-shared-media', type: 'custom', content_type: 'filesystem', description: 'YouEye shared media storage',
+            config: { ...config }, created_at: CREATED } };
         }
         return { type: 'error', error_code: 404 };
       },
@@ -331,8 +333,8 @@ test('the marker is a user key on the folder\'s volume: set and taken off alone,
   assert.equal(await storage.setSharedFolderAccessMarker('default', 'ye-shared-media', 'removed', ''), false);
   assert.equal(await storage.setSharedFolderAccessMarker('default', 'ye-shared-media', '', '1'), true);
   assert.deepEqual(patches, [
-    { url: '/1.0/storage-pools/default/volumes/custom/ye-shared-media', config: { 'user.youeye.household_access': '1' } },
-    { url: '/1.0/storage-pools/default/volumes/custom/ye-shared-media', config: { 'user.youeye.household_access': '' } },
+    { url: '/1.0/storage-pools/default/volumes/custom/ye-shared-media', description: 'YouEye shared media storage', config: { 'user.youeye.household_access': '1' } },
+    { url: '/1.0/storage-pools/default/volumes/custom/ye-shared-media', description: 'YouEye shared media storage', config: { 'user.youeye.household_access': '' } },
   ]);
   assert.ok(!('user.youeye.household_access' in config));
   assert.equal(config['user.youeye.storage_group'], 'media');

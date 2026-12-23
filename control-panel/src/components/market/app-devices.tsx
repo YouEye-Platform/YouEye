@@ -21,6 +21,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Switch } from '@/components/ui/switch';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { AppSection, groupClass } from '@/components/settings-shell/app-section';
+import { notYet, UNREAD, useLostAnswer, useReads, useWhileWaiting, type Reads } from '@/components/settings-shell/section-reads';
 import { authenticatedFetch } from '@/lib/api-client';
 import { usbChoices, type HostUsbDevice } from '@/lib/market/usb-choices';
 import type { AppDeviceStatus } from '@/lib/market/app-device-settings';
@@ -56,14 +57,15 @@ export function useHostDevices(enabled: boolean): HostDevices {
         const payload = await response.json() as { devices?: HostUsbDevice[]; homeNetwork?: { kind?: string }; error?: string };
         if (!response.ok) throw new Error(payload.error || 'unavailable');
         const kind = payload.homeNetwork?.kind;
-        if (!cancelled) setState({
-          devices: payload.devices ?? [],
+        // (With `error` the list is not one: what was read before stays.)
+        if (!cancelled) setState((current) => ({
+          devices: payload.error ? current.devices : payload.devices ?? [],
           homeNetwork: kind === 'wired' || kind === 'wireless' || kind === 'none' ? kind : 'unknown',
           loading: false,
           error: Boolean(payload.error),
-        });
+        }));
       })
-      .catch(() => { if (!cancelled) setState({ devices: [], homeNetwork: null, loading: false, error: true }); });
+      .catch(() => { if (!cancelled) setState((current) => ({ ...current, loading: false, error: true })); });
     return () => { cancelled = true; };
   }, [enabled, round]);
   const reload = useCallback(() => setRound((value) => value + 1), []);
@@ -154,8 +156,19 @@ export function UsbSlotPicker({ slot, app, host, value, onChange, disabled, none
   );
 }
 
-/** The app's settings: home network reach, the home network switch with its address, and its USB devices (Settings → Apps → app). */
-export function AppDevices({ appId, appName }: { appId: string; appName: string }) {
+/** How long, and how often, a started app is asked for its home network address while it has none. */
+const ADDRESS_ASKS = 10;
+const ADDRESS_EVERY_MS = 3000;
+
+/**
+ * The app's settings: home network reach, the home network switch with its address, and its USB devices (Settings →
+ * Apps → app). `again` changes when the app was started, stopped or restarted, or the tab was opened again: read again then.
+ */
+export function AppDevices({ appId, appName, again = 0, off = false }: {
+  appId: string; appName: string; again?: number;
+  /** The app is turned off: it gets no address meanwhile. */
+  off?: boolean;
+}) {
   const t = useTranslations('marketStore');
   const hint = useHomeNetworkHint();
   const homeNetworkError = useHomeNetworkError();
@@ -163,34 +176,54 @@ export function AppDevices({ appId, appName }: { appId: string; appName: string 
   const [status, setStatus] = useState<AppDeviceStatus | null>(null);
   const [networkStatus, setNetwork] = useState<AppLanAccessStatus | null>(null);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
-  const gpu = useAppGpu(appId);
+  const gpu = useAppGpu(appId, again);
   const wantsDevices = Boolean(status && (status.lan || status.usb.length)) || Boolean(gpu.status);
   const host = useHostDevices(Boolean(status?.usb.length));
 
+  const [unread, setUnread] = useState({ devices: false, network: false });
+  const deviceReads = useReads();
+  const networkReads = useReads();
+  const [lostDevices, { error: devicesError, unsure: unsureDevices }] = useLostAnswer<AppDeviceStatus>();
+  const [lostNetwork, { error: networkError, unsure: unsureNetwork }] = useLostAnswer<AppLanAccessStatus>();
   const load = useCallback(() => {
-    authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/devices`)
-      .then(async (response) => { if (response.ok) setStatus(await response.json()); })
-      .catch(() => { /* nothing is shown */ });
-    authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/network`)
-      .then(async (response) => { if (response.ok) setNetwork(await response.json()); })
-      .catch(() => { /* nothing is shown */ });
-  }, [appId]);
-  useEffect(load, [load]);
+    const ask = async <T,>(what: 'devices' | 'network', reads: Reads, show: (value: T) => void) => {
+      const read = reads.begin();
+      const response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/${what}`).catch(() => null);
+      if (response?.ok) {
+        const value = await response.json() as T;
+        if (!read.counts()) return;
+        show(value);
+      } else if (!read.failed()) return; // (what is shown stays)
+      setUnread((before) => ({ ...before, [what]: !response?.ok && notYet(response) }));
+    };
+    ask<AppDeviceStatus>('devices', deviceReads, (now) => { setStatus(now); lostDevices.seen(now); }).catch(() => undefined);
+    ask<AppLanAccessStatus>('network', networkReads, (now) => { setNetwork(now); lostNetwork.seen(now); }).catch(() => undefined);
+  }, [appId, deviceReads, networkReads, lostDevices, lostNetwork]);
+  useEffect(load, [load, again]);
+  useWhileWaiting((unread.devices || unread.network || unsureDevices || unsureNetwork) && !pending, load, { ...UNREAD, again });
+  const reloadHost = host.reload;
+  useEffect(() => { if (again) reloadHost(); }, [again, reloadHost]);
+  // The home's router gives a started app its address a moment later.
+  useWhileWaiting(Boolean(!off && status?.lan?.enabled && !status.lan.address), load, { every: ADDRESS_EVERY_MS, times: ADDRESS_ASKS, again });
 
   // "Can reach devices on your home network": applied at once, no restart.
   const changeLanAccess = async (lanAccess: boolean) => {
     setPending(true);
-    setError('');
+    lostNetwork.begin();
+    lostDevices.dropRefusals();
+    let response: Response | null = null;
     try {
-      const response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/network`, {
+      response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/network`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lanAccess }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || response.statusText);
+      networkReads.changed();
       setNetwork(payload as AppLanAccessStatus);
     } catch (failure) {
-      setError(t('devices.saveFailed', { error: failure instanceof Error ? failure.message : String(failure) }));
+      lostNetwork.failed({ error: t('devices.saveFailed', { error: failure instanceof Error ? failure.message : String(failure) }), answer: response,
+        made: (now) => now.lanAccess === lanAccess });
+      load();
     } finally {
       setPending(false);
     }
@@ -198,19 +231,28 @@ export function AppDevices({ appId, appName }: { appId: string; appName: string 
 
   const change = async (body: { joinHomeNetwork?: boolean; usb?: Record<string, string | null> }) => {
     setPending(true);
-    setError('');
+    const key = body.joinHomeNetwork !== undefined ? 'home' : `usb ${Object.keys(body.usb ?? {}).join()}`;
+    lostDevices.begin(key);
+    lostNetwork.dropRefusals();
+    let response: Response | null = null;
     try {
-      const response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/devices`, {
+      response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/devices`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(homeNetworkError(payload.code, appName) ?? (payload.error || response.statusText));
+      deviceReads.changed();
       setStatus(payload as AppDeviceStatus);
       host.reload();
       // Joining or leaving the home network changes what the reach row says.
       if (body.joinHomeNetwork !== undefined) load();
     } catch (failure) {
-      setError(t('devices.saveFailed', { error: failure instanceof Error ? failure.message : String(failure) }));
+      lostDevices.failed({ key, error: t('devices.saveFailed', { error: failure instanceof Error ? failure.message : String(failure) }), answer: response,
+        made: (now) => (body.joinHomeNetwork === undefined || now.lan?.enabled === body.joinHomeNetwork)
+        && Object.entries(body.usb ?? {}).every(([name, value]) => now.usb.some((slot) => slot.name === name && (slot.assigned?.value ?? null) === value)),
+        // (The home network changes what the reach row says.)
+        turned: load });
+      load();
     } finally {
       setPending(false);
     }
@@ -275,7 +317,7 @@ export function AppDevices({ appId, appName }: { appId: string; appName: string 
         ))}
       </div>
       {pending && <p className="mt-2 flex items-center gap-1.5 text-[13px] text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" />{t('devices.saving')}</p>}
-      {error && <p role="alert" className="mt-2 text-[13px] text-destructive">{error}</p>}
+      {[networkError, devicesError].map((error, index) => error && <p key={index} role="alert" className="mt-2 text-[13px] text-destructive">{error}</p>)}
       {gpu.error && <p role="alert" className="mt-2 text-[13px] text-destructive">{gpu.error}</p>}
     </AppSection>
   );

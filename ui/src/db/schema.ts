@@ -54,6 +54,7 @@ export const users = pgTable("users", {
   image: text("image"),
   /** Whether user has admin privileges */
   isAdmin: boolean("is_admin").default(false),
+  walkthroughSeenAt: timestamp("walkthrough_seen_at", { withTimezone: true }),
   /** Whether user has completed the first-login onboarding flow */
   onboardingCompleted: boolean("onboarding_completed").default(false),
   createdAt: timestamp("created_at", { mode: "date" }).defaultNow(),
@@ -335,6 +336,21 @@ export const timelineEntries = pgTable("timeline_entries", {
   wrappedKey: text("wrapped_key"),
   /** DB-level timestamp (NOT the event timestamp, which is encrypted) */
   createdAt: timestamp("created_at", { mode: "date" }).defaultNow(),
+});
+
+/**
+ * What a read of the timeline filters and sorts by, one row per person, encrypted with the key their PIN makes
+ * (lib/db/queries/timeline-index.ts). Made again when missing.
+ */
+export const timelineIndex = pgTable("timeline_index", {
+  userId: uuid("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  /** AES-256-GCM encrypted JSON (base64) */
+  encryptedIndex: text("encrypted_index").notNull(),
+  /** GCM nonce/IV (base64) */
+  nonce: text("nonce").notNull(),
+  updatedAt: timestamp("updated_at", { mode: "date" }).defaultNow(),
 });
 
 // ============================================

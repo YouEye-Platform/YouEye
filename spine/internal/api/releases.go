@@ -156,6 +156,12 @@ func releaseErrorCode(err error) (string, string) {
 	}
 }
 
+// releaseIndexFetchLimit bounds one read of the channel index, so the Control Panel (which waits 60 s for an answer)
+// always gets one: with no internet each lookup of the release hosts waits for DNS and is tried again, longer than
+// that in all. A box set up from the offline installer then uses the release it brought (`unavailable`). Tests
+// shorten it.
+var releaseIndexFetchLimit = 40 * time.Second
+
 func (s *Server) handleReleaseIndex(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		errorResponse(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -175,7 +181,9 @@ func (s *Server) handleReleaseIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	backingOff := c.lastErr != nil && time.Now().Before(c.retry)
 	if (c.fetched.IsZero() || !time.Now().Before(c.expires)) && !backingOff {
-		index, raw, err := fetchChannelIndex(r, policy.Repository, policy.Channel)
+		ctx, cancel := context.WithTimeout(r.Context(), releaseIndexFetchLimit)
+		index, raw, err := fetchChannelIndex(r.WithContext(ctx), policy.Repository, policy.Channel)
+		cancel()
 		if err != nil {
 			c.failures++
 			delay := 30 * time.Second << min(c.failures-1, 5)

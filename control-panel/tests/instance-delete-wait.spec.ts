@@ -125,7 +125,7 @@ test('the uninstall and the forced cleanup delete data and secrets only once eve
   assert.match(uninstaller, /containersGone = false;\s*errors\.push\(cleanupFailure\(appId, `Container/);
   assert.match(uninstaller, /if \(!containersGone\) throw new Error\('its data is kept until its containers are gone[^']*'\);\s*await deleteAppStorage/);
   // Secrets only after the data is gone: kept data never meets new secrets.
-  assert.ok(uninstaller.indexOf('await deleteAllAppSecrets(appId);') > uninstaller.indexOf('await deleteAppStorage(metadata.storageVolumes'));
+  assert.ok(uninstaller.indexOf('await deleteAllAppSecrets(appId, { keepVault') > uninstaller.indexOf('await deleteAppStorage(metadata.storageVolumes'));
   const reconciler = readFileSync(path.join(root, 'src/lib/market/reconciler.ts'), 'utf8');
   assert.match(reconciler, /if \(!instancesGone\) throw new Error\('its data is kept until its instances are gone'\)/);
   assert.ok(reconciler.indexOf('await deleteAllAppSecrets(appId);') > reconciler.indexOf('if (own.length) await deleteAppStorage(own);'));

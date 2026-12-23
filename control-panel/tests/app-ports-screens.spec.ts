@@ -76,7 +76,7 @@ test('the install dialog: a Ports section with the plain line, no access section
 test('the app\'s Ports section and Settings → Network', () => {
   const screens = read('src/components/market/app-ports.tsx');
   const apps = read('src/components/settings-shell/apps-client.tsx');
-  assert.match(apps, /\{isAdmin && isUserApp && <AppPorts appId=\{appId\} appName=\{title\} \/>\}/);
+  assert.match(apps, /\{isAdmin && isUserApp && <AppPorts appId=\{appId\} appName=\{title\} again=\{again\("connections"\)\} \/>\}/);
   assert.match(apps, /\{isAdmin && isUserApp && !unifiedApp\?\.noWebAddress && \(\n\s+<AppSection id="access"/);
   assert.match(screens, /\/api\/apps\/\$\{encodeURIComponent\(appId\)\}\/ports/);
   assert.match(screens, /\{ action: 'open', name: port\.name \} : \{ action: 'close', name: port\.name \}/);

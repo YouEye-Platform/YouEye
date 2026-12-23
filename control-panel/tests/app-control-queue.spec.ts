@@ -20,6 +20,8 @@ function route(control: () => Promise<{ success: boolean }>) {
     '@/lib/market/update-admission': { withUserOperationLockWait: (work: () => unknown) => work() },
     '@/lib/market/install-tracker': { logOperationFailure() {} },
     '@/lib/market/app-queue': queue,
+    '@/lib/market/household-folders': { readHouseholdRecord: async () => { throw new Error('unreadable'); }, emptyHouseholdRecord: () => ({}),
+      refusedPlaceView: (place: unknown) => ({ shown: place }) },
     '@/lib/http/lifecycle-busy': { busyText: () => 'busy', isLifecycleBusy: () => false },
   }).POST as (request: Request, context: { params: Promise<{ name: string }> }) => Promise<Response>;
 }
@@ -83,4 +85,12 @@ test('while the stop runs the app\'s waiting update does not start, though the j
     await queue.appQueueIdle();
     queue.resetAppQueueForTests();
   }
+});
+
+test('a start refused over a household folder\'s place answers 409 with the folder, for Settings to say', async () => {
+  const refused = Object.assign(new Error('movies in media/movies is a link, not a folder'),
+    { name: 'HouseholdPlaceRefusedError', refused: { space: 'media', place: 'media/movies', kind: 'movies' } });
+  const response = await post(route(async () => { throw refused; }), 'start');
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { error: refused.message, code: 'folder-place', refusedPlace: { shown: refused.refused } });
 });

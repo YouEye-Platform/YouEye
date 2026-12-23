@@ -33,18 +33,19 @@ const stateOf = (...cards: unknown[]): HostGpuState => {
 
 const PIN = `@sha256:${'a'.repeat(64)}`;
 const at = (vendor: GpuVendor | null, ...held: string[]): GpuPlacement => ({ vendor, held });
-const OPENVINO = `ghcr.io/immich-app/immich-machine-learning:v3.4.1-openvino${PIN}`;
+// v3.4.1-openvino
+const OPENVINO = `ghcr.io/immich-app/immich-machine-learning@sha256:${'b'.repeat(64)}`;
 
 function manifest(options: { required?: boolean; images?: boolean; mlMemory?: number } = {}): AppManifest {
   return {
     metadata: { id: 'immich', name: 'Immich' },
     containers: [
-      { name: 'main', type: 'oci', primary: true, image: `ghcr.io/immich-app/immich-server:v3.4.1${PIN}`,
+      { name: 'main', type: 'oci', primary: true, image: `ghcr.io/immich-app/immich-server${PIN}`,
         gpu: { use: ['video'], need: options.required ? 'required' : 'optional' } } as ContainerSpec,
-      { name: 'ml', type: 'oci', image: `ghcr.io/immich-app/immich-machine-learning:v3.4.1${PIN}`,
+      { name: 'ml', type: 'oci', image: `ghcr.io/immich-app/immich-machine-learning${PIN}`,
         gpu: { use: ['compute'], need: 'optional', ...(options.images === false ? {} : { images: { intel: OPENVINO } }),
           ...(options.mlMemory ? { memory: options.mlMemory } : {}) } } as ContainerSpec,
-      { name: 'redis', type: 'oci', image: `docker.io/valkey/valkey:8${PIN}` } as ContainerSpec,
+      { name: 'redis', type: 'oci', image: `docker.io/valkey/valkey${PIN}` } as ContainerSpec,
     ],
     setups: [],
   } as unknown as AppManifest;

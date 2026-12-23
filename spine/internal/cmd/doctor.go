@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/youeye-platform/YouEye/spine/internal/apihost"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
 	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/incus"
@@ -214,6 +215,7 @@ func doctorPlatformChecks() []doctorCheck {
 		checkContainer("platform", "caddy container", "youeye-caddy"),
 		checkContainer("platform", "pihole container", "youeye-pihole"),
 		checkContainer("platform", "YouEye ID container", "youeye-id"),
+		checkAgentServer(),
 		checkHostIPFiles(),
 		checkCaddyAdminInContainer("youeye-caddy"),
 		checkPostgresCredentialed(),
@@ -555,6 +557,29 @@ func checkContainer(section, name, container string) doctorCheck {
 		return doctorCheck{Section: section, Name: name, Status: doctorOK, Summary: container + " is RUNNING"}
 	}
 	return doctorCheck{Section: section, Name: name, Status: doctorFail, Summary: container + " is not RUNNING", Detail: out}
+}
+
+// doctorAgentStatus is Spine's last word on the agent server (a test replaces it).
+var doctorAgentStatus = apihost.CurrentStatus
+
+// checkAgentServer is youeye-api, the box's API for AI agents. Spine makes it after setup and after each update and
+// keeps trying when it cannot: a box without it works on, only agents cannot connect, so it warns and never fails.
+func checkAgentServer() doctorCheck {
+	const name = "agent server"
+	status := doctorAgentStatus()
+	switch status.State {
+	case apihost.StateRetrying:
+		return doctorCheck{Section: "platform", Name: name, Status: doctorWarn, Summary: "youeye-api is not running; Spine keeps trying to start it",
+			Detail: status.Error + "\nRun `youeye logs api` or `youeye logs spine`."}
+	case apihost.StateAbsent:
+		return doctorCheck{Section: "platform", Name: name, Status: doctorOK, Summary: "youeye-api is not made yet (no YouEye ID container)"}
+	}
+	check := checkContainer("platform", name, "youeye-api")
+	if check.Status == doctorFail {
+		check.Status = doctorWarn
+		check.Detail = strings.TrimSpace(check.Detail + "\nSpine starts it within a few minutes; `youeye logs spine` says why it did not.")
+	}
+	return check
 }
 
 func checkHostIPFiles() doctorCheck {

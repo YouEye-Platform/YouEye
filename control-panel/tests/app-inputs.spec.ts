@@ -137,7 +137,7 @@ test('a delete-data removal deletes inputs/ with secrets/ (deleteAllAppSecrets);
   }
   // The uninstaller calls it only for a delete-data removal, after the data is gone (market-installed-safety.spec.ts
   // checks the calls); a keep-data removal leaves inputs/ for the reinstall that adopts the data.
-  assert.match(source('lib/infrastructure/secrets.ts'), /export async function deleteAllAppSecrets\(appId: string\): Promise<void> \{\n  await deleteAllAppSecretsAt\(BASE_DIR, appId\);/);
+  assert.match(source('lib/infrastructure/secrets.ts'), /export async function deleteAllAppSecrets\(appId: string, options: \{ keepVault\?: boolean \} = \{\}\): Promise<void> \{\n  await deleteAllAppSecretsAt\(BASE_DIR, appId, options\);/);
 });
 
 test('an update: a required input the new version adds waits for its value; a value it had is never replaced', () => {
@@ -239,8 +239,9 @@ test('the engine decides the inputs before it creates anything, and renders with
   assert.match(source('lib/reconfigure/index.ts'), /readAppInputs\(meta\.appId, manifest\)/);
   assert.match(source('lib/market/managed-ai.ts'), /context\.input = await readAppInputs\(meta\.appId, manifest\)/);
   assert.match(source('lib/apps/service-credential-operations.ts'), /ctx\.input = await \(await import\('\.\.\/market\/app-inputs'\)\)\.readAppInputs\(appId, manifest\)/);
-  // Kept or restored configuration is kept, except the files that use a value typed for this install.
-  assert.match(engine, /restoreOptions\?\.skipConfigFiles\s*\? containerConfigFiles\.filter\(\(item\) => usesInput\(item\.template, Object\.keys\(inputPlan\.write\)\)\)/);
+  // Kept or restored configuration is kept, except the files that use an input: written again from the store, so a
+  // failed install that put the old values back leaves no file with the value it took back.
+  assert.match(engine, /restoreOptions\?\.skipConfigFiles\s*\? containerConfigFiles\.filter\(\(item\) => usesInput\(item\.template\)\s*\|\|/);
 });
 
 test('the updater checks the inputs before the transaction and writes given ones, journaled, before rendering', () => {

@@ -28,7 +28,11 @@ export function secretGenerator(type: string, length: number): () => string {
 /** The install record's `credentials` for a manifest: what Settings → Apps → Credentials shows. */
 export function credentialRecords(manifest: Pick<AppManifest, 'credentials'>): CredentialMeta[] | undefined {
   return manifest.credentials?.length
-    ? manifest.credentials.map((c) => ({ label: c.label, username: c.username, passwordSecret: c.passwordSecret }))
+    ? manifest.credentials.map((c) => ({
+      label: c.label, username: c.username, passwordSecret: c.passwordSecret,
+      ...(c.id ? { id: c.id } : {}),
+      ...(c.choose ? { choose: c.choose } : {}),
+    }))
     : undefined;
 }
 

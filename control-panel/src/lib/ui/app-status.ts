@@ -38,9 +38,22 @@ export function uiStatusForProbe(state: string): 'healthy' | 'unhealthy' | null 
   return null;
 }
 
+let uiStart: string | null = null;
+
+/**
+ * The dashboard container's start (`last_used_at`) as a health check's round listed it. A new start (a restart, a
+ * recreated container) forgets what the dashboard accepted, so the next check sends every app's status once again.
+ */
+export function observeUIStart(start: string | null): void {
+  if (!start) return;
+  if (uiStart !== null && uiStart !== start) lastAccepted.clear();
+  uiStart = start;
+}
+
 /**
  * Sends what a health check found when it differs from what the UI last accepted. The first check after the Control
- * Panel starts sends every app once; a push the UI refused is sent again on the next check.
+ * Panel starts, or after the dashboard restarted (`observeUIStart`), sends every app once; a push the UI refused is sent
+ * again on the next check.
  */
 export async function pushProbeStatusToUI(appId: string, state: string): Promise<boolean> {
   const status = uiStatusForProbe(state);

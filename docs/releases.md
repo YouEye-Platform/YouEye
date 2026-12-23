@@ -482,13 +482,37 @@ curl -fsSLo install.sh <repository>/releases/download/<tag>/install.sh && sh ins
 `install.sh` is an asset of every System release; `releases.youeye.me/install.sh` is the copy of the current stable
 release.
 
+## The offline installer
+
+Each YouEye release that reaches **Beta** or **Stable** gets an offline installer: `youeye-appliance-offline-amd64.iso`,
+the release's own ISO with the files a fresh box downloads added at `/offline` (what it holds and how a box uses it:
+[install.md](install.md#the-offline-installer)). Dev and Alpha releases get none (an alpha's on request), and
+patch releases only when they reach Beta or Stable like any other.
+
+- It is **not a release member**: `core-release.json` does not name it and boxes never read it. The online ISO stays
+  as it is.
+- GitHub takes files up to 2 GiB and the offline ISO is about 4.4 GB, so it is served from
+  `https://releases.youeye.me/offline/<tag>/youeye-appliance-offline-amd64.iso` with its `.sha256` file beside it;
+  `https://releases.youeye.me/offline/<channel>/youeye-appliance-offline-amd64.iso` (and `.sha256`) answer with a
+  redirect to the channel's current one (`offline/<channel>.json`, `youeye.offline-iso.v1`: tag, version, file,
+  SHA-256, size). The release text on GitHub links it. That host is not on yet (`Tools/cloudflare/r2.json`
+  `enabled: false`): until it is, packing and uploading are skipped and no release has an offline installer.
+- It **installs its own release**, whatever the channel holds later; the box then takes newer releases through the
+  normal System update, which never goes back to an older one. So an offline installer never goes stale: it just
+  starts the box a few updates behind.
+- It is **packed, not rebuilt**: the release's ISO with one folder appended (`xorriso … -map <files> /offline
+  -boot_image any replay`); the image build's boot checks run again on the result. The files are fetched and checked
+  the way a box reads them by YouEye's packer (`releasecache/cmd/offline-bundle`, `releasecache/offlinepack`),
+  each against the pin its reader uses, and packing refuses more than 3 GiB of them (what an installation's settings
+  area holds). A release from before the installer's offline mode gets none.
+
 ## Build guard (Control Panel and UI)
 
 A System update checks the installed CP and UI trees against what was shipped
 ([core-release-contract.md](core-release-contract.md#installed-file-checks)), so the servers must not write into
 their own trees. Both apps set `experimental.isrFlushToDisk: false` in `next.config.ts` (rendered routes stay in
 memory; build seeds are still read), the Control Panel's favicon is a static file in `control-panel/public/`, and
-both are on Next.js 16.5.1.
+both are on Next.js 16.5.3.
 
 `.youeye/build/control-panel` and `.youeye/build/ui` end with `youeye_guard_standalone_payload` (`payload-guard.sh`; not in `lib.sh`, which is an input of the system image), which
 runs `.youeye/build/payload-guard.mjs` on the packaged `standalone.tar`:
@@ -523,6 +547,9 @@ fix the app or its configuration. Never loosen the guard.
   0.6.13 without `build` or member `build_version`, with `minimum_reader: 2`.
   `--stone-previous` makes the outgoing dev head a stone in the same index write.
 - `Tools/release/app-release <repo>` then `Tools/release/index set dev …` — the same for native apps and Pointer.
+- `Tools/release/offline-iso <channel>` — the [offline installer](#the-offline-installer) of the channel's YouEye
+  release: packs its files, appends them to its ISO, uploads it and links it from the release. `promote` runs it
+  after YouEye reaches beta or stable.
 - The Market has none of these steps: a push to the catalog's `dev` or `main` branch is published to
   `market.youeye.me` ([market-format.md](market-format.md#the-official-market)).
 - `Tools/release/promote <product|all> <alpha|beta|stable>` — never rebuilds; writes the channel's document

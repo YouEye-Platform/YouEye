@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# App keys: their saved tests (cases.md). The Control Panel specs of the key engine, the vault store, and the Keys and
+# access rows, actions and routes. From the repository root:
+#   tests/saved/app-keys/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/app-keys-engine.spec.ts tests/app-keys-page.spec.ts tests/vault-store.spec.ts

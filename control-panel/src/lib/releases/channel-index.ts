@@ -248,7 +248,21 @@ export type ProductResolver = {
  */
 export async function channelProductEntry(product: string, options: ProductResolver = {}): Promise<ChannelEntry | null> {
   if (product === 'youeye' || !(INDEX_PRODUCTS as readonly string[]).includes(product)) throw new Error(`${product} is not a channel product`);
-  const box = await (options.index ?? readChannelIndex)();
+  let box: BoxChannelIndex;
+  try {
+    box = await (options.index ?? readChannelIndex)();
+  } catch (error) {
+    // No internet on a box set up from an offline installer: the release it brought, when Spine could not get the
+    // index from the release host (`unavailable`: no answer, or no index there). A refusal or rate limit, an index
+    // Spine or this reader refused, or Spine itself not answering is reported as it is. An older release than the
+    // box holds is refused later anyway (the product's sequence floor).
+    if (!options.index && error instanceof SpineAPIError && error.code === 'unavailable') {
+      const { offlineChannelEntry } = await import('./offline');
+      const offline = await offlineChannelEntry(product).catch(() => null);
+      if (offline) return offline;
+    }
+    throw error;
+  }
   const entry = box.index.products[product];
   if (!entry) {
     if (box.index.invalid[product]) throw new Error(box.index.invalid[product]);

@@ -38,7 +38,8 @@ export async function PATCH(request: NextRequest) {
 
     // Start propagation (runs sequentially but we respond immediately
     // for the system identity parts, then apps continue in background)
-    const resultPromise = propagateLanguageToAll(locale);
+    let systemUpdated: boolean | undefined;
+    const resultPromise = propagateLanguageToAll(locale, { onSystemUpdate: (saved) => { systemUpdated = saved; } });
     // Whether the answer below waits for it or not, what failed is logged once it is done.
     void resultPromise.then((done) => {
       if (done.appsFailed.length > 0 || done.errors.length > 0) {
@@ -70,9 +71,11 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({
       ok: true,
       locale,
-      systemUpdated: true,
+      systemUpdated: systemUpdated === true,
       propagatingToApps: appCount,
-      message: `Language updated. Propagating to ${appCount} apps in the background.`,
+      message: systemUpdated === true ? `Language updated. Propagating to ${appCount} apps in the background.`
+        : systemUpdated === false ? `The language could not be saved. The apps keep the language the box's settings hold.`
+          : `The language is still being saved. The apps follow once it is.`,
     });
   } catch (err) {
     console.error('[UI Bridge] Language change error:', err);

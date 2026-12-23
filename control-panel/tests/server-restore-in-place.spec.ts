@@ -30,9 +30,11 @@ import * as sharedCredential from '../../shared/app-service-credential';
 import type { AppCredentialProjection } from '../../shared/app-service-credential';
 import { AppServiceCredentialStore } from '../src/lib/apps/service-credential-store';
 import type { FullRestoreConfig, FullRestoreProgress } from '../src/lib/backup/types';
+import * as driveConstants from '../src/lib/drive/constants';
 import * as appRoutes from '../src/lib/market/app-routes';
 import * as caddySerial from '../src/lib/caddy/serial';
 import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
+import * as storagePlaces from '../src/lib/storage-places';
 import * as managedAIRefusal from '../src/lib/market/managed-ai-refusal';
 import { withRealOperations } from './fixtures/update-provider-harness';
 
@@ -40,7 +42,7 @@ const require = createRequire(import.meta.url);
 const DATABASES = ['youeye', 'youeye_ui', 'pointer'];
 /** What the restores did to YouEye ID's database: these backups are from before it had its own. */
 const identityDatabaseCalls: string[] = [];
-const STOPPED_BY_RESTORE = ['youeye-caddy', 'youeye-pihole', 'youeye-pointer', 'youeye-ui'];
+const STOPPED_BY_RESTORE = ['youeye-caddy', 'youeye-drive', 'youeye-pihole', 'youeye-pointer', 'youeye-ui'];
 const CORE = [...STOPPED_BY_RESTORE, 'youeye-control', 'youeye-postgres'];
 const NETWORK_CONFIG = { pools: ['10.76.0.0/16'], allocationPrefix: 27 };
 
@@ -60,11 +62,12 @@ interface AppRecord {
   ssoClientId?: string;
   /** The YouEye ID client secret the app holds (in its environment or its own settings). */
   signInSecret?: string;
+  storageVolumes?: Array<{ pool: string; name: string }>;
 }
 
 interface SignInClient {
   client_id: string; client_secret: string; name: string; redirect_uris: string[]; post_logout_redirect_uris: string[];
-  backchannel_logout_uri: string | null; scopes: string[]; role_claim: null;
+  backchannel_logout_uri: string | null; scopes: string[]; role_claim: null; public_issuer?: boolean;
 }
 
 type DashboardCredentials = Array<[string, { projection: AppCredentialProjection; ready: boolean }]>;
@@ -85,6 +88,7 @@ function load(file: string, dependencies: Record<string, unknown>, fetch: unknow
     if (name in dependencies) return dependencies[name];
     // The app's web addresses are the real module's.
     if (name === '@/lib/market/app-routes') return appRoutes;
+    if (name === '@/lib/drive/constants') return driveConstants;
     if (name.startsWith('node:') || ['fs', 'fs/promises', 'path', 'crypto', 'yaml'].includes(name)) return require(name);
     throw new Error(`Unexpected dependency ${name} in ${file}`);
   }), exports, (work: () => void) => setImmediate(work), fetch);
@@ -92,6 +96,7 @@ function load(file: string, dependencies: Record<string, unknown>, fetch: unknow
 }
 
 async function fixture(t: test.TestContext) {
+  const driveHolds: string[] = [];
   const directory = await mkdtemp(path.join(tmpdir(), 'server-restore-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const networks = path.join(directory, 'networks');
@@ -208,6 +213,8 @@ async function fixture(t: test.TestContext) {
     admission = admission.filter(row => row.appId !== appId);
   }
 
+  // Storage locations set up for apps that can't be read (an unplugged drive).
+  const away: string[] = [];
   let sets = 0;
   /** A backup set of the box as it is now: the core (with its copy of the allocator) and one archive per app. */
   async function backup(options: { encryption?: unknown } = {}): Promise<{ backupPath: string; apps: string[] }> {
@@ -512,10 +519,12 @@ async function fixture(t: test.TestContext) {
       refreshIdentitySchemaAfterRestore: async () => {},
       getClient: async (clientId: string) => structuredClone(identityClients.get(clientId) ?? null),
       ensureClient: async (input: { clientId: string; clientSecret: string; name: string; redirectUris: string[];
-        postLogoutRedirectUris?: string[]; backchannelLogoutUri?: string | null; scopes: string[] }) => {
+        postLogoutRedirectUris?: string[]; backchannelLogoutUri?: string | null; scopes: string[]; publicIssuer?: boolean }) => {
         identityClients.set(input.clientId, { client_id: input.clientId, client_secret: input.clientSecret, name: input.name,
           redirect_uris: input.redirectUris, post_logout_redirect_uris: input.postLogoutRedirectUris ?? [],
-          backchannel_logout_uri: input.backchannelLogoutUri ?? null, scopes: input.scopes, role_claim: null });
+          backchannel_logout_uri: input.backchannelLogoutUri ?? null, scopes: input.scopes, role_claim: null,
+          // As the store: an omitted value keeps the row's.
+          public_issuer: input.publicIssuer ?? identityClients.get(input.clientId)?.public_issuer ?? false });
       },
     },
     '@/lib/market/installed-apps': { getInstalledApp: async () => null, removeInstalledApp: async () => {} },
@@ -552,7 +561,7 @@ async function fixture(t: test.TestContext) {
     './compatibility': {
       readCurrentBackupSourceIdentity: async () => ({}), assessBackupCompatibility: () => ({ compatible: true }),
     },
-    '@/lib/apps/pihole-api': pihole, '../apps/pihole-api': pihole,
+    '@/lib/apps/pihole-api': pihole, '../apps/pihole-api': pihole, '@/lib/apps/box-names-dns': {},
     '@/lib/identity/config': {}, '@/lib/identity/core-clients': {}, '@/lib/acme/storage': {},
     // YouEye AI: this box's folder is kept in the staged volume, and Pointer starts once it is configured again.
     './pointer-folder': { keepBoxPointerFolder: async () => { pointerSteps.push('keep-folder'); } },
@@ -569,10 +578,22 @@ async function fixture(t: test.TestContext) {
         containers.set('youeye-pointer', 'Running');
       },
     },
-    './retained-apps': { readRetainedAppInventory: async () => [], restoreRetainedApps: async () => {} },
+    './retained-apps': { readRetainedAppInventory: async () => [], restoreRetainedApps: async () => {}, assertRetainedStorageConnected: async () => {} },
+    './storage-connected': load('backup/storage-connected.ts', { '@/lib/market/storage': {
+      listStorageLocations: async () => [{ id: 'default' }], unreachableAppStorage: async () => away, listSharedFolderVolumes: async () => [],
+    } }),
+    '@/lib/storage-places': storagePlaces,
+    // A backup without app keys (no `vault`): the box's are left as they are (tests/vault-backup.spec.ts has the rest).
+    './vault-backup': { readVaultFromBackup: async () => null, restoreVault: async () => { throw new Error('no vault to restore'); } },
     '@/lib/apps/service-credential-bridge': bridge,
     '@/lib/apps/service-credential-operations': operations,
     '@/lib/maintenance/container-maintenance': maintenance,
+    // Drive is held under its keeper's lock (holdDrive); here the hold is the watchdog's lease alone.
+    '@/lib/drive/keeper': { holdDrive: async () => {
+      driveHolds.push('hold');
+      const release = maintenance.holdContainersForOperation(['youeye-drive']);
+      return () => { driveHolds.push('release'); release(); };
+    } },
     '@/lib/apps/service-credential-store': { appServiceCredentials: credentials },
     './app-restore-preflight': load('backup/app-restore-preflight.ts', {
       '@/lib/health/issues': {
@@ -631,9 +652,9 @@ async function fixture(t: test.TestContext) {
   return {
     pointerSteps, apps, containers, bridges, issues, uninstalled, appliedVolumes, configDirectory, fail, credentials, operations, ipamPath,
     dashboard: () => dashboard, credentialSides, forgetCredential, record, install: installFromMarket, uninstall,
-    remakeSignInClient, signInWorks, hooks, rollBackRestore, startWatchdogContainer, restoreApps: (config: Pick<FullRestoreConfig, 'backupPath' | 'passphrase' | 'appIds'>) =>
+    remakeSignInClient, signInWorks, signInClient: (appId: string) => identityClients.get(apps.get(appId)!.ssoClientId!), hooks, rollBackRestore, startWatchdogContainer, restoreApps: (config: Pick<FullRestoreConfig, 'backupPath' | 'passphrase' | 'appIds'>) =>
       restore.restoreApps(config, () => {}) as Promise<void>, backup, appArchive, leases, assertNetworksMatchApps, heldMaintenance,
-    fullRestore, rollbackRestoreConfig, encryptions, healthIssues, appRestoreRuns, notRestored,
+    fullRestore, rollbackRestoreConfig, encryptions, healthIssues, appRestoreRuns, notRestored, driveHolds, away,
   };
 }
 
@@ -768,8 +789,11 @@ test('a failed restore is rolled back without removing any app that was not bein
 
   const rollback = f.rollbackRestoreConfig({ passphrase, appIds: ['memos', 'notes'], progress }, preRestore);
   assert.deepEqual(rollback, { backupPath: preRestore.backupPath, passphrase, appIds: ['memos', 'notes'], discardAppIds: [],
-    stoppedServices: ['youeye-caddy', 'youeye-pihole', 'youeye-pointer', 'youeye-ui'], keptAppClients: [], rollback: true });
+    stoppedServices: ['youeye-caddy', 'youeye-drive', 'youeye-pihole', 'youeye-pointer', 'youeye-ui'], keptAppClients: [], rollback: true });
   await f.fullRestore(rollback!);
+  // Drive is held through its keeper (holdDrive: no pass or container work runs while its state is replaced), each
+  // time let go when that restore ends.
+  assert.deepEqual(f.driveHolds, ['hold', 'release', 'hold', 'release']);
 
   assert.deepEqual([...f.apps.keys()].sort(), ['actual-budget', 'memos', 'notes', 'wiki'], 'no fewer apps than before the restore');
   for (const appId of f.apps.keys()) {
@@ -923,9 +947,13 @@ test('a kept app keeps the YouEye ID client the box has now, not the one in the 
   // YouEye ID and in the app.
   f.remakeSignInClient('memos');
   f.remakeSignInClient('audiobookshelf');
+  // An update since the backup gave memos the public issuer (sso.public_issuer): the box's client keeps it.
+  f.signInClient('memos')!.public_issuer = true;
   const before = new Map(['audiobookshelf', 'memos'].map(appId => [appId, f.apps.get(appId)!.signInSecret]));
 
   await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['wiki'] });
+  assert.equal(f.signInClient('memos')!.public_issuer, true, 'the kept client keeps its issuer kind');
+  assert.equal(f.signInClient('audiobookshelf')!.public_issuer, false);
 
   for (const appId of ['audiobookshelf', 'memos']) {
     assert.equal(f.apps.get(appId)!.signInSecret, before.get(appId), 'nothing changes inside a kept app');
@@ -966,6 +994,42 @@ test('a core restore keeps YouEye ID\'s token on this box, not the backup\'s, an
   await rm(placement);
   await f.fullRestore({ backupPath: afterMove.backupPath, passphrase, appIds: [] });
   assert.equal(existsSync(placement), false, 'the backup\'s record is not restored');
+});
+
+test('a core restore keeps this box\'s record of where its Homes and shared folders are, never the backup\'s', async t => {
+  const f = await fixture(t);
+  const places = path.join(f.configDirectory, 'storage-places.json');
+  await writeFile(places, 'the record then');
+  const set = await f.backup();
+  await writeFile(places, 'the record now', { mode: 0o600 });
+  await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: [] });
+  assert.equal(readFileSync(places, 'utf8'), 'the record now');
+  assert.equal(statSync(places).mode & 0o777, 0o600);
+  // A box without one does not take the backup's: the Control Panel makes it from the volumes it finds.
+  await rm(places);
+  await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: [] });
+  assert.equal(existsSync(places), false);
+});
+
+test('an app on storage that isn\'t connected refuses the restore in its checks, while every app is still installed', async t => {
+  const f = await fixture(t);
+  await f.install(f.record('memos', { storageVolumes: [{ pool: 'usb', name: 'ye-memos-main-data' }] }));
+  await f.install(f.record('notes'));
+  const set = await f.backup();
+  f.away.push('usb');
+  for (const checkOnly of [true, false]) {
+    const progress: FullRestoreProgress = { changed: false, stoppedServices: [] };
+    await assert.rejects(f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos', 'notes'], checkOnly, progress }),
+      /memos is on storage that isn't connected; connect it first/);
+    assert.equal(progress.changed, false);
+  }
+  assert.deepEqual(f.uninstalled, []);
+  assert.deepEqual(state(f, 'memos'), running);
+  // An app the restore leaves alone is no reason to refuse; connected again, it restores.
+  await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['notes'] });
+  f.away.length = 0;
+  await f.fullRestore({ backupPath: set.backupPath, passphrase, appIds: ['memos'] });
+  assert.deepEqual(f.uninstalled, ['notes', 'memos']);
 });
 
 test('the rollback puts back the kept apps\' clients the failed restore had read, not the backup\'s it left', async t => {

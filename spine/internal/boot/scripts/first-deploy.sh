@@ -29,6 +29,13 @@ if [ -z "${YOUEYE_FIRST_DEPLOY_ADOPTED:-}" ]; then
     flock -n 9 || exit 0
 fi
 
+# A local console can disappear while its transient change unit continues.
+# Do not start a deployment on an unconfirmed transport.
+change="$state_dir/../bootstrap/network-change.json"
+if [ -f "$change" ] && ! jq -e '.phase=="kept" or .phase=="undone" or .phase=="failed"' "$change" >/dev/null; then
+    exit 1
+fi
+
 if [ -e "$complete" ]; then
     exit 0
 fi
@@ -89,7 +96,7 @@ on_exit() {
 }
 trap on_exit EXIT
 
-write_progress network "Checking the saved wired network profile" 5
+write_progress network "Checking the saved network connection" 5
 current_stage=network
 $bootstrap_network
 

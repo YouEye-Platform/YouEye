@@ -7,6 +7,7 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 . "$script_dir/oci-image.sh"
 youeye_prepare_contract
 youeye_require_pnpm
+youeye_require_command go
 
 cd "$YOUEYE_SOURCE_DIR"
 pnpm install --frozen-lockfile --offline --package-import-method=copy --store-dir "$YOUEYE_PNPM_STORE_DIR"
@@ -21,8 +22,22 @@ CONTROL_PANEL_ROOT="$YOUEYE_SOURCE_DIR/control-panel" pnpm --dir control-panel e
     tests/lxd-initial-network.spec.ts tests/watchdog-start.spec.ts tests/lxd-restored-root.spec.ts
 pnpm --dir control-panel run build
 standalone_root="$(youeye_find_standalone_root "$YOUEYE_SOURCE_DIR/control-panel/.next/standalone")"
+# youeye-api (the box's API for AI agents, /mcp) runs from this image in its own container: a static Go binary
+# beside the bundled Node.js (Spine's corepart.APICommand). Other small services share it by its first argument.
+install -d -m 0755 "$YOUEYE_WORK_DIR/go-cache" "$YOUEYE_WORK_DIR/go" "$YOUEYE_WORK_DIR/go-mod-cache"
+GOCACHE="${YOUEYE_GOCACHE:-$YOUEYE_WORK_DIR/go-cache}" GOPATH="$YOUEYE_WORK_DIR/go" \
+    GOMODCACHE="${YOUEYE_GOMODCACHE:-$YOUEYE_WORK_DIR/go-mod-cache}" \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C "$YOUEYE_SOURCE_DIR/api" build \
+    -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.version=$YOUEYE_LINE" \
+    -o "$standalone_root/.youeye-runtime/youeye-api" ./cmd/youeye-api
+api_version_output="$("$standalone_root/.youeye-runtime/youeye-api" version 2>&1 || true)"
+grep -Fq "$YOUEYE_LINE" <<<"$api_version_output" || youeye_build_fail 'youeye-api binary does not report its line'
+# Drive's own pages (the file manager at drive.<domain>), served by youeye-api's drive mode from this folder.
+pnpm --dir control-panel exec node scripts/build-drive-web.mjs "$standalone_root/.youeye-runtime/drive-web"
 youeye_package_standalone "$standalone_root"
 youeye_guard_standalone_payload
 # youeye-control and youeye-id mount a tmpfs at /run/youeye for the sockets Incus proxies in (Spine's corepart
 # RunDir); the image carries the folder, or Incus's own /run tmpfs hides that mount on a container's first start.
+# Drive (youeye-api's drive mode, in youeye-drive) runs Samba's smbd from this image too: its packages are added here.
+YOUEYE_OCI_PACKAGES="$YOUEYE_SOURCE_DIR/.youeye/build/oci-drive-packages.json"
 youeye_package_oci_image "$standalone_root" --dir /run/youeye

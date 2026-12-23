@@ -46,7 +46,7 @@ test('coming back during setup offers the name this server already claimed', asy
 });
 
 function releaseRoute({ state, settings }) {
-  const effects = { revoked: 0, released: 0, patches: [], state };
+  const effects = { revoked: 0, released: 0, keptDropped: 0, patches: [], state };
   const post = load('app/api/tls/youeye-names/release/route.ts', 'POST', {
     getSession: async () => ({ isAdmin: true, authMethod: 'setup' }),
     verifyCSRFToken: async () => true,
@@ -57,6 +57,7 @@ function releaseRoute({ state, settings }) {
     getCurrentCertificate: async () => null,
     revokeCertificate: async () => { effects.revoked++; },
     releaseName: async () => { effects.released++; },
+    tlsStorage: { dropKeptNamesCert: async () => { effects.keptDropped++; } },
     namesErrorMessage: () => 'unavailable',
   });
   const request = (confirmation) => ({ headers: new Headers({ 'X-CSRF-Token': 'ok' }), json: async () => ({ confirmation }) });
@@ -71,6 +72,7 @@ test('choosing a different name during setup releases the claimed one and reruns
   });
   assert.equal((await route.post(route.request('calm-river.ui.bingo'))).status, 200);
   assert.equal(route.effects.released, 1);
+  assert.equal(route.effects.keptDropped, 1, 'a certificate kept for a move goes with the name');
   assert.equal(route.effects.state.status, 'released');
   assert.equal(route.effects.state.provisioning, null, 'no resumable key or CSR survives a release');
   assert.equal(JSON.stringify(route.effects.patches), JSON.stringify([{ setup_steps: {}, setup_step_errors: null, setup_step_times: null }]));

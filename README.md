@@ -5,9 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Keep it in the house.</h3>
-
-<p align="center"><em>The house cloud</em></p>
+<h3 align="center">The cloud on your shelf.</h3>
 
 <p align="center">
   YouEye turns a PC or a Proxmox VM into a home server the whole house can use:<br>
@@ -75,8 +73,14 @@ It creates a VM, installs the current stable release in it and waits until the b
 `core-release.json` ([how](docs/install.md#install-from-the-iso)), write it to a USB stick and boot from it in UEFI
 mode. **The installer erases the drive you install YouEye on.**
 
-You need an x86-64 PC or VM with UEFI, at least 4 GiB of memory, a drive of 32 GiB or more and wired Ethernet. When
-the box is ready, open the address it shows and claim it in your browser straight away: until then, anyone on your
+**Without internet.** A beta or stable release can also have an offline installer,
+`youeye-appliance-offline-amd64.iso` (about 4.4 GB, with a `.sha256` file beside it; the release's text links it when
+it has one): it installs and sets up YouEye on your home network with no internet, and the box updates itself once it
+is online ([how](docs/install.md#the-offline-installer)).
+
+You need an x86-64 PC or VM with UEFI, at least 4 GiB of memory, a drive of 32 GiB or more and an IPv4 network.
+Use Ethernet for the stable release and unattended installs. The development ISO also offers Wi-Fi during
+interactive setup on supported Intel, Realtek, MediaTek, Qualcomm Atheros (Killer), Broadcom, Marvell and TI adapters. When the box is ready, open the address it shows and claim it in your browser straight away: until then, anyone on your
 network can claim it first. Everything else is in the [install guide](docs/install.md).
 
 ## Good to know
@@ -85,7 +89,7 @@ network can claim it first. Everything else is in the [install guide](docs/insta
   today, set up your own VPN.
 - **YouEye Names** addresses are in public DNS (pointing to the box's private address) and in public certificate logs.
   Some routers block such answers; the box tells you, and you change a DNS setting.
-- **Hardware.** x86-64 only (no ARM or Raspberry Pi), wired Ethernet only (no Wi-Fi), one system drive. Apps can use
+- **Hardware.** x86-64 only (no ARM or Raspberry Pi), one system drive. Apps can use
   Intel and AMD GPUs, not NVIDIA.
 - **No default password.** Root login is locked, and SSH takes keys only unless you turn on password SSH at install.
 - **Releases are not signed yet.** Every release file is checked by SHA-256 over HTTPS.
@@ -157,7 +161,7 @@ devices that use the box. More in [architecture](docs/architecture.md).
 | `contracts/` | Documents two parts exchange, with fixtures both sides test |
 | `docs/` | The documentation |
 
-Go uses toolchain go1.27.5 (Go fetches it when yours is older); Node is exactly 26.15.0 and pnpm exactly 12.29.0.
+Go uses toolchain go1.27.5 (Go fetches it when yours is older); Node is exactly 26.15.1 and pnpm exactly 12.30.1.
 
 ```bash
 pnpm install --frozen-lockfile        # from the repository root

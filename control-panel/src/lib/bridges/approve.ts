@@ -20,20 +20,25 @@ export interface ConnectionApproval {
   restarted?: string[];
   step?: string;
   reason?: string;
+  /** With `setup-failed`: the connection's person has no working key for this app (`LastWiring.needsKey`). */
+  needsKey?: string;
 }
 
 /**
- * Approve `suggestion` (a bridge suggestion with a target): the connection record, its activation when the target is
+ * Approve `suggestion` (a bridge suggestion with a target) for `options.person` (who approves it, when a YouEye ID
+ * person does; `Bridge.person`): the connection record, its activation when the target is
  * installed (the consumer's connect file runs; its failure is recorded, never thrown), then the suggestion is gone.
  * `alreadyConnected`: the pair is connected and has no suggestion (approving it again sets it up again). Throws when
  * the connection could not be made: the suggestion then stays.
  */
 export async function approveConnection(
   suggestion: Pick<Suggestion, 'id' | 'type' | 'fromAppId' | 'targetAppId'>, alreadyConnected = false,
+  options: { person?: string } = {},
 ): Promise<ConnectionApproval> {
   if (suggestion.type !== 'bridge' || !suggestion.targetAppId) throw new Error('Only bridge suggestions can be approved');
   const targetAppId = suggestion.targetAppId;
-  const { bridge, waitingFor, setupFailed, restarted } = await connectApps(suggestion.fromAppId, targetAppId, 'settings');
+  const { bridge, waitingFor, setupFailed, restarted } = await connectApps(suggestion.fromAppId, targetAppId, 'settings',
+    options.person ? { person: options.person } : {});
   if (!alreadyConnected) await removeSuggestion(suggestion.id);
   const state = waitingFor ? 'waiting-start' : !bridge.active ? 'waiting-install' : setupFailed ? 'setup-failed' : 'connected';
   return {

@@ -51,7 +51,9 @@ import { compileApp } from '../src/lib/market/app-format/compile';
 import { AppFormatError, parseAppSource, parseBundle, parseCatalog, readYAML } from '../src/lib/market/app-format/parse';
 import { OLDEST_MARKET_READER, requiresProblems } from '../src/lib/market/app-format/since';
 import { MarketPopularitySchema, POPULARITY_FILE, computePopularity, readPopularityFile, type MarketPopularity } from '../src/lib/market/popularity';
-import { gateOnlyReason } from '../src/lib/market/public-access';
+import * as lucide from 'lucide-static';
+import { folderProblems, lanProblems } from '../src/lib/market/market-findings';
+import { EMPTY_DICTIONARY, type HouseholdDictionary } from '../src/lib/market/household-dictionary';
 import {
   MARKET_INDEX_SCHEMA, MARKET_IMAGE_TYPES, MARKET_LIMITS, MARKET_POINTER_FILE, MARKET_SCHEMA, MARKET_SEQUENCE_MAX, MarketIndexBundleSchema,
   MarketIndexEntrySchema, MarketPointerSchema, bundlePath, fileHashOf, filePath, indexPath, readMarketAppBundle,
@@ -61,6 +63,17 @@ import {
 import { buildSite, type SiteApp, type SiteOptions } from './market-site';
 
 const APP_ID = /^[a-z][a-z0-9-]{0,31}$/;
+
+/** A Lucide icon name the box can draw (lucide-static, as the app drawer looks it up). */
+function lucideIcon(name: string): boolean {
+  const key = name.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join('');
+  const svg = (lucide as Record<string, unknown>)[key];
+  return typeof svg === 'string' && svg.trimStart().startsWith('<svg');
+}
+
+function namesOf(names: HouseholdDictionary['spaces'][string]['names']) {
+  return { en: names.en, ru: names.ru, es: names.es, de: names.de, fr: names.fr };
+}
 /** A file name that is meant as a licence or notice file (carried to `notices/`, or refused when it cannot be). */
 const NOTICE_FILE = /^(?:LICEN[CS]E|COPYING|NOTICES?|ASSET-NOTICES)(?:$|[._-])/i;
 /** stem, `-word` qualifiers, at most one `.word` qualifier, then an optional .txt or .md. */
@@ -126,19 +139,8 @@ const sortedRecord = <T>(entries: Iterable<[string, T]>): Record<string, T> =>
  * Every file under `root`, relative, sorted; dot files, `.git` and `node_modules` are skipped.
  * Symbolic links are returned separately (they are refused: a link could reach outside the repository).
  */
-/**
- * An app on the home network (`lan:`) is reached there by its own address, past the YouEye gate: it must have
- * its own sign-in (`sso:`, `credentials:` or `public_access: true`) and must not take the person from the gate's login
- * header (the box applies the same rule, `gateOnlyReason`, and never gives a gate-only app a LAN NIC).
- */
-export function lanProblems(app: ReturnType<typeof compileApp>): string[] {
-  if (!app.lan) return [];
-  const reason = gateOnlyReason(app, true);
-  if (!reason) return [];
-  return [reason === 'login-header'
-    ? 'lan: an app on the home network cannot take the signed-in person from the gate\'s login header (X-YouEye-…): its own address there skips the gate'
-    : 'lan: an app on the home network needs its own sign-in (sso:, credentials: or public_access: true): its own address there skips the YouEye gate'];
-}
+// The home-network sign-in rule lives with the box's market code (an admin's agent checks drafts with it too).
+export { lanProblems };
 
 export function listFiles(root: string): { files: string[]; links: string[] } {
   const files: string[] = [];
@@ -285,6 +287,17 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
   ] as const) {
     for (const id of ids) if (!known.has(id)) errors.push(`catalog.yaml: ${where} names "${id}", which is not in the catalog`);
   }
+  // The household folders dictionary: schema rules in CatalogSchema; here what needs the repository and the icon set.
+  const dictionary: HouseholdDictionary = catalog?.spaces || catalog?.folders
+    ? { spaces: catalog.spaces ?? {}, folders: catalog.folders ?? {} } : EMPTY_DICTIONARY;
+  for (const [id, space] of Object.entries(dictionary.spaces)) {
+    for (const app of space.whole ?? []) {
+      if (!known.has(app)) errors.push(`catalog.yaml: spaces.${id}.whole names "${app}", which is not in the catalog`);
+    }
+  }
+  for (const [id, folder] of Object.entries(dictionary.folders)) {
+    if (!lucideIcon(folder.icon)) errors.push(`catalog.yaml: folders.${id}.icon "${folder.icon}" is not a Lucide icon`);
+  }
 
   // Apps.
   const pictures = new Map<string, Picture>();
@@ -313,6 +326,7 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
     if (app.id !== id) problems.push(`id is "${app.id}"; it must equal the folder name`);
     problems.push(...requiresProblems(parsed, OLDEST_MARKET_READER));
     problems.push(...lanProblems(compiled));
+    problems.push(...folderProblems(compiled, dictionary));
     const listing = app.listing ?? {};
     if (categories.size && listing.category && !categories.has(listing.category)) {
       problems.push(`listing.category "${listing.category}" is not a category of catalog.yaml`);
@@ -466,6 +480,15 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
     })) : undefined,
     bundles,
     apps: entries,
+    // Copied field by field (the index carries only what the box reads), names in a fixed language order.
+    ...(Object.keys(dictionary.spaces).length ? { spaces: Object.fromEntries(Object.entries(dictionary.spaces).map(([id, space]) => [id,
+      JSON.parse(JSON.stringify({ names: namesOf(space.names), private: space.private, whole: space.whole ? [...space.whole].sort() : undefined }))])) } : {}),
+    ...(Object.keys(dictionary.folders).length ? { folders: Object.fromEntries(Object.entries(dictionary.folders).map(([id, folder]) => [id,
+      JSON.parse(JSON.stringify({
+        names: namesOf(folder.names), icon: folder.icon, space: folder.space, at: folder.at,
+        parts: folder.parts ? Object.fromEntries(Object.entries(folder.parts).map(([part, value]) => [part, { names: namesOf(value.names), at: value.at }])) : undefined,
+        people: folder.people, working: folder.working,
+      }))])) } : {}),
   });
   if (index.length > MARKET_LIMITS.index) errors.push(`the index is ${index.length} bytes, more than the ${MARKET_LIMITS.index} allowed`);
   const indexSha = sha256Hex(index);
@@ -569,8 +592,12 @@ export function verifyFiles(get: (file: string) => Buffer | null): string[] {
     if (!indexBytes) return problems;
     const index = readMarketIndex(indexBytes);
     problems.push(...index.warnings);
-    const raw = JSON.parse(indexBytes.toString('utf8')) as { apps: unknown[]; bundles?: unknown[] };
+    const raw = JSON.parse(indexBytes.toString('utf8')) as { apps: unknown[]; bundles?: unknown[]; spaces?: object; folders?: object };
     if (index.apps.length !== raw.apps.length) problems.push(`the index has ${raw.apps.length} apps, the reader accepts ${index.apps.length}`);
+    if (Object.keys(index.dictionary.spaces).length !== Object.keys(raw.spaces ?? {}).length
+      || Object.keys(index.dictionary.folders).length !== Object.keys(raw.folders ?? {}).length) {
+      problems.push('the reader refuses part of the household folders dictionary');
+    }
     if (index.bundles.length !== (raw.bundles ?? []).length) problems.push('the reader refuses a bundle definition');
     for (const entry of index.apps) {
       if (entry.icon) checkPicture(`app ${entry.id} icon`, entry.icon);

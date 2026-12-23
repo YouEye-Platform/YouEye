@@ -393,6 +393,11 @@ frame has the sandbox `allow-scripts allow-same-origin allow-forms allow-popups 
 and `?mode=light|dark` for its first paint. The app keeps only the buttons (their look is copied, as they draw before a
 frame loads); Canvas has them in `src/lib/components/layout/`.
 
+**Drive's pages** (`drive.<domain>`, [Drive](drive.md#drives-pages)) host the same frames with a copy of Canvas's
+header and phone shell (`control-panel/drive-web/src/header.tsx`, `phone.tsx`, `shell-links.ts`; React without
+Next). Drive is no native app: its server reads the person's header with a key of its own, not an app token
+([The dashboard and Drive](drive.md#the-dashboard-and-drive)).
+
 **The account menu** (`/embed/account`) is the panel under your picture at the top right and, on a phone, the body of
 the sheet behind the bar's picture: the same rows as on the dashboard, in Settings and in the Market, plus the app's own
 settings row.
@@ -404,6 +409,8 @@ settings row.
   (`/settings/apps/<id>?tab=app-settings`) and talks only to that app's host (with the scheme and port the browser
   reports for the frame's parent, so a box on another port or on plain http works too). Any other value gets no row,
   and the menu talks to the frame's parent when it is the dashboard or one subdomain of it.
+- `&app=drive`: while Drive's pages are set up, the menu talks only to Drive's address, and admins get "Drive
+  settings" (`/settings/drive`); other people get no row.
 - Links (Home, Timeline, Settings, the app's settings) open in the top window (`target="_top"`).
 - Signed out, the sign-in page answers, as for the drawer. Only the dashboard and its own subdomains may frame the
   page (`Content-Security-Policy: frame-ancestors`, from `ui/src/proxy.ts`).
@@ -445,7 +452,7 @@ uses to hide them; `header-shown.ts`). The Control Panel's header does the same.
 
 ## Building and releasing
 
-In an app repository (the exact Node its `.node-version` names, today Node 26.15.0, and pnpm 12.29.0, whose settings
+In an app repository (the exact Node its `.node-version` names, today Node 26.15.1, and pnpm 12.30.1, whose settings
 (`nodeLinker`, `allowBuilds`) are in `pnpm-workspace.yaml`):
 
 ```bash

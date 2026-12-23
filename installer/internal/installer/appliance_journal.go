@@ -124,6 +124,9 @@ func applianceResumeCommandPlan(commands []applianceCommand, completed appliance
 			applianceCommand{Stage: stageVerifyInputs, Name: "test", Args: []string{"-f", stateMount + "/etc/systemd/network/20-youeye.network"}},
 		)
 	}
+	if completedIndex >= applianceStageIndex(stageCopyOfflineFiles) && assets.OfflineDir != "" {
+		resume = append(resume, applianceCommand{Stage: stageVerifyInputs, Name: "test", Args: []string{"-f", stateMount + "/offline/bundle.json"}})
+	}
 	if completedIndex >= applianceStageIndex(stageInstallBootAssets) {
 		resume = append(resume,
 			applianceCommand{Stage: stageVerifyInputs, Name: "cmp", Args: []string{"-s", assets.SystemAUKIPath, stateBootBackup + "/system-a.efi"}},

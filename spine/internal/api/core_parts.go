@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/youeye-platform/YouEye/spine/internal/apihost"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
 	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 	"github.com/youeye-platform/YouEye/spine/internal/identityhost"
@@ -67,4 +68,14 @@ func (s *Server) handleCoreIdentityRestart(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	jsonResponse(w, map[string]string{"status": "ok"})
+}
+
+// handleCoreAPIStatus is the agent server's state (GET /api/core/api): running, starting, retrying (with the last
+// error; Spine tries again) or absent (no youeye-id yet). Settings → Keys and access shows it.
+func (s *Server) handleCoreAPIStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		errorResponse(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	jsonResponse(w, apihost.CurrentStatus())
 }

@@ -4,6 +4,7 @@ import https from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -196,6 +197,10 @@ function routeFixture() {
     write: async (value) => { config = structuredClone(value); writes.push(structuredClone(value)); },
     verify: async () => { verified++; },
     pointerDeployed: async () => true,
+    agentApi: async () => null,
+    driveDav: async () => null,
+    driveWeb: async () => null,
+    deployed: async () => true,
   };
   return { dependencies, writes, read: () => config, verified: () => verified };
 }
@@ -238,6 +243,141 @@ test('DNS-name dial repair is atomic, preserves unrelated routes and security or
   await reconcileManagedRoutes('example.test', fixture.dependencies);
   assert.equal(fixture.writes.length, 1, 'repeat repair must suppress no-op write');
   assert.equal(fixture.verified(), 2, 'no-op still requires proxy acceptance');
+});
+
+test("AI agents' apex route follows the YouEye Name: added with youeye-api's address, taken away without one", async () => {
+  const fixture = routeFixture();
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, agentApi: async () => '10.45.18.19:3005' });
+  let routes = fixture.read().apps!.http!.servers!.srv0.routes!;
+  const agents = routes.find((route) => route['@id'] === 'youeye-api-route')!;
+  assert.deepEqual(agents.match, [{ host: ['example.test'], path: ['/.well-known/oauth-protected-resource',
+    '/.well-known/oauth-protected-resource/*', '/mcp', '/mcp/*'] }]);
+  assert.equal(agents.handle[0].upstreams?.[0].dial, '10.45.18.19:3005');
+  assert.equal(JSON.stringify(agents).includes('load_balancing'), false, 'not the Control Panel\'s retry');
+  const catchAll = routes.findIndex((route) => route['@id'] === 'owner-ordered-app');
+  assert.ok(catchAll < 0 || routes.indexOf(agents) < catchAll || !routes[catchAll].match?.[0]?.host?.includes('example.test'));
+  // The lease released, the certificate replaced: the next reconciliation takes it away; a failing check does too.
+  await reconcileManagedRoutes('example.test', fixture.dependencies);
+  routes = fixture.read().apps!.http!.servers!.srv0.routes!;
+  assert.equal(routes.some((route) => route['@id'] === 'youeye-api-route'), false);
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, agentApi: async () => { throw new Error('no state'); } });
+  assert.equal(fixture.read().apps!.http!.servers!.srv0.routes!.some((route) => route['@id'] === 'youeye-api-route'), false);
+});
+
+test("Drive's WebDAV route: /dav at the apex to youeye-drive, outside the Control Panel's retry; gone without an address", async () => {
+  const fixture = routeFixture();
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, driveDav: async () => '10.45.18.20:8090' });
+  let routes = fixture.read().apps!.http!.servers!.srv0.routes!;
+  const dav = routes.find((route) => route['@id'] === 'youeye-drive-dav-route')!;
+  assert.deepEqual(dav.match, [{ host: ['example.test'], path: ['/dav', '/dav/*'] }]);
+  assert.equal(dav.handle[0].upstreams?.[0].dial, '10.45.18.20:8090');
+  assert.equal(dav.terminal, true);
+  assert.equal(JSON.stringify(dav).includes('load_balancing'), false, "not the Control Panel's retry");
+  // Before the routes of apps at the apex, after the global guards.
+  assert.equal(routes[0]['@id'], 'security-header-strip');
+  const catchAll = routes.findIndex((route) => route['@id'] === 'owner-ordered-app');
+  assert.ok(catchAll < 0 || routes.indexOf(dav) < catchAll);
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, driveDav: async () => { throw new Error('no address'); } });
+  routes = fixture.read().apps!.http!.servers!.srv0.routes!;
+  assert.equal(routes.some((route) => route['@id'] === 'youeye-drive-dav-route'), false);
+});
+
+test("Drive's pages: drive.<domain> to youeye-drive's pages port with its certificate; gone without a dial, WebDAV kept", async () => {
+  const fixture = routeFixture();
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, driveDav: async () => '10.45.18.20:8090', driveWeb: async () => '10.45.18.20:8092' });
+  const config = fixture.read();
+  let routes = config.apps!.http!.servers!.srv0.routes!;
+  const web = routes.find((route) => route['@id'] === 'youeye-drive-web-route')!;
+  assert.deepEqual(web.match, [{ host: ['drive.example.test'] }]);
+  assert.equal(web.handle[0].upstreams?.[0].dial, '10.45.18.20:8092');
+  assert.equal(web.terminal, true);
+  assert.equal(JSON.stringify(web).includes('forward_auth') || JSON.stringify(web).includes('/forward-auth/'), false, 'Drive signs people in itself');
+  assert.ok(JSON.stringify(config.apps?.tls ?? {}).includes('drive.example.test'), 'its certificate subject');
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, driveDav: async () => '10.45.18.20:8090', driveWeb: async () => null });
+  routes = fixture.read().apps!.http!.servers!.srv0.routes!;
+  assert.equal(routes.some((route) => route['@id'] === 'youeye-drive-web-route'), false);
+  assert.equal(routes.some((route) => route['@id'] === 'youeye-drive-dav-route'), true);
+  // A dial that can't be worked out now (the app list unreadable for a moment) keeps the route as it is.
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, driveDav: async () => '10.45.18.20:8090', driveWeb: async () => '10.45.18.20:8092' });
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, driveDav: async () => '10.45.18.20:8090', driveWeb: async () => { throw new Error('app list unreadable'); } });
+  routes = fixture.read().apps!.http!.servers!.srv0.routes!;
+  assert.equal(routes.find((route) => route['@id'] === 'youeye-drive-web-route')?.handle[0].upstreams?.[0].dial, '10.45.18.20:8092');
+});
+
+// youeye-api and youeye-drive are made only after an update commits, but their static addresses are known before:
+// a start of the new Control Panel inside the update (which may still roll back) must not route to them yet.
+const coreDials = {
+  agentApi: async () => '10.45.18.19:3005', driveDav: async () => '10.45.18.20:8090', driveWeb: async () => '10.45.18.20:8092',
+};
+const coreRouteIds = ['youeye-api-route', 'youeye-drive-dav-route', 'youeye-drive-web-route'];
+const routeIds = (config: CaddyConfig) => (config.apps!.http!.servers!.srv0.routes ?? []).map((route) => route['@id']);
+
+test("a start before youeye-api and youeye-drive are made writes none of their routes, though their addresses are known", async () => {
+  const fixture = routeFixture();
+  const asked: string[] = [];
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, ...coreDials,
+    deployed: async (name) => { asked.push(name); return false; } });
+  const config = fixture.read();
+  for (const id of coreRouteIds) assert.equal(routeIds(config).includes(id), false, `${id} is not written`);
+  assert.equal(JSON.stringify(config.apps?.tls ?? {}).includes('drive.example.test'), false, "no certificate subject for Drive's pages");
+  assert.ok(asked.includes('youeye-api') && asked.includes('youeye-drive'));
+  // The routes an earlier start wrote while the container is gone (a replace under way) go too; they come back below.
+  const withRoutes = routeFixture();
+  await reconcileManagedRoutes('example.test', { ...withRoutes.dependencies, ...coreDials });
+  await reconcileManagedRoutes('example.test', { ...withRoutes.dependencies, ...coreDials, deployed: async () => false });
+  for (const id of coreRouteIds) assert.equal(routeIds(withRoutes.read()).includes(id), false, `${id} is taken away`);
+});
+
+test('a start on a box where youeye-api and youeye-drive run keeps their routes, with no write', async () => {
+  const fixture = routeFixture();
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, ...coreDials });
+  for (const id of coreRouteIds) assert.ok(routeIds(fixture.read()).includes(id), `${id} is written`);
+  const writes = fixture.writes.length;
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, ...coreDials });
+  assert.equal(fixture.writes.length, writes, 'the next start writes nothing');
+  for (const id of coreRouteIds) assert.ok(routeIds(fixture.read()).includes(id), `${id} is kept`);
+});
+
+test("once youeye-api and youeye-drive are made, /mcp and /dav are routed without a restart, and only then", async () => {
+  const { ensureCoreContainerRoutes } = await import('../src/lib/caddy/client');
+  const fixture = routeFixture();
+  const made = new Set<string>();
+  const dependencies = { ...fixture.dependencies, ...coreDials, deployed: async (name: string) => made.has(name) };
+  await reconcileManagedRoutes('example.test', dependencies);
+  const start = fixture.writes.length;
+  // Neither is made yet: nothing is written.
+  assert.equal(await ensureCoreContainerRoutes('example.test', dependencies), false);
+  assert.equal(fixture.writes.length, start);
+  // Drive made by its keeper after the commit: its WebDAV (and pages) route; then youeye-api made by Spine: /mcp.
+  made.add('youeye-drive');
+  assert.equal(await ensureCoreContainerRoutes('example.test', dependencies), true);
+  assert.ok(routeIds(fixture.read()).includes('youeye-drive-dav-route'));
+  assert.equal(routeIds(fixture.read()).includes('youeye-api-route'), false);
+  made.add('youeye-api');
+  assert.equal(await ensureCoreContainerRoutes('example.test', dependencies), true);
+  const routes = fixture.read().apps!.http!.servers!.srv0.routes!;
+  assert.equal(routes.find((route) => route['@id'] === 'youeye-api-route')?.handle[0].upstreams?.[0].dial, '10.45.18.19:3005');
+  assert.equal(routes.find((route) => route['@id'] === 'youeye-drive-dav-route')?.handle[0].upstreams?.[0].dial, '10.45.18.20:8090');
+  // In place: no write at the next look.
+  const settled = fixture.writes.length;
+  assert.equal(await ensureCoreContainerRoutes('example.test', dependencies), false);
+  assert.equal(fixture.writes.length, settled);
+  // A container gone for a moment (being replaced) is not a reason to take its route away here.
+  made.delete('youeye-drive');
+  assert.equal(await ensureCoreContainerRoutes('example.test', dependencies), false);
+  assert.ok(routeIds(fixture.read()).includes('youeye-drive-dav-route'));
+  // No YouEye Name: no /mcp to put back.
+  const noName = routeFixture();
+  const deps = { ...noName.dependencies, ...coreDials, agentApi: async () => null, driveDav: async () => null };
+  await reconcileManagedRoutes('example.test', deps);
+  assert.equal(await ensureCoreContainerRoutes('example.test', deps), false);
+});
+
+test("the health monitor's pass puts the core containers' routes back once they are made", () => {
+  const monitor = readFileSync(join(process.env.CONTROL_PANEL_ROOT ?? process.cwd(), 'src/lib/health/monitor.ts'), 'utf8');
+  const body = monitor.slice(monitor.indexOf('async function runHealthChecks'));
+  assert.match(body.slice(0, body.indexOf('// ─── Background Timer')), /checkCoreContainerRoutes\(\)/);
+  assert.match(monitor, /async function checkCoreContainerRoutes[\s\S]*?ensureCoreContainerRoutes\(raw\.domain\)/);
 });
 
 test('Pointer discovery failure preserves every existing route with zero writes', async () => {
@@ -583,4 +723,63 @@ test('setup never reports success before persistent step status is saved', async
     throw new Error('state write failed');
   }), /state write failed/);
   assert.deepEqual(events, []);
+});
+
+test("an Incus error asking whether youeye-api or youeye-drive is there neither takes a working box's routes away nor adds them", async () => {
+  const { ensureCoreContainerRoutes } = await import('../src/lib/caddy/client');
+  const incusDown = async () => { throw new Error('Incus did not say whether the container exists: connection reset'); };
+  // A box where both run: a start that meets an Incus error keeps /mcp, /dav and Drive's pages, with no write.
+  const running = routeFixture();
+  await reconcileManagedRoutes('example.test', { ...running.dependencies, ...coreDials });
+  const writes = running.writes.length;
+  await reconcileManagedRoutes('example.test', { ...running.dependencies, ...coreDials, deployed: incusDown });
+  for (const id of coreRouteIds) assert.ok(routeIds(running.read()).includes(id), `${id} is kept`);
+  assert.equal(running.writes.length, writes, 'nothing is written');
+  assert.equal(await ensureCoreContainerRoutes('example.test', { ...running.dependencies, ...coreDials, deployed: incusDown }), false);
+  // A box where neither is made yet: an Incus error adds no route to them.
+  const fresh = routeFixture();
+  await reconcileManagedRoutes('example.test', { ...fresh.dependencies, ...coreDials, deployed: incusDown });
+  for (const id of coreRouteIds) assert.equal(routeIds(fresh.read()).includes(id), false, `${id} is not written`);
+  assert.equal(await ensureCoreContainerRoutes('example.test', { ...fresh.dependencies, ...coreDials, deployed: incusDown }), false);
+});
+
+test('containerPresent says true or false only when Incus says so, and throws otherwise', async () => {
+  const { containerPresent } = await import('../src/lib/infrastructure/oci-deployer');
+  const answers: Record<string, unknown> = {
+    '/1.0/instances/there': { type: 'sync', status_code: 200, metadata: { name: 'there', status: 'Running' } },
+    '/1.0/instances/gone': { type: 'error', error: 'Instance not found', error_code: 404 },
+    '/1.0/instances/pool': { type: 'error', error: 'Storage pool not found', error_code: 500 },
+    '/1.0/instances/denied': { type: 'error', error: 'not authorized', error_code: 403 },
+    '/1.0/instances/garbled': Buffer.from('<html>bad gateway</html>'),
+  };
+  await withIncus((path) => answers[path] ?? { type: 'error', error: 'unexpected', error_code: 500 }, async () => {
+    assert.equal(await containerPresent('there'), true);
+    assert.equal(await containerPresent('gone'), false, "Incus's 404 is not there");
+    await assert.rejects(containerPresent('pool'), /did not say whether pool exists/, "another error saying 'not found' is no answer");
+    await assert.rejects(containerPresent('denied'), /did not say/);
+    await assert.rejects(containerPresent('garbled'));
+  });
+});
+
+test("the health pass that meets an Incus error for one container keeps that one's routes while it adds the other's", async () => {
+  const { ensureCoreContainerRoutes } = await import('../src/lib/caddy/client');
+  const fixture = routeFixture();
+  // Drive's routes are in; youeye-api is made now (Spine, after the commit) while Incus fails the question for Drive.
+  await reconcileManagedRoutes('example.test', { ...fixture.dependencies, ...coreDials,
+    deployed: async (name) => name === 'youeye-drive' });
+  assert.equal(routeIds(fixture.read()).includes('youeye-api-route'), false);
+  const dependencies = { ...fixture.dependencies, ...coreDials,
+    deployed: async (name: string) => { if (name === 'youeye-drive') throw new Error('Incus did not say'); return true; } };
+  assert.equal(await ensureCoreContainerRoutes('example.test', dependencies), true);
+  for (const id of coreRouteIds) assert.ok(routeIds(fixture.read()).includes(id), `${id} is there`);
+  // Only the pages' route in place (the keeper wrote it before /dav): an Incus error keeps it too.
+  const pagesOnly = routeFixture();
+  await reconcileManagedRoutes('example.test', { ...pagesOnly.dependencies, ...coreDials, deployed: async () => true });
+  const config = pagesOnly.read();
+  const server = config.apps!.http!.servers!.srv0;
+  server.routes = server.routes!.filter((route) => route['@id'] !== 'youeye-drive-dav-route');
+  await pagesOnly.dependencies.write(config, pagesOnly.read());
+  await reconcileManagedRoutes('example.test', { ...pagesOnly.dependencies, ...coreDials,
+    deployed: async () => { throw new Error('Incus did not say'); } });
+  assert.ok(routeIds(pagesOnly.read()).includes('youeye-drive-web-route'), "Drive's pages keep their route");
 });

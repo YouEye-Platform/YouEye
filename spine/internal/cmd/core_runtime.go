@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/youeye-platform/YouEye/releasecache"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/container"
@@ -123,6 +124,7 @@ func installedCoreRuntime() (systemupdate.NativeCoreRuntime, error) {
 	r.SpineTrial, r.SelectSpine, r.RestoreSpine = coreSpineHooks(cache)
 	r.SettleSpine = settleSlotSpine
 	r.SpineRoot, r.SpineRunning = spineRoot, runningSpineDigests
+	r.RemoveOffline = releasecache.RemoveOfflineAfterUpdate
 	return r, r.Validate()
 }
 

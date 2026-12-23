@@ -44,6 +44,9 @@ export async function register() {
       // Its own job: ended sign-ins are removed a minute after start and then daily (in its own container only).
       const { startIdentityPrune } = await import('@/lib/identity/prune');
       startIdentityPrune();
+      // The sign-in peer roles (lib/auth/client-address.ts), read now so the first sign-in does not wait for them.
+      const { warmPeerRoles } = await import('@/lib/auth/client-address');
+      void warmPeerRoles();
       return;
     }
 
@@ -97,6 +100,9 @@ export async function register() {
     try {
       const { waitForIncusReady } = await import("@/lib/incus/readiness");
       await waitForIncusReady();
+      // The sign-in peer roles (lib/auth/client-address.ts), read now so the first sign-in does not wait for them.
+      const { warmPeerRoles } = await import("@/lib/auth/client-address");
+      void warmPeerRoles();
       const { ensureAppNetworkBootstrapConfig } = await import("@/lib/incus/app-network");
       const result = await ensureAppNetworkBootstrapConfig();
       if (result.changed) {
@@ -125,25 +131,27 @@ export async function register() {
     const { startPointerSettle } = await import("@/lib/pointer/runtime");
     startPointerSettle();
 
-    // Durable update recovery must precede watchdog, queue and install reconciliation.
-    try {
-      const { reconcileAppUpdateOperations } = await import("@/lib/market/update-operations");
-      await reconcileAppUpdateOperations();
-    } catch (error) {
-      console.error("[instrumentation] app-update journals could not be inspected; platform reconciliation remains stopped:", error);
-      // Nothing starts the app queue now: installs and updates are refused with the reason, never left waiting.
-      try {
-        (await import("@/lib/market/app-queue")).stopAppQueue();
-      } catch (stopError) {
-        console.error("[instrumentation] the app queue could not be stopped:", stopError);
-      }
-      return;
-    }
+    // Drive (youeye-drive): each person's Home made, the container made or brought to the Control Panel's image once no
+    // System update is open, its folders and config following the people and the shared folders.
+    const { startDriveKeeper } = await import("@/lib/drive/keeper");
+    startDriveKeeper();
 
-    // The app queue: installs and updates wait their turn and run one at a time. After update recovery (a running
-    // update a restart cut is the journal's) and after the interrupted installs are marked (their cleanup is the
-    // reconciler's); a person's waiting jobs resume from here, each checked again at its turn.
-    try {
+    // Serve requests while the journal check retries. The queue holds new jobs until it passes.
+    void startPlatform().catch(async error => {
+      console.error('[instrumentation] platform startup failed', error);
+      const queue = await import('@/lib/market/app-queue');
+      if (queue.appQueueStarted()) return;
+      queue.stopAppQueue(queue.APP_QUEUE_START_FAILED_MESSAGE);
+      const { reportQueueHealth } = await import('@/lib/market/queue-startup');
+      await reportQueueHealth(queue.APP_QUEUE_START_FAILED_MESSAGE);
+    }).catch(error => console.error('[instrumentation] reporting queue startup failure', error));
+  }
+
+  async function startPlatform() {
+    if (process.env.NEXT_RUNTIME !== "nodejs") return;
+    const { startMarket } = await import("@/lib/market/queue-startup");
+    const { reconcileAppUpdateOperations } = await import("@/lib/market/update-operations");
+    if (!await startMarket(async () => { await reconcileAppUpdateOperations(); }, async () => {
       const { recoverInterruptedInstalls } = await import("@/lib/market/install-tracker");
       recoverInterruptedInstalls();
       const { registerUpdateJobs } = await import("@/lib/market/update-http");
@@ -152,15 +160,10 @@ export async function register() {
       registerInstallJobs();
       const { startAppQueue } = await import("@/lib/market/app-queue");
       await startAppQueue();
-    } catch (error) {
-      console.error("[instrumentation] the app queue could not start; installs and updates are refused until the Control Panel restarts:", error);
-      try {
-        const { APP_QUEUE_START_FAILED_MESSAGE, stopAppQueue } = await import("@/lib/market/app-queue");
-        stopAppQueue(APP_QUEUE_START_FAILED_MESSAGE);
-      } catch (stopError) {
-        console.error("[instrumentation] the app queue could not be stopped:", stopError);
-      }
-    }
+      // The dashboard's install row follows the lane from here (a failure there never touches a job).
+      const { startInstallQueueBridge } = await import("@/lib/ui/install-queue");
+      startInstallQueueBridge();
+    })) return;
 
     // An app never has a host port on every address of the box: one the Market's native deploy used to add,
     // or the old routing table's `lan-web`, is removed here, after update recovery and before the reconciler
@@ -195,6 +198,36 @@ export async function register() {
     {
       const { startYouEyeSignInPass } = await import("@/lib/market/youeye-sign-in-start");
       startYouEyeSignInPass();
+    }
+
+    // Household folders: the record rebuilt from the install records, every app's places made again (Incus makes a
+    // missing one root-owned at a start), an app whose place became a link stopped, one that did not start started.
+    {
+      const { startHouseholdFoldersPass } = await import("@/lib/market/household-folders-start");
+      startHouseholdFoldersPass();
+    }
+
+    // Where each Home and shared folder is stored, noted from the volumes on every storage location that can be read, so
+    // one on a drive that is unplugged later is known to be away. In the background; every later look notes it too.
+    void (async () => {
+      const { noteStoragePlacesAtStart } = await import("@/lib/storage-places");
+      await noteStoragePlacesAtStart();
+    })().catch((error) => console.warn("[instrumentation] where Homes and shared folders are stored could not be noted:", error));
+
+    // An app value that holds the language among other text (FreshRSS's `--user _youeye --language en`), which an
+    // older release's address or language change cut down to the bare language: put right in the background, the
+    // app's restart owed to the next propagation (the night's time zone pass at the latest), never a burst of restarts
+    // at this start. Only containers holding another value are written.
+    {
+      const { startLocaleRepair } = await import("@/lib/market/propagation");
+      startLocaleRepair();
+    }
+
+    // A language change a restart cut off between apps (an update, a crash): finished with the language the box's
+    // settings hold, the apps that hold it already left alone.
+    {
+      const { startLanguageResume } = await import("@/lib/language/service");
+      startLanguageResume();
     }
 
     const { startDnsProviderMaintenanceLoop } = await import("@/lib/dns-providers/maintenance");
@@ -232,6 +265,9 @@ export async function register() {
     // Apps that serve AI models: their providers in YouEye AI brought up to date now and hourly.
     const { startAppProviderSync } = await import("@/lib/pointer/app-providers");
     startAppProviderSync();
+    // Apps with tools for AI agents: YouEye ID's list brought up to date now, at each app change and every 10 minutes.
+    const { startAgentCatalogSync } = await import("@/lib/agents/app-catalog");
+    startAgentCatalogSync();
     const { startBackupScheduler } = await import("@/lib/backup/scheduler");
     startBackupScheduler();
     // App images no container uses any more: after app updates and removals, 15 minutes from now and daily.

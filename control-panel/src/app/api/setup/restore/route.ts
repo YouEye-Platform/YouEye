@@ -15,12 +15,15 @@ import { spineClient, SpineAPIError } from '@/lib/spine/client';
 import { withSetupMutation } from '@/lib/setup/lifecycle';
 import { fullRestore } from '@/lib/backup/full-restore';
 import { restoreSetSharedFolders } from '@/lib/backup/shared-restore';
+import { holdDriveForSetup, restoreSetHomeFolders } from '@/lib/backup/home-restore';
 import type { BackupEvent } from '@/lib/backup/types';
 import { validateBackupPassphrase, validateRestoreOperationId,
   readRestoreStatus, withRestoreLock } from '@/lib/backup/platform-backup';
 import { assertSameSetupRestore, runSetupRestore, SetupRestoreError, SetupRestoreStore,
   setupRestoreTargetIdentity, type SetupRestoreIdentity } from '@/lib/setup/restore-recovery';
 import { importFreshSetupRestoreSource } from '@/lib/setup/restore-source';
+import { readDriveRecoveryLists, unreadableDrives } from '@/lib/backup/drive-recovery-list';
+import { setupRecoveryPoint } from '@/lib/setup/restore-points';
 
 const restoreStore = new SetupRestoreStore();
 
@@ -57,21 +60,16 @@ export async function GET(request: NextRequest) {
   }
   try {
     const media = await spineClient.getBackupMedia().catch(() => ({ media: [] }));
-    const external = (await Promise.all(media.media
-      .filter(item => item.state === 'available' || item.state === 'ready')
-      .map(async item => {
-        const catalog = await spineClient.getExternalRecoveryPoints(item.id).catch(() => ({ recovery_points: [] }));
-        return catalog.recovery_points.map(point => ({
-          backupId: point.backup_id,
-          createdAt: point.created_at,
-          apps: point.apps,
-          mediaId: item.id,
-          driveName: item.model || 'Backup drive',
-        }));
-      }))).flat();
-    return NextResponse.json({ recoveryPoints: external.sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
+    const lists = await readDriveRecoveryLists(media.media);
+    const external = lists.flatMap(list => list.points.map(point => setupRecoveryPoint(point, list.media)));
+    // A drive whose list was lost or damaged: the person types the recovery key to read its points back
+    // (POST /api/setup/restore/drive), instead of seeing nothing to restore.
+    return NextResponse.json({
+      recoveryPoints: external.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      unreadableDrives: unreadableDrives(lists),
+    });
   } catch {
-    return NextResponse.json({ recoveryPoints: [] });
+    return NextResponse.json({ recoveryPoints: [], unreadableDrives: [] });
   }
 }
 
@@ -180,22 +178,40 @@ export async function POST(request: NextRequest) {
                     message: event.status === 'error' ? 'Restore step failed.' : 'Restoring your platform…',
                   });
                 };
-                await fullRestore({
-                  backupPath, passphrase: body.passphrase, appIds: body.appIds!,
-                  setupMode: true, setupRecovery: checkpoint,
-                }, relay);
-                // The set's shared folders, after the apps that made them empty: a new box has no files of its own
-                // in them yet. One that can't be restored (no room, a damaged copy) never holds up setup: the restore
-                // completes, and its status names it so the owner can restore it later from Settings → Backup.
-                await checkpoint.step('shared-folders', 'replace', async () => {
-                  const { restored, notRestored } = await restoreSetSharedFolders({ backupPath, passphrase: body.passphrase }, relay);
-                  if (restored.length) console.log(`[restore] setup ${body.operationId}: shared folders restored: ${restored.join(', ')}`);
-                  if (notRestored.length) {
-                    console.warn(`[restore] setup ${body.operationId}: shared folders not restored: ${
-                      notRestored.map(entry => `${entry.group} (${entry.reason})`).join(', ')}`);
-                  }
-                  await checkpoint.rememberSharedFoldersNotRestored?.(notRestored);
-                });
+                // Drive is held from the people's restore on: its keeper would make each restored person an empty
+                // Home, with an owner uid of its own, before their Home's copy is back.
+                const releaseDrive = await holdDriveForSetup();
+                try {
+                  await fullRestore({
+                    backupPath, passphrase: body.passphrase, appIds: body.appIds!,
+                    setupMode: true, setupRecovery: checkpoint,
+                  }, relay);
+                  // The set's shared folders, after the apps that made them empty: a new box has no files of its own
+                  // in them yet. One that can't be restored (no room, a damaged copy) never holds up setup: the restore
+                  // completes, and its status names it so the owner can restore it later from Settings → Backup.
+                  await checkpoint.step('shared-folders', 'replace', async () => {
+                    const { restored, notRestored } = await restoreSetSharedFolders({ backupPath, passphrase: body.passphrase }, relay);
+                    if (restored.length) console.log(`[restore] setup ${body.operationId}: shared folders restored: ${restored.join(', ')}`);
+                    if (notRestored.length) {
+                      console.warn(`[restore] setup ${body.operationId}: shared folders not restored: ${
+                        notRestored.map(entry => `${entry.group} (${entry.reason})`).join(', ')}`);
+                    }
+                    await checkpoint.rememberSharedFoldersNotRestored?.(notRestored);
+                  });
+                  // The set's Homes, after the people they belong to. As for a shared folder, one that can't be
+                  // restored never holds up setup; its status names it.
+                  await checkpoint.step('home-folders', 'replace', async () => {
+                    const { restored, notRestored } = await restoreSetHomeFolders({ backupPath, passphrase: body.passphrase }, relay);
+                    if (restored.length) console.log(`[restore] setup ${body.operationId}: ${restored.length} Home folder(s) restored`);
+                    if (notRestored.length) {
+                      console.warn(`[restore] setup ${body.operationId}: Home folders not restored: ${
+                        notRestored.map(entry => entry.reason).join(', ')}`);
+                    }
+                    await checkpoint.rememberHomeFoldersNotRestored?.(notRestored);
+                  });
+                } finally {
+                  releaseDrive();
+                }
               },
             });
           });

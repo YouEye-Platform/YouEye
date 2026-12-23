@@ -181,15 +181,15 @@ test('a disconnect does not bring back a suggestion the admin dismissed', async 
 test('approving a suggestion and wiring a bundle both connect through connectApps, with no port lookup', () => {
   // The suggestions route and the install both approve through lib/bridges/approve.ts.
   const route = readFileSync(new URL('../src/lib/bridges/approve.ts', import.meta.url), 'utf8');
-  assert.match(route, /const \{ bridge, waitingFor, setupFailed, restarted \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings'\);\s*if \(!alreadyConnected\) await removeSuggestion\(suggestion\.id\);/);
-  assert.match(readFileSync(new URL('../src/app/api/suggestions/route.ts', import.meta.url), 'utf8'), /await approveConnection\(approved, !!connected\)/);
+  assert.match(route, /const \{ bridge, waitingFor, setupFailed, restarted \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings',\s*options\.person \? \{ person: options\.person \} : \{\}\);\s*if \(!alreadyConnected\) await removeSuggestion\(suggestion\.id\);/);
+  assert.match(readFileSync(new URL('../src/app/api/suggestions/route.ts', import.meta.url), 'utf8'), /await approveConnection\(approved, !!connected, person \? \{ person \} : \{\}\)/);
   const bundle = readFileSync(new URL('../src/lib/market/bundle-installer.ts', import.meta.url), 'utf8');
-  assert.match(bundle, /await connectApps\(conn\.from, conn\.to, 'bundle'\)/);
+  assert.match(bundle, /await connectApps\(conn\.from, conn\.to, 'bundle', options\.person \? \{ person: options\.person \} : \{\}\)/);
   for (const source of [route, bundle]) {
     assert.doesNotMatch(source, /defaultPort|resolveBridgeMappings|targetPort/);
   }
   const manager = readFileSync(new URL('../src/lib/bridges/manager.ts', import.meta.url), 'utf8');
   const connect = manager.slice(manager.indexOf('export async function connectApps'), manager.indexOf('export async function resolveBridgeMappings'));
-  assert.match(connect, /existing \?\? await createBridge\(\{ from, to, envMappings: \[\], approvedBy \}\)/);
+  assert.match(connect, /: await createBridge\(\{ from, to, envMappings: \[\], approvedBy, \.\.\.\(options\.person \? \{ person: options\.person \} : \{\}\) \}\)/);
   assert.match(connect, /if \(!\(await readInstallMetadata\(to\)\)\) return \{ bridge, activated: false \};/);
 });

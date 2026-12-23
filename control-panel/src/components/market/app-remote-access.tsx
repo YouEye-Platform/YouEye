@@ -15,6 +15,7 @@ import { Check, ChevronRight, Copy, ExternalLink, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { AppSection, groupClass } from '@/components/settings-shell/app-section';
+import { UNREAD, useLostAnswer, useReads, useWhileWaiting } from '@/components/settings-shell/section-reads';
 import { authenticatedFetch } from '@/lib/api-client';
 import type { RemoteAccessView } from '@/lib/market/remote-access';
 
@@ -64,31 +65,38 @@ function ExternalButton({ href, children, primary = false }: { href: string; chi
 }
 
 /** The section; renders nothing for an app that is not an away-from-home app. */
-export function AppRemoteAccess({ appId, appName }: { appId: string; appName: string }) {
+export function AppRemoteAccess({ appId, appName, again = 0 }: { appId: string; appName: string; again?: number }) {
   const t = useTranslations('awayFromHome');
   const [view, setView] = useState<View | null>(null);
   const [absent, setAbsent] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [checking, setChecking] = useState(false);
   const [pending, setPending] = useState<'homeNetwork' | 'exitNode' | null>(null);
-  const [error, setError] = useState('');
   // A switch just turned on: the service may need to approve (or be told about) what the box offers now.
   const [turnedOn, setTurnedOn] = useState(false);
 
   // State is set only once the answer is in (the first read runs from an effect); Check again marks itself first.
+  const reads = useReads();
+  const [lost, { error, unsure }] = useLostAnswer<View>();
   const read = useCallback(() => {
+    const mine = reads.begin();
     authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/remote-access`)
       .then(async (response) => {
         const payload = await response.json().catch(() => ({}));
         if (response.status === 400 && payload.code === 'not-remote-access') { setAbsent(true); return; }
         if (!response.ok) throw new Error('unavailable');
+        if (!mine.counts()) return;
         setView(payload as View);
-        setLoadFailed(false);
+        lost.seen(payload as View);
       })
-      .catch(() => setLoadFailed(true))
+      .catch(() => { if (mine.failed()) setLoadFailed(true); })
       .finally(() => setChecking(false));
-  }, [appId]);
-  useEffect(read, [read]);
+  }, [appId, reads, lost]);
+  // (`again`: the app was started, stopped or restarted, or the tab was opened.)
+  useEffect(read, [read, again]);
+  // (Just after a start its own word on it can be an error, or none.)
+  useWhileWaiting(view !== null && ['starting', 'unknown', 'error'].includes(view.status.state), read, { every: 5000, times: 36, again });
+  useWhileWaiting(((loadFailed && !view) || unsure) && pending === null, read, { ...UNREAD, again });
   const load = () => { setChecking(true); read(); };
 
   const refusal = (payload: { code?: string; error?: string }) => {
@@ -103,18 +111,22 @@ export function AppRemoteAccess({ appId, appName }: { appId: string; appName: st
 
   const change = async (key: 'homeNetwork' | 'exitNode', value: boolean) => {
     setPending(key);
-    setError('');
     setTurnedOn(false);
+    lost.begin(key);
+    let response: Response | null = null;
     try {
-      const response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/remote-access`, {
+      response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/remote-access`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ [key]: value }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(refusal(payload));
+      reads.changed();
       setView(payload as View);
       setTurnedOn(value && (payload as View).restarted === true);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      // (Turned on through the app itself, it restarts under the answer.)
+      lost.failed({ key, error: failure instanceof Error ? failure.message : String(failure), answer: response, made: (now) => now[key] === value });
+      read();
     } finally {
       setPending(null);
     }

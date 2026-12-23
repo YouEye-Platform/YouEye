@@ -2,6 +2,7 @@ package setuppage
 
 import (
 	"encoding/json"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,6 +31,9 @@ type Network struct {
 	Online  bool   `json:"online"`
 	DNS     bool   `json:"dns"`
 	Problem string `json:"problem,omitempty"`
+	// NoInternet: the network works but reaches no internet, and the box
+	// sets itself up from an offline installer's files instead.
+	NoInternet bool `json:"no_internet,omitempty"`
 }
 
 // Address lists where the page (and later the claim page) is reachable.
@@ -76,13 +80,23 @@ func ReadStatus(stateRoot string, journal []string) Status {
 		status.State, status.Percent = "complete", 100
 	}
 	var network struct {
-		Phase  string `json:"phase"`
-		Code   string `json:"error_code"`
-		Detail string `json:"detail"`
+		Phase    string `json:"phase"`
+		Code     string `json:"error_code"`
+		Detail   string `json:"detail"`
+		Internet *bool  `json:"internet"`
 	}
 	status.Network = Network{Online: true, DNS: true}
-	if readJSON(filepath.Join(stateRoot, "bootstrap/network-status.json"), &network) {
+	networkFile := "bootstrap/network-status.json"
+	if wifi.Supported() {
+		if _, err := os.Stat(filepath.Join(stateRoot, "bootstrap", wifi.ProfileName)); err == nil {
+			networkFile = "bootstrap/wifi-status.json"
+		}
+	}
+	if readJSON(filepath.Join(stateRoot, networkFile), &network) {
 		status.Network.Phase = cleanText(network.Phase, 32)
+		if network.Phase == "ready" && network.Internet != nil && !*network.Internet {
+			status.Network.NoInternet = true
+		}
 		if network.Phase != "ready" {
 			switch network.Code {
 			case "link_down", "address_unavailable", "route_unavailable", "no_adapter", "invalid_profile":

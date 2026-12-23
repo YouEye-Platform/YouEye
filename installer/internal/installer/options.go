@@ -47,6 +47,7 @@ type CLIOptions struct {
 	ApplianceSeedPath     string
 	ApplianceAnswerPath   string
 	ApplianceManifestPath string
+	OfflineDir            string
 	ApplianceTargetDisk   string
 	ApplianceTargetDiskGB int
 	AppliancePlanOnly     bool
@@ -106,6 +107,7 @@ func ParseOptions(args []string, _ io.Reader, stderr io.Writer) (CLIOptions, err
 	fs.StringVar(&opts.ApplianceSeedPath, "seed", "", "Infra automation seed JSON")
 	fs.StringVar(&opts.ApplianceAnswerPath, "answer", "", "installer answer JSON")
 	fs.StringVar(&opts.ApplianceManifestPath, "manifest", "", "appliance image manifest JSON")
+	fs.StringVar(&opts.OfflineDir, "offline", "", "offline installer bundle folder (default: the live medium's, when present)")
 	fs.StringVar(&opts.ApplianceTargetDisk, "target-disk", "", "installation drive path for plan-only validation")
 	fs.IntVar(&opts.ApplianceTargetDiskGB, "target-disk-size-gb", 0, "installation drive size in GiB for plan-only validation")
 	fs.BoolVar(&opts.AppliancePlanOnly, "plan-only", false, "verify and print the disk plan without writing")
@@ -221,6 +223,9 @@ func configFromOptions(opts CLIOptions) installConfig {
 	}
 	if opts.ApplianceManifestPath != "" {
 		cfg.ApplianceManifestPath = opts.ApplianceManifestPath
+	}
+	if opts.OfflineDir != "" {
+		cfg.OfflineDir = opts.OfflineDir
 	}
 	if opts.ApplianceTargetDisk != "" {
 		cfg.ApplianceTargetDisk = opts.ApplianceTargetDisk

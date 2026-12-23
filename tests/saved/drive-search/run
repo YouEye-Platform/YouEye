@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Search in Drive: their saved tests (cases.md). The Go tests of the index, search, Recent and Starred, then the Control Panel
+# specs of the pages.
+# From the repository root:
+#   tests/saved/drive-search/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/drive -count=1 \
+  -run 'Search|Index|Recent|TestStar|TestDriveChangesAndStars|TestUnreadableStars|TestDirectorySlotReuse|TestRefreshFullTree|TestHouseholdStarMoves|TestEveryChangeIndexed')
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/drive-web-search.spec.ts tests/drive-web-recent.spec.ts

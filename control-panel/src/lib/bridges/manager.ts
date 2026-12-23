@@ -18,9 +18,9 @@ import {
   withAppNetworkOperationLock,
 } from '../incus/app-network';
 import { isAppHeld, outsideOperation, withAppLifecycle } from '../market/update-admission';
-import { getContainerIP as getIncusContainerIP } from '../incus/container-ip';
-import { incusDownloadFile, incusRequest, incusUploadFile } from '../incus/server';
-import { restartContainer } from '../incus/snapshot';
+import { getContainerIP as getIncusContainerIP, runningInstanceAddress, type InstanceRecord } from '../incus/container-ip';
+import { incusRequest } from '../incus/server';
+import { restartContainer, startContainer } from '../incus/snapshot';
 import { CONTAINER_DOMAIN } from '../market/constants';
 import { readInstallMetadata, listInstalledApps } from '../market/metadata';
 import { readInstalledAppManifest } from '../market/frozen-manifest';
@@ -31,7 +31,7 @@ import { readCaddyRootCertificate } from '../caddy/root-ca';
 import { readFile } from 'fs/promises';
 import { listInternetGrants } from './internet-store';
 import { addScopedAppGrantRoute, removeScopedAppGrantRoute } from '../caddy/client';
-import type { ContainerMeta, InstallMetadata } from '../market/types';
+import type { InstallMetadata } from '../market/types';
 import { managedProxyTransport } from '../../../../shared/managed-proxy';
 import { sameConnectionProjection } from './connection-projection';
 import { describeErrorChainForLog } from '../market/install-tracker';
@@ -40,6 +40,9 @@ import { networkConnectEntry, usesPublicUrl } from '../market/connect-peer';
 import { scheduleAppDnsRepair } from './dns-repair';
 import { isIntendedRestart } from '../apps/intended-restarts';
 import { forgetUIRegistrations } from '../market/ui-registrations-cache';
+import {
+  activeConnectionEnvironment, prepareConnectionEnvironment, primaryConnectionContainer as primaryContainer, readConnectionAppToken,
+} from './environment';
 
 // ─── UI Connection Push ──────────────────────────────────────
 // Push bridge/connection state to YE-UI whenever bridges change.
@@ -87,6 +90,10 @@ async function restartInstanceExact(containerName: string): Promise<void> {
   // Never forced: a consumer still stopping after 30 s fails the restart and keeps running, and the caller undoes the
   // connection change (its grant route or environment) instead of the app being killed mid-write.
   await restartContainer(containerName, { timeoutSec: 30, clean: true, reason: 'connection restart' });
+  await verifyRestartedInstance(containerName);
+}
+
+async function verifyRestartedInstance(containerName: string): Promise<void> {
   const readBack = await incusRequest<{ status?: string }>(
     'GET',
     `/1.0/instances/${encodeURIComponent(containerName)}`,
@@ -96,45 +103,13 @@ async function restartInstanceExact(containerName: string): Promise<void> {
   }
 }
 
-async function writeContainerFileExact(
-  containerName: string,
-  filePath: string,
-  content: Buffer,
-): Promise<void> {
-  await incusUploadFile(containerName, filePath, content, { timeout: 10_000, mode: '0600' });
-  if (!content.equals(await incusDownloadFile(containerName, filePath))) {
-    throw new Error('Container file did not read back exactly');
+async function restoreRunningInstance(container: string): Promise<void> {
+  if (await instanceRunning(container) === false) {
+    await startContainer(container, { reason: 'connection rollback' });
+    await verifyRestartedInstance(container);
+  } else {
+    await restartInstanceExact(container);
   }
-}
-
-function applyResolvedMappings(content: string, mappings: EnvMapping[]): string {
-  const lines = content.split('\n').filter(Boolean);
-  for (const mapping of mappings) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(mapping.key)
-      || mapping.resolved === undefined || /[\r\n\0]/.test(mapping.resolved)) {
-      throw new Error('Connection environment mapping is invalid');
-    }
-    const lineIndex = lines.findIndex((line) => line.startsWith(`${mapping.key}=`));
-    const newLine = `${mapping.key}=${mapping.resolved}`;
-    if (lineIndex >= 0) lines[lineIndex] = newLine;
-    else lines.push(newLine);
-  }
-  return `${lines.join('\n')}\n`;
-}
-
-function removeResolvedMappings(content: string, mappings: EnvMapping[]): string {
-  const keys = new Set(mappings.map((mapping) => mapping.key));
-  const lines = content.split('\n').filter((line) =>
-    line.length > 0 && ![...keys].some((key) => line.startsWith(`${key}=`)));
-  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
-}
-
-function primaryContainer(meta: InstallMetadata | null | undefined): ContainerMeta | undefined {
-  const containers = meta?.containers ?? [];
-  return containers.length > 1
-    ? containers.find((container) =>
-      container.primary || container.name === 'main' || container.name === 'server') ?? containers[0]
-    : containers[0];
 }
 
 /**
@@ -165,12 +140,12 @@ function wantedTypes(meta: InstallMetadata | null | undefined): string[] {
  * Used by pushConnectionsToUI to populate the `available` field so Canvas
  * NeedsBackend components can show which backends exist.
  */
-async function computeAvailableBackends(appId: string): Promise<Array<Record<string, unknown>>> {
+async function computeAvailableBackends(appId: string, round?: AddressRound): Promise<Array<Record<string, unknown>>> {
   const available: Array<Record<string, unknown>> = [];
   async function installedTarget(meta: InstallMetadata, fallbackPort?: number, type?: string): Promise<{ host?: string; port?: number }> {
     const primary = primaryContainer(meta);
     const containerName = primary?.containerName || (meta?.appId ? `app-${meta.appId}` : undefined);
-    const host = containerName ? await getIncusContainerIP(containerName) : undefined;
+    const host = containerName ? await containerAddress(containerName, round) : undefined;
     return {
       host: host || containerName,
       port: (await installedConnectionPort(meta, type ? [type] : [])) || fallbackPort,
@@ -271,7 +246,49 @@ export function projectedBridgesFor(appId: string, bridges: Bridge[]): Bridge[] 
     || (bridge.to === appId && bridge.direction === 'both-ways' && isNetworkConnection(bridge))));
 }
 
-export async function pushConnectionsToUI(appId: string, options: { required?: boolean; observed?: unknown; auditOnly?: boolean } = {}): Promise<void> {
+/**
+ * One reconcile pass's view of the instances, for the addresses its connection audits list: every instance at once
+ * (`GET /1.0/instances?recursion=1`) when the first address is asked, again when the list is older than
+ * ADDRESS_ROUND_FRESH_MS, and a running container's lease kept for its start (`runningInstanceAddress`). No instance
+ * read per connection or per wanted provider: an idle box with many installed apps asks Incus once per pass. A container
+ * the list does not show, or a list Incus could not give, is read on its own as before. Only the read-only audit uses
+ * it: a projection that differs is repaired with fresh reads.
+ */
+export interface AddressRound {
+  at?: number;
+  list?: Promise<Map<string, InstanceRecord & { name: string }> | null>;
+}
+export const ADDRESS_ROUND_FRESH_MS = 5_000;
+
+async function listInstancesByName(): Promise<Map<string, InstanceRecord & { name: string }> | null> {
+  try {
+    const listed = await incusRequest<Array<InstanceRecord & { name: string }>>('GET', '/1.0/instances?recursion=1');
+    if (listed.type === 'error' || !Array.isArray(listed.metadata)) return null;
+    return new Map(listed.metadata
+      .filter((record) => record && typeof record.name === 'string')
+      .map((record) => [record.name, record]));
+  } catch {
+    return null;
+  }
+}
+
+async function containerAddress(name: string, round?: AddressRound): Promise<string | null> {
+  if (!round) return await getIncusContainerIP(name);
+  const now = Date.now();
+  if (!round.list || round.at === undefined || now - round.at > ADDRESS_ROUND_FRESH_MS || now < round.at) {
+    round.at = now;
+    round.list = listInstancesByName();
+  }
+  // No list (Incus could not give it), or a container it does not show: read on its own, as before.
+  const record = (await round.list)?.get(name);
+  if (!record) return await getIncusContainerIP(name);
+  return (await runningInstanceAddress(record)).address;
+}
+
+export async function pushConnectionsToUI(
+  appId: string,
+  options: { required?: boolean; observed?: unknown; auditOnly?: boolean; round?: AddressRound } = {},
+): Promise<void> {
   try {
     if (!_bridgeToken) {
       _bridgeToken = (await readFile(TOKEN_FILE, 'utf-8')).trim();
@@ -289,7 +306,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
       activeBridges.map(async (b) => {
         if (b.from !== appId) {
           // The provider's side of a both-ways network connection: the consumer's address, nothing to proxy.
-          return { ...(await peerAddress(b.from)), appId: b.from, name: b.from, accessMode: 'network',
+          return { ...(await peerAddress(b.from, options.round)), appId: b.from, name: b.from, accessMode: 'network',
             direction: b.direction, active: b.active };
         }
         const targetId = b.to;
@@ -298,7 +315,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
         // not just the first one (which may be a sidecar like Redis).
         const primary = primaryContainer(meta);
         const containerName = primary?.containerName || `app-${targetId}`;
-        const ip = await getIncusContainerIP(containerName);
+        const ip = await containerAddress(containerName, options.round);
         const port = await installedConnectionPort(meta, types);
         let transport;
         if (b.url && (b.accessMode === 'proxy' || b.accessMode === 'caddy')) {
@@ -337,7 +354,7 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
     const internetScopes = await computeInternetProxyScopes(appId);
 
     // Build available backends list from the app's wants
-    const available = await computeAvailableBackends(appId);
+    const available = await computeAvailableBackends(appId, options.round);
 
     const payload = {
       appId,
@@ -377,11 +394,11 @@ export async function pushConnectionsToUI(appId: string, options: { required?: b
 }
 
 /** An app's primary container address and port, as a connection entry lists it (no port when it serves none). */
-async function peerAddress(appId: string): Promise<{ host: string; port?: number }> {
+async function peerAddress(appId: string, round?: AddressRound): Promise<{ host: string; port?: number }> {
   const meta = await readInstallMetadata(appId);
   const primary = primaryContainer(meta);
   const containerName = primary?.containerName || `app-${appId}`;
-  const ip = await getIncusContainerIP(containerName);
+  const ip = await containerAddress(containerName, round);
   const port = await installedConnectionPort(meta);
   return { host: ip || containerName, ...(port ? { port } : {}) };
 }
@@ -410,6 +427,8 @@ export async function createBridge(params: {
   to: string;
   envMappings: EnvMapping[];
   approvedBy: string;
+  /** The person who makes it (`Bridge.person`), when a YouEye ID person does. */
+  person?: string;
 }): Promise<Bridge> {
   // Reject bridges targeting system containers
   if (SYSTEM_APP_IDS.includes(params.to)) {
@@ -427,6 +446,7 @@ export async function createBridge(params: {
     envMappings: params.envMappings,
     approvedBy: params.approvedBy,
     approvedAt: new Date().toISOString(),
+    ...(params.person ? { person: params.person } : {}),
   };
 
   return withBridgeAppLocks(params.from, params.to, () => withBridgeLifecycleLock('bridge-create', async () => {
@@ -450,10 +470,14 @@ export async function createBridge(params: {
  * client takes its connection NIC at its start).
  */
 export async function connectApps(
-  from: string, to: string, approvedBy: string,
-): Promise<{ bridge: Bridge; activated: boolean; waitingFor?: string; setupFailed?: { step?: string; reason: string }; restarted?: string[] }> {
+  from: string, to: string, approvedBy: string, options: { person?: string } = {},
+): Promise<{ bridge: Bridge; activated: boolean; waitingFor?: string; setupFailed?: { step?: string; reason: string; needsKey?: string }; restarted?: string[] }> {
   const existing = (await loadBridges()).find((b) => b.from === from && b.to === to);
-  const bridge = existing ?? await createBridge({ from, to, envMappings: [], approvedBy });
+  // Approved again by a person, a connection that has none (made by the CLI, or before) becomes theirs; one that has
+  // a person keeps them (whose key it carries changes only by disconnecting it).
+  const bridge = existing
+    ? (options.person && !existing.person ? (await updateBridgeIf(existing.id, (current) => current.person ? null : { person: options.person })) ?? existing : existing)
+    : await createBridge({ from, to, envMappings: [], approvedBy, ...(options.person ? { person: options.person } : {}) });
   if (!(await readInstallMetadata(to))) return { bridge, activated: false };
   const { bridge: activated, waitingFor, wiring, restarted } = await activateAndWire(bridge.id);
   return {
@@ -461,7 +485,9 @@ export async function connectApps(
     activated: !!activated?.active && !waitingFor,
     ...(waitingFor ? { waitingFor } : {}),
     ...(restarted ? { restarted } : {}),
-    ...(wiring?.state === 'failed' ? { setupFailed: { ...(wiring.step ? { step: wiring.step } : {}), reason: wiring.reason } } : {}),
+    ...(wiring?.state === 'failed' ? { setupFailed: {
+      ...(wiring.step ? { step: wiring.step } : {}), reason: wiring.reason, ...(wiring.needsKey ? { needsKey: wiring.needsKey } : {}),
+    } } : {}),
   };
 }
 
@@ -509,6 +535,15 @@ function getScopedGrantRouteId(from: string, to: string): string {
   return `app-grant-${from}-to-${to}`;
 }
 
+async function removeScopedProxyGrant(bridge: Bridge): Promise<void> {
+  try {
+    await removeScopedAppGrantRoute(getScopedGrantRouteId(bridge.from, bridge.to));
+  } catch {
+    // Caddy errors can contain parts of the configuration, including the app token.
+    throw new Error(`Could not verify removal of the scoped route for ${bridge.id}`);
+  }
+}
+
 async function getProxyScopeSpec(from: string, to: string): Promise<{ paths: string[]; methods: string[] } | null> {
   try {
     const manifest = await readInstalledAppManifest(from);
@@ -526,19 +561,13 @@ async function getProxyScopeSpec(from: string, to: string): Promise<{ paths: str
   return null;
 }
 
-async function createScopedProxyGrant(bridge: Bridge): Promise<{ url: string; paths: string[]; methods: string[] } | null> {
+async function createScopedProxyGrant(bridge: Bridge, fromContainer: string, toContainer: string): Promise<{ url: string; paths: string[]; methods: string[] } | null> {
   const grantSpec = await getProxyScopeSpec(bridge.from, bridge.to);
   if (!grantSpec) return null;
   const { paths, methods } = grantSpec;
 
-  const fromContainer = await resolveContainerName(bridge.from);
-  const toContainer = await resolveContainerName(bridge.to);
-  const envContent = (await incusDownloadFile(fromContainer, `/etc/${fromContainer}.env`)).toString('utf8');
-  const appToken = envContent.split(/\r?\n/)
-    .filter((line) => line.startsWith('YOUEYE_APP_TOKEN='))
-    .map((line) => line.slice('YOUEYE_APP_TOKEN='.length))
-    .at(-1)?.trim();
-  if (!appToken) throw new Error(`Could not resolve app token for ${fromContainer}`);
+  const oci = primaryContainer(await readInstallMetadata(bridge.from))?.type === 'oci';
+  const appToken = await readConnectionAppToken(fromContainer, oci);
 
   const targetMeta = await readInstallMetadata(bridge.to);
   if (!targetMeta?.subdomain || !targetMeta.domain) {
@@ -559,20 +588,18 @@ async function createScopedProxyGrant(bridge: Bridge): Promise<{ url: string; pa
   if (!targetPort) throw new Error(`${bridge.to} has no web page for a scoped connection`);
   const hostname = `${targetMeta.subdomain}.${targetMeta.domain}`;
 
-  await addScopedAppGrantRoute({
-    id: getScopedGrantRouteId(bridge.from, bridge.to),
-    hostname,
-    upstreamDial: `${targetIp}:${targetPort}`,
-    paths,
-    methods,
-    appToken,
-  });
   try {
-    await injectCaddyRootCA(fromContainer);
-    await restartInstanceExact(fromContainer);
+    await addScopedAppGrantRoute({
+      id: getScopedGrantRouteId(bridge.from, bridge.to),
+      hostname,
+      upstreamDial: `${targetIp}:${targetPort}`,
+      paths,
+      methods,
+      appToken,
+    });
   } catch {
     try {
-      await removeScopedAppGrantRoute(getScopedGrantRouteId(bridge.from, bridge.to));
+      await removeScopedProxyGrant(bridge);
     } catch {
       throw new Error('Scoped proxy activation failed and route rollback could not be verified');
     }
@@ -598,7 +625,7 @@ function isNetworkConnection(bridge: Bridge): boolean {
  */
 export type WiringOutcome =
   | { state: 'ok' }
-  | { state: 'failed'; step?: string; reason: string }
+  | { state: 'failed'; step?: string; reason: string; needsKey?: string }
   | { state: 'waiting-start'; waitingFor: string };
 
 /**
@@ -629,7 +656,10 @@ async function recordWiring(run: Bridge, result: WiringResult, startedAt: string
   if (result.unread) return null;
   const at = new Date().toISOString();
   const failed: LastWiring | undefined = result.error
-    ? { state: 'failed', at, startedAt, ...(result.step ? { step: result.step } : {}), reason: result.reason || result.error }
+    ? {
+      state: 'failed', at, startedAt, ...(result.step ? { step: result.step } : {}), reason: result.reason || result.error,
+      ...(result.needsKey ? { needsKey: result.needsKey } : {}),
+    }
     : undefined;
   try {
     return await updateBridgeIf(run.id, (current) => {
@@ -684,7 +714,9 @@ async function wireActivated(bridge: Bridge | null): Promise<{ bridge: Bridge | 
     // Both apps run and the file failed: the connection stays active, and says so with the cause.
     const recorded = await recordWiring(bridge, result, startedAt);
     const reason = result.reason || result.error;
-    return { bridge: recorded ?? bridge, wiring: { state: 'failed', ...(result.step ? { step: result.step } : {}), reason } };
+    return { bridge: recorded ?? bridge, wiring: {
+      state: 'failed', ...(result.step ? { step: result.step } : {}), reason, ...(result.needsKey ? { needsKey: result.needsKey } : {}),
+    } };
   }
   try {
     const current = await getBridge(bridge.id);
@@ -928,6 +960,34 @@ export async function markConnectionsForAddressChange(): Promise<string[]> {
   }
   // Nobody's operation: the address change holds its locks, and the pass must not borrow them.
   if (marked.length > 0) outsideOperation(() => { void startRewirePass(); });
+  return marked;
+}
+
+/**
+ * The app's API key changed (its password is its `api_key:` and the owner changed it, `app-sign-in-settings.ts`): every
+ * active network connection of the app, either side, runs its connect file again, so a consumer that signs in to it
+ * with `${peer.api_key}` (or the app itself with `${self.api_key}`) takes the new key. Marked as a deferred wiring like
+ * an address change: it runs whole once both apps run. One marked already keeps its own mark (its wiring runs the file
+ * anyway). Returns the connections marked, or throws if the store could not be read or any mark could not be saved.
+ */
+export async function markConnectionsForKeyChange(appId: string): Promise<string[]> {
+  const marked: string[] = [];
+  const bridges = await getBridgesForApp(appId);
+  let failed = false;
+  for (const bridge of bridges) {
+    if (!bridge.active || !isNetworkConnection(bridge) || bridge.rewirePending) continue;
+    try {
+      const updated = await updateBridgeIf(bridge.id, (current) => (current.active && !current.rewirePending
+        ? { rewirePending: true, wiringDeferred: true } : null));
+      if (updated) marked.push(bridge.id);
+    } catch (error) {
+      failed = true;
+      console.error(`[bridges] Connection ${bridge.id} could not be marked after the API key of ${appId} changed: ${describeErrorChainForLog(error)}`);
+    }
+  }
+  // Nobody's operation: the change holds the app's locks, and the pass must not borrow them.
+  if (marked.length > 0) outsideOperation(() => { void startRewirePass(); });
+  if (failed) throw new Error('Some connections could not be marked for the new API key');
   return marked;
 }
 
@@ -1309,17 +1369,19 @@ async function activateBridgeLocked(bridgeId: string): Promise<{ bridge: Bridge 
   let scopedGrant: Awaited<ReturnType<typeof createScopedProxyGrant>> = null;
   let forwardGranted = false;
   let reverseGranted = false;
-  let previousEnv: Buffer | null = null;
-  let envFile: string | null = null;
-  let envModified = false;
+  let environment: Awaited<ReturnType<typeof prepareConnectionEnvironment>>;
+  let sourceRestartAttempted = false;
   // Container → app, for each restart this activation needs; and the connection NICs that come up only with it.
   const restarts = new Map<string, string>();
   const nicsAfterRestart: Array<{ container: string; target: string }> = [];
 
   try {
-    scopedGrant = await createScopedProxyGrant(bridge);
+    scopedGrant = await createScopedProxyGrant(bridge, fromContainer, toContainer);
 
-    if (!scopedGrant) {
+    if (scopedGrant) {
+      await injectCaddyRootCA(fromContainer);
+      restarts.set(fromContainer, bridge.from);
+    } else {
       if (await grantBridgeAccess(fromContainer, bridge.to, toContainer) === 'needs-restart') {
         restarts.set(fromContainer, bridge.from);
         nicsAfterRestart.push({ container: fromContainer, target: bridge.to });
@@ -1334,24 +1396,21 @@ async function activateBridgeLocked(bridgeId: string): Promise<{ bridge: Bridge 
       }
     }
 
-    // Inject resolved env vars into source container. The file payload is kept
-    // out of command arguments so connection values cannot leak in process or
-    // command logging.
-    const resolvedMappings = bridge.envMappings.filter(m => m.resolved);
-    if (resolvedMappings.length > 0) {
-      envFile = `/etc/${fromContainer}.env`;
-      previousEnv = await incusDownloadFile(fromContainer, envFile);
-      const newEnv = Buffer.from(applyResolvedMappings(previousEnv.toString('utf8'), resolvedMappings), 'utf8');
-      await writeContainerFileExact(fromContainer, envFile, newEnv);
-      envModified = true;
-      restarts.set(fromContainer, bridge.from);
+    if (bridge.envMappings.some(mapping => mapping.resolved)) {
+      const oci = primaryContainer(await readInstallMetadata(bridge.from))?.type === 'oci';
+      environment = await prepareConnectionEnvironment(fromContainer, oci, bridge.envMappings);
+      if (environment) {
+        await environment.apply();
+        if (!oci || await instanceRunning(fromContainer) !== false) restarts.set(fromContainer, bridge.from);
+      }
     }
 
-    // One restart per container covers both: the env file is read and the connection NIC comes up at its start.
+    // One restart per container applies its new environment and brings up any new connection NIC.
     for (const [container, appId] of restarts) {
       if (nicsAfterRestart.some((nic) => nic.container === container)) {
         console.log(`[bridges] Restarting ${appId} to finish connection ${bridgeId}: its image has no DHCP client`);
       }
+      if (container === fromContainer) sourceRestartAttempted = true;
       await restartInstanceExact(container);
     }
     for (const { container, target } of nicsAfterRestart) {
@@ -1380,17 +1439,17 @@ async function activateBridgeLocked(bridgeId: string): Promise<{ bridge: Bridge 
   } catch (error) {
     console.error(`[bridges] Activation of ${bridgeId} failed: ${describeErrorChainForLog(error)}`);
     const rollbackErrors: string[] = [];
-    if (envModified && envFile && previousEnv) {
+    if (environment) {
       try {
-        await writeContainerFileExact(fromContainer, envFile, previousEnv);
-        await restartInstanceExact(fromContainer);
+        await environment.restore();
+        if (sourceRestartAttempted) await restoreRunningInstance(fromContainer);
       } catch {
         rollbackErrors.push('environment');
       }
     }
     if (scopedGrant) {
       try {
-        await removeScopedAppGrantRoute(getScopedGrantRouteId(bridge.from, bridge.to));
+        await removeScopedProxyGrant(bridge);
       } catch {
         rollbackErrors.push('scoped route');
       }
@@ -1445,29 +1504,52 @@ async function deactivateBridgeLocked(bridgeId: string): Promise<Bridge | null> 
   const fromContainer = await resolveContainerName(bridge.from);
   const toContainer = await resolveContainerName(bridge.to);
 
-  // The containers to restart once: an env file changed (a failed restart fails the deactivation, as before), or a
-  // removed NIC took the default route of an image without `ip` (`revokeBridgeAccess` answers `needs-restart`; best
-  // effort: the connection is gone, and the app's next start puts the route right).
+  // Settle an OCI environment change before taking away access. If the write or restart fails, the
+  // existing connection remains active and usable when the environment is restored.
+  const hasMappings = bridge.envMappings.some(mapping => mapping.resolved);
+  const oci = hasMappings && primaryContainer(await readInstallMetadata(bridge.from))?.type === 'oci';
+  const environment = oci ? await prepareConnectionEnvironment(fromContainer, true, bridge.envMappings,
+    activeConnectionEnvironment(await getBridgesForApp(bridge.from), bridge.from, bridge.id)) : undefined;
+  let sourceRestartAttempted = false;
   const restarts = new Set<string>();
-  let envRestart: string | undefined;
-  if (bridge.accessMode === 'proxy' || bridge.accessMode === 'caddy') {
-    await removeScopedAppGrantRoute(getScopedGrantRouteId(bridge.from, bridge.to));
-  } else {
-    // A grant another active connection still uses (a connection the other way) stays.
-    if (!(await networkGrantNeededElsewhere(bridge.from, bridge.to, bridgeId))
-      && await revokeBridgeAccess(fromContainer, bridge.to) === 'needs-restart') restarts.add(fromContainer);
-    if (bridge.direction === 'both-ways' && !(await networkGrantNeededElsewhere(bridge.to, bridge.from, bridgeId))
-      && await revokeBridgeAccess(toContainer, bridge.from) === 'needs-restart') restarts.add(toContainer);
+  try {
+    if (environment) {
+      await environment.apply();
+      if (await instanceRunning(fromContainer) !== false) {
+        sourceRestartAttempted = true;
+        await restartInstanceExact(fromContainer);
+      }
+    }
+    if (bridge.accessMode === 'proxy' || bridge.accessMode === 'caddy') {
+      await removeScopedProxyGrant(bridge);
+    } else {
+      // A grant another active connection still uses (a connection the other way) stays.
+      if (!(await networkGrantNeededElsewhere(bridge.from, bridge.to, bridgeId))
+        && await revokeBridgeAccess(fromContainer, bridge.to) === 'needs-restart') restarts.add(fromContainer);
+      if (bridge.direction === 'both-ways' && !(await networkGrantNeededElsewhere(bridge.to, bridge.from, bridgeId))
+        && await revokeBridgeAccess(toContainer, bridge.from) === 'needs-restart') restarts.add(toContainer);
+    }
+  } catch (error) {
+    if (environment) {
+      try {
+        await environment.restore();
+        if (sourceRestartAttempted) await restoreRunningInstance(fromContainer);
+      } catch {
+        throw new Error(`Disconnecting ${bridgeId} failed and its environment could not be restored`);
+      }
+    }
+    throw error;
   }
 
-  const resolvedMappings = bridge.envMappings.filter((mapping) => mapping.resolved);
-  if (resolvedMappings.length > 0) {
-    const envFile = `/etc/${fromContainer}.env`;
-    const current = await incusDownloadFile(fromContainer, envFile);
-    const updatedContent = Buffer.from(removeResolvedMappings(current.toString('utf8'), resolvedMappings), 'utf8');
-    await writeContainerFileExact(fromContainer, envFile, updatedContent);
-    envRestart = fromContainer;
-    restarts.add(fromContainer);
+  // A system container still reads its env file at start, together with any NIC change.
+  let envRestart: string | undefined;
+  if (hasMappings && !oci) {
+    const file = await prepareConnectionEnvironment(fromContainer, false, bridge.envMappings, new Map());
+    if (file) {
+      await file.apply();
+      envRestart = fromContainer;
+      restarts.add(fromContainer);
+    }
   }
   for (const container of restarts) {
     if (container === envRestart) {

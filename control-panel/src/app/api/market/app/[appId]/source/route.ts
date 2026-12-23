@@ -64,7 +64,9 @@ export async function PATCH(
         if (sourceId !== 'file' && sourceId !== `file:${appId}`) {
           return NextResponse.json({ error: `A file source is the app's own (file or file:${appId})` }, { status: 400 });
         }
-        target = { sourceId: `file:${appId}`, sourceName: 'From a file', sourceRepoUrl: '', file: true };
+        const { fileAppSourceName, getFileMarketApp } = await import('@/lib/market/file-apps');
+        const entry = await getFileMarketApp(`file:${appId}`, appId);
+        target = { sourceId: `file:${appId}`, sourceName: fileAppSourceName(entry ?? {}), sourceRepoUrl: '', file: true };
       } else if (sourceId.startsWith('direct:')) {
         const direct = await getDirectMarketApp(sourceId, appId);
         if (!direct) {

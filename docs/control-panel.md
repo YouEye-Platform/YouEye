@@ -13,7 +13,7 @@ release's Control Panel image ([spine.md](spine.md#core-containers)).
 | Item | Value |
 |---|---|
 | Incus container | `youeye-control`, an OCI container from the release's `cp` file (an OCI image archive: distroless Debian 13, no shell) |
-| App | `/opt/app` (Next.js standalone) in the image; the command is the bundled Node 26.15.0, `/opt/app/.youeye-runtime/node --env-file-if-exists=/etc/youeye/control.env --env-file-if-exists=/etc/youeye/sso.env /opt/app/server.js` ([web-runtime.md](web-runtime.md)) |
+| App | `/opt/app` (Next.js standalone) in the image; the command is the bundled Node 26.15.1, `/opt/app/.youeye-runtime/node --env-file-if-exists=/etc/youeye/control.env --env-file-if-exists=/etc/youeye/sso.env /opt/app/server.js` ([web-runtime.md](web-runtime.md)) |
 | YouEye ID | runs the same image in its own container `youeye-id` (port 3001, `IDENTITY_SERVICE=true`; [youeye-id.md](youeye-id.md#where-it-runs)) |
 | YouEye ID's data | its own database `youeye_id`; the CP opens none of its tables and asks YouEye ID through its internal API (`lib/identity/internal-api.ts`, [youeye-id.md](youeye-id.md#the-control-panels-way-in-the-internal-api)). Only the schema step, backups, restores and the independent copy use the owner login `youeye_id_owner` (`withIdentityDatabase`). While YouEye ID does not answer, API calls that need it answer 503 `identity_unavailable` ([youeye-id.md](youeye-id.md#when-it-does-not-answer)) |
 | Its own files | `/etc/youeye` and `/var/lib/youeye-state/core-selection`, read-only mounts of Spine's host folders on State (env files, tokens, the Incus client certificate, the selected release). It writes nothing into its container: its state is on the data disk |
@@ -86,8 +86,8 @@ Background jobs start in `src/instrumentation.ts`, only in the CP process (none 
   tonight and what it held, skipped or failed; `GET|PATCH /api/apps/<id>/auto-update` is the per-app switch
   (`youeye app auto-update <id> on|off`);
 - admission reconciliation at start, app by app (an app that fails or is busy stays pending alone; a failure is
-  logged once with its step and tried again every 20 s, a busy app every 5 s), and the 20 s admission push to the
-  dashboard
+  logged once with its step and tried again every 20 s, a busy app every 5 s), and the 20 s admission loop to the
+  dashboard (a changed app in full, the other leases renewed in one batched call)
   ([app-admission.md](app-admission.md#revocation-and-synchronization));
 - startup reconciliation of Incus containers.
 
@@ -100,7 +100,12 @@ its version (kept until the container starts again). Caddy's admin API is asked 
 (`lib/caddy/client.ts`). The certificate expiry check (every 6 hours) is a TLS connect to Caddy's `:443`. Caddy's root
 certificate, which app proxy connections need, is read once per start of Caddy (`lib/caddy/root-ca.ts`). The app pass
 reads the dashboard's app registrations once per start of the dashboard or PostgreSQL, for at most 10 minutes, and
-every write to them (a registration, a connection, a restore of the dashboard's database) reads them again.
+every write to them (a registration, a connection, a restore of the dashboard's database) reads them again. Its audit
+of each app's connection list (`pushConnectionsToUI` with `auditOnly`) takes the addresses the list shows from one
+instance list per pass and the lease kept for each running container's start (`AddressRound` in
+`lib/bridges/manager.ts`), not one instance read per app and wanted provider; a list that differs is repaired with
+fresh reads. The Control Panel's and YouEye ID's database connections (`lib/postgres/platform-transport.ts`) turn
+PostgreSQL's JIT off: compiling a statement whose estimate is high took longer than running it on these small tables.
 
 ## App health and automatic restarts
 
@@ -112,9 +117,19 @@ owner (since 0.6.14):
   update is `maintenance`; an app the owner stopped is "Intentionally stopped by administrator"; an app another
   operation of this process holds (the in-memory held marker that `withAppLifecycle` sets) is "Busy with another
   operation on this app". None of these counts as a failure. Then: storage reachable, the main container Running
-  (L1, read from the instance record `GET /1.0/instances/<name>`, not `/state`, which would make Incus measure disk
-  usage), its service active for a native app (L2), its other containers Running (else `starting`), and its HTTP
-  health check (L3; 2xx, 401 and 403 pass). The service is asked only when the app has no HTTP check or the check
+  (L1, read from the instance record, not `/state`, which would make Incus measure disk usage), its service active
+  for a native app (L2), its other containers Running (else `starting`), and its HTTP health check (L3; 2xx, 401 and
+  403 pass). A round reads every instance at once (`GET /1.0/instances?recursion=1`) when it reaches its first app
+  that is not stopped on purpose, and again when that list is more than 5 seconds old, so a box whose apps are all
+  stopped asks Incus nothing; a container the list does not show Running is read on its own
+  (`GET /1.0/instances/<name>`) before it counts as down, as is every container of a probe outside a round (a
+  restore's check). A running container's address comes from its listed record and its bridge's lease, kept while
+  the container keeps the same start, network and MAC address, for at most 10 minutes (`runningInstanceAddress` in
+  `lib/incus/container-ip.ts`); a check that fails on a kept address reads the lease again and checks the new one
+  once. A healthy app's probe state is written only when it changes. The dashboard's drawer gets a status when it
+  changes, every app's once after the Control Panel starts, and again after the dashboard container started again
+  (`observeUIStart` in `lib/ui/app-status.ts`, from the round's list); a push the dashboard refused is sent again on
+  the next round. The service is asked only when the app has no HTTP check or the check
   fails; a passing HTTP check proves it runs. A service with a declared port is asked over TCP; one without is asked
   with `systemctl is-active` (an exec), whose answer is kept for 5 minutes while the container has not started again,
   and asked afresh at once after a failure. The outcome order is
@@ -488,6 +503,52 @@ writes nothing when the route is already right, `setRoutePageFrame`). A domain c
 domain in the same write as the routes (`movePageFrameDomain`, from `updateCaddyDomain`). On a box:
 `curl -sI https://<page app>.<domain>` shows no `X-Frame-Options` and the `frame-ancestors` line.
 
+## Apps picked during setup
+
+While the box sets itself up ("Setting up your home", step 8 of [install.md](install.md#setup-wizard)), the owner can pick
+popular apps by what they do: six groups ("Photos and memories", "Watch, listen and read", …), each app a checkbox
+with its Market picture, one plain line of what it does and its name. The picks are installed one at a time once the
+server is ready, and the admin's home shows them installing ([home.md](home.md#your-apps-installing)).
+
+- **The list** is the Control Panel's own (`lib/setup/starter-apps.ts`: 17 apps, their lines in the interface
+  messages, `starterApps.*`), not a Market field, so older boxes read the same Market. Only apps the accepted
+  official Market lists are offered, and never one whose install would ask something or need another app or part (a
+  credential to choose, a required input, `ai:`, a required connection, a GPU it can't do without, `remote_access`,
+  a bundle);
+  `tests/setup-starter-apps.test.ts` refuses such an app in the list, and `scripts/check-starter-apps.ts
+  <AppMarket checkout>` checks the Market. No Market answer: one line says the list can't be loaded, and setup goes
+  on as before.
+- **Kept picks:** `GET`/`PUT /api/setup/app-picks` (`?list=0` leaves the groups out) and
+  `GET /api/setup/app-picks/icon/<id>`, for the claim's setup session only (an SSO or CLI session gets 403, a write
+  needs its CSRF token). The page saves each change (debounced) into `/var/lib/youeye/state/setup/app-picks.json`
+  (0600 in a 0700 folder of its own, written atomically) and sends it again until the Control Panel answers after
+  its restart, so a reload or the restart keeps them; a file that can't be read as picks is written over by the next
+  save. A box set up before this release has no file and sees nothing new.
+- **Ready:** the bar says "Your server is ready." and the picker stays; the actions show what is picked ("2 picked:
+  Immich and Vaultwarden") and a **Continue** button instead of the automatic jump to `/setup-complete`. A reload
+  of a finished setup with unconfirmed picks opens this ready screen again (`/setup` stays open to the setup session
+  after setup, for a `GET` only; anyone else goes to `/setup-complete`).
+- **Confirming:** Continue saves what is left and posts `/api/setup/app-picks/confirm`: each pick in list order is
+  queued as the owner through the install route's own checks (`lib/setup/app-picks-queue.ts`). A pick the box
+  refuses (already installed or queued, gone from the Market, needs a newer YouEye, an open critical
+  issue) is skipped with its reason. One that fails (a 5xx answer, the database or the store restarting just after
+  setup) is tried again within a minute, then skipped with its cause in the Control Panel log; a stopped app queue
+  skips it at once. YouEye ID not answering for that minute makes the confirm answer 503, and the picks stay for the
+  next try. What each pick came to is written as it happens, so a confirm cut half-way goes on where it stopped and
+  never queues a pick twice; once Continue was pressed the boxes are read-only, and once confirmed a `PUT` answers
+  409. A confirm that fails says so in plain words (the server's own are for the log; a setup session that ended
+  says that) and offers **Continue anyway** beside Continue. An owner who leaves without passing the picks on loses
+  nothing: the setup-complete page's button (`POST /api/appliance/handoff`, `lib/identity/setup-handoff.ts`)
+  confirms them first, waiting 8 seconds at most (a confirm still running goes on by itself; a pick that keeps
+  failing is kept for the next try rather than skipped, the others are queued), and a failure there never stops
+  the sign-in. Picks
+  never confirmed (the owner closed the page and never came back to the setup address) stay in the file; the Market
+  has the same apps.
+- **`/setup-complete`** says what installs next ("Installing next, one at a time: Immich, Vaultwarden. They appear
+  on your home screen as each one is ready."), one line per skipped pick with its reason, or "No apps picked. Add
+  them from the Market on your home screen." (`components/setup/SetupInstallNext.tsx`). It reads the picks with the
+  setup session, so another browser shows only the page as before.
+
 ## Settings
 
 The platform settings file is **`/var/lib/youeye/config/youeye.yaml`** on the host. Spine owns it. The CP reads it
@@ -521,12 +582,17 @@ container has them only in its instance environment (`environment.*`), not in it
 and systemd starts the app's service from that env file alone: a native app's service does not see them (no native
 app reads them today). At install, at update, at a domain change and at every settings change below, a key
 the app's manifest declares itself for a container keeps the app's value there (no catalog app declares one).
+They hold the values of the install, the last update or the last settings propagation that wrote them. A language change writes
+`YOUEYE_LOCALE` only into an OCI container it writes or restarts anyway (an app whose manifest uses
+`${platform.locale}`, [app environment](app-environment.md)); every other container keeps the language it had until
+the next update, site name change or address change writes the platform variables (and restarts the app) again.
 
 Changed settings reach installed apps through their containers' environment (`lib/market/propagation.ts`): saving
 SMTP settings writes `SMTP_*` to every app whose manifest declares `capabilities.smtp`, and a reconfigure writes
 the four platform variables to every app, with the values its manifest gives from the zone (below). An app whose
 containers already hold every value is left alone: no lock, no write, no restart, so a reconfigure that changed none
-of them restarts no app. Any other app is changed under its lifecycle lock; its running containers are then restarted
+of them restarts no app. An app whose kept manifest cannot be read (the database still starting) is named among
+the apps that failed, never written as one that declares nothing. Any other app is changed under its lifecycle lock; its running containers are then restarted
 as one (clean stops in stop order, forced only after each role's timeout, then starts in start order). A stopped
 container reads the new values at its next start. A domain change restarts each app once: its URL step writes the
 four platform keys before its own restart, and the propagation after it finds them in place.
@@ -629,6 +695,32 @@ refusals `box_starting` and `box_part_stopped` carry `parts` (`pointer`, `identi
 `names`), and Settings names them. The wait runs inside the stream because `youeye domain set` and `youeye names import` give up on
 a response that takes more than 2 minutes to start.
 
+**A Control Panel restart still owed.** The last change, a restore or new YouEye ID clients ask Spine to restart the
+Control Panel, and Spine holds that restart until no app or platform work runs (an app install started right after
+an address change keeps it waiting). Made while a new change runs, it would stop that change part-way, so a change
+that moves the address is refused before anything moves while one is owed (`GET /api/control/restart` on Spine says
+`waiting` or `restarting`): "YouEye is finishing the last change; try again in a minute." (code `restart_owed`,
+409). A Spine that does not answer within 5 seconds refuses nothing here. The box's own resume of an unfinished change
+is refused the same way and tried again on its back-off, as while a part of the box still starts: the owed restart
+starts the Control Panel again, which resumes the change. `youeye domain set` and `youeye names import` wait for an
+owed restart first (up to 3 minutes, printing "The Control Panel is restarting; waiting up to 3 minutes...") and send
+the change once it is made; still owed after that, the change is sent and refused as above. Only a restart Spine's
+API service says is coming is waited for: with that service down, its record alone makes no restart, so the change
+goes at once.
+
+**The new name.** Every route that takes the box's domain (the change, first setup, `POST /api/domain` before setup,
+an ACME order) checks it with `lib/domain-name.ts`: labels of 1–63 letters, digits and hyphens, no hyphen at either
+end of a label, at least two labels, a top label that is not all digits (an IPv4 address is refused), 189 characters
+at most, so every name the box serves under it (an app's own label is up to 63 characters) stays within DNS's 253;
+stored trimmed, lower-cased and without trailing dots (`home.my-site.com`, `a1.b2.example` and
+`xn--bcher-kva.example` are names). A change whose certificate comes from a connected DNS provider (`tls: provider`,
+or `auto` with one connected) is also checked, before anything moves, as the provider takes names
+(`lib/dns-providers/domain.ts`: a top label of 2 to 63 letters, so no IDN top label such as `xn--p1ai` and no digits):
+a name it cannot take is refused with "The address change did not start. The connected DNS provider cannot take …",
+and nothing is written; a self-signed certificate takes it. Pi-hole's local DNS and CNAME records (Settings → Network and the DNS page) are
+stored the same way and use the same label rules, with one label allowed (a LAN host such as `nas` is a record name
+too) and 253 characters at most.
+
 **Its journal.** `/var/lib/youeye/config/server-url-change.json` (`lib/reconfigure/journal.ts`) records the old and
 new address and how far the change got: stage `identity` while only the settings, Caddy's routes and YouEye AI's
 identity have moved, stage `apps` once DNS, the certificate and the apps move. A change asked for in Settings, by a
@@ -655,6 +747,10 @@ the journal. The journal also keeps YouEye ID's settings from before the change,
   uses: putting the old address back for YouEye AI, Caddy and the start-up pass (`restoreProbes`; not YouEye ID or
   Pi-hole, which a restore does not touch), a run of the change for all of them. A stopped part (Pi-hole) fails a run
   with that reason, and the banner names it.
+- While a change is left unfinished (either stage), the app queue starts no install or update (`blockedBy`
+  `address`; docs/market.md): a job would read the address the change then moves. It looks again every 5 seconds,
+  so a waiting job starts once the change is settled: by the box, or by the owner when the box no longer runs it by
+  itself (Retry after its runs ran out, or the same address applied again when it kept no request).
 - A new change to another address first puts back a stage-`identity` leftover, then goes ahead from the old address.
   Behind a stage-`apps` leftover it is refused (409 `rename_unfinished`) and the box finishes the earlier change at
   once when it kept its request and has runs left. A change while another runs is refused with 409 `rename_running`;
@@ -669,7 +765,7 @@ the journal. The journal also keeps YouEye ID's settings from before the change,
 ### Settings pages
 
 `app/settings/(shell)/` and `components/settings-shell/`. The menu has two groups: **You** (Profile,
-Appearance, Language, Privacy, Apps, AI; every user) and **This server** (General, Users, Network, Backup, Updates,
+Appearance, Language, Privacy, Apps, AI, Keys and access; every user) and **This server** (General, Users, Network, Backup, Updates,
 System; admins). On a phone it is a list of sections, each page with a back link, moving like a phone's own
 settings (`settings-stack.ts` for the rules, `settings-slide.ts` for the motion): going deeper slides the new screen
 in from the right with the push spring over an `inert`, `aria-hidden` copy of the screen before (taken on the
@@ -693,6 +789,31 @@ the dashboard's list in a frame (`/embed/notifications?surface=sheet`), as tall 
 (`youeye:resize`). Signed in with the server's own account, the menu is short: the account's name, Settings (System)
 and Sign out. Native apps show the same menu as a frame of the dashboard (`docs/native-apps.md`, "The header").
 
+- **Keys and access** (`/settings/keys`, `components/keys-access/`, You): what can use the person's YouEye as them, one section each. **App keys**
+  (each person's own key in each app) is described in [app-manifest.md](app-manifest.md#app-keys). **AI agents**
+  lists the agents connected with their account (name, what each may do, last used; Details shows the software,
+  the ticks to change, the apps it may use as the person with "Also make changes" where an app offers it, the latest
+  activity and Remove, which refuses its next call; a row names the apps it uses) and Connect an agent (the `/mcp`
+  address and what to paste: Claude Code's command for all the person's projects (`--scope user`), Claude Desktop's
+  `claude_desktop_config.json` entry with a local bridge (`npx mcp-remote`, pinned; Claude's own connectors run in
+  the cloud and cannot reach a box on a home network), Cursor's `mcp.json`, or the address for another client). **Personal keys** makes a key with a name, ticks
+  (scopes and apps; at least one) and a lifetime, shows it once, and lists the person's keys (`yek_…` and its last four, expiry, last use) with
+  Revoke. A box without a YouEye Name says agents need one, and where to get it (Settings → Network for an admin, the
+  box's admin for anyone else); a box whose agent server is not running says so. The 51st working key is refused
+  with the reason, and a Remove or Revoke of one already gone in another tab reads the list again. The
+  API is `/settings/api/agents` (`GET`; `POST keys`; `PATCH`/`DELETE <id>`; `GET <id>/activity`), only for a person
+  signed in with YouEye ID, writes with the CSRF token ([youeye-id.md](youeye-id.md#ai-agents)). For an admin, the
+  ticks show **Manage the box** apart, marked powerful (never for a personal key), and **Waiting for you** lists what
+  their agents asked to do and wait for (removing an app, updating YouEye, an install or update the Market would ask
+  about, with where it comes from and its warnings) with Allow and Deny; the dashboard
+  notification of one opens `/settings/keys/requests/<id>` (`GET`/`POST {decision}` at
+  `/settings/api/agents/requests[/<id>]`). **System → Agent activity** (`/settings/system/agents`, admins) lists every
+  agent's calls with whom they acted for ([youeye-api.md](youeye-api.md#managing-the-box)).
+- **The agent door** (`/api/internal/agent-admin/<action>`, `lib/agents/`): youeye-api's only way into the Control
+  Panel, for an admin's agent managing the box: not routed through Caddy, from youeye-api's address only, with its key,
+  the agent's home-network address (never one of the box's own) and its credential checked again at YouEye ID; each action runs as that admin
+  (`lib/auth/agent-session.ts`) through the routes Settings uses; an install or update the Market would ask the person
+  about waits for them as a request ([youeye-api.md](youeye-api.md#managing-the-box)).
 - **General** (`/settings/general`): the installed release (below), the server title studio (`general/title`: the
   server's name and title for everyone) and the licences (`general/licenses`).
 - **Updates** (`/settings/updates`, `components/settings-shell/updates-client.tsx`): automatic updates
@@ -710,16 +831,31 @@ and Sign out. Native apps show the same menu as a frame of the dashboard (`docs/
 - **Network** (`/settings/network`): among its sections, Open ports lists every port apps hold on the box's address,
   each linking to its app's Ports section ([app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)).
 - **Apps** (`/settings/apps`): every user's apps in one grouped list; for admins also the waiting updates, said once.
-  Each app has one page (`/settings/apps/<id>`) with sections instead of tabs: App settings (the app's own settings
-  panel), Permissions you gave it, AI, Connections (admins: the app's connections with Disconnect, the suggested
-  ones with Approve and Dismiss, an internet grant it still holds with Revoke, and "Use <other>" on a connection
-  that fills a want by type when another installed app provides it (one request, `/api/bridges/switch`; a failure
-  keeps the provider it had), through `/api/bridges`, `/api/suggestions` and `/api/internet-grants`:
-  `components/settings-shell/app-connections.tsx`; the app's row in the list counts the suggestions that can be
-  approved now, from one list both views share and the section reads again after each change), Who can use it (YouEye ID sign-in and access; not shown for an app with no web page), Ports (admins: the app's ports on the box, open, close or renumber each, or open another of one of its containers; `components/market/app-ports.tsx`), Sign-in it was installed with, Name and icon (title
-  studio: `apps/<id>/title`, `?scope=server` for the admin's default), Updates (where it takes updates from, Change,
-  Sync manifest), Diagnostics and Uninstall. Managing an installed app lives here; the Market
-  is a store ([market.md](market.md#what-the-market-shows)).
+  On an installed app’s page (`/settings/apps/<id>`), admins see the app’s name, status and controls above a row of tabs.
+  The first tab opens by default. The arrow keys, Home and End move between tabs. On a phone the row scrolls sideways.
+  A tab loads when it is first opened and stays as it is while another one shows: a running removal or save, its answer,
+  typed values and the app's own settings panel are still there on return.
+  Household members and people viewing a platform component keep a single page, with the app’s own settings first
+  when available. Managing an installed app lives here. The Market is a [store](market.md#what-the-market-shows).
+  - When the app provides a settings panel, the first tab bears the app’s name and opens that panel.
+    When the app is off, the panel explains that an admin must turn it on before anyone can change its settings.
+    If the app is on but the panel cannot load, open the app in a new tab to finish signing in, then return and choose Try again.
+  - **Overview** links to the app’s own settings, Access, Connections and Updates. It shows the installed version,
+    whether updates are blocked, and any update or connection waiting for approval. Name and icon changes how the app looks for you.
+  - **Access** includes Who can use it and the YouEye ID sign-in switch for apps with a web page, Away from home
+    for remote access apps, the sign-in made at installation and Permissions you gave it, where applicable.
+  - **Connections** includes AI, connections to other apps, home network and devices, and Ports. An admin can open,
+    close or renumber a port or open another port of one of the app’s containers (`components/market/app-ports.tsx`).
+    In `components/settings-shell/app-connections.tsx` admins can disconnect an app, approve or dismiss suggestions,
+    and revoke an existing internet grant through `/api/bridges`, `/api/suggestions` and `/api/internet-grants`.
+    When another installed app provides a requested type, “Use <other>” switches it in one request
+    (`/api/bridges/switch`). A failed switch keeps the previous provider. “Add your key” supplies a
+    [personal key](app-manifest.md#connections-that-carry-a-persons-key) through `PUT /api/bridges/<id>/key`.
+    The Apps list, tab and Overview count only suggestions that can be approved now, from a list refreshed after changes.
+  - **Updates** shows the update source, Change, Sync manifest and automatic updates. A ready update counts once
+    on both the tab and the Overview row.
+  - **Advanced** holds Keys and values, Default look for everyone, Diagnostics and Uninstall. The title studio
+    (`apps/<id>/title`) edits your title, or the default with `?scope=server`.
 - **Appearance** has your own title studio (`appearance/title`).
 
 Admin pages redirect a standard user to `/settings` on the server (`getSession()`, `session.isAdmin`), and admin APIs
@@ -728,9 +864,16 @@ check `session.isAdmin`; changes also need a CSRF token (`X-CSRF-Token`).
 **Old addresses keep working** (redirects in their old `page.tsx`, checked by `tests/settings-old-links.spec.ts`):
 `/settings/about` → `general`, `about/licenses` → `general/licenses`, `branding` → `general/title`, `containers` →
 `system`, `dns` → `network?tab=dns`, `remote-access` → `network?tab=remote` (Away from home; console access is in System → SSH), `apps-list` and `app-management` → `apps`, `accounts` → `/settings`, `market` →
-`/market`. The old app tabs (`/settings/apps/<id>?tab=…`, as in a native app's `app_settings_url`) scroll to the
-section that replaced them: `app-settings` → App settings, `manage` → Who can use it, `branding` → Name and icon,
-`permissions`, `ai`, `network` → Connections, and `link-handling` → Diagnostics.
+`/market`. On `/settings/apps/<id>`, choosing a tab replaces `?tab=` without adding a history entry.
+The first tab needs no parameter. A native app’s `app_settings_url` with `?tab=app-settings` opens its own
+settings, or Overview if it has none. The other tab values are `overview`, `access`, `connections`, `updates` and
+`advanced`. Old `manage` and `permissions` links open Access, `branding` opens Name and icon on Overview,
+`ai` and `network` open the AI and Connections sections on Connections, and `link-handling` opens Diagnostics
+on Advanced. A section anchor selects its tab and focuses the section heading when available. For example,
+`#ports` opens Connections, `#away-from-home` and `#default-sign-in` open Access, `#name-and-icon` opens Overview,
+and `#default-look` and `#diagnostics` open Advanced. Diagnostics unfolds automatically. A matching anchor also
+works alongside a current tab value. An explicit tab wins over a conflicting anchor. See
+`components/settings-shell/app-tabs.ts` for the full map.
 
 ### The installed release
 
@@ -762,7 +905,7 @@ selection (`/var/lib/youeye-state/core-selection/core-release.json` in `youeye-c
 |---|---|
 | `/var/lib/youeye/config/` | `youeye.yaml`, `tls/` (certificates), `cli-token`, `server-url-change.json` and its kept request `server-url-change.request.json` ([changing the server address](#changing-the-server-address)) |
 | `/var/lib/youeye/control/` | deploy secret, UI bridge token, SMTP password, `deployments/`; YouEye Names (`youeye-names/`) and own-domain (`byo-domain/`) state; `release-notes/seen.json`, per person the version whose release notes they have seen (`{<YouEye ID user id>: <version>}`, [release-notes.md](release-notes.md#what-the-box-shows)) |
-| `/var/lib/youeye/state/` | `installed-apps.json`, `update-status.json`, `app-updates/` (update journals), `app-service-credentials/`, `container-maintenance/`, `core-component-schemas/` |
+| `/var/lib/youeye/state/` | `installed-apps.json`, `update-status.json`, `app-updates/` (update journals), `app-service-credentials/`, `container-maintenance/`, `core-component-schemas/`, `setup/app-picks.json` (the apps picked during setup) |
 | `/var/lib/youeye/app-<id>/` | per app: `install.json`, `secrets/` (mode 0600), app volumes |
 | `/var/lib/youeye/<service>/` | secrets and data of `postgres`, `caddy`, `pihole`, `ui`, `ui-data`, `pointer` |
 | `/var/lib/youeye/networks/` | app network allocations (`ipam.json`, operations) |
@@ -846,7 +989,12 @@ key and the backups cannot be read.
   the installed-apps list, infrastructure secrets, Caddy and Pi-hole configuration, and the data of
   `/var/lib/youeye/{caddy,pihole,config,networks,ui,ui-data,pointer}`, and the Market's sources and apps added by
   URL (`market/`, listed as `marketFiles` in `backup-meta.json`) and from a file (`fileApps`; see
-  [market.md](market.md#backups)). The system
+  [market.md](market.md#backups)), and each person's app keys (`vault/`, `vault: true`, `lib/backup/vault-backup.ts`;
+  from 0.11.0). A full restore brings back the keys of the apps it restores (step `restore-app-keys`, after the Market sources and
+  before the apps): an app it restores takes the backup's entries in place of the box's, an app it keeps as it is
+  (already installed and not restored) keeps the box's, and the entries of an app that is neither go; a backup without
+  `vault` leaves it as it is, and an entry that is not valid refuses the restore
+  before anything changes. An app-only restore leaves the vault alone (its clear of the app keeps each person's key, `keepVault`). The system
   containers are frozen briefly while their volumes are copied. (`networks` is in the archive as a record of the
   box; no restore applies it.)
 - one archive per selected app (`app-backup.ts`): its frozen manifest, `install.json`, secrets, database dump,
@@ -877,6 +1025,39 @@ key and the backups cannot be read.
   does the drive's catalog (`shared_folders`). Both are always written since 0.6.22: an empty list when the
   choice is off and in the pre-restore backup of a restore, which never holds shared folders; missing (or `null` in
   the catalog) means the point was made before, when each app's archive held its shared folders.
+- with the **Home folders** choice on, one archive per Home on the box (each person's `ye-home-<person>`, the kept
+  Home of a removed person included) under `youeye/home/<person>/` (`home-backup.ts`; Spine's backup run with
+  `backup_type: "home"` and `home_person`), made after the shared folders. Beside the volume the archive holds
+  `home-meta.json` (`youeye.backup.home-meta.v1`: the person, the username, the owner uid, the pool and the limit).
+  Drive, the only instance that mounts a Home, is held from its keeper while the Homes are copied (no Home is
+  unmounted, made or deleted under the copy) and frozen while each volume is snapshotted. A Home Data lacks the room
+  to copy (the same rule as a shared folder) is left out with its reason (`skippedHomeFolders`), and the set still
+  completes. The set's record lists the people whose Home it holds (`homeFolders`), and so does the drive's catalog
+  (`home_folders`, written only when the set holds one; a Spine without it is asked again without the field, and
+  that point then offers no Home to restore). An older Spine (a box fallen back to its previous slot) drops
+  `home_folders` from the list when it writes it; the list carries `home_folders_listed`, and a Spine that finds it
+  missing reads each point's Homes back from its set's own record at its next alignment. The pre-restore backup of a restore never holds Homes.
+
+<a id="where-homes-and-shared-folders-are"></a>
+**Where Homes and shared folders are** (`lib/storage-places.ts`). Each Home and each shared folder is one volume on one
+storage location (an Incus pool): internal storage, or a drive set up for apps. `config/storage-places.json`
+(`youeye.storage-places.v1`, 0600) records it: `homes.<person>: {volume, pool, uid, username}` and
+`spaces.<group>: {volume, pool}`, and `time_machine.<person>` (as `homes`) for [Time Machine disks](drive.md#time-machine), names only, never a path. An entry is written when the volume is made or first found, follows
+the volume when it is found on another location, and goes only when YouEye deletes the volume. At its start the Control
+Panel adds what it finds on the locations it can read. The record only speaks for those it can't: a folder it names on
+such a location is **not connected**, not gone. Then:
+
+- no new, empty Home or shared folder is made in its place, and Drive says that its storage isn't connected
+  ([drive.md](drive.md#folders-whose-storage-isnt-connected));
+- a backup set leaves it out ("its storage isn't connected") and still completes, and earlier sets that hold it are kept;
+- a restore of it, or of an app or kept data that has a volume there, is refused before anything changes ("… is on storage
+  that isn't connected; connect it first"), never put on internal storage beside the real one. A backup of another box,
+  whose locations this box never had, comes back on internal storage as before;
+- a full restore keeps the box's own record, never the backup's: the folders are where this box has them.
+
+A record that can't be read is made again when every storage location can be read; until then nothing is taken for gone. When a
+drive is lost for good, take its entries out of `/var/lib/youeye/config/storage-places.json` (and remove the drive's
+storage location): the next pass makes the person a new Home, and a backup of the old one can be restored into it.
 
 Each archive is encrypted by Spine (`openssl enc`, AES-256-CBC, the key from the passphrase by PBKDF2-SHA256 with
 10,000 iterations; `spine/internal/backup/encryption.go`) and authenticated by an HMAC-SHA256 file beside it
@@ -931,12 +1112,21 @@ on this box, its backups already held that folder, and it writes `sharedFolders:
 owner's switch writes true or false and ends that rule; `schedule` and every other writer keep the value (the
 writers of the backup config take turns, `backup-config.ts`).
 
+**The Home folders choice** (Settings → Backup, under Shared folders; `POST /api/backup/media` with `action:
+home-folders, enabled` (a boolean)) is `homeFolders` in Spine's backup config (`youeye.yaml` `backup.home_folders`).
+It is off until the owner turns it on (no value reads as off, and nothing turns it on by itself): Homes can be large,
+and they hold each person's own files. `schedule` and every other writer keep the value. The Control Panel keeps a
+copy of the choice in `/var/lib/youeye/config/backup-home-folders.json`: an older Spine (a box fallen back to its
+previous slot) drops the field when it writes its config, so a config without it takes the copy's value (a backup,
+Settings → Backup, the scheduler's inventory check) and puts it back into Spine's config.
+
 **Restore** (`POST /api/backup/restore`, admin) needs:
 
 - the drive (`mediaId`) and the recovery point (`backupId`) on it;
 - the recovery key;
 - `confirm: true` and a fresh `operationId` (UUID v4);
-- `restoreCore: true` and/or `appIds`, and/or `sharedFolders` (the shared folders to restore, by name).
+- `restoreCore: true` and/or `appIds`, and/or `sharedFolders` (the shared folders to restore, by name), and/or
+  `homeFolders` (the Homes to restore, by person; only people the point's `home_folders` lists).
 
 Rules:
 
@@ -1093,17 +1283,54 @@ Rules:
   deleted) and undoes any other (live folder back under its name, devices back). The apps that were running start
   again either way, except after a failure that left an app without its device on the folder: that app stays off,
   and the restore says the folder's files are kept whole and put back at the next restore of the folder or the next
-  start of the system service. A shared folder that fails after the apps and the core rolls nothing back: the
+  start of the system service. Devices on one folder of the space (`ye-shared-media/media/movies`) are taken off and
+  put back like those on the whole of it, each with its own source. Before an app starts again, the household folders it
+  mounts are made in the restored copy, which may be older than they are; an app whose folder is a link or a file there
+  stays off, and the restore names it with the reason. A shared folder that fails after the apps and the core rolls nothing back: the
   restore fails saying the rest was restored and that folder is as it was. A restored folder is another volume:
   Spine stops and forgets the folder's household access pass before the swap and imports the copy without the
   household access marker (a folder its owner took access off keeps `removed`), and once the apps run again the
   Control Panel asks for the pass again, so the restored files get household access too (or have it taken off) ([market.md](market.md#household-access)); that never fails
   the restore.
+- **Home restore** (`home-restore.ts`), only for the Homes picked in `homeFolders`, alone or with the rest, after
+  the shared folders. The restore dialog lists the point's `home_folders` by the person's name (from the box's
+  Homes, then its YouEye ID users; "a removed person" when neither knows them; `/api/backup/core` answers them per
+  point as `homeFolders: [{person, name, onBox}]`). None starts ticked, not even one the box does not have now
+  (marked "not on this server now"): a Home may have been deleted on purpose. Each picked copy is the set's newest
+  `youeye/home/<person>/` archive; it is decrypted and checked first (its `recovery.json` and `home-meta.json` name
+  that person), and a point without it, or a copy that needs more room than Data has free (three times the archive
+  and 1 GB), is refused before anything changes. Then, for each Home: Drive is held from its keeper and the
+  watchdog, the keeper's lock waits for a pass (and its container work) that runs now. The restored Home gets the
+  person's live Home's uid; with no live Home, the backup's uid when no other Home (or Home set aside) has it, else
+  the lowest free one, and Drive gives the files to that uid ([drive.md](drive.md#homes)). Drive is stopped, and Spine (`POST /api/backup/home/restore` with `{staging_dir, pool,
+  person, drive_uid}`, `spine/internal/backup/home_restore.go`) swaps the copy in the way it does a shared folder
+  (one-use name, the live Home renamed to `ye-replaced-<random>`, read back, then the old one deleted; written down
+  first in `/var/lib/youeye/backups/.home-restore/<person>.json`, so a Spine that stops halfway finishes or undoes
+  it at its next start). Spine refuses a copy that is not a Home or not that person's, and a request without `drive_uid`; it sets the
+  restored Home's `user.youeye.drive_uid` to the uid asked; the
+  restored Home keeps the backup's limit and the live Home's mark for deletion with its person (none when there is
+  no live Home). Drive starts again, also after a failure, and the keeper is asked for a pass, which mounts the
+  Homes as the people are now. A Home that fails rolls nothing back: the restore fails naming it, saying it is as
+  it was (or that its files are kept whole and put back at the next restore or start of the system service).
 - Progress streams as SSE; the result is kept in `/var/lib/youeye/backups/.restore-status/<operationId>.json`.
   Only one backup or restore runs at a time (a kernel lock).
 
-The setup wizard can also restore from a drive on a fresh box, the point's shared folders included; that path is
-in [setup-readiness.md](setup-readiness.md).
+The setup wizard can also restore from a drive on a fresh box, the point's shared folders and Homes included; that
+path is in [setup-readiness.md](setup-readiness.md).
+
+**A drive whose list of recovery points can't be read** (a power cut right after a backup left it empty on an older
+release, an older release shortened it to its newest point, or it is damaged; Spine's side is in [spine.md](spine.md))
+is never shown as an empty or a short drive
+(`lib/backup/drive-recovery-list.ts`). `GET /api/backup/core` and the setup wizard's `GET /api/setup/restore` name it in
+`unreadableDrives`, and the screen asks for the recovery key: Settings → Backup with `POST /api/backup/media`
+(`action: read-drive`, `mediaId`, `passphrase` or `useStoredPassphrase: true` when automatic backups keep it), the
+setup wizard with `POST /api/setup/restore/drive` (`mediaId`, `passphrase`; the claimed setup owner, before setup
+completes). Both take the backup operation lock (409 `busy` while a backup or restore runs) and call Spine's catalog
+rebuild, which reads every point back from the drive and writes the list again; a key that does not open the drive
+answers 422 `wrong-key`. The next backup to that drive does the same read-back by itself. Points read back are marked
+"Found on the drive" (`foundOnDrive`, from the catalog's `rebuilt_at`), and until the next backup to the drive checks
+them, "Checked at the next backup to this drive" instead of a verified time. A drive with an unreadable list also
+counts as backups set up, so Settings asks for the existing key, never a new one.
 
 ## The dashboard
 
@@ -1167,11 +1394,11 @@ Each person arranges their apps twice, and the two never change each other:
   are there (or after 1.5 s, with placeholder tiles), so the open never starts at the default size and snaps; a size
   that changes while it is open (saved on another device) moves width and height together. On a phone
   the Control Panel and the native apps show the drawer in a sheet (`/embed/drawer?surface=sheet`), whose All apps
-  opens in the same sheet with Back to the drawer. An empty drawer suggests up to four apps: the ones the
-  household opens most (`user_app_opens`, one count per person and app, added by
-  `POST /api/v1/apps/<id>/opened` from the dashboard's own pages; another origin gets `403`), ties by name, then the
-  first apps of All apps. Ctrl+K (Cmd+K on a Mac) opens the drawer with the cursor in its search from the dashboard,
-  Settings and the native apps.
+  opens in the same sheet with Back to the drawer. An empty drawer suggests up to four apps.
+  Drive comes first when the person has it. The rest are the apps the household opens most (`user_app_opens`, one
+  count per person and app, added by `POST /api/v1/apps/<id>/opened` from the dashboard's own pages; another origin
+  gets `403`), ties by name, then the first apps of All apps. Ctrl+K (Cmd+K on a Mac) opens the drawer with the
+  cursor in its search from the dashboard, Settings and the native apps.
 - **All apps** (`/embed/launcher`) is one grid of apps and folders the person orders by dragging; dropping one app
   onto another makes a folder of the two, named after their Market category when they share one
   (`user_app_config` order and folder, `user_launcher_folders`). Every host (the dashboard's header and phone bar,

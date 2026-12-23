@@ -7,9 +7,9 @@
 //
 // The saved profile stays youeye.network-profile.v1 (the installer's record).
 // The change has its own record, bootstrap/network-change.json
-// (youeye.network-change.v1), with copies of the four files an undo puts back
+// (youeye.network-change.v1), with copies of the files an undo puts back
 // beside it in bootstrap/network-change/: the profile, the network file and
-// both last-good files of the boot network step. network-status.json keeps
+// both last-good files. A private wifi.json.rollback survives older writers. network-status.json keeps
 // its schema and phases (an older Spine reads it strictly).
 package networkchange
 
@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"net"
 	"os"
 	"path/filepath"
@@ -73,11 +74,14 @@ type IPv4 struct {
 
 // Record is bootstrap/network-change.json.
 type Record struct {
-	Schema    string `json:"schema"`
-	ID        string `json:"id"`
-	Phase     string `json:"phase"`
-	Requested IPv4   `json:"requested"`
-	Previous  IPv4   `json:"previous"`
+	Schema       string `json:"schema"`
+	ID           string `json:"id"`
+	Phase        string `json:"phase"`
+	PreviousWiFi bool   `json:"previous_wifi,omitempty"`
+	WiFi         bool   `json:"wifi,omitempty"`
+	BothSlots    bool   `json:"wifi_both_slots,omitempty"`
+	Requested    IPv4   `json:"requested"`
+	Previous     IPv4   `json:"previous"`
 	// PreviousAddress and NewAddress are the box's IPv4 before and after.
 	PreviousAddress string `json:"previous_address,omitempty"`
 	NewAddress      string `json:"new_address,omitempty"`
@@ -104,7 +108,10 @@ func (r Record) View() Record {
 
 // Request is a change asked for through the API or the CLI.
 type Request struct {
-	IPv4 IPv4 `json:"ipv4"`
+	WiFi *wifi.Credentials `json:"wifi,omitempty"`
+	// The local console can choose another physical cable adapter.
+	AdapterMAC string `json:"-"`
+	IPv4       IPv4   `json:"ipv4"`
 	// Keep: keep the setting once the checks pass, without waiting.
 	Keep bool `json:"keep,omitempty"`
 }
@@ -126,6 +133,7 @@ var ErrPending = errors.New("A network change is waiting to be kept or undone")
 // Manager runs changes. Its functions are the box's (cmd wires them); tests
 // replace them.
 type Manager struct {
+	NewWiFi     func(wifi.Credentials) (wifi.Profile, error)
 	Root        string
 	NetworkFile string
 	Now         func() time.Time
@@ -254,7 +262,22 @@ func (m *Manager) write(record Record) error {
 	if err != nil {
 		return err
 	}
-	return atomicWrite(RecordPath(m.root()), append(raw, '\n'), 0o600)
+	raw = append(raw, '\n')
+	if record.Phase == PhaseKept && (record.WiFi || record.PreviousWiFi) {
+		if err := m.publishKeep(record.ID, raw); err != nil {
+			return err
+		}
+	} else if err := atomicWrite(RecordPath(m.root()), raw, 0600); err != nil {
+		return err
+	}
+	if Final(record.Phase) {
+		// The decision is already visible. A sync or cleanup failure must
+		// not report that Keep failed. The guard retries before unlinking.
+		if err := m.cleanTransport(true); err != nil {
+			m.logf("Wi-Fi file cleanup failed after %s. Will retry during recovery: %v", record.Phase, err)
+		}
+	}
+	return nil
 }
 
 // lock serialises every read-modify-write of the record (the API, the CLI and
@@ -408,6 +431,17 @@ func newID(now time.Time) string {
 // Start checks and saves a change and starts it in its own unit. A refusal
 // creates nothing.
 func (m *Manager) Start(request Request, requestedBy string) (Record, error) {
+	var candidate *wifi.Profile
+	if request.WiFi != nil {
+		if m.NewWiFi == nil || request.IPv4.Mode != "dhcp" || request.Keep {
+			return Record{}, &FieldError{"wifi", "Wi-Fi needs automatic addressing and confirmation on a supported System."}
+		}
+		p, err := m.NewWiFi(*request.WiFi)
+		if err != nil {
+			return Record{}, &FieldError{"wifi", err.Error()}
+		}
+		candidate = &p
+	}
 	setting, err := Validate(request.IPv4)
 	if err != nil {
 		return Record{}, err
@@ -417,13 +451,17 @@ func (m *Manager) Start(request Request, requestedBy string) (Record, error) {
 		return Record{}, err
 	}
 	defer unlock()
-	if m.SetUp != nil && !m.SetUp() {
+	if requestedBy != "console" && m.SetUp != nil && !m.SetUp() {
 		return Record{}, &ConflictError{"not_ready", "The box's first setup is not finished yet."}
 	}
-	if current, err := ReadRecord(m.root()); err == nil && !Final(current.Phase) {
+	current, err := ReadRecord(m.root())
+	if err == nil && !Final(current.Phase) {
 		return Record{}, &ConflictError{"pending", "Another network change is not finished yet: keep or undo it first."}
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Record{}, &ConflictError{"pending", "The last network change's record is unreadable: " + err.Error()}
+	}
+	if err := m.reconcileTransport(current); err != nil {
+		return Record{}, err
 	}
 	if m.Busy != nil {
 		if err := m.Busy(); err != nil {
@@ -438,30 +476,56 @@ func (m *Manager) Start(request Request, requestedBy string) (Record, error) {
 	if err != nil {
 		return Record{}, &ConflictError{"not_ready", err.Error()}
 	}
-	if same(setting, previous) {
+	_, wifiErr := os.Stat(filepath.Join(m.root(), wifi.ProfileName))
+	if wifiErr != nil && !os.IsNotExist(wifiErr) {
+		return Record{}, wifiErr
+	}
+	wasWiFi := wifiErr == nil && m.NewWiFi != nil
+	if wasWiFi && request.Keep {
+		return Record{}, &FieldError{"wifi", "Confirm the change of network with Keep."}
+	}
+	if request.AdapterMAC != "" {
+		mac, err := net.ParseMAC(request.AdapterMAC)
+		if err != nil || len(mac) != 6 || mac[0]&1 != 0 {
+			return Record{}, &FieldError{"adapter", "Choose a wired adapter."}
+		}
+		document["adapter_mac"], _ = json.Marshal(mac.String())
+	}
+	if !wasWiFi && candidate == nil && same(setting, previous) && requestedBy != "console" {
 		return Record{}, &ConflictError{"unchanged", "The box already uses this setting."}
 	}
 	now := m.now()
-	record := Record{Schema: Schema, ID: newID(now), Phase: PhaseApplying, Requested: setting, Previous: previous,
+	record := Record{Schema: Schema, PreviousWiFi: wasWiFi, ID: newID(now), Phase: PhaseApplying, Requested: setting, Previous: previous,
 		KeepOnPass: request.Keep, RequestedBy: requestedBy, StartedAt: now.UTC().Format(time.RFC3339), UpdatedAt: now.UTC().Format(time.RFC3339)}
+	if candidate != nil {
+		record.WiFi = true
+		record.BothSlots = wifi.BothSlots(context.Background())
+	}
 	if m.Address != nil {
 		record.PreviousAddress = m.Address()
 	}
 	if record.AbsentFiles, err = m.copyPrevious(); err != nil {
 		return Record{}, fmt.Errorf("keep a copy of the current network setting: %w", err)
 	}
-	if err := m.write(record); err != nil {
+	if err := m.saveTransport(record); err != nil {
 		return Record{}, err
 	}
-	if err := m.writeProfile(document, setting); err != nil {
-		m.restorePrevious(record)
+	if err := m.write(record); err != nil {
+		return Record{}, errors.Join(err, m.cleanTransport(true))
+	}
+	if err := m.selectProfile(document, setting, candidate, wasWiFi); err != nil {
+		if restoreErr := m.restorePrevious(record); restoreErr != nil {
+			return record, restoreErr
+		}
 		record.Phase, record.ErrorCode, record.Detail = PhaseFailed, "save_failed", "The new setting could not be saved: "+err.Error()
 		_ = m.write(record)
 		return record, err
 	}
 	if m.Launch != nil {
 		if err := m.Launch(record.ID); err != nil {
-			m.restorePrevious(record)
+			if restoreErr := m.restorePrevious(record); restoreErr != nil {
+				return record, restoreErr
+			}
 			record.Phase, record.ErrorCode, record.Detail = PhaseFailed, "launch_failed", "The change could not be started: "+err.Error()
 			_ = m.write(record)
 			return record, err
@@ -471,6 +535,53 @@ func (m *Manager) Start(request Request, requestedBy string) (Record, error) {
 	return record, nil
 }
 
+func (m *Manager) selectProfile(document map[string]json.RawMessage, setting IPv4, p *wifi.Profile, wasWiFi bool) error {
+	file := filepath.Join(m.root(), wifi.ProfileName)
+	if p != nil {
+		raw, err := json.Marshal(p)
+		if err != nil {
+			return err
+		}
+		return atomicWrite(file, raw, 0600)
+	}
+	if wasWiFi {
+		if err := os.Remove(file); err != nil {
+			return err
+		}
+	}
+	return m.writeProfile(document, setting)
+}
+
+// RestoreBeforeDHCP prevents an interrupted candidate from taking the route
+// even briefly. The normal startup guard finishes migration and the record.
+func (m *Manager) RestoreBeforeDHCP() error {
+	unlock, err := m.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := m.cleanTransport(false); err != nil {
+		return err
+	}
+	record, err := ReadRecord(m.root())
+	if os.IsNotExist(err) || err == nil && Final(record.Phase) {
+		return m.reconcileTransport(record)
+	}
+	if err != nil {
+		return err
+	}
+	if err := m.restorePrevious(record); err != nil {
+		return err
+	}
+	// Before first deployment no service addresses need moving. The host-IP
+	// guard waits for deployment, which itself waits for this change to end.
+	if m.SetUp != nil && !m.SetUp() {
+		record.Phase, record.ErrorCode, record.Detail = PhaseUndone, "interrupted", Reason("interrupted")
+		return m.write(record)
+	}
+	return nil
+}
+
 func describe(setting IPv4) string {
 	if setting.Mode == "dhcp" {
 		return "automatic address (DHCP)"
@@ -478,7 +589,7 @@ func describe(setting IPv4) string {
 	return fmt.Sprintf("fixed address %s, gateway %s, DNS %s", setting.Address, setting.Gateway, setting.DNS)
 }
 
-// copyPrevious keeps the four files an undo puts back (absent ones listed).
+// copyPrevious keeps the files an undo puts back (absent ones listed).
 func (m *Manager) copyPrevious() ([]string, error) {
 	dir := filepath.Join(m.root(), copiesName)
 	if err := os.RemoveAll(dir); err != nil {
@@ -504,9 +615,12 @@ func (m *Manager) copyPrevious() ([]string, error) {
 	return absent, nil
 }
 
-// restorePrevious puts the four previous files back (and removes those that
+// restorePrevious puts the previous files back (and removes those that
 // did not exist). The network file keeps its own mode (0644).
 func (m *Manager) restorePrevious(record Record) error {
+	if err := m.restoreTransport(record); err != nil {
+		return err
+	}
 	dir := filepath.Join(m.root(), copiesName)
 	absent := map[string]bool{}
 	for _, name := range record.AbsentFiles {
@@ -554,7 +668,11 @@ func (m *Manager) writeProfile(document map[string]json.RawMessage, setting IPv4
 
 // stepFailure reads the boot network step's error code and detail.
 func (m *Manager) stepFailure() (string, string) {
-	raw, err := os.ReadFile(filepath.Join(m.root(), "network-status.json"))
+	statusPath := "network-status.json"
+	if _, err := os.Stat(filepath.Join(m.root(), wifi.ProfileName)); m.NewWiFi != nil && err == nil {
+		statusPath = "wifi-status.json"
+	}
+	raw, err := os.ReadFile(filepath.Join(m.root(), statusPath))
 	var status struct {
 		ErrorCode string `json:"error_code"`
 	}
@@ -567,6 +685,8 @@ func (m *Manager) stepFailure() (string, string) {
 // Reason is a plain sentence for a change's error code.
 func Reason(code string) string {
 	switch code {
+	case "wifi_failed":
+		return "Could not join Wi-Fi. Check the wireless switch, password, signal and router."
 	case "link_down":
 		return "The box's network cable had no link with the new setting."
 	case "address_unavailable":
@@ -843,8 +963,8 @@ func advance(r *Record, from, to string) error {
 // the change lock, so a change that is just starting (its unit not launched
 // yet) is never taken for an interrupted one.
 func (m *Manager) RecoverAtStart(ctx context.Context) error {
-	if _, err := os.Stat(RecordPath(m.root())); errors.Is(err, os.ErrNotExist) {
-		return nil
+	if err := m.recoverTransport(); err != nil {
+		return err
 	}
 	record, err := m.update("", func(r *Record) error {
 		if Final(r.Phase) || (m.UnitRunning != nil && m.UnitRunning()) {

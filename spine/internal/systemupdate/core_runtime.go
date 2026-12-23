@@ -45,6 +45,10 @@ type NativeCoreRuntime struct {
 	// of the Spines running now, which stay whatever the record says.
 	SpineRoot    string
 	SpineRunning func() []string
+	// RemoveOffline removes an offline installer's files once the installed
+	// release (its document's digest) is another one
+	// (releasecache.RemoveOfflineAfterUpdate). Nil: they stay.
+	RemoveOffline func(installedSHA256 string) (bool, error)
 	// Parts makes the core containers from the release's images (core_parts.go).
 	Parts CoreParts
 	// containerPID observes a running core container for the wait before

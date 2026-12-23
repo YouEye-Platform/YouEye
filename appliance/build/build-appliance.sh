@@ -236,22 +236,44 @@ cat > "$work_dir/youeye-dkms.conf" <<'EOF'
 sign_file="/usr/lib/youeye/no-module-signing"
 EOF
 # CPU microcode and device firmware (trixie non-free-firmware): early microcode
-# updates for AMD and Intel CPUs, and the blobs ordinary mini PCs need (AMD and
-# Intel GPUs, Realtek network cards and Bluetooth, Broadcom server NICs, the
-# Wi-Fi regulatory database). NVIDIA GPU and Wi-Fi-only blobs are left out:
-# large, and no box needs them to boot or reach its network. mmdebstrap does
-# not install Recommends, so firmware-misc-nonfree does not pull them in.
-hardware_packages="amd64-microcode,intel-microcode,firmware-amd-graphics,firmware-intel-graphics,firmware-misc-nonfree,firmware-realtek,firmware-bnx2,firmware-bnx2x,wireless-regdb"
+# updates for AMD and Intel CPUs, and the blobs ordinary mini PCs and laptops
+# need (AMD and Intel GPUs, Realtek network cards, Broadcom server NICs, the
+# Wi-Fi regulatory database, and Wi-Fi and Bluetooth firmware for Intel,
+# Realtek, Qualcomm Atheros and Killer, MediaTek, Broadcom, Marvell and TI
+# radios; trixie keeps MediaTek out of firmware-misc-nonfree, and the open
+# firmware of Atheros USB sticks comes from main). NVIDIA blobs are
+# left out: large, and no box needs them to boot or reach its network.
+# mmdebstrap does not install Recommends, so firmware-misc-nonfree does not
+# pull them in. The ISO's live system carries the same Wi-Fi firmware.
+# Firmware for chips that only come on routers and ARM boards (Qualcomm IPQ and
+# Snapdragon Wi-Fi, MediaTek router and Chromebook SoCs) never meets an x86-64
+# PC: dpkg leaves it out of the System and of the ISO's live system (each
+# pattern names the folder itself, so no empty folder is left), which keeps
+# the ISO under the 2 GiB a release file may have (checked at the end).
+soc_firmware_excludes=(
+    '/usr/lib/firmware/ath10k/QCA4019*' '/usr/lib/firmware/ath10k/WCN3990*'
+    '/usr/lib/firmware/ath11k/IPQ*' '/usr/lib/firmware/ath11k/WCN6750*'
+    '/usr/lib/firmware/mediatek/mt7622*' '/usr/lib/firmware/mediatek/mt798*'
+    '/usr/lib/firmware/mediatek/mt81*' '/usr/lib/firmware/mediatek/sof*'
+    # Links into mediatek/mt8173/, left out above: they would dangle.
+    '/usr/lib/firmware/vpu_[dp].bin'
+)
+soc_firmware_dpkgopts=()
+for exclude in "${soc_firmware_excludes[@]}"; do
+    soc_firmware_dpkgopts+=("--dpkgopt=path-exclude=$exclude")
+done
+hardware_packages="amd64-microcode,intel-microcode,firmware-amd-graphics,firmware-intel-graphics,firmware-misc-nonfree,firmware-realtek,firmware-bnx2,firmware-bnx2x,wireless-regdb,firmware-iwlwifi,firmware-atheros,firmware-mediatek,firmware-brcm80211,firmware-libertas,firmware-ti-connectivity,firmware-ath9k-htc,firmware-carl9170,wpasupplicant,iw,rfkill"
 # Every package must come in at the newest version the pinned suites offer
 # (mmdebstrap removes the package lists afterwards, so it is checked here); an
 # older one would mean a suite was not used.
 root_upgrade_check='set -e; pending="$(chroot "$1" apt-get -s dist-upgrade)"; if printf "%s\n" "$pending" | grep "^Inst "; then echo "Refusing appliance root with packages older than its pinned suites offer." >&2; exit 1; fi'
-base_packages="systemd-sysv,systemd-boot,systemd-resolved,systemd-timesyncd,systemd-zram-generator,dbus,linux-image-amd64,linux-headers-amd64,initramfs-tools,zfsutils-linux,zfs-initramfs,openssh-server,login,sudo,ca-certificates,curl,jq,openssl,pamtester,apparmor,apparmor-utils,uidmap,nftables,iptables,dnsmasq-base,bridge-utils,iproute2,iputils-ping,ethtool,util-linux,gdisk,dosfstools,e2fsprogs,restic,zstd,bash,coreutils,findutils,grep,sed,gawk,tar,xz-utils,rsync,squashfs-tools,qemu-guest-agent,avahi-daemon"
+base_packages="systemd-sysv,systemd-boot,systemd-resolved,systemd-timesyncd,systemd-zram-generator,dbus,linux-image-amd64,linux-headers-amd64,initramfs-tools,zfsutils-linux,zfs-initramfs,openssh-server,login,sudo,ca-certificates,curl,jq,openssl,pamtester,apparmor,apparmor-utils,uidmap,nftables,iptables,dnsmasq-base,bridge-utils,iproute2,iputils-ping,ethtool,util-linux,gdisk,dosfstools,e2fsprogs,restic,zstd,bash,coreutils,findutils,grep,sed,gawk,tar,xz-utils,rsync,squashfs-tools,qemu-guest-agent,avahi-daemon,avahi-utils"
 mmdebstrap \
     --variant=apt \
     --architectures=amd64 \
     --components=main,contrib,non-free-firmware \
     --include="$base_packages,$hardware_packages" \
+    "${soc_firmware_dpkgopts[@]}" \
     --aptopt='Acquire::Check-Valid-Until "false"' \
     --aptopt='Acquire::Retries "5"' \
     "${mmdebstrap_proxy_options[@]}" \
@@ -312,7 +334,7 @@ install -D -m 0755 "$source_dir/appliance/initramfs/youeye-state" "$rootfs/etc/i
 
 for unit in \
     youeye.service youeye-appliance-state.service youeye-appliance-storage.service \
-    youeye-appliance-ssh-keys.service \
+    youeye-appliance-ssh-keys.service youeye-wifi.service youeye-wifi-prepare.service \
     youeye-appliance-incus-sockets.service \
     youeye-setup-gate.service youeye-setup-page.service youeye-mdns.service youeye-first-deploy.service youeye-core-update.service youeye-appliance-bless.service \
     youeye-console-status.service youeye-console-serial.service youeye-console-access.service youeye-development-overlay.service youeye-recovery-apply.service youeye-recovery.service youeye-recovery.target; do
@@ -417,6 +439,7 @@ jq -S -n \
         ui:{version:$ui_version,source_tree:$ui_tree,artifact_sha256:$ui_sha256}}
     }' > "$rootfs/usr/lib/youeye/appliance-release"
 chmod 0444 "$rootfs/usr/lib/youeye/appliance-release"
+touch "$rootfs/usr/lib/youeye/wifi"
 install -d -m 0755 "$rootfs/usr/share/youeye"
 printf '%s\n' 'youeye.core-release.v1' > "$rootfs/usr/share/youeye/core-selection-required"
 chmod 0444 "$rootfs/usr/share/youeye/core-selection-required"
@@ -462,8 +485,9 @@ install -d -m 0750 "$rootfs/etc/sudoers.d"
 printf '%s\n' '# YouEye admins (console access) may use sudo with their own password.' '%youeye-admins ALL=(ALL:ALL) ALL' \
     > "$rootfs/etc/sudoers.d/youeye-admins"
 chmod 0440 "$rootfs/etc/sudoers.d/youeye-admins"
-systemctl --root="$rootfs" enable systemd-networkd.service systemd-networkd-wait-online.service ssh.service qemu-guest-agent.service >/dev/null
+systemctl --root="$rootfs" enable youeye-wifi-prepare.service youeye-wifi.service systemd-networkd.service systemd-networkd-wait-online.service ssh.service qemu-guest-agent.service >/dev/null
 systemctl --root="$rootfs" enable youeye-appliance-state.service youeye-appliance-storage.service youeye-appliance-ssh-keys.service youeye-development-overlay.service youeye-console-access.service getty@tty2.service youeye-recovery-apply.service youeye-appliance-incus-sockets.service youeye-setup-gate.service youeye-setup-page.service youeye-mdns.service youeye.service youeye-first-deploy.service youeye-core-update.service youeye-appliance-bless.service youeye-console-status.service youeye-console-serial.service >/dev/null
+systemctl --root="$rootfs" disable wpa_supplicant.service >/dev/null
 systemctl --root="$rootfs" disable incus.socket incus-user.socket >/dev/null 2>&1 || true
 systemctl --root="$rootfs" mask \
     systemd-bless-boot.service \
@@ -471,6 +495,9 @@ systemctl --root="$rootfs" mask \
     apt-daily.timer apt-daily-upgrade.timer \
     dpkg-db-backup.timer logrotate.timer e2scrub_all.timer \
     avahi-daemon.service avahi-daemon.socket >/dev/null
+# Avahi reads what the box announces from tmpfs (written by `youeye mdns run`).
+rmdir "$rootfs/etc/avahi/services"
+ln -s /run/youeye/avahi-services "$rootfs/etc/avahi/services"
 unit_graph_log="$work_dir/systemd-unit-graph.log"
 if ! systemd-analyze --root="$rootfs" verify multi-user.target >"$unit_graph_log" 2>&1; then
     cat "$unit_graph_log" >&2
@@ -500,6 +527,27 @@ done
 for firmware in amdgpu i915 rtl_nic regulatory.db; do
     if ! chroot "$rootfs" test -e "/usr/lib/firmware/$firmware"; then
         printf 'Refusing appliance image without firmware %s.\n' "$firmware" >&2
+        exit 1
+    fi
+done
+# Wi-Fi and Bluetooth: one driver's files per package, none of which
+# firmware-misc-nonfree also ships (it has a few brcm/ and mrvl/ files).
+wifi_firmware_patterns=(
+    'iwlwifi-*.ucode' 'rtw88/*' 'rtw89/*' 'rtl_bt/*'
+    'ath9k_htc/htc_9271-*.fw' 'carl9170-1.fw' 'ath10k/QCA6174/*' 'ath11k/WCN6855/*' 'ath12k/WCN7850/*' 'qca/*'
+    'mediatek/WIFI_RAM_CODE_MT79*' 'mediatek/BT_RAM_CODE_*' 'brcm/brcmfmac*-pcie.bin'
+    'libertas/*' 'mrvl/pcie*uapsta*.bin' 'ti-connectivity/wl18xx-fw-*.bin'
+)
+for pattern in "${wifi_firmware_patterns[@]}"; do
+    if ! chroot "$rootfs" sh -c 'for f in /usr/lib/firmware/$1; do [ -e "$f" ] && exit 0; done; exit 1' sh "$pattern"; then
+        printf 'Refusing appliance image without firmware %s.\n' "$pattern" >&2
+        exit 1
+    fi
+done
+# The router and ARM board firmware excludes still match what the packages ship.
+for firmware in ath11k/IPQ8074 ath11k/WCN6750 ath10k/WCN3990 mediatek/mt7986_wm.bin mediatek/mt8195; do
+    if chroot "$rootfs" test -e "/usr/lib/firmware/$firmware"; then
+        printf 'Refusing appliance image with firmware %s, which dpkg should leave out.\n' "$firmware" >&2
         exit 1
     fi
 done
@@ -573,10 +621,14 @@ rm -rf -- "$rootfs/usr/share/youeye/container-base"
 make_ext4_image "$artifacts/internal-recovery.img" 4G YE-RECOVERY-IMG "$recovery_uuid" 'Recovery image'
 recovery_image_fill="$(image_fill_json)"
 # Compression is a source-owned reproducibility input, never host-adaptive.
-# One worker stays within each bounded executor slot when A/B run together.
 [[ $(zstd --version) == *"v1.5.7,"* ]] || { printf 'Expected Zstandard 1.5.7 for reproducible appliance compression.\n' >&2; exit 1; }
-zstd -q -T1 -10 --long=27 -f "$artifacts/system-root.img" -o "$artifacts/system-root.img.zst"
-zstd -q -T1 -10 --long=27 -f "$artifacts/internal-recovery.img" -o "$artifacts/internal-recovery.img.zst"
+# Level 19 makes each image about 8% smaller than level 10 (smaller downloads,
+# and the ISO that carries both stays under 2 GiB); boxes decompress it as fast,
+# with the same 128 MiB window. The output does not depend on the worker count.
+# One image at a time: four workers hold about 1.3 GB, the image build's share
+# of the builder's memory (two at once would hold twice that).
+zstd -q -T4 -19 --long=27 -f "$artifacts/system-root.img" -o "$artifacts/system-root.img.zst"
+zstd -q -T4 -19 --long=27 -f "$artifacts/internal-recovery.img" -o "$artifacts/internal-recovery.img.zst"
 
 printf '[5/7] Building A, B, and Recovery UKIs\n'
 kernel="$(find "$rootfs/boot" -maxdepth 1 -type f -name 'vmlinuz-*' | sort -V | tail -n 1)"
@@ -717,9 +769,17 @@ configure_live_build() {
 configure_live_build
 
 install -d -m 0755 config/package-lists config/bootloaders/grub-pc config/hooks/live config/hooks/normal \
-    config/includes.chroot/etc/apt/apt.conf.d \
+    config/includes.chroot/etc/apt/apt.conf.d config/includes.chroot_before_packages/etc/dpkg/dpkg.cfg.d \
     config/includes.chroot/usr/local/bin config/includes.chroot/usr/local/libexec \
     config/includes.chroot/usr/lib/systemd/system config/includes.chroot/usr/share/youeye config/includes.binary/appliance
+# The installer joins Wi-Fi but never uses Bluetooth: its live system leaves out
+# the Bluetooth firmware the Wi-Fi packages bring, and the router and ARM board
+# firmware the System leaves out too.
+{
+    printf 'path-exclude=%s\n' "${soc_firmware_excludes[@]}"
+    printf 'path-exclude=/usr/lib/firmware/%s\n' 'qca/*' 'rtl_bt/*' 'ar3k/*' 'ath3k-1.fw' 'intel/ibt-*' \
+        'mediatek/BT_RAM_CODE_*' 'brcm/*.hcd'
+} > config/includes.chroot_before_packages/etc/dpkg/dpkg.cfg.d/youeye-installer-firmware
 cat > config/package-lists/youeye.list.chroot <<'EOF'
 systemd-sysv
 live-boot
@@ -752,6 +812,22 @@ firmware-amd-graphics
 firmware-intel-graphics
 firmware-misc-nonfree
 firmware-nvidia-graphics
+firmware-iwlwifi
+firmware-realtek
+firmware-atheros
+firmware-mediatek
+firmware-brcm80211
+firmware-libertas
+firmware-ti-connectivity
+firmware-ath9k-htc
+firmware-carl9170
+wireless-regdb
+wpasupplicant
+iw
+rfkill
+ethtool
+iproute2
+systemd-resolved
 EOF
 cat > config/bootloaders/grub-pc/config.cfg <<'EOF'
 set default=0
@@ -856,6 +932,7 @@ cat > config/hooks/normal/0600-youeye-cog-buttons.hook.chroot <<EOF
 #!/bin/sh
 set -eu
 
+systemctl disable wpa_supplicant.service
 dpkg --install /usr/local/share/youeye-cog/$cog_deb
 rm -rf /usr/local/share/youeye-cog
 if [ "\$(dpkg-query -W -f='\${Version}' cog)" != 0.18.5-1 ]; then
@@ -866,6 +943,9 @@ EOF
 chmod 0755 config/hooks/normal/0600-youeye-cog-buttons.hook.chroot
 install -m 0755 "$bin_dir/youeye-installer" config/includes.chroot/usr/local/bin/youeye-installer
 install -m 0444 "$rootfs/usr/share/youeye/core-selection-required" config/includes.chroot/usr/share/youeye/core-selection-required
+sha256sum "$artifacts/appliance-manifest.json" | cut -d' ' -f1 > config/includes.chroot/usr/share/youeye/wifi-manifest
+install -m 0644 "$source_dir/appliance/systemd/youeye-wifi.service" config/includes.chroot/usr/lib/systemd/system/
+install -D -m 0644 "$rootfs/etc/systemd/network/20-youeye.network" config/includes.chroot/etc/systemd/network/20-youeye.network
 # The launcher picks the silent (answer disk), graphical (serve + cog kiosk) or text installer.
 install -m 0755 "$source_dir/appliance/live/youeye-live-installer" config/includes.chroot/usr/local/libexec/youeye-live-installer
 cat > config/includes.chroot/usr/lib/systemd/system/youeye-installer.service <<'EOF'
@@ -950,7 +1030,9 @@ prime_live_build_indices
 
 live_build_ok=false
 for ((attempt = 1; attempt <= live_build_attempts; attempt++)); do
-    if SOURCE_DATE_EPOCH="$source_date_epoch" lb build; then
+    # 1 MiB squashfs blocks (xz) pack the live system about 6% smaller than the
+    # default 128 KiB.
+    if SOURCE_DATE_EPOCH="$source_date_epoch" MKSQUASHFS_OPTIONS='-b 1M' lb build; then
         live_build_ok=true
         break
     fi
@@ -1020,6 +1102,17 @@ if ! grep -Eq '0xee|protective' <<<"$system_area_report"; then
 fi
 if ! xorriso -indev "$artifacts/youeye-appliance-amd64.iso" -report_el_torito plain 2>&1 | grep -Fq 'UEFI'; then
     printf 'USB-hybrid ISO validation did not find the UEFI El Torito image.\n' >&2
+    exit 1
+fi
+# A release file must stay under 2 GiB (GitHub's limit for release files),
+# and the ISO is one: refuse it 32 MiB short of that, so growth is caught
+# while there is still room to act.
+iso_size="$(stat -c %s "$artifacts/youeye-appliance-amd64.iso")"
+iso_limit=$((2048 * 1024 * 1024 - 32 * 1024 * 1024))
+printf 'Installer ISO: %d bytes, limit %d.\n' "$iso_size" "$iso_limit"
+if ((iso_size >= iso_limit)); then
+    printf 'Refusing appliance image: the installer ISO is %d bytes, over the %d-byte limit (release files must stay under 2 GiB).\n' \
+        "$iso_size" "$iso_limit" >&2
     exit 1
 fi
 install -m 0755 "$bin_dir/youeye-installer" "$artifacts/youeye-installer-linux-amd64"

@@ -183,7 +183,7 @@ test('the sole backup format is canonical v1 with one set of request paths', () 
   const platform = read('src/lib/backup/platform-backup.ts');
   const restoreRoute = read('src/app/api/backup/restore/route.ts');
   const spineClient = read('src/lib/spine/client.ts');
-  const spineRepository = read('../spine/internal/backup/repository.go');
+  const spineRepository = read('../spine/internal/backup/repository.go') + read('../spine/internal/backup/catalog.go');
   const spineRunner = read('../spine/internal/backup/runner.go');
   const spineServer = read('../spine/internal/api/server.go');
   const spineCommand = read('../spine/internal/cmd/backup.go');
@@ -294,7 +294,7 @@ test('whole-server recovery removes omitted app registrations and keeps setup ga
   assert.match(fullRestore, /route\.hostname === hostname && route\.path === '\/\*'/);
   assert.match(fullRestore, /configureUIIdentitySSO/);
   assert.match(fullRestore, /configureControlPanelIdentitySSO/);
-  assert.match(fullRestore, /setDomainDNS/);
+  assert.match(fullRestore, /writeBoxNamesDns/);
   assert.match(fullRestore, /Imported TLS certificate is not portable to this appliance/);
   assert.match(fullRestore, /await tlsStorage\.revertToInternal\(\)/);
   assert.match(setupRoute, /setupMode: true/);

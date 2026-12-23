@@ -10,6 +10,8 @@ export async function GET(request: NextRequest) {
   if (auth.error) return auth.error;
 
   const includeResolved = request.nextUrl.searchParams.get('includeResolved') === 'true';
+  const { flushQueueHealth } = await import("@/lib/market/queue-startup");
+  await flushQueueHealth();
   const issues = await listIssues(includeResolved);
   return NextResponse.json({
     issues,

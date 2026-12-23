@@ -172,7 +172,7 @@ async function watchDeps(): Promise<WatchDeps> {
     resolve: (appId) => issues.resolveIssue(issueId(appId)),
     notify: async ({ appId, title, message }) => {
       const result = await bridge.sendNotificationToUI({
-        title, message, type: 'warning', source: 'system', userId: null, actionUrl: `/settings/apps/${encodeURIComponent(appId)}`,
+        title, message, type: 'warning', source: 'system', userId: null, actionUrl: noticeUrl(appId),
       });
       // Nobody told (no administrator yet, the database away): no notices kept, so the next read sends it again.
       if (result.created === 0) throw new Error(result.errors.join('; ') || 'no administrator was notified');
@@ -194,6 +194,11 @@ async function watchDeps(): Promise<WatchDeps> {
       await syncAppManifestObjectToUI(meta.appId, await read(meta.appId) as unknown as Record<string, unknown>);
     },
   };
+}
+
+/** Where a notice leads: Away from home on the app's page (its Access tab), which signs the app in and says what is wrong. */
+export function noticeUrl(appId: string): string {
+  return `/settings/apps/${encodeURIComponent(appId)}#away-from-home`;
 }
 
 /** A notice's title and message for an app in `state` (messages `awayFromHome.notice`). */

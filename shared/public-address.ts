@@ -98,6 +98,17 @@ function boxNetworkList(box: BoxNetworks): { list: BlockList; addresses: Set<str
   return { list, addresses: new Set(box.addresses.map(comparable)) };
 }
 
+/** Whether `address` is one of the box's own: a host address, or on one of its bridges (the core containers' or an app's). */
+export function isBoxOwnAddress(address: string, box: BoxNetworks): boolean {
+  const family = isIP(address.replace(/%.*$/, ''));
+  if (family === 0) return false;
+  const inner = family === 6 ? embeddedIPv4(address.toLowerCase()) : null;
+  if (inner) return isBoxOwnAddress(inner, box);
+  const own = boxNetworkList(box);
+  const plain = comparable(address);
+  return own.addresses.has(plain) || own.list.check(plain, family === 6 ? 'ipv6' : 'ipv4');
+}
+
 /**
  * Why `address` may not be connected to for a source the owner typed and marked as on their home network, or null.
  * A public address may; so may a private home or VPN address (`HOME_RANGES`), unless it is one of the box's own

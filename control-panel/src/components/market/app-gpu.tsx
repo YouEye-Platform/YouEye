@@ -15,6 +15,7 @@ import { useTranslations } from 'next-intl';
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
+import { notYet, UNREAD, useLostAnswer, useReads, useWhileWaiting } from '@/components/settings-shell/section-reads';
 import { authenticatedFetch } from '@/lib/api-client';
 import type { AppGpuStatus } from '@/lib/market/app-gpu';
 
@@ -118,31 +119,46 @@ export function gpuInstallChoice(options: { asks: boolean; required?: boolean; g
 }
 
 /** The app's switch in its settings (Settings → Apps → app), inside the devices group. */
-export function useAppGpu(appId: string): {
+export function useAppGpu(appId: string, again = 0): {
   status: AppGpuStatus | null; pending: boolean; error: string; change: (on: boolean) => Promise<void>;
 } {
   const t = useTranslations('marketStore');
   const [status, setStatus] = useState<AppGpuStatus | null>(null);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState('');
+  const [unread, setUnread] = useState(false);
+  const reads = useReads();
+  const [lost, { error = '', unsure }] = useLostAnswer<AppGpuStatus>();
   const load = useCallback(() => {
+    const read = reads.begin();
     authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/gpu`)
-      .then(async (response) => { if (response.ok) setStatus(await response.json()); })
-      .catch(() => { /* nothing is shown */ });
-  }, [appId]);
-  useEffect(load, [load]);
+      .then(async (response) => {
+        if (response.ok) {
+          const value = await response.json() as AppGpuStatus;
+          if (!read.counts()) return;
+          setStatus(value);
+          lost.seen(value);
+        } else if (!read.failed()) return;
+        setUnread(!response.ok && notYet(response));
+      })
+      .catch(() => { if (read.failed()) setUnread(true); }); // (what is shown stays)
+  }, [appId, reads, lost]);
+  useEffect(load, [load, again]);
+  useWhileWaiting((unread || unsure) && !pending, load, { ...UNREAD, again });
   const change = async (on: boolean) => {
     setPending(true);
-    setError('');
+    lost.begin();
+    let response: Response | null = null;
     try {
-      const response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/gpu`, {
+      response = await authenticatedFetch(`/api/apps/${encodeURIComponent(appId)}/gpu`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || response.statusText);
+      reads.changed();
       setStatus(payload as AppGpuStatus);
     } catch (failure) {
-      setError(t('devices.saveFailed', { error: failure instanceof Error ? failure.message : String(failure) }));
+      lost.failed({ error: t('devices.saveFailed', { error: failure instanceof Error ? failure.message : String(failure) }), answer: response,
+        made: (now) => now.on === on });
       load();
     } finally {
       setPending(false);

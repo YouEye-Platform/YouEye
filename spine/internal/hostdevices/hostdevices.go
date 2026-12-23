@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"net"
 	"os"
 	"os/exec"
@@ -265,12 +266,10 @@ func (reader *Reader) LAN() LANParent {
 			}
 		}
 	}
-	for _, marker := range []string{"wireless", "phy80211"} {
-		if _, err := os.Stat(filepath.Join(netDir, marker)); err == nil {
-			result.Kind = "wireless"
-			result.Detail = "The box is on Wi-Fi: apps can join the home network only over a network cable."
-			return result
-		}
+	if wifi.Wireless(netDir) {
+		result.Kind = "wireless"
+		result.Detail = "The box is on Wi-Fi: apps can join the home network only over a network cable."
+		return result
 	}
 	result.Kind = "wired"
 	return result

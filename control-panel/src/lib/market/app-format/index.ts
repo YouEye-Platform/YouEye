@@ -4,3 +4,5 @@ export { compileApp, fetchApp, loadApp, loadFrozenApp, quoteArgv } from './compi
 export { manifestDigest, canonicalJSON } from './digest';
 export { youeyeRequirementProblem, minimumYouEye } from './requires';
 export { APP_VARIABLES, checkVariable, findVariable } from './variables';
+export { DRIVE_VIEWS, driveProblems, readDriveDeclaration } from './drive';
+export type { DriveDeclaration, DriveFileList, DriveFolderList, DriveTreeEntry } from './drive';

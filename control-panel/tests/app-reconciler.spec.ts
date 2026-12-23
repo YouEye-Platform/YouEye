@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
+import * as asyncHooks from 'node:async_hooks';
 import ts from 'typescript';
 
 import {
@@ -149,6 +150,11 @@ function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: 
       return { ok: true, status: 200 };
     },
     require(id: string) {
+      if (id === 'node:async_hooks') return asyncHooks;
+      if (id.endsWith('incus/container-ip')) return {
+        forgetLeasesExcept() {},
+        runningInstanceAddress: async () => ({ address: '10.0.0.2', kept: false }),
+      };
       if (id.endsWith('update-admission')) return {
         isAppHeld: () => f.world.held, isAppHeldByCaller: () => false, isAppUpdateReserved: () => f.world.reserved,
         withAppLifecycle() { calls.lifecycle += 1; throw new Error('the prober took the lifecycle lock'); },
@@ -175,6 +181,9 @@ function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: 
       if (id.endsWith('incus/server')) return {
         async incusRequest(method: string, route: string) {
           if (method !== 'GET') { calls.incusWrites += 1; throw new Error('the prober changed a container'); }
+          if (route === '/1.0/instances?recursion=1') {
+            return { metadata: [...f.containers].map(([name, status]) => ({ name, status })) };
+          }
           return { metadata: { status: f.containers.get(route.split('/')[3]) } };
         },
         async execShell() { return { exitCode: 0, stdout: '' }; },
@@ -871,6 +880,45 @@ test("the queue's work is nobody's operation: no user wait, no abort signal, no 
   } finally {
     external?.release();
     setAppOperationListener(undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('noWait: inside a user operation a busy app fails at once instead of being waited for', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'youeye-reconciler-'));
+  const store = new AppUpdateJournalStore(path.join(root, 'journal'));
+  // Another process holds the app.
+  const external = AppUpdateExecutorLock.acquire(path.join(store.directory, 'executors', 'app-fixture.lock'));
+  try {
+    const began = Date.now();
+    await assert.rejects(withUserOperationLockWait(() => withAppLifecycle('fixture', () => undefined, { store, automatic: true, noWait: true }),
+      { timeoutMs: 2_000 }), { name: 'AppUpdateExecutorLockBusyError' });
+    assert.ok(Date.now() - began < 500, 'not waited for');
+    // Without it the same user operation waits (here until its budget ends).
+    const waited = Date.now();
+    await assert.rejects(withUserOperationLockWait(() => withAppLifecycle('fixture', () => undefined, { store, automatic: true }),
+      { timeoutMs: 600 }));
+    assert.ok(Date.now() - waited >= 500, 'a user operation waits for a busy app');
+  } finally {
+    external.release();
+  }
+  // A System writer holding the platform gate: refused at once too.
+  const gate = AppUpdateExecutorLock.acquire(path.join(store.directory, 'core-admission.flock'));
+  try {
+    const began = Date.now();
+    await assert.rejects(withUserOperationLockWait(() => withAppLifecycle('fixture', () => undefined, { store, automatic: true, noWait: true }),
+      { timeoutMs: 2_000 }));
+    assert.ok(Date.now() - began < 500, 'the platform gate is not waited for');
+  } finally {
+    gate.release();
+  }
+  // The work runs outside the user operation's wait, so the locks it takes (an app network's) do not wait either.
+  const waitStore = (globalThis as Record<symbol, { getStore(): unknown }>)[Symbol.for('youeye.lifecycle-lock-wait')];
+  try {
+    const inside = await withUserOperationLockWait(() => withAppLifecycle('fixture', () => waitStore.getStore(), { store, automatic: true, noWait: true }),
+      { timeoutMs: 2_000 });
+    assert.equal(inside, undefined);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

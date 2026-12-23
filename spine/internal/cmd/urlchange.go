@@ -77,6 +77,11 @@ func streamURLChange(path string, payload interface{}) error {
 	var failure error
 	var newURL string
 
+	// A change is not sent twice (a dropped connection does not say whether it was done), so a Control Panel restart
+	// the last change asked for, which Spine holds until app work has ended, is waited for first: made while this
+	// change runs, it would cut it off.
+	controlClient.AwaitOwedRestart()
+
 	err := controlClient.PostSSEJSON(path, payload, func(raw string) {
 		if raw == "[DONE]" {
 			return

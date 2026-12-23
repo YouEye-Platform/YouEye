@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 import { join } from 'node:path';
 import ts from 'typescript';
 import * as updateStages from '../../src/lib/market/update-stages';
+import * as householdLines from '../../src/lib/market/household-lines';
 
 const SRC = join(import.meta.dirname, '../../src');
 
@@ -50,8 +51,9 @@ export function loadSource(file: string, require: (name: string) => unknown, glo
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const exports: any = {};
-  // The update stages' names and texts are plain data: every loaded module gets the real ones.
+  // The update stages' names and texts, and the household folder lines, are plain data: every loaded module gets the real ones.
   const resolve = (name: string) => /(^|\/)update-stages$/.test(name) ? updateStages
+    : /(^|\/)household-lines$/.test(name) ? householdLines
     : isOperations(file, name) ? operationsFor(require, name) : require(name);
   new Function('require', 'exports', ...Object.keys(globals), output)(resolve, exports, ...Object.values(globals));
   return exports;
@@ -104,6 +106,7 @@ export function fakeIncus() {
   const volumes = new Map<string, FakeVolume>();
   const stuck = new Set<string>();
   const refused = new Set<string>();
+  const trackDevices = new Set<string>();
   /**
    * Set to refuse an instance PUT (true: Incus answers with an error), or to answer one as Incus does while another
    * operation holds the instance (`busy`: the operation fails, nothing changes).
@@ -203,6 +206,8 @@ export function fakeIncus() {
       }
     }
     if (parts[0] === 'storage-pools') {
+      if (method === 'GET' && parts[2] === 'resources') return ok({ space: { total: 1024 ** 4, used: 1024 ** 3 } });
+      if (method === 'GET' && !parts[2]) return ok({ status: 'Created' });
       if (method === 'POST' && parts[3] === 'custom' && !parts[4]) {
         if (volumes.has(body.name)) return { type: 'error', error_code: 409, status_code: 409, error: 'exists' };
         log.push(`create-volume:${body.name}`);
@@ -212,6 +217,11 @@ export function fakeIncus() {
       }
       const volume = volumes.get(parts[4]);
       if (!volume) return notFound;
+      if (volume.config['user.youeye.kind'] === 'app-update-staging' || trackDevices.has(volume.name)) {
+        volume.used_by = [...instances.values()].filter(instance => Object.values(instance.expanded_devices)
+          .some(d => d.type === 'disk' && d.source === volume.name && d.pool === parts[1]))
+          .map(instance => '/1.0/instances/' + instance.name);
+      }
       if (parts[5] === 'state') return ok({ usage: { used: volume.usage ?? 1024 * 1024 * 1024 } });
       if (method === 'DELETE' && !parts[5]) {
         if (volume.used_by.length) return { type: 'error', error_code: 400, status_code: 400, error: 'in use' };
@@ -230,7 +240,7 @@ export function fakeIncus() {
         if (method === 'DELETE') { volume.snapshots.delete(parts[6]); return ok(); }
         return ok({ name: parts[6], description: snapshot.description, config: volume.config, content_type: 'filesystem', used_by: [] });
       }
-      if (method === 'GET') return ok({ ...structuredClone({ ...volume, snapshots: undefined, data: undefined }) });
+      if (method === 'GET') return ok({ type: 'custom', ...structuredClone({ ...volume, snapshots: undefined, data: undefined }) });
       if (body.restore) {
         log.push(`restore:${volume.name}`);
         volume.data = volume.snapshots.get(body.restore)!.data;
@@ -239,7 +249,7 @@ export function fakeIncus() {
     }
     throw new Error(`fake Incus: ${method} ${url}`);
   }
-  return { instances, volumes, stuck, refused, faults, clock, log, addInstance, addVolume, incusRequest, appStops, imageMetadata, metadataReads, warnings, events };
+  return { instances, volumes, trackDevices, stuck, refused, faults, clock, log, addInstance, addVolume, incusRequest, appStops, imageMetadata, metadataReads, warnings, events };
 }
 
 /** An OCI app container's config as Incus keeps it: its app runs under LXC's init unless `entrypoint` is an init. */
@@ -351,6 +361,8 @@ export function loadUpdateProvider(incus: ReturnType<typeof fakeIncus>, stubs: R
     '@/lib/apps/container-readiness': loadSource('lib/apps/container-readiness.ts', () => ({})),
     './update-journal': journal,
     './update-inventory': inventory,
+    '../bridges/environment': loadSource('lib/bridges/environment.ts', () => ({})),
+    '../bridges/store': { getBridgesForApp: async () => [] },
     './update-database-move': loadSource('lib/market/update-database-move.ts', (name) => name === './update-inventory' ? inventory : {}),
     // A rollback deletes the secrets its update generated; none here unless a test stubs it.
     './manifest-secrets': { removeGeneratedSecrets: async () => [] },
@@ -359,6 +371,9 @@ export function loadUpdateProvider(incus: ReturnType<typeof fakeIncus>, stubs: R
     // And the YouEye ID client's back-channel logout URI it set: the real module, which writes nothing unless the
     // journal names its step and the plan holds the URI from before.
     './update-sso': loadSource('lib/market/update-sso.ts', () => ({})),
+    // And sign-in it added or the issuer kind it changed: the real module, which undoes nothing unless the journal
+    // names its steps.
+    './update-sign-in': loadSource('lib/market/update-sign-in.ts', () => ({})),
     // A restore asks Spine to clear the failed instance's path before its rename: logged as `leftover:<pool>/<name>`,
     // nothing there unless a test stubs it.
     '@/lib/spine/client': fakeSpineLeftover(incus),

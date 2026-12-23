@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 
 const nativeRequire = createRequire(import.meta.url);
 const modules = new Map();
@@ -19,9 +20,12 @@ function loadTypeScript(url) {
   return exports;
 }
 
-function notifications({ session = null, serviceUser = null, permission = false, bridge = false, inbox = [], surfaces = {}, off = [] } = {}) {
+function notifications({ session = null, serviceUser = null, permission = false, bridge = false, inbox = [], surfaces = {}, off = [], drivePages = null, unread = 0 } = {}) {
   const calls = [];
   const mocks = {
+    "@/lib/drive-pages": loadTypeScript(new URL("../src/lib/drive-pages.ts", import.meta.url)),
+    "@/lib/db/queries/drive-pages": { getDrivePages: async () => null },
+    "@/db": {}, "@/db/schema": {}, "drizzle-orm": {},
     'next/server': { NextResponse: { json: (body, init) => Response.json(body, init) } },
     '@/lib/auth': { getSession: async () => session },
     '@/lib/auth/service': { resolveServiceAuth: async () => serviceUser },
@@ -32,7 +36,7 @@ function notifications({ session = null, serviceUser = null, permission = false,
     },
     '@/lib/db/queries/notifications': {
       getUserNotifications: async id => { calls.push(['read', id]); return inbox; },
-      getUnreadCount: async () => 0,
+      getUnreadCount: async id => { if (drivePages) calls.push(['unread', id]); return unread; },
       getNotificationCount: async () => 0,
       getNotificationGroupCounts: async () => ({}),
       createNotification: async data => { calls.push(['create', data]); return data; },
@@ -44,6 +48,11 @@ function notifications({ session = null, serviceUser = null, permission = false,
       getNotificationSurfaceMap: async () => surfaces,
       getAppMetaMap: async () => ({}),
     },
+    '@/lib/db/queries/drive-pages': { getDrivePages: async () => drivePages },
+    '@/lib/drive-pages': loadTypeScript(new URL('../src/lib/drive-pages.ts', import.meta.url)),
+    '@/db': { db: { select: () => ({ from: () => ({ where: subject => ({ limit: async () => [{ id: `user-of-${subject}` }] }) }) }) } },
+    '@/db/schema': { users: { id: 'id', identityId: 'identity_id' } },
+    'drizzle-orm': { eq: (_column, value) => value },
     '@/lib/surfaces/app-url': loadTypeScript(new URL('../src/lib/surfaces/app-url.ts', import.meta.url)),
     '@/lib/rate-limit': {
       checkRateLimit: () => ({ allowed: true }),
@@ -230,4 +239,19 @@ test('GET says which apps the person turned off (the menu offers Turn on for the
   const { handlers } = notifications({ session: { userId: 'browser-user' }, off: ['notes'] });
   const body = await (await handlers.GET(request('GET', undefined, {}, false))).json();
   assert.deepEqual([...body.notifications_off], ['notes']);
+});
+
+test("Drive's own server reads the unread count of a person on its list with its key, and nothing else", async () => {
+  const drivePages = { keySha256: createHash('sha256').update('drive-key-0123456789').digest('hex'), subjects: ['anna'], origin: 'https://drive.home.example' };
+  const ask = async (key, subject) => {
+    const app = notifications({ drivePages, unread: 3, permission: true });
+    const res = await app.handlers.GET(request('GET', undefined, { 'X-YouEye-App': 'drive', 'X-YouEye-User': subject, Authorization: `Bearer ${key}` }));
+    return { status: res.status, body: await res.json(), calls: app.calls };
+  };
+  const given = await ask('drive-key-0123456789', 'anna');
+  assert.deepEqual([given.status, given.body, given.calls], [200, { unread_count: 3 }, [['unread', 'user-of-anna']]]);
+  for (const [key, subject] of [['wrong-key-0123456789', 'anna'], ['drive-key-0123456789', 'ben']]) {
+    const refused = await ask(key, subject);
+    assert.deepEqual([refused.status, refused.calls], [403, []], `${key} ${subject}`);
+  }
 });

@@ -23,6 +23,9 @@ const AFTER_SETUP_READ = [
   '/api/setup/home-dns',
   // A wizard that lost its progress stream reads retained status across the Control Panel restart.
   '/api/setup/status',
+  // The apps picked while the box set itself up (and their icons): the picker stays once the server is ready, and
+  // /setup-complete says what installs next.
+  '/api/setup/app-picks',
   '/api/branding/favicon',
   '/reset-owner', '/settings/reset-owner',
 ];
@@ -34,6 +37,8 @@ const AFTER_SETUP_WRITE = [
   '/settings/api/auth/reset-owner', '/api/auth/reset-owner',
   // The "upload a certificate" choice installs it after provisioning marked setup complete.
   '/api/tls/upload',
+  // The picker stays open once the server is ready (PUT), and Continue passes the picks on (POST …/confirm).
+  '/api/setup/app-picks',
 ];
 
 function matches(pathname: string, entries: string[]): boolean {

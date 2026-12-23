@@ -115,6 +115,7 @@ function dateTime(value: string | number | Date): string {
   const [mError, setMError] = useState("");
   const [mEmailHeld, setMEmailHeld] = useState("");
   const [deleteArmed, setDeleteArmed] = useState(false);
+  const [deleteHome, setDeleteHome] = useState(false);
   const [removeUntil, setRemoveUntil] = useState("");
 
   // Removed people: Restore, Remove now
@@ -142,6 +143,16 @@ function dateTime(value: string | number | Date): string {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Who has Time Machine backups; null while that isn't known (the removal questions then say it for anyone).
+  const [backedUp, setBackedUp] = useState<string[] | null>(null);
+  useEffect(() => {
+    fetch("/settings/api/drive", { cache: "no-store" }).then(async response => {
+      const disks = response.ok ? (await response.json()).time_machine?.disks : null;
+      if (Array.isArray(disks)) setBackedUp(disks.map(disk => disk.person));
+    }).catch(() => undefined);
+  }, []);
+  const mayHaveBackups = (user: IdentityUser) => !backedUp || backedUp.includes(userId(user));
 
   async function mutationHeaders() {
 	const response = await fetch("/settings/api/auth/csrf", { cache: "no-store" });
@@ -288,7 +299,8 @@ function dateTime(value: string | number | Date): string {
     try {
 	  const headers = await mutationHeaders();
 	  // Always keeping what apps hold for them: Restore hands it back, and without it nearly every removal is refused.
-	  const res = await fetch(`/api/people/${userId(manage)}?retainData=true`, { method: "DELETE", headers });
+	  // Their Home in Drive is kept until an admin deletes it, unless the admin ticks it to go with the removal.
+	  const res = await fetch(`/api/people/${userId(manage)}?retainData=true${deleteHome ? "&deleteHome=true" : ""}`, { method: "DELETE", headers });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || translateInterface("m7a91db72b733"));
       setManage(null);
       setNotice("");
@@ -302,6 +314,7 @@ function dateTime(value: string | number | Date): string {
 
   function armRemove() {
     setRemoveUntil(dateTime(Date.now() + REMOVAL_GRACE_MS));
+    setDeleteHome(false);
     setDeleteArmed(true);
   }
 
@@ -444,6 +457,7 @@ function dateTime(value: string | number | Date): string {
                       )}
                     </div>
                   </div>
+                  {armed && mayHaveBackups(user) && <p className="text-sm">{settingsServer("people.removeBackup")}</p>}
                   {armed && <p className="text-sm">{settingsServer("people.removeNowConfirm", {name})}</p>}
                   {user.removalError && (
                     <p className="text-[13px] text-destructive">{settingsServer("people.removalWaiting", {reason: user.removalError})}</p>
@@ -599,7 +613,13 @@ function dateTime(value: string | number | Date): string {
             {deleteArmed && (
               <div className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3">
                 <p className="text-sm font-medium">{translateInterface("maf102679b073")}</p>
+                {mayHaveBackups(manage) && <p className="text-sm">{settingsServer("people.removeBackup")}</p>}
                 <p className="text-sm">{settingsServer("people.removeConfirm", {name: manage.name || manage.username, date: removeUntil})}</p>
+                <div className="flex items-start gap-3">
+                  <Switch id="m-delete-home" checked={deleteHome} onCheckedChange={setDeleteHome} disabled={mBusy} />
+                  <Label htmlFor="m-delete-home" className="text-sm font-normal leading-snug">
+                    {settingsServer("people.removeDeleteHome")}</Label>
+                </div>
                 <div className="flex justify-end gap-2">
                   <Button variant="ghost" size="sm" onClick={() => setDeleteArmed(false)} disabled={mBusy}>
                     {translateInterface("m19766ed6ccb2")}</Button>

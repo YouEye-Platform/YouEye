@@ -34,7 +34,7 @@ function release(assets = [IMAGE, JSON_ASSET]): VerifiedProductRelease {
 
 test('the system bridge answers the identity name with Caddy and keeps it across subnets', () => {
   const first = systemDnsmasq('server=10.9.9.9', '10.1.2', 'ID.Example.Test');
-  assert.match(first, /^host-record=youeye-caddy\.youeye,10\.1\.2\.13\n/);
+  assert.match(first, /^host-record=youeye-api\.youeye,10\.1\.2\.19\nhost-record=youeye-caddy\.youeye,10\.1\.2\.13\n/);
   assert.match(first, /\nhost-record=id\.example\.test,10\.1\.2\.13\nserver=10\.9\.9\.9$/);
   assert.equal(systemDnsmasq(first, '10.1.2'), first, 'a write without a name keeps the record');
   const moved = systemDnsmasq(first, '10.7.8');

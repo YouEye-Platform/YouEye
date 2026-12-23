@@ -49,15 +49,32 @@ CREATE TABLE IF NOT EXISTS admission_clients (
   installation_id uuid REFERENCES admission_policies(installation_id) ON DELETE RESTRICT,
   platform_access boolean NOT NULL DEFAULT false,
   CHECK ((installation_id IS NULL) = platform_access),
-  CHECK (NOT platform_access OR client_id IN ('youeye-control','youeye-ui'))
+  CHECK (NOT platform_access OR client_id IN ('youeye-control','youeye-ui','youeye-drive'))
 );
+-- Drive's pages (youeye-drive) sign everyone in as the dashboard does: a box made before them has the narrower
+-- platform check, which is widened once (a check naming youeye-control and not youeye-drive is the old one).
+DO $$
+DECLARE old_check text;
+BEGIN
+  FOR old_check IN SELECT conname FROM pg_constraint
+    WHERE conrelid = 'admission_clients'::regclass AND contype = 'c'
+      AND pg_get_constraintdef(oid) LIKE '%youeye-control%' AND pg_get_constraintdef(oid) NOT LIKE '%youeye-drive%'
+  LOOP
+    EXECUTE format('ALTER TABLE admission_clients DROP CONSTRAINT %I', old_check);
+  END LOOP;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'admission_clients'::regclass AND contype = 'c'
+      AND pg_get_constraintdef(oid) LIKE '%youeye-drive%') THEN
+    ALTER TABLE admission_clients ADD CONSTRAINT admission_clients_platform_client
+      CHECK (NOT platform_access OR client_id IN ('youeye-control','youeye-ui','youeye-drive'));
+  END IF;
+END $$;
 INSERT INTO admission_clients (client_id, platform_access)
-SELECT client_id, true FROM identity_clients WHERE client_id IN ('youeye-control','youeye-ui')
+SELECT client_id, true FROM identity_clients WHERE client_id IN ('youeye-control','youeye-ui','youeye-drive')
 ON CONFLICT (client_id) DO NOTHING;
 CREATE OR REPLACE FUNCTION admission_platform_client_added()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF NEW.client_id IN ('youeye-control','youeye-ui') THEN
+  IF NEW.client_id IN ('youeye-control','youeye-ui','youeye-drive') THEN
     INSERT INTO admission_clients (client_id, platform_access)
       VALUES (NEW.client_id, true) ON CONFLICT (client_id) DO NOTHING;
   END IF;

@@ -94,8 +94,11 @@ type RestartWait struct {
 	// Coming reports that the Control Panel is restarting or starting (a restart waits or runs, its container is
 	// starting, the box has just started). When it says no, a Control Panel that does not answer fails as before.
 	Coming func() bool
-	Say    func()
-	Sleep  func(time.Duration)
+	// Owed reports that a restart is asked for and not made yet (Spine holds it until app work has ended): a request
+	// that is not sent twice waits for it first (AwaitOwedRestart), so the restart does not cut it off. nil: never.
+	Owed  func() bool
+	Say   func()
+	Sleep func(time.Duration)
 }
 
 // RestartWaitLine is what the CLI prints once when it waits for the Control Panel.
@@ -117,6 +120,44 @@ func (w *RestartWait) pause() {
 		return
 	}
 	time.Sleep(poll)
+}
+
+// AwaitOwedRestart waits, before a request that is not sent twice (an address change), for a Control Panel restart
+// that is asked for and not made yet: up to Limit for it to be made, then for the Control Panel to answer again. It
+// reports whether no restart is owed any more; when one still is at the limit, the caller sends all the same (the
+// Control Panel refuses a change while its restart is owed, before anything moves).
+func (c *Client) AwaitOwedRestart() bool {
+	w := c.restartWait
+	if w == nil || w.Owed == nil || !w.Owed() {
+		return true
+	}
+	c.sayWaiting()
+	limit := w.Limit
+	if limit <= 0 {
+		limit = 3 * time.Minute
+	}
+	deadline := time.Now().Add(limit)
+	for w.Owed() {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		w.pause()
+	}
+	if !c.ping() {
+		c.awaitRestart(true)
+	}
+	return true
+}
+
+// sayWaiting calls Say the first time this client waits.
+func (c *Client) sayWaiting() {
+	c.mu.Lock()
+	say := !c.said
+	c.said = true
+	c.mu.Unlock()
+	if say && c.restartWait != nil && c.restartWait.Say != nil {
+		c.restartWait.Say()
+	}
 }
 
 // AwaitRestart waits for a Control Panel that does not answer while it restarts or starts, and reports whether it
@@ -144,13 +185,7 @@ func (c *Client) awaitRestart(upIsRetry bool) bool {
 			return false
 		}
 	}
-	c.mu.Lock()
-	say := !c.said
-	c.said = true
-	c.mu.Unlock()
-	if say && w.Say != nil {
-		w.Say()
-	}
+	c.sayWaiting()
 	limit := w.Limit
 	if limit <= 0 {
 		limit = 3 * time.Minute

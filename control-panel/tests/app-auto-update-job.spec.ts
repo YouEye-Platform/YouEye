@@ -249,7 +249,7 @@ test('held when the catalog says a person is needed: one notice, never tried aga
 });
 
 test('held when the update needs the owner (inputs, setup files, another source)', async () => {
-  for (const code of ['input-required', 'setup-changed', 'source-changed']) {
+  for (const code of ['input-required', 'setup-changed', 'source-changed', 'folders-widened', 'folders-refused']) {
     const { w, tick } = world({ results: { memos: [{ kind: 'held', code }] } });
     assert.equal(await tick(), 'held:memos');
     assert.equal(w.state.apps.memos.outcome, 'held');

@@ -35,7 +35,7 @@ export function PlatformOverlayFrame({
   mode?: "light" | "dark";
   isAdmin?: boolean;
   /** Opened with Ctrl+K / Cmd+K: the drawer puts the cursor in its search. */
-  focus?: "search";
+  focus?: "search" | "none";
   onClose: () => void;
   onOpenLauncher?: () => void;
   /** Ctrl+K / Cmd+K pressed inside an overlay: open the drawer with the cursor in its search. */

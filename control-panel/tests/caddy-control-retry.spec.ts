@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { controlPanelDials, ensureReloadSettings, getConfig, setConfig } from '../src/lib/caddy/client';
+import { controlPanelDials, ensureReloadSettings, getConfig, setConfig, syncDriveWebRoute } from '../src/lib/caddy/client';
 import {
   applyControlPanelRetry,
   applyProxyStreamCloseDelay,
@@ -256,5 +256,36 @@ test('every proxy keeps its streams 10 minutes through a reload; a forward-auth 
     await setConfig(config());
     assert.equal(handler(current(), 'ui').stream_close_delay, '10m');
     assert.equal(forwardAuth(current())[1].stream_close_delay, '10m');
+  });
+});
+
+test('Drive\'s keeper brings only the drive.<domain> route up to date, and writes nothing when it is right', async () => {
+  const start = config();
+  start.apps!.http!.servers!.srv0.routes!.unshift({ '@id': 'youeye-drive-dav-route', match: [{ host: ['box.test'], path: ['/dav', '/dav/*'] }], handle: [proxy('10.45.18.20:8090')], terminal: true });
+  await withCaddy(start, true, async (current, writes) => {
+    const web = () => current().apps!.http!.servers!.srv0.routes!.find(route => route['@id'] === 'youeye-drive-web-route');
+    const dav = () => current().apps!.http!.servers!.srv0.routes!.find(route => route['@id'] === 'youeye-drive-dav-route');
+    await setConfig(await getConfig());
+    const davBefore = JSON.stringify(dav());
+    // The app that held drive.<domain> is gone: the route comes.
+    assert.equal(await syncDriveWebRoute('box.test', '10.45.18.20:8092'), true);
+    assert.deepEqual(web()?.match, [{ host: ['drive.box.test'] }]);
+    assert.equal(JSON.stringify(dav()), davBefore, 'WebDAV kept as it was');
+    assert.ok(JSON.stringify(current().apps?.tls ?? {}).includes('drive.box.test'));
+    const after = writes();
+    assert.equal(await syncDriveWebRoute('box.test', '10.45.18.20:8092'), false);
+    assert.equal(writes(), after);
+    // An app takes the address: the route goes.
+    assert.equal(await syncDriveWebRoute('box.test', null), true);
+    assert.equal(web(), undefined);
+    assert.equal(JSON.stringify(dav()), davBefore);
+    assert.equal(await syncDriveWebRoute('box.test', null), false);
+    // Taking it away goes by its id, with no domain (the keeper's call when the box has none): no empty certificate.
+    assert.equal(await syncDriveWebRoute('box.test', '10.45.18.20:8092'), true);
+    assert.equal(await syncDriveWebRoute('', null), true);
+    assert.equal(web(), undefined);
+    assert.equal(JSON.stringify(dav()), davBefore);
+    assert.equal(JSON.stringify(current().apps?.tls ?? {}).includes('""'), false);
+    await assert.rejects(syncDriveWebRoute('', '10.45.18.20:8092'));
   });
 });

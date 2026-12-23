@@ -1,3 +1,4 @@
+import { combinedPinProblem } from './app-format/oci';
 import { updateDigest } from './update-workspace';
 import { parseOCIImage } from '@/lib/incus/snapshot';
 
@@ -29,6 +30,8 @@ function retrying(request: typeof fetch, delays = [2_000, 5_000]): typeof fetch 
 /** A public registry repository: its reads authenticate once (a pull-only token kept in memory) and are retried. */
 function openRegistry(image: string, fetchImpl: typeof fetch, retryDelays?: number[]) {
   const request = retrying(fetchImpl, retryDelays);
+  const problem = combinedPinProblem(image);
+  if (problem) throw new Error(problem);
   const parsed = parseOCIImage(image);
   const origin = new URL(parsed.server);
   if (origin.protocol !== 'https:' || origin.username || origin.password) throw new Error('OCI update source must use credential-free HTTPS');
@@ -126,7 +129,7 @@ export function boxOCIArchitecture(arch: string = process.arch): string {
  * What an image's configuration says about the container it runs: its `VOLUME`s and its environment (`Env`); and
  * `compressedBytes`, the sum of its layers' sizes in the registry (what a download of it fetches).
  */
-export type OCIImageConfig = { volumes: string[]; env: Record<string, string>; compressedBytes: number };
+export type OCIImageConfig = { user?: string; volumes: string[]; env: Record<string, string>; compressedBytes: number };
 
 /**
  * An image's configuration for this box's architecture: from an index the linux manifest of that architecture, then
@@ -151,7 +154,7 @@ export async function readOCIImageConfig(image: string, options: {
   const digest = manifest.config?.digest;
   if (!digest) throw new Error('The image manifest names no configuration');
   const config = JSON.parse((await registry.blob(digest, 1024 * 1024)).toString()) as {
-    config?: { Volumes?: Record<string, unknown> | null; Env?: unknown };
+    config?: { User?: unknown; Volumes?: Record<string, unknown> | null; Env?: unknown };
   };
   const env: Record<string, string> = {};
   for (const entry of Array.isArray(config.config?.Env) ? config.config.Env : []) {
@@ -162,7 +165,8 @@ export async function readOCIImageConfig(image: string, options: {
   }
   const compressedBytes = (manifest.layers ?? []).reduce((sum, layer) => sum
     + (typeof layer.size === 'number' && Number.isSafeInteger(layer.size) && layer.size > 0 ? layer.size : 0), 0);
-  return { volumes: Object.keys(config.config?.Volumes ?? {}).sort(), env, compressedBytes };
+  const user = config.config?.User;
+  return { ...(typeof user === 'string' && user ? { user } : {}), volumes: Object.keys(config.config?.Volumes ?? {}).sort(), env, compressedBytes };
 }
 
 /** The `VOLUME`s an image declares (`readOCIImageConfig`). */

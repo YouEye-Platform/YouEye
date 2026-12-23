@@ -3,6 +3,24 @@
 The home is the dashboard's first page (`ui/src/app/page.tsx`): a wallpaper with widgets on it. Each person has
 their own; nobody else on the box sees or changes it.
 
+## Show me around
+
+After onboarding, a new person gets a short welcome on Home. **Show me** points out the apps, Drive,
+Market and Settings, and the account and notifications. It tells an administrator that AI is set up in
+Settings. Each person sees only the controls and apps available on their screen. On a phone, Search opens
+the sheet with Settings and, for an administrator, the Market. On a computer the nine dots open the drawer.
+If the apps are still loading, the welcome leaves out the number of stops. The dots on
+each stop show how many there are. The light follows its target while a stop is open, also when an install ends and
+moves the tiles, and a Drive tile below the edge of a short screen is scrolled into view first.
+
+Use Next and Back or the right and left arrows to move. **Not now**, **Skip** and Esc leave a brief reminder.
+Choose **Show me around** under your picture to see the walkthrough again. The same menu in Settings,
+the Market and the apps opens Home at `/?walkthrough=1`. The page removes that parameter as it starts.
+
+The dashboard records the first welcome per person in `users.walkthrough_seen_at` through the signed-in,
+same-origin `POST /api/v1/me/walkthrough-seen`. The update sets it for existing people so they can start
+the walkthrough from the menu whenever they want without an automatic invitation.
+
 ## Changing it
 
 **On a computer:** the brush at the top left of the home (Edit home). A toolbar takes its place: **Add widget**,
@@ -75,6 +93,13 @@ click adds the widget at the first free place on the home (a notice says so), or
 it should go. Up to six app widgets run live in the gallery at a time, only while they are on screen. **On a
 phone** each widget shows at its real size, with its sizes (Small, Medium, Large, Strip) to choose from, and Add.
 
+**Drive** (`ui/src/components/widgets/drive-widget.tsx`) shows the person's Home in [Drive](drive.md) with the space
+used of its limit, and opens Drive's pages. The dashboard asks only where Drive is (`GET /api/v1/drive`: the
+address the Control Panel told it, `https://drive.<domain>`); the numbers come from Drive itself (`GET https://drive.<domain>/api/usage`,
+with Drive's own sign-in, which the browser sends on the box's domain). Before the person has opened Drive once there
+is no Drive sign-in yet, so the widget shows "Open your files" without numbers. The gallery draws it with sample
+numbers.
+
 ## Live wallpapers and the battery
 
 One frame governor (`ui/src/components/backgrounds/governor.ts`) runs every live wallpaper:
@@ -87,6 +112,20 @@ One frame governor (`ui/src/components/backgrounds/governor.ts`) runs every live
 
 Nothing turns a wallpaper off by itself apart from those two settings.
 
+## Your apps installing
+
+While the box installs apps (the ones picked during setup, [control-panel.md](control-panel.md#apps-picked-during-setup),
+or ones added from the Market), an admin's home shows **Your apps**: one status line ("Installing Immich. Then
+Jellyfin and Vaultwarden. 1 of 3 ready."), a tile per app (Waiting, Installing with a spinner, Open once it is
+done) and, for an install that failed, "Couldn't install Kavita: <reason>" with a link to its Market page and a ×
+that dismisses it (remembered in that browser); installing the app again clears it too. When the queue holds the next install, the line says why: "Waiting
+for the backup to finish", the system update, the server finishing its start, or an address change. On a phone the
+row sits above the pages, so no tile is covered (the pages get the room left and scroll down to their last rows while
+it shows; every tile keeps its place), and a long row scrolls in itself; on a computer it is a card in the bottom right
+corner. It is hidden while editing the home, and goes once nothing waits or runs and no failure is
+left: installed apps are then normal tiles and in the drawer. Members see nothing of it. Updates are not shown
+here (they have their own pages in Settings).
+
 ## For developers
 
 | What | Where |
@@ -96,3 +135,4 @@ Nothing turns a wallpaper off by itself apart from those two settings.
 | A wallpaper | a painter (`painter.ts`): `frame(t, dt)`, `resize()`, `click(x, y)`; it never listens to events or schedules frames. Register it in `index.ts` and `background-config.ts`, and give it a name and description in every language (`wallpapers.<id>` in `ui/messages/`). |
 | Your own photo | `POST /api/v1/user-assets/upload` with `type=wallpaper` (`ui/src/lib/wallpaper-upload.ts`), served from `/user-assets/<person>/wallpaper-…` to its owner only. |
 | The weather | `GET /api/v1/home/weather` asks the person's Weather app for `current-conditions` at its `/api/inter-app/provide`, with a one-use ticket (`X-YouEye-Inter-App-Ticket`, one minute) that the app redeems at `POST /api/apps/v1/inter-app-ticket` with its app credential to learn whose request it is. An app that does not know the request (`400 Unknown request_type`, or `401` from a Weather that cannot take a ticket) counts as an older Weather. The app is found through Caddy's admin API (`ui/src/lib/caddy-upstreams.ts`). |
+| The install row | The Control Panel sends a snapshot of its app queue (`control-panel/src/lib/ui/install-queue.ts`) over the UI bridge to `POST /api/v1/apps/install-queue` (bridge token only; an app's headers with it are refused) on every change of the lane (`onAppLaneChange` in `lib/market/app-queue.ts`: queued, started, ended, held or let go), after an app is removed, and once at its start; a failed send is logged and sent again 30 seconds later (up to ten times), and never touches a job. The snapshot (`youeye.install-queue/1`): install and bundle jobs that wait or run and those that ended in the last hour (an app removed since its install is left out), each with id, app id, name, the Market picture as a data URL under 64 KB (from the official Market; bundles have none), state, place and a short error, plus `blockedBy`. The dashboard keeps the newest one in memory (a snapshot of the same Control Panel run, `bootId`, with a lower `revision` is ignored; one of another run always replaces it; a dashboard restart forgets it until the next change) and `GET` serves it to admins (members 403, `ui/src/app/api/v1/apps/install-queue/route.ts`); `?boot=&revision=` of the snapshot the home has answers `{unchanged: true}` without the pictures. The row (`ui/src/components/dashboard/install-queue-row.tsx`, its view in `ui/src/lib/apps/install-queue.ts`) reads it when the home opens or comes back into view, once more 40 seconds after it opens (picks queued at the hand-off arrive a moment later), and every 5 seconds only while it shows, or after the dashboard restarted while it showed, until the Control Panel has sent the queue again; an older answer than the one it has is ignored; an install that ends sends `youeye:home-apps-changed`, and the phone's home reads its apps again. |

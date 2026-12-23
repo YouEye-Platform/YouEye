@@ -41,6 +41,18 @@ export async function containerExists(name: string): Promise<boolean> {
 }
 
 /**
+ * Whether an Incus container exists, for a choice that must not take an Incus error for "gone" (containerExists
+ * answers false then): true or false when Incus says so, else it throws.
+ */
+export async function containerPresent(name: string): Promise<boolean> {
+  const resp = await incusRequest('GET', `/1.0/instances/${name}`);
+  if (resp.status_code === 200) return true;
+  // Only Incus's own 404 is "not there": another error that says "not found" (a storage pool's) is no answer.
+  if ((resp as { error_code?: number }).error_code === 404) return false;
+  throw new Error(`Incus did not say whether ${name} exists${resp.error ? `: ${resp.error}` : ''}`);
+}
+
+/**
  * Stop and delete a platform system container before it is recreated, and wait until it is really gone. Incus
  * reports errors in the response instead of throwing; ignoring them (a stop that hadn't finished, an operation still
  * running after a hard reset) made the recreate fail with "already exists" on every retry.
@@ -193,6 +205,20 @@ export async function deployOCIContainer(
   let runtimeExtensionDevices: Record<string, Record<string, string>> = {};
   // Refused before anything is removed: only the platform's own containers restart by themselves.
   const autorestart = autorestartConfig(manifest.containerName, manifest.autorestart);
+
+  // A box set up from an offline installer has the platform's own images (PostgreSQL, Caddy, Pi-hole) among its
+  // files: use them, so first deployment needs no registry. Any other image, or a failed load, comes from its registry
+  // as before.
+  if (!manifest.imageFingerprint && !options?.owner && !options?.retainedRuntime) {
+    try {
+      const { offlineImageFingerprint } = await import('@/lib/releases/offline');
+      const fingerprint = await offlineImageFingerprint(manifest.image);
+      if (fingerprint) manifest = { ...manifest, imageFingerprint: fingerprint };
+    } catch (error) {
+      console.warn(`[oci-deployer] ${manifest.containerName}: the offline installer's image could not be used `
+        + `(${(error as Error).message}); reading ${manifest.image} from its registry`);
+    }
+  }
 
   // An app's create waits out what still runs in Incus on its name first: an earlier install cut by a Control Panel
   // restart goes on creating it, and a second create would fail "Instance is busy running a "create" operation".

@@ -22,6 +22,7 @@ import { logOperationFailure } from '@/lib/market/install-tracker';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { displayRelease } from '@/lib/version';
+import { englishFolderLine, folderLines, type HouseholdFolderView } from '@/lib/market/household-lines';
 
 const COMMITTED_PENDING = 'The new version is installed, but the app is still in maintenance: reopening it did not '
   + 'finish. Retry recovery (youeye app recover <app>); the cause is in the Control Panel log.';
@@ -48,7 +49,7 @@ const SETUP_CHANGED = 'Setup steps changed: the new version of this app, added b
  * an app already up to date shows it so when the updater marks it as numbered like YouEye (`releaseNumbering`).
  */
 export function completedMessage(result: { sharedFolders?: string[]; addedSharedFolders?: string[]; appName?: string; unchanged?: boolean;
-  moved?: boolean; manifestUpdated?: boolean; newVersion?: string; releaseNumbering?: true }): string {
+  moved?: boolean; manifestUpdated?: boolean; newVersion?: string; releaseNumbering?: true; householdFolders?: HouseholdFolderView }): string {
   if (result.moved) {
     return `Already up to date${result.newVersion ? ` (version ${displayRelease(result.newVersion)})` : ''}: it now takes its updates from its Market; nothing was downloaded or restarted.`;
   }
@@ -61,9 +62,13 @@ export function completedMessage(result: { sharedFolders?: string[]; addedShared
   }
   // A shared folder the new version started using is mounted at once (the owner's rule: at once, and it says so).
   const added = addedSharedFoldersSentence(result.appName, result.addedSharedFolders);
+  // "Jellyfin now sees Music (can't change it)": the household folders the release uses that the app did not.
+  const folders = result.householdFolders
+    ? folderLines(result.householdFolders, { internet: false }).map((line) => `${englishFolderLine(line, result.appName || 'The app', 'update')}.`) : [];
   const sharedFolders = result.sharedFolders;
   const parts = [
     ...(added ? [added] : []),
+    ...folders,
     ...(sharedFolders?.length ? [`Shared folders (${sharedFolders.join(', ')}) are used in place and never rolled back.`] : []),
   ];
   // Said plainly: the update kept the app's data (a failed one is rolled back to its restore point).
@@ -103,6 +108,8 @@ function publicUpdateFailure(code: unknown): string {
   if (code === 'source-not-accepted') return 'Update blocked: this app comes from a Market source you have not accepted. Accept the source first (youeye market accept <source>).';
   if (code === 'source-unavailable') return 'Update blocked: this app\'s Market source is turned off or no longer configured. Choose a source for it on the app\'s page (or: youeye app source <app> <market id>).';
   if (code === 'not-in-market') return 'No update source: this native app is not in its Market; it keeps running as it is.';
+  if (code === 'draft-needs-request') return 'Update not started: a newer draft is installed only when its AI agent asks to update it and you allow it on the box (Settings → Keys and access). Nothing was changed.';
+  if (code === 'app_changed') return 'Update not started: the app changed since its update was allowed. Nothing was changed.';
   if (code === 'source-changed') return 'Update blocked: this app\'s Market source now points at another market than the app was installed from. Switch the app to that source on its page if you want its updates from there.';
   return 'Update failed. Check the operation status.';
 }
@@ -114,6 +121,7 @@ function publicUpdateFailure(code: unknown): string {
  */
 export function resultFailureMessage(result: { errorCode?: string; error?: string; operationId?: string },
   operation: { rolledBack: boolean; id: string; committed?: boolean; recoveryRequired?: boolean } | null): string {
+  if (result.errorCode === 'config-unreadable' && !result.operationId && result.error) return result.error;
   const own = operation && operation.id === result.operationId ? operation : null;
   if (result.errorCode === 'recovery_required' || own?.recoveryRequired
     || (own && !own.rolledBack && own.committed === false)) return RECOVERY_REQUIRED;
@@ -211,11 +219,15 @@ function thrownCode(error: unknown): string | null {
 export interface UpdateJobRequest {
   appId: string;
   allowSetup?: boolean;
+  /** The admin allows a release that widens what the app sees of the household folders (`folders-widened`). */
+  allowFolders?: boolean;
   inputs?: Record<string, string>;
   /** The night's updates: only this version, else nothing changes (`version-changed`). */
   expectVersion?: string;
   /** The GPU switch (`app-gpu.ts`): the installed release set up again with it. */
   gpu?: boolean;
+  /** Only this manifest of the app's source (the one the person allowed for their AI agent), else nothing changes. */
+  expectManifestDigest?: string;
 }
 
 /** One SSE frame of an update stream (`event: update`). */
@@ -278,6 +290,21 @@ function settleResult(appId: string, result: Awaited<ReturnType<typeof updateMar
       { body: { status: 'error', code: 'setup-changed', error: message, message, setups: result.setups ?? [] }, status: 409 },
       { success: false, errorCode: 'setup-changed', message, operationId });
   }
+  if (result.errorCode === 'folders-widened' || result.errorCode === 'folders-refused') {
+    // Nothing was changed: a release that wants more of the household folders waits for the admin (allowFolders); one
+    // the folders refuse says why. `manifestDigest` is what the allowed update asks for (expectManifestDigest).
+    const code = result.errorCode;
+    const message = forApp(result.error ?? 'This version wants more of the household folders', appId);
+    const folders = {
+      ...(result.householdFolders ? { householdFolders: result.householdFolders } : {}),
+      ...(result.manifestDigest ? { manifestDigest: result.manifestDigest } : {}),
+      ...(result.householdRefusals ? { householdRefusals: result.householdRefusals } : {}),
+    };
+    return settled(appId,
+      { stage: 'failed', message, progress: 100, extra: { code, ...folders } },
+      { body: { status: 'error', code, error: message, message, ...folders }, status: 409 },
+      { success: false, errorCode: code, message, operationId });
+  }
   if (result.errorCode === 'input-required' || result.errorCode === 'input-invalid') {
     // Nothing was changed: the app waits for the values. The message names inputs, never a value.
     const message = result.error ?? 'This version needs values from you';
@@ -292,7 +319,8 @@ function settleResult(appId: string, result: Awaited<ReturnType<typeof updateMar
     { stage: result.success ? 'completed' : 'failed', message, progress: 100 },
     { body: { status: result.success ? 'success' : 'error', message: forApp(message, appId),
       previous_version: result.previousVersion, new_version: result.newVersion },
-    status: result.success ? 200 : result.errorCode === 'operation_in_progress' || result.errorCode === 'not-in-market' ? 409 : 500 },
+    status: result.success ? 200 : result.errorCode === 'operation_in_progress' || result.errorCode === 'not-in-market'
+      || result.errorCode === 'draft-needs-request' || result.errorCode === 'app_changed' ? 409 : 500 },
     { success: result.success, errorCode: result.errorCode ?? null, message, operationId });
 }
 
@@ -356,9 +384,11 @@ export async function runUpdateJob(job: AppJobRecord, context: AppJobContext): P
     const config = {
       appId,
       allowSetup: request.allowSetup === true,
+      ...(request.allowFolders === true ? { allowFolders: true } : {}),
       ...(request.inputs && Object.keys(request.inputs).length ? { inputs: request.inputs } : {}),
       ...(typeof request.expectVersion === 'string' ? { expectVersion: request.expectVersion } : {}),
       ...(typeof request.gpu === 'boolean' ? { gpu: request.gpu } : {}),
+      ...(typeof request.expectManifestDigest === 'string' ? { expectManifestDigest: request.expectManifestDigest } : {}),
       onLocked: () => {
         value.locked = true;
         try { value.before = getAppUpdateOperation(appId)?.id ?? null; } catch { value.before = null; }
@@ -455,6 +485,7 @@ function waitingMessage(job: AppJobView): string {
   if (job.blockedBy === 'backup') return 'Waiting: a backup or a restore runs';
   if (job.blockedBy === 'system') return 'Waiting: a System update runs first';
   if (job.blockedBy === 'starting') return 'Waiting: the box is still starting (Pi-hole does not answer yet)';
+  if (job.blockedBy === 'address') return 'Waiting: the box\'s address changes';
   if (!job.after) return 'Waiting its turn';
   return `Waiting, after ${job.after.name}`;
 }
@@ -482,7 +513,13 @@ export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, 
     return NextResponse.json({ error: 'Invalid update request' }, { status: 400 });
   }
   const appId: string = body.appId;
-  if (body.allowSetup !== undefined && typeof body.allowSetup !== 'boolean') {
+  if ((body.allowSetup !== undefined && typeof body.allowSetup !== 'boolean')
+    || (body.allowFolders !== undefined && typeof body.allowFolders !== 'boolean')) {
+    return NextResponse.json({ error: 'Invalid update request' }, { status: 400 });
+  }
+  // Only this manifest (what the person allowed): a caller narrows the update to it. A draft updates only with it
+  // (an agent's update_app request the person allowed sends it); without it the update is refused.
+  if (body.expectManifestDigest !== undefined && (typeof body.expectManifestDigest !== 'string' || !/^[A-Za-z0-9:._-]{1,100}$/.test(body.expectManifestDigest))) {
     return NextResponse.json({ error: 'Invalid update request' }, { status: 400 });
   }
   // The values the owner gives for inputs the new version adds (`inputs:`); checked against the manifest by the update.
@@ -492,7 +529,9 @@ export async function handleMarketUpdate(req: NextRequest, routeAppId?: string, 
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : 'Invalid values', code: 'input-invalid' }, { status: 400 });
   }
-  const request: UpdateJobRequest = { appId, allowSetup: body.allowSetup === true, ...(inputs && Object.keys(inputs).length ? { inputs } : {}) };
+  const request: UpdateJobRequest = { appId, allowSetup: body.allowSetup === true,
+    ...(body.allowFolders === true ? { allowFolders: true } : {}), ...(inputs && Object.keys(inputs).length ? { inputs } : {}),
+    ...(typeof body.expectManifestDigest === 'string' ? { expectManifestDigest: body.expectManifestDigest } : {}) };
   try {
     if (getAppUpdateOperation(appId)?.pending) {
       return NextResponse.json({

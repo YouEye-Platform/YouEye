@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Pi-hole's first start: its saved tests (cases.md). The Control Panel specs of the first blocklist database (the pinned
+# image's own start function, with stand-ins for Pi-hole's commands), its hourly line, its update check and its pin.
+# From the repository root:
+#   tests/saved/pihole-first-start/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/pihole-first-gravity.spec.ts tests/pihole-update-check.spec.ts \
+  tests/pihole-dnsmasq-lines.spec.ts tests/pihole-ready.spec.ts tests/pihole-timezone.spec.ts

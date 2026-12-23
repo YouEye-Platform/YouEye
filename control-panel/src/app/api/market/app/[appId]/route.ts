@@ -63,9 +63,10 @@ async function installedSource(appId: string): Promise<MarketAppInstalledSource 
     sourceName = 'Added';
     sourceAddress = sourceAddress || (await getDirectMarketApp(sourceId).catch(() => null))?.manifestUrl || null;
   } else if (sourceId?.startsWith('file:')) {
-    sourceName = 'From a file';
     const { getFileMarketApp } = await import('@/lib/market/file-apps');
-    sourceAddress = (await getFileMarketApp(sourceId, appId).catch(() => null))?.fileName ?? null;
+    const entry = await getFileMarketApp(sourceId, appId).catch(() => null);
+    sourceName = entry?.draft ? 'Draft' : 'From a file';
+    sourceAddress = entry?.fileName ?? null;
   }
   return {
     sourceId,

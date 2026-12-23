@@ -1,4 +1,5 @@
 import type { AppManifest, InstallMetadata, StorageVolumeMeta } from './types';
+import { unprotectedConfigPath } from './app-format/oci';
 import { updateResourceKey, type UpdateResource } from './update-journal';
 
 /**
@@ -51,6 +52,22 @@ export interface AppUpdateInventory {
    * sidecar): the update attaches them (journaled, undone with the container) and records them when it publishes.
    */
   addedSharedFolders: AddedSharedFolder[];
+  /**
+   * Household folders (docs/market.md "Household folders") the release mounts or no longer mounts, per container: a
+   * path folder added or dropped (or mounted another way: another path, read-only or not), and a whole mount of a space
+   * replaced by path folders of that space inside it. Whether the admin allows it first is the updater's (step
+   * `folders-widened`); here only what changes.
+   */
+  householdMounts: HouseholdMountChange[];
+}
+
+/** One container's household mounts that an update adds and drops. */
+export interface HouseholdMountChange {
+  /** The manifest's container name. */
+  container: string;
+  add: Array<{ kind: string; part?: string; logicalName: string; group: string; sourcePath: string; containerPath: string; readOnly: boolean }>;
+  /** A mount the release no longer has: a path folder (with its place) or a whole space (no `sourcePath`). */
+  drop: Array<{ group: string; sourcePath?: string; containerPath: string }>;
 }
 
 /** A shared folder an update adds to one container. */
@@ -87,6 +104,56 @@ function pathsOverlap(a: string, b: string): boolean {
   return x === y || x.startsWith(`${y === '/' ? '' : y}/`) || y.startsWith(`${x === '/' ? '' : x}/`);
 }
 
+type ManifestVolume = AppManifest['containers'][number]['volumes'][number];
+
+/** A household path folder's mount (resolved: its space's volume at its place). */
+function isHouseholdMount(volume: ManifestVolume): boolean {
+  return Boolean(volume.householdFolder && volume.storageGroup && volume.sourcePath);
+}
+
+/** The whole mounts of `old` that `target` replaces with path folders of the same space inside the old mount's path. */
+function replacedWholeMounts(old: AppManifest['containers'][number], target: AppManifest['containers'][number]): ManifestVolume[] {
+  const inside = (path: string, base: string) => {
+    const clean = (value: string) => value.replace(/\/+$/, '') || '/';
+    return clean(path).startsWith(`${clean(base) === '/' ? '' : clean(base)}/`);
+  };
+  return old.volumes.filter((volume) => volume.storageGroup && !volume.householdFolder && !volume.sourceVolume && !volume.sourcePath
+    && !target.volumes.some((other) => other.storageGroup === volume.storageGroup && !other.householdFolder && other.container === volume.container)
+    && target.volumes.some((other) => isHouseholdMount(other) && other.storageGroup === volume.storageGroup && inside(other.container, volume.container)));
+}
+
+/**
+ * The household mounts an update changes, per container (planAppUpdateInventory checked the rest of the storage).
+ * A path folder's place never changes (the box's record keeps it): one at another place is refused.
+ */
+export function householdMountChanges(oldManifest: AppManifest, targetManifest: AppManifest): HouseholdMountChange[] {
+  const changes: HouseholdMountChange[] = [];
+  const key = (volume: ManifestVolume) => `${volume.householdFolder}\u0000${volume.householdPart ?? ''}`;
+  for (const target of [...targetManifest.containers].sort((a, b) => a.name.localeCompare(b.name))) {
+    const old = oldManifest.containers.find((container) => container.name === target.name);
+    if (!old) continue;
+    const before = new Map(old.volumes.filter(isHouseholdMount).map((volume) => [key(volume), volume]));
+    const after = new Map(target.volumes.filter(isHouseholdMount).map((volume) => [key(volume), volume]));
+    const change: HouseholdMountChange = { container: target.name, add: [], drop: [] };
+    for (const [id, volume] of after) {
+      const was = before.get(id);
+      if (was && (was.storageGroup !== volume.storageGroup || was.sourcePath !== volume.sourcePath)) {
+        reject('unsupported-storage-topology-change', `This update moves the folder ${volume.householdFolder} to another place; a folder's place never changes.`);
+      }
+      if (was && was.container === volume.container && was.read_only === volume.read_only) continue;
+      if (was) change.drop.push({ group: was.storageGroup!, sourcePath: was.sourcePath, containerPath: was.container });
+      change.add.push({ kind: volume.householdFolder!, ...(volume.householdPart ? { part: volume.householdPart } : {}), logicalName: volume.name,
+        group: volume.storageGroup!, sourcePath: volume.sourcePath!, containerPath: volume.container, readOnly: volume.read_only });
+    }
+    for (const [id, volume] of before) {
+      if (!after.has(id)) change.drop.push({ group: volume.storageGroup!, sourcePath: volume.sourcePath, containerPath: volume.container });
+    }
+    for (const volume of replacedWholeMounts(old, target)) change.drop.push({ group: volume.storageGroup!, containerPath: volume.container });
+    if (change.add.length || change.drop.length) changes.push(change);
+  }
+  return changes;
+}
+
 /**
  * The storage an update may change: none, except shared folders a container did not mount before (an app that starts
  * using the household's media folder). Every other volume of every container stays exactly as it was (app-owned
@@ -100,10 +167,16 @@ export function addedSharedFolders(oldManifest: AppManifest, targetManifest: App
   for (const target of [...targetManifest.containers].sort((a, b) => a.name.localeCompare(b.name))) {
     const old = oldManifest.containers.find(c => c.name === target.name);
     if (!old) changed();
-    const oldGroups = new Set(old.volumes.map(v => v.storageGroup).filter(Boolean));
+    // Household path folders (and a whole mount the release replaces with them) are householdMountChanges' to check.
+    const replaced = new Set(replacedWholeMounts(old, target));
+    const oldVolumes = old.volumes.filter(v => !isHouseholdMount(v) && !replaced.has(v));
+    const targetVolumes = target.volumes.filter(v => !isHouseholdMount(v));
+    const oldGroups = new Set(oldVolumes.map(v => v.storageGroup).filter(Boolean));
     const isAdded = (volume: AppManifest['containers'][number]['volumes'][number]) =>
       !!volume.storageGroup && !volume.sourceVolume && !oldGroups.has(volume.storageGroup);
-    if (JSON.stringify(target.volumes.filter(v => !isAdded(v))) !== JSON.stringify(old.volumes)) {
+    // A backup policy change does not change the mount, kind or ownership.
+    const topology = (v: typeof old.volumes[number]) => ({ ...v, backup: undefined });
+    if (JSON.stringify(targetVolumes.filter(v => !isAdded(v)).map(topology)) !== JSON.stringify(oldVolumes.map(topology))) {
       // A group named like one of the container's own folders renames that folder (the compiler names shared folders
       // first): say so, rather than only that the storage changed.
       const named = target.volumes.filter(isAdded).find(v => old.volumes.some(o => !o.storageGroup && o.name === v.storageGroup));
@@ -114,7 +187,7 @@ export function addedSharedFolders(oldManifest: AppManifest, targetManifest: App
       }
       changed();
     }
-    for (const volume of target.volumes.filter(isAdded)) {
+    for (const volume of targetVolumes.filter(isAdded)) {
       // Exactly what `shared:` compiles to: a writable media volume named after its group.
       if (volume.name !== volume.storageGroup || volume.type !== 'media' || volume.read_only || volume.sourcePath
         || volume.sourceContainer) changed();
@@ -191,6 +264,7 @@ export function planAppUpdateInventory(
   }
   // Containers are matched by name; their deploy order is not storage topology. Only shared folders may be added.
   const added = addedSharedFolders(oldManifest, targetManifest);
+  const householdMounts = householdMountChanges(oldManifest, targetManifest);
   const resources: UpdateResource[] = [
     { kind: 'app', scope: 'market', name: appId, ownerAppId: appId, mutable: false },
     // One scoped checkpoint contains install/provenance/manifest/route references
@@ -294,6 +368,19 @@ export function planAppUpdateInventory(
     if (!volume.readOnly && actual.users.some(user => !expectedNames.has(user))) {
       reject('unsupported-shared-resource', 'This app storage has writers outside the app.');
     }
+    if (declarations.some(v => !v.attachmentOnly && v.backup === false)) {
+      // Even an update turning backups back on has no checkpoint for this folder yet.
+      for (const file of targetManifest.configFiles ?? []) {
+        const runtime = metadata.containers.find(c => c.name === file.container);
+        const mounts = declaredVolumes.filter(v => v.containerName === runtime?.containerName)
+          .map(v => ({ path: v.containerPath, excluded: volumeIdentity(v) === volumeIdentity(volume) }));
+        if (unprotectedConfigPath(file.path, appId, mounts)) {
+          reject('unprotected-config', 'Back up this folder in a separate update before adding generated files to it.');
+        }
+      }
+      volumes.delete(volumeIdentity(volume));
+      continue;
+    }
     if (!volume.readOnly && !actual.snapshotSupported) {
       reject('volume-recovery-unavailable', 'The app storage location does not support a verified restore point.');
     }
@@ -360,5 +447,5 @@ export function planAppUpdateInventory(
   // never block another's. Free space is re-checked when the recovery plan is initialized.
   return { resources: resources.sort((a, b) => updateResourceKey(a).localeCompare(updateResourceKey(b))),
     originalRunning, volumes: [...volumes.values()], sharedFolders: [...sharedFolders].sort(), databases,
-    addedSharedFolders: added };
+    addedSharedFolders: added, householdMounts };
 }

@@ -84,7 +84,7 @@ test('the app settings: the home network reach switch for every app, "On your ho
 test('the app settings show the switch with its address, the pickers and a missing device', () => {
   const settings = read('src/components/market/app-devices.tsx');
   const apps = read('src/components/settings-shell/apps-client.tsx');
-  assert.match(apps, /\{isAdmin && isUserApp && <AppDevices appId=\{appId\} appName=\{title\} \/>\}/);
+  assert.match(apps, /\{isAdmin && isUserApp && <AppDevices appId=\{appId\} appName=\{title\} again=\{again\("connections"\)\} off=\{isTurnedOff\(unifiedApp\)\} \/>\}/);
   assert.match(settings, /\/api\/apps\/\$\{encodeURIComponent\(appId\)\}\/devices/);
   assert.match(settings, /change\(\{ joinHomeNetwork: enabled \}\)/);
   assert.match(settings, /change\(\{ usb: \{ \[slot\.name\]: value === NO_DEVICE \? null : value \} \}\)/);

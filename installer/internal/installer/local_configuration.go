@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"net"
 	"os"
 	"os/exec"
@@ -357,5 +358,10 @@ func runLocalModel(model tea.Model) error {
 
 // RunLocalNetworkConfiguration opens the supported on-device wired network TUI.
 func RunLocalNetworkConfiguration() error {
+	if wifi.Supported() {
+		cmd := exec.Command("/usr/local/bin/youeye", "network", "console")
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		return cmd.Run()
+	}
 	return runLocalModel(newLocalNetworkModel(filepath.Join(localBootstrapRoot, localNetworkProfileName), nil))
 }

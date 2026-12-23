@@ -61,6 +61,9 @@ function fixture(options: {
   certificateDomains?: string[];
   fallback?: { on: boolean; reason: 'expiring' | 'owner' | null; since: string | null };
   maintenance?: 'checked' | 'postponed';
+  /** The box's address (default: the name) and whether a certificate is kept for a move to the name. */
+  domain?: string;
+  kept?: boolean;
 } = {}) {
   const state = options.state === undefined ? lifecycle() : options.state;
   const session = options.session === undefined ? { isAdmin: true } : options.session;
@@ -87,6 +90,8 @@ function fixture(options: {
           return terms;
         },
       };
+      if (id === '@/lib/youeye-names/kept') return { keptForMove: async () => (options.kept ? { domains: ['quiet-forest.example.test'] } : null) };
+      if (id === '@/lib/settings') return { settingsService: { getRaw: async () => ({ setup_completed: true, domain: options.domain ?? 'quiet-forest.example.test' }) } };
       if (id === '@/lib/youeye-names/maintenance') return { runNamesMaintenance: async () => options.maintenance ?? 'checked' };
       if (id === '@/lib/youeye-names/fallback') return { namesFallbackFor: async () => ({
         fqdn: 'quiet-forest.example.test',
@@ -125,7 +130,7 @@ test('Names status excludes provisioning credentials', async () => {
         lastBrokerContactAt: now, lastHeartbeatAt: null, nextCheckAt: now,
         lastError: { code: 'certificate_pending', requestId: 'request-id', at: now, retryAfterSeconds: 30 },
       },
-      certificateMatches: true, currentTerms: terms, serviceReachable: true, readiness, dnsCheck,
+      certificateMatches: true, awaitingMove: false, apart: false, moveReady: false, currentTerms: terms, serviceReachable: true, readiness, dnsCheck,
     });
     assert.deepEqual(f.state, protectedBefore, 'status must preserve server-side resumption material');
 });
@@ -146,7 +151,7 @@ test('Names status retains inactive state and certificate mismatch behavior', as
   const response = await f.get();
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
-    active: false, fallback: null, state: null, certificateMatches: false,
+    active: false, fallback: null, state: null, certificateMatches: false, awaitingMove: false, apart: false, moveReady: false,
     currentTerms: null, serviceReachable: true, readiness, dnsCheck: null,
   });
   assert.equal(f.calls.terms, 0);
@@ -226,4 +231,26 @@ test('Check now during a System update answers that it waits, not that the name 
   const checked = await fixture().post({ action: 'check-now' });
   assert.equal(checked.status, 200);
   assert.deepEqual(await checked.json(), { ok: true });
+});
+
+// Settings → Network offers "Move to <name>" only for a name got there: on its way, or with its certificate kept.
+test('Names status says when a name waits for the Move, and not for a name the box moved away from', async () => {
+  const healthy = { ...lifecycle(), status: 'healthy' as const, provisioning: null };
+  const waiting = await (await fixture({ domain: 'box.example.org' }).get()).json();
+  assert.equal(waiting.awaitingMove, true, 'a name on its way');
+  assert.equal(waiting.moveReady, false);
+  const ready = await (await fixture({ state: healthy, domain: 'box.example.org', kept: true, certificateDomains: ['box.example.org'] }).get()).json();
+  assert.equal(ready.awaitingMove, true);
+  assert.equal(ready.moveReady, true);
+  assert.equal(ready.certificateMatches, true, 'the kept certificate is the name’s');
+  const movedAway = await (await fixture({ state: healthy, domain: 'box.example.org', certificateDomains: ['box.example.org'] }).get()).json();
+  assert.equal(movedAway.awaitingMove, false, 'a name the box was set up on and later left');
+  assert.equal(movedAway.apart, true, 'no box certificate switch for it');
+  const renewing = await (await fixture({ state: { ...healthy, status: 'renewing' as const }, domain: 'box.example.org', kept: true, certificateDomains: ['box.example.org'] }).get()).json();
+  assert.equal(renewing.awaitingMove, true);
+  assert.equal(renewing.moveReady, false, 'the move waits for the renewal');
+  assert.equal(movedAway.moveReady, false);
+  const inUse = await (await fixture({ state: healthy }).get()).json();
+  assert.equal(inUse.awaitingMove, false);
+  assert.equal(inUse.apart, false);
 });

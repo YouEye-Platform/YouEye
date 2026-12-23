@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
-import { recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreSelection } from './restore-status';
+import { homeFoldersNotRestored, recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreSelection } from './restore-status';
 import { randomBrowserUUID } from '@/lib/browser-random';
 import { useLatestRef } from '@/lib/use-latest-ref';
 
@@ -33,16 +33,25 @@ interface RecoveryPoint {
   apps: string[];
   mediaId?: string;
   driveName?: string;
+  /** Read back from the drive after the drive's list of recovery points was lost or lacked it. */
+  foundOnDrive?: boolean;
 }
+
+/** A drive whose list of recovery points was lost or damaged; its points are read back with the recovery key. */
+interface UnreadableDrive { mediaId: string; driveName: string }
 
 export default function SetupRestore({ onComplete, onBack }: Props) {
   const locale = useLocale();
 
   const translateInterface = useInterfaceTranslations("interface");
   const recoveryText = useInterfaceTranslations("setupRestoreRecovery");
+  const listText = useInterfaceTranslations("backupDriveList");
   const translationRef = useLatestRef({ translateInterface, recoveryText });
 
   const [recoveryPoints, setRecoveryPoints] = useState<RecoveryPoint[]>([]);
+  const [unreadable, setUnreadable] = useState<UnreadableDrive[]>([]);
+  const [readingDrive, setReadingDrive] = useState<string | null>(null);
+  const [driveNote, setDriveNote] = useState('');
   const [selectedKey, setSelectedKey] = useState('');
   const [selectedApps, setSelectedApps] = useState<string[]>([]);
   const [passphrase, setPassphrase] = useState('');
@@ -51,6 +60,8 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
   const [isComplete, setIsComplete] = useState(false);
   // Shared folders the restore went on without: shown, and setup waits for the owner to go on.
   const [foldersLeft, setFoldersLeft] = useState<ReturnType<typeof sharedFoldersNotRestored>>([]);
+  // And how many people's Homes it went on without.
+  const [homesLeft, setHomesLeft] = useState(0);
   const [error, setError] = useState('');
   const [recovery, setRecovery] = useState<'resume' | 'finalize' | null>(null);
   const retainedSelection = useRef<SetupRestoreSelection | null>(null);
@@ -70,6 +81,7 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
       if (status.status === 'completed') {
         sessionStorage.removeItem('youeye-setup-restore-operation');
         setFoldersLeft(sharedFoldersNotRestored(status));
+        setHomesLeft(homeFoldersNotRestored(status));
         setIsComplete(true);
         setPassphrase('');
       } else {
@@ -103,6 +115,7 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
       .then(body => {
         const points = Array.isArray(body.recoveryPoints) ? body.recoveryPoints as RecoveryPoint[] : [];
         setRecoveryPoints(points);
+        setUnreadable(Array.isArray(body.unreadableDrives) ? body.unreadableDrives as UnreadableDrive[] : []);
         if (points[0] && !operationId.current) {
           setSelectedKey(JSON.stringify([points[0].mediaId, points[0].backupId]));
           setSelectedApps(points[0].apps);
@@ -113,14 +126,14 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
 
   // Auto-advance on completion
   useEffect(() => {
-    if (isComplete && !hasCompleted.current && foldersLeft.length === 0) {
+    if (isComplete && !hasCompleted.current && foldersLeft.length === 0 && homesLeft === 0) {
       const timer = setTimeout(() => {
         hasCompleted.current = true;
         onComplete();
       }, 2000);
       return () => clearTimeout(timer);
     }
-  }, [isComplete, foldersLeft, onComplete]);
+  }, [isComplete, foldersLeft, homesLeft, onComplete]);
 
   const choices = [...recoveryPoints];
   if (retainedChoice && !choices.some(point => point.mediaId === retainedChoice.mediaId && point.backupId === retainedChoice.backupId)) {
@@ -128,6 +141,42 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
   }
   const selectedPoint = choices.find(point => JSON.stringify([point.mediaId, point.backupId]) === selectedKey);
   const canStart = Boolean(selectedPoint && passphrase.trim().length >= 12);
+
+  // Reads a drive's recovery points back from the drive with the key typed below, when the drive's list was lost or
+  // lacks some of them.
+  const readDrive = async (mediaId: string) => {
+    setReadingDrive(mediaId);
+    setError('');
+    setDriveNote('');
+    try {
+      const csrfResponse = await fetch('/api/auth/csrf', { cache: 'no-store' });
+      const csrfBody = await csrfResponse.json().catch(() => ({}));
+      if (!csrfResponse.ok || typeof csrfBody.csrfToken !== 'string') throw new Error(listText('readFailed'));
+      const response = await fetch('/api/setup/restore/drive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfBody.csrfToken },
+        body: JSON.stringify({ mediaId, passphrase: passphrase.trim() }),
+      });
+      const body = await response.json().catch(() => ({})) as { recoveryPoints?: unknown; code?: string };
+      if (!response.ok || !Array.isArray(body.recoveryPoints)) {
+        throw new Error(body.code === 'wrong-key' ? listText('wrongKey') : body.code === 'busy' ? listText('busy') : listText('readFailed'));
+      }
+      const found = body.recoveryPoints as RecoveryPoint[];
+      const points = [...recoveryPoints.filter(point => point.mediaId !== mediaId), ...found]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      setRecoveryPoints(points);
+      setUnreadable(current => current.filter(drive => drive.mediaId !== mediaId));
+      if (!selectedPoint && points[0] && !operationId.current) {
+        setSelectedKey(JSON.stringify([points[0].mediaId, points[0].backupId]));
+        setSelectedApps(points[0].apps);
+      }
+      if (found.length === 0) setDriveNote(listText('readDone', { count: 0 }));
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : listText('readFailed'));
+    } finally {
+      setReadingDrive(null);
+    }
+  };
 
   const handleStartRestore = async () => {
     if (submitting.current || (operationId.current !== null && recovery === null)) return;
@@ -264,7 +313,7 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
               className="flex w-full rounded-md border bg-background px-3 py-2 text-base disabled:opacity-60"
             >
               {choices.length === 0 && <option value="">{translateInterface("m79c8a214bc8e")}</option>}
-              {choices.map(point => <option key={JSON.stringify([point.mediaId, point.backupId])} value={JSON.stringify([point.mediaId, point.backupId])}>{point.createdAt ? new Date(point.createdAt).toLocaleString(locale) : point.backupId}{point.driveName ? ` — ${point.driveName}` : ''}</option>)}
+              {choices.map(point => <option key={JSON.stringify([point.mediaId, point.backupId])} value={JSON.stringify([point.mediaId, point.backupId])}>{point.createdAt ? new Date(point.createdAt).toLocaleString(locale) : point.backupId}{point.driveName ? ` — ${point.driveName}` : ''}{point.foundOnDrive ? ` (${listText('foundShort')})` : ''}</option>)}
             </select>
             <p className="first-run-hint">{translateInterface("m95e51ec4b042")}</p>
           </div>
@@ -280,7 +329,7 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
           </fieldset>}
 
           <div className="first-run-field">
-            <Label htmlFor="passphrase">{translateInterface("m8549ab8f37d7")}</Label>
+            <Label htmlFor="passphrase">{translateInterface("m69b9692f78a4")}</Label>
             <div className="relative">
               <Lock aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input
@@ -288,13 +337,24 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
                 type="password"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
-                placeholder={translateInterface("m2c5da8e37482")}
                 autoComplete="off"
                 className="pl-10"
               />
             </div>
           </div>
 
+          {recovery === null && unreadable.map(drive => (
+            <div key={drive.mediaId} className="first-run-box space-y-3 p-4 text-sm">
+              <p>{listText('unreadable', { drive: drive.driveName })}</p>
+              <Button variant="outline" className="gap-2" onClick={() => void readDrive(drive.mediaId)}
+                disabled={readingDrive !== null || checking || passphrase.trim().length < 12}>
+                {readingDrive === drive.mediaId && <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" />}
+                {readingDrive === drive.mediaId ? listText('reading') : listText('readDrive')}
+              </Button>
+            </div>
+          ))}
+
+          {driveNote && <p role="status" className="first-run-note">{driveNote}</p>}
           {error && <p role="alert" className="first-run-note" data-tone="danger">{error}</p>}
         </div>
 
@@ -354,10 +414,10 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
         )}
       </div>
 
-      {isComplete && foldersLeft.length > 0 && (
+      {isComplete && (foldersLeft.length > 0 || homesLeft > 0) && (
         <>
           <div className="first-run-body mt-5 text-sm">
-            <div className="first-run-box space-y-3 p-4">
+            {foldersLeft.length > 0 && <div className="first-run-box space-y-3 p-4">
               <p className="font-medium">{recoveryText('sharedFoldersNotRestored')}</p>
               <ul className="space-y-1">
                 {foldersLeft.map(entry => (
@@ -368,7 +428,11 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
                 ))}
               </ul>
               <p className="text-muted-foreground">{recoveryText('sharedFoldersLater')}</p>
-            </div>
+            </div>}
+            {homesLeft > 0 && <div className={`first-run-box space-y-3 p-4${foldersLeft.length > 0 ? ' mt-3' : ''}`}>
+              <p className="font-medium">{recoveryText('homeFoldersNotRestored', { count: homesLeft })}</p>
+              <p className="text-muted-foreground">{recoveryText('homeFoldersLater')}</p>
+            </div>}
           </div>
           <FirstRunActions>
             <Button className="first-run-primary" onClick={() => { if (!hasCompleted.current) { hasCompleted.current = true; onComplete(); } }}>

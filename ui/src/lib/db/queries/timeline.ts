@@ -11,7 +11,8 @@ import { eq, and, desc, asc } from "drizzle-orm";
 import { withTimelineUserLock } from "../timeline-lock";
 import { admitTimelineWrite } from "./timeline-collection";
 import { userEncryptionKeys } from "@/db/schema";
-import { encrypt, decrypt, hybridEncrypt, hybridDecrypt, hashKey, exportPublicKey } from "@/lib/crypto/encryption";
+import { encrypt, hybridEncrypt, hashKey, exportPublicKey } from "@/lib/crypto/encryption";
+import { openTimelineRow, openTimelineRows, timelineFacts, type TimelineRow } from "./timeline-index";
 
 /** The plaintext content stored inside encrypted blobs */
 export interface TimelineEntryData {
@@ -114,99 +115,79 @@ export async function getTimelineEntries(
     privateKey,
   } = options;
 
-  // Query all matching rows (filter by collection if specified)
-  const conditions = [eq(timelineEntries.userId, userId)];
-  if (collection) {
-    conditions.push(eq(timelineEntries.collection, collection));
-  }
-
-  const rows = await db
-    .select()
+  // The entries' rows without their content, as the database orders them.
+  const all = await db
+    .select({
+      id: timelineEntries.id, collection: timelineEntries.collection, createdAt: timelineEntries.createdAt,
+      nonce: timelineEntries.nonce, encryptionType: timelineEntries.encryptionType,
+    })
     .from(timelineEntries)
-    .where(and(...conditions))
+    .where(eq(timelineEntries.userId, userId))
     .orderBy(
       sort === "asc"
         ? asc(timelineEntries.createdAt)
         : desc(timelineEntries.createdAt)
     );
+  // Without the RSA private key the hybrid entries can't be read.
+  const heads = all.filter((head) => (!collection || head.collection === collection)
+    && (head.encryptionType !== "hybrid" || privateKey));
 
-  // Decrypt all entries (handle both PIN-encrypted and hybrid-encrypted)
-  const decrypted: DecryptedTimelineEntry[] = [];
-
-  for (const row of rows) {
-    try {
-      let plaintext: string;
-
-      if (row.encryptionType === "hybrid" && row.wrappedKey) {
-        // Hybrid entry: unwrap per-entry AES key with RSA private key
-        if (!privateKey) continue; // Can't decrypt without private key
-        plaintext = await hybridDecrypt(row.encryptedBlob, row.nonce, row.wrappedKey, privateKey);
-      } else {
-        // PIN-encrypted entry: decrypt directly with PIN-derived key
-        plaintext = await decrypt(row.encryptedBlob, row.nonce, encryptionKey);
-      }
-
-      const entry: TimelineEntryData = JSON.parse(plaintext);
-      decrypted.push({
-        id: row.id,
-        user_id: row.userId,
-        collection: row.collection,
-        created_at: row.createdAt,
-        entry,
-      });
-    } catch {
-      // Skip entries that fail to decrypt (corrupted or wrong key)
-      continue;
-    }
-  }
-
-  // Apply in-memory filters on decrypted data
-  let filtered = decrypted;
+  // Filter and sort by the index; only the entries answered are opened (and, for a tag, those it has to look into).
+  const keys = { key: encryptionKey, privateKey };
+  const facts = await timelineFacts(userId, all, heads, keys);
+  const when = (id: string) => new Date(facts.get(id)!.timestamp as string);
+  // Entries that fail to decrypt (corrupted or wrong key) have no facts and are left out.
+  let ids = heads.map((head) => head.id).filter((id) => facts.has(id));
 
   if (app) {
-    filtered = filtered.filter((e) => e.entry.app_id === app);
+    ids = ids.filter((id) => facts.get(id)!.app === app);
   }
 
   if (entryType) {
-    filtered = filtered.filter((e) => e.entry.entry_type === entryType);
-  }
-
-  if (tag) {
-    const [tagKey, tagValue] = tag.split(":");
-    filtered = filtered.filter((e) => {
-      const val = e.entry.tags[tagKey];
-      if (tagValue === undefined) return val !== undefined;
-      return String(val) === tagValue;
-    });
+    ids = ids.filter((id) => facts.get(id)!.type === entryType);
   }
 
   if (from) {
     const fromDate = new Date(from);
-    filtered = filtered.filter(
-      (e) => new Date(e.entry.timestamp) >= fromDate
-    );
+    ids = ids.filter((id) => when(id) >= fromDate);
   }
 
   if (to) {
     const toDate = new Date(to);
-    filtered = filtered.filter(
-      (e) => new Date(e.entry.timestamp) <= toDate
-    );
+    ids = ids.filter((id) => when(id) <= toDate);
+  }
+
+  if (tag) {
+    const [tagKey, tagValue] = tag.split(":");
+    const tagged = new Set<string>();
+    await openTimelineRows(ids, keys, (row, entry) => {
+      const val = entry.tags?.[tagKey];
+      if (tagValue === undefined ? val !== undefined : String(val) === tagValue) tagged.add(row.id);
+    });
+    ids = ids.filter((id) => tagged.has(id));
   }
 
   // Sort by entry timestamp (not DB timestamp)
-  filtered.sort((a, b) => {
-    const aTime = new Date(a.entry.timestamp).getTime();
-    const bTime = new Date(b.entry.timestamp).getTime();
+  const times = new Map(ids.map((id) => [id, when(id).getTime()]));
+  ids.sort((a, b) => {
+    const aTime = times.get(a)!;
+    const bTime = times.get(b)!;
     return sort === "asc" ? aTime - bTime : bTime - aTime;
   });
 
-  const total = filtered.length;
+  // Paginate. An entry of the page deleted or damaged since the index was read makes room for the next one.
+  for (;;) {
+    const page = ids.slice(offset, offset + limit);
+    const opened = new Map<string, DecryptedTimelineEntry>();
+    await openTimelineRows(page, keys, (row, entry) => opened.set(row.id, decryptedEntry(row, entry)));
+    if (opened.size === page.length) return { entries: page.map((id) => opened.get(id)!), total: ids.length };
+    const missing = new Set(page.filter((id) => !opened.has(id)));
+    ids = ids.filter((id) => !missing.has(id));
+  }
+}
 
-  // Paginate
-  const paginated = filtered.slice(offset, offset + limit);
-
-  return { entries: paginated, total };
+function decryptedEntry(row: TimelineRow, entry: TimelineEntryData): DecryptedTimelineEntry {
+  return { id: row.id, user_id: row.userId, collection: row.collection, created_at: row.createdAt, entry };
 }
 
 /** Get a single timeline entry by ID */
@@ -228,27 +209,8 @@ export async function getTimelineEntry(
 
   if (!row) return null;
 
-  try {
-    let plaintext: string;
-
-    if (row.encryptionType === "hybrid" && row.wrappedKey) {
-      if (!privateKey) return null;
-      plaintext = await hybridDecrypt(row.encryptedBlob, row.nonce, row.wrappedKey, privateKey);
-    } else {
-      plaintext = await decrypt(row.encryptedBlob, row.nonce, encryptionKey);
-    }
-
-    const entry: TimelineEntryData = JSON.parse(plaintext);
-    return {
-      id: row.id,
-      user_id: row.userId,
-      collection: row.collection,
-      created_at: row.createdAt,
-      entry,
-    };
-  } catch {
-    return null;
-  }
+  const entry = await openTimelineRow(row, { key: encryptionKey, privateKey });
+  return entry && decryptedEntry(row, entry);
 }
 
 /** Delete a timeline entry */

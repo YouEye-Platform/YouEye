@@ -5,8 +5,12 @@
  * whose containers do not hold the values yet:
  *   - SMTP settings (SMTP_*) for apps that declare `capabilities.smtp`;
  *   - site name, timezone, locale and platform version (YOUEYE_*) for every app, after a reconfigure, with the values
- *     the manifest gives from the box's time zone (`TZ: ${platform.timezone}`);
- *   - the box's time zone alone (`propagateTimezoneToApps`): YOUEYE_TIMEZONE and those values, after a zone change.
+ *     the manifest gives from the box's time zone and language (`TZ: ${platform.timezone}`,
+ *     `--language ${platform.locale}`);
+ *   - the box's time zone alone (`propagateTimezoneToApps`): YOUEYE_TIMEZONE and those values, after a zone change;
+ *   - the values from the language alone (`localeEnvironment`), put right at start where an older release broke them
+ *     (`startLocaleRepair`). A language change renders each app itself (reconfigure `applyLanguageToApp`: every value
+ *     and config file that uses the language, mixed ones too).
  *
  * The reconfigure engine handles domain/subdomain changes itself.
  */
@@ -16,7 +20,7 @@ import { readSmtpPassword } from '@/lib/smtp/secrets';
 import { incusRequest } from '@/lib/incus/server';
 import { containerState, startContainer, stopContainerOrForce, stopTimeoutSec, waitForRunning } from '@/lib/incus/snapshot';
 import { containerTargets, orderContainers } from '@/lib/apps/container-order';
-import { listInstalledApps } from './metadata';
+import { listInstalledApps, listReadableInstalledApps } from './metadata';
 import { platformRenderContext, platformVariables } from './platform-env';
 import { readInstalledAppManifest } from './frozen-manifest';
 import { withAppLifecycle } from './update-admission';
@@ -118,9 +122,13 @@ async function applyToApp(app: InstallMetadata, config: ContainerConfig, result:
   try {
     if (await writeAppEnvironment(app, config)) result.appsUpdated.push(app.appId);
   } catch (err) {
-    result.appsFailed.push(app.appId);
-    result.errors.push(`${app.appId}: ${err instanceof Error ? err.message : String(err)}`);
+    appFailed(app, err, result);
   }
+}
+
+function appFailed(app: InstallMetadata, err: unknown, result: PropagationResult): void {
+  result.appsFailed.push(app.appId);
+  result.errors.push(`${app.appId}: ${err instanceof Error ? err.message : String(err)}`);
 }
 
 /**
@@ -175,10 +183,12 @@ export async function platformEnvironment(): Promise<Record<string, string>> {
 
 /**
  * Propagate platform env vars to all installed apps.
- * Called when site name, timezone, or locale changes.
+ * Called when the site name or the address changes (a language change writes `YOUEYE_LOCALE` itself into the
+ * containers it restarts: reconfigure `applyLanguageToApp`).
  *
  * Updates these container env vars:
  *   YOUEYE_SITE_NAME, YOUEYE_TIMEZONE, YOUEYE_LOCALE, YOUEYE_PLATFORM_VERSION
+ * and the values the manifest gives from the zone and the language (`settingEnvironment`).
  *
  * Only an app that does not hold all four values yet, or whose restart after an earlier write never happened
  * (`ENV_RESTART_PENDING`), is written and restarted, so a reconfigure that changed none of them restarts no app, and
@@ -189,10 +199,18 @@ export async function propagateSettingsToApps(): Promise<PropagationResult> {
   const envUpdates = await platformEnvironment();
   const platform = await platformRenderContext();
   for (const app of await listInstalledApps()) {
-    const manifest = await installedManifest(app);
+    let manifest: AppManifest | null;
+    try {
+      manifest = await installedManifest(app);
+    } catch (err) {
+      // Not written as an app that declares nothing: the next propagation tries it again.
+      appFailed(app, err, result);
+      continue;
+    }
     const own = platformKeysFor(app, manifest, envUpdates);
     const zone = zoneEnvironment(app, manifest, platform);
-    await applyToApp(app, (containerName) => ({ ...own(containerName), ...zone.get(containerName) }), result);
+    const locale = localeEnvironment(app, manifest, platform);
+    await applyToApp(app, (containerName) => ({ ...own(containerName), ...zone.get(containerName), ...locale.get(containerName) }), result);
   }
   return result;
 }
@@ -207,7 +225,14 @@ export async function propagateTimezoneToApps(apps?: InstallMetadata[]): Promise
   const result: PropagationResult = { appsUpdated: [], appsFailed: [], errors: [] };
   const platform = await platformRenderContext();
   for (const app of apps ?? await listInstalledApps()) {
-    await applyToApp(app, await timezoneEnvironmentFor(app, platform), result);
+    let config: ContainerConfig;
+    try {
+      config = await timezoneEnvironmentFor(app, platform);
+    } catch (err) {
+      appFailed(app, err, result);
+      continue;
+    }
+    await applyToApp(app, config, result);
   }
   return result;
 }
@@ -251,13 +276,14 @@ function platformKeysFor(app: InstallMetadata, manifest: AppManifest | null, env
     .filter(([key]) => !declared.get(containerName)?.has(key.slice('environment.'.length))));
 }
 
-/** The app's frozen manifest, or null when it can't be read (the app then declares nothing). */
+/**
+ * The app's frozen manifest, or null when none is kept (no `manifestDigest`: installed from a URL before manifests were
+ * kept; the app then declares nothing). Any other read error is thrown (the database still starting, say): an app
+ * whose manifest is there but unread is not written as one that declares nothing.
+ */
 async function installedManifest(app: InstallMetadata): Promise<AppManifest | null> {
-  try {
-    return await readInstalledAppManifest(app.appId) ?? null;
-  } catch {
-    return null;
-  }
+  if (!app.manifestDigest) return null;
+  return await readInstalledAppManifest(app.appId) ?? null;
 }
 
 /** The environment templates the manifest gives one installed container, by key. */
@@ -274,7 +300,7 @@ function declarations(app: InstallMetadata, manifest: AppManifest | null, contai
 /**
  * The environment keys the app's manifest gives each of its containers (the app's own container: its env mapping
  * and environment; a sidecar: its environment), by container name. A platform variable among them keeps the app's
- * value, as at install. An app whose manifest can't be read declares none.
+ * value, as at install. An app with no manifest kept declares none.
  */
 function declaredEnvironment(app: InstallMetadata, manifest: AppManifest | null): Map<string, Set<string>> {
   const declared = new Map<string, Set<string>>();
@@ -285,41 +311,176 @@ function declaredEnvironment(app: InstallMetadata, manifest: AppManifest | null)
   return declared;
 }
 
-/** Templates already logged as mixing the zone with other values (said once, not at every check). */
-const mixedZoneTemplates = new Set<string>();
-const USES_ZONE = /\$\{\s*platform\.timezone\s*\}/;
-/** A value that changes at every release: a template holding it with the zone would restart its app after each. */
+/**
+ * Whether a container gets the platform key `key` (`platformVariables`): every container does, unless the app's
+ * manifest declares the key itself (the app's value is kept). The language change's saved tests copy it
+ * (tests/fixtures/rename-box.ts): keep them in step.
+ */
+export function getsPlatformKey(app: InstallMetadata, manifest: AppManifest | null, containerName: string, key: string): boolean {
+  return !declaredEnvironment(app, manifest).get(containerName)?.has(key);
+}
+
+/** Templates already logged as mixing a box setting with other values (said once, not at every check). */
+const mixedTemplates = new Set<string>();
+/** The box settings whose values follow a change: what a template names, and what the log calls it. */
+const FOLLOWS = {
+  timezone: { uses: /\$\{\s*platform\.timezone\s*\}/, said: 'the time zone' },
+  locale: { uses: /\$\{\s*platform\.locale\s*\}/, said: 'the language' },
+} as const;
+/** A value that changes at every release: a template holding it with a setting would restart its app after each. */
 const USES_VERSION = /\$\{\s*platform\.version\s*\}/;
 
 /**
- * The values the manifest gives from the box's zone (`TZ: ${platform.timezone}`, say), rendered with the platform
- * values as they are now, as `environment.*` keys by container name. Fixed at install until now, they follow the
- * zone like `YOUEYE_TIMEZONE`. Only an OCI container's: a native app's env file is out of reach here (its service
- * sees no platform variables yet). A template that mixes the zone with anything but platform values (a credential,
- * say), or with the version, keeps what the install wrote.
+ * The values the manifest gives from one box setting (`TZ: ${platform.timezone}`, `--language ${platform.locale}`),
+ * rendered whole with the platform values as they are now, as `environment.*` keys by container name: each follows
+ * a change of the setting. Only an OCI container's: a native app's env file is out of reach here (its service sees no
+ * platform variables yet). A template that mixes the setting with anything but
+ * platform values (a credential or the app's address, say), or with the version, keeps what it holds (what the
+ * install, an update, an address change or a language change wrote, or a value an older release cut down) until the
+ * next app update or address change (or, for the language, the next language change) renders it whole, with the app's
+ * own values.
  */
-function zoneEnvironment(app: InstallMetadata, manifest: AppManifest | null, platform: VariableContext['platform']):
-  Map<string, Record<string, string>> {
-  const zone = new Map<string, Record<string, string>>();
+function settingEnvironment(app: InstallMetadata, manifest: AppManifest | null, platform: VariableContext['platform'],
+  setting: keyof typeof FOLLOWS): Map<string, Record<string, string>> {
+  const { uses, said } = FOLLOWS[setting];
+  const found = new Map<string, Record<string, string>>();
   const ctx: Partial<VariableContext> = { platform: { ...platform, domain: platform.domain || app.domain || '' } };
   for (const container of app.containers ?? []) {
     const spec = manifest?.containers?.find(c => c.name === container.name);
     if (!spec || spec.type === 'lxd' || container.type === 'lxd') continue;
     const values: Record<string, string> = {};
     for (const [key, template] of Object.entries(declarations(app, manifest, container.containerName) ?? {})) {
-      if (typeof template !== 'string' || !USES_ZONE.test(template)) continue;
+      if (typeof template !== 'string' || !uses.test(template)) continue;
       try {
         if (USES_VERSION.test(template)) throw new Error('mixed with the version');
         values[`environment.${key}`] = resolveVariables(template, ctx);
       } catch {
-        const said = `${app.appId}:${key}`;
-        if (!mixedZoneTemplates.has(said)) console.warn(`[propagation] ${app.appId}: ${key} uses the time zone with other values; it keeps its install value`);
-        mixedZoneTemplates.add(said);
+        const logged = `${setting}:${app.appId}:${key}`;
+        if (!mixedTemplates.has(logged)) console.warn(`[propagation] ${app.appId}: ${key} uses ${said} with other values; not written here, it keeps what it holds until the next app update or address change${setting === 'locale' ? ' or language change' : ''} renders it`);
+        mixedTemplates.add(logged);
       }
     }
-    if (Object.keys(values).length) zone.set(container.containerName, values);
+    if (Object.keys(values).length) found.set(container.containerName, values);
   }
-  return zone;
+  return found;
+}
+
+function zoneEnvironment(app: InstallMetadata, manifest: AppManifest | null, platform: VariableContext['platform']) {
+  return settingEnvironment(app, manifest, platform, 'timezone');
+}
+
+/** The values `manifest` gives the app's OCI containers from the box language, rendered with `platform.locale`. */
+function localeEnvironment(app: InstallMetadata, manifest: AppManifest | null, platform: VariableContext['platform']) {
+  return settingEnvironment(app, manifest, platform, 'locale');
+}
+
+/**
+ * The values the app's installed manifest gives from the box language (`${platform.locale}` templates of its OCI
+ * containers, `settingEnvironment`), rendered with `platform` (its `locale` the language to write), by container
+ * name; an empty map for an app with none, or with no manifest kept. Throws when the manifest kept can't be read
+ * (the repair then retries the app). The start-up repair's reader.
+ */
+export async function languageEnvironmentFor(app: InstallMetadata, platform: VariableContext['platform']):
+  Promise<Map<string, Record<string, string>>> {
+  return localeEnvironment(app, await installedManifest(app), platform);
+}
+
+export interface LocaleRepairDeps {
+  listApps(): Promise<InstallMetadata[]>;
+  platform(): Promise<VariableContext['platform']>;
+  values(app: InstallMetadata, platform: VariableContext['platform']): Promise<Map<string, Record<string, string>>>;
+  config(containerName: string): Promise<Record<string, string>>;
+  /** Writes the values with the mark that a restart is owed (`writeContainerEnvironment`), unless it is stopped. */
+  write(containerName: string, config: Record<string, string>): Promise<unknown>;
+  lock<T>(appId: string, work: () => Promise<T>): Promise<T>;
+  /** Resolves once Incus answers. */
+  ready(): Promise<void>;
+}
+
+/**
+ * Values from the box language (`languageEnvironmentFor`) that a container holds otherwise, rendered again and written
+ * with the mark that a restart is owed (`writeContainerEnvironment`; a stopped container gets none), the restart itself
+ * left to the next propagation (the night's time zone pass, a settings or language change): the app reads them at its
+ * next start whichever comes first. An older release's address or server name change, and its language change, wrote
+ * the bare language over the first such value (FreshRSS's `--user _youeye --language en` became `en`: FreshRSS then
+ * stops at its next start, "user cannot be empty"; the watchdog starts it again once this lock is let go).
+ * Only a key the container holds is written, never one it never got. An app is taken under its lock only when
+ * something differs, and looked at again under it (a language change or an update may have written it meanwhile);
+ * one that could not be checked (another operation held it, Incus failed, its installed manifest could not be read) is
+ * in `failed`, the others go on. `only`:
+ * these apps alone (a retry). Returns the containers written.
+ */
+export async function repairLocaleValues(deps?: LocaleRepairDeps, only?: string[]): Promise<{ repaired: string[]; failed: string[] }> {
+  const use = deps ?? await localeRepairDeps();
+  const repaired: string[] = [];
+  const failed: string[] = [];
+  await use.ready();
+  /** The values each container holds otherwise, as the box's settings and the app's installed manifest are now. */
+  const stale = async (app: InstallMetadata) => {
+    const found = new Map<string, Record<string, string>>();
+    for (const [containerName, wanted] of await use.values(app, await use.platform())) {
+      const current = await use.config(containerName);
+      const differs = Object.fromEntries(Object.entries(wanted)
+        .filter(([key, value]) => current[key] !== undefined && current[key] !== value));
+      if (Object.keys(differs).length) found.set(containerName, differs);
+    }
+    return found;
+  };
+  for (const app of await use.listApps()) {
+    if (only && !only.includes(app.appId)) continue;
+    try {
+      if ((await stale(app)).size === 0) continue;
+      await use.lock(app.appId, async () => {
+        for (const [containerName, differs] of await stale(app)) {
+          await use.write(containerName, differs);
+          repaired.push(containerName);
+        }
+      });
+    } catch (error) {
+      failed.push(app.appId);
+      console.warn(`[propagation] ${app.appId}: its values from the language could not be checked: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { repaired, failed };
+}
+
+/**
+ * At Control Panel start, in the background, once Incus answers: `repairLocaleValues`, the apps that could not be
+ * checked tried again every minute, ten tries in all, then at the next start.
+ */
+export function startLocaleRepair(deps?: LocaleRepairDeps, every = 60_000, tries = 10): void {
+  let left = tries;
+  const run = (only?: string[]) => {
+    left -= 1;
+    repairLocaleValues(deps, only).then(({ repaired, failed }) => {
+      if (repaired.length) console.log(`[propagation] ${repaired.join(', ')}: values from the language put right; the app reads them at its next start`);
+      if (failed.length && left > 0) setTimeout(() => run(failed), every).unref?.();
+    }).catch((error) => {
+      console.warn(`[propagation] values that hold the language could not be checked: ${error instanceof Error ? error.message : String(error)}`);
+      if (left > 0) setTimeout(() => run(only), every).unref?.();
+    });
+  };
+  run();
+}
+
+async function localeRepairDeps(): Promise<LocaleRepairDeps> {
+  return {
+    listApps: listReadableInstalledApps,
+    platform: () => platformRenderContext(),
+    values: languageEnvironmentFor,
+    config: instanceConfig,
+    write: async (containerName, config) => {
+      await writeContainerEnvironment(containerName, config);
+      // A stopped container reads them at its next start (one an earlier start of the cut value stopped, say): no
+      // restart is owed. A start between the write and this look reads them too.
+      if (await containerState(containerName) === 'Stopped') await clearEnvRestartPending(containerName);
+    },
+    lock: (appId, work) => withAppLifecycle(appId, work),
+    ready: async () => {
+      const { waitForIncusReady } = await import('@/lib/incus/readiness');
+      await waitForIncusReady();
+    },
+  };
 }
 
 /**

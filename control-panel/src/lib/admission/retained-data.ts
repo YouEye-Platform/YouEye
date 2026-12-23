@@ -1,5 +1,5 @@
 import {
-  readRetainedInstallMetadata, saveRetainedInstallMetadata, removeRetainedInstallMetadata,
+  readRetainedInstallMetadata, saveRetainedInstallMetadata, removeRetainedInstallMetadata, saveInstallMetadata,
 } from '@/lib/market/metadata';
 import type { AppManifest, InstallConfig, InstallMetadata, RestoreOptions } from '@/lib/market/types';
 import { getAdmissionPolicy, getAdmissionSnapshot } from './store';
@@ -13,7 +13,8 @@ import {
 } from './retained-runtime';
 import { getContainerName } from '@/lib/market/engine-helpers';
 import { isAppId, isUuid } from '../../../../shared/admission';
-import { PLATFORM_DATABASES } from '@/lib/backup/postgres';
+import { validateDatabaseNames } from '../market/removal-inventory';
+import { incompleteDataMessage, validMissingAppData } from '../market/missing-data';
 
 async function runtimeOwnersHere(appId: string): Promise<Record<string, string>> {
   await ensureIdentitySchema();
@@ -36,7 +37,7 @@ export function validateRetainedMetadata(metadata: InstallMetadata) {
   const retained = metadata.retainedRoots;
   if (!isAppId(metadata.appId) || !isUuid(metadata.installationId)
     || !Array.isArray(metadata.containers) || !metadata.containers.length || metadata.containers.length > 100
-    || retained?.schemaVersion !== 1 || retained.state !== 'ready' || !Array.isArray(retained.roots)
+    || retained?.schemaVersion !== 1 || retained.state !== (metadata.missingData ? 'incomplete' : 'ready') || !Array.isArray(retained.roots)
     || retained.roots.length !== metadata.containers.length
     || new Set(retained.roots.map(r => r.sourceName)).size !== retained.roots.length
     || new Set(retained.roots.map(r => r.retainedName)).size !== retained.roots.length) {
@@ -61,14 +62,13 @@ export function validateRetainedMetadata(metadata: InstallMetadata) {
       throw new Error('Invalid retained volume ownership');
     }
   }
-  if (metadata.databaseMode === 'shared') {
-    for (const identifier of [metadata.databaseName, metadata.databaseUser]) {
-      if (!identifier || !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(identifier)
-        || ['postgres', 'template0', 'template1', 'youeye_id', 'youeye_id_owner', 'youeye_id_app', ...PLATFORM_DATABASES].includes(identifier)) {
-        throw new Error('Invalid retained app database identity');
-      }
-    }
+  const missing = metadata.missingData;
+  if (missing !== undefined && (!validMissingAppData(missing)
+    || ((missing.database || missing.credential) && metadata.databaseMode !== 'shared')
+    || metadata.storageVolumes?.some(volume => missing.volumes.includes(volume.name)))) {
+    throw new Error('Invalid missing app data inventory');
   }
+  if (metadata.databaseMode === 'shared') validateDatabaseNames(metadata);
 }
 
 export async function verifyRetainedAuthority(metadata: InstallMetadata, states = ['retained']) {
@@ -115,8 +115,56 @@ export async function verifyRetainedAppData(metadata: InstallMetadata, allowQuar
   }
 }
 
+async function rootMap(metadata: InstallMetadata, missingRoots?: ReadonlyMap<string, string>) {
+  const owners = await runtimeOwners(metadata.appId);
+  const roots = [];
+  for (const [index, container] of metadata.containers.entries()) {
+    const ownerId = owners[`runtime:${container.containerName}`];
+    if (!isUuid(ownerId) || !isUuid(metadata.installationId)) throw new Error('Root data owner is unresolved');
+    roots.push({ sourceName: container.containerName, ownerId,
+      retainedName: `ye-retained-${metadata.installationId!.replaceAll('-', '')}-${index}`,
+      pool: await runtimeRootPool(missingRoots?.get(container.containerName) ?? container.containerName) });
+  }
+  return { schemaVersion: 1, state: 'preparing', roots } as const;
+}
+
+// Keep a verified, isolated copy through container and route deletion. This is
+// part of the pending install record, never an offer of kept data for adoption.
+// The same deterministic names and bindings become the retained map on keep.
+export async function stageRemovalRoots(metadata: InstallMetadata, operationId: string, missingRoots?: ReadonlyMap<string, string>) {
+  if (!metadata.removalRoots) {
+    const previous = await readRetainedInstallMetadata(metadata.appId);
+    if (previous) {
+      if (previous.installationId !== metadata.installationId || previous.retainedRoots?.state !== 'adopted') {
+        throw new Error('Refusing to replace kept data');
+      }
+      await cleanupAdoptedRoots(previous);
+    }
+    metadata.removalRoots = { operationId, map: await rootMap(metadata, missingRoots) };
+    await saveInstallMetadata(metadata);
+  }
+  const { map } = metadata.removalRoots;
+  if (metadata.removalRoots.operationId !== operationId) throw new Error('Removal operation changed');
+  validateRetainedMetadata({ ...metadata, retainedRoots: { ...map, state: 'ready' } });
+  for (const root of map.roots) {
+    const binding = retainedBinding(metadata, root);
+    if (map.state === 'ready') await verifyRetainedRuntime(binding);
+    else await retainRuntime(binding, missingRoots?.get(root.sourceName));
+  }
+  map.state = 'ready';
+  await saveInstallMetadata(metadata);
+}
+
+/** Called only after the journal proves deletion succeeded. Safe to repeat after a restart. */
+export async function discardRemovalRoots(metadata: InstallMetadata, operationId: string) {
+  const staged = metadata.removalRoots;
+  if (!staged || staged.operationId !== operationId) throw new Error('Removal operation changed');
+  validateRetainedMetadata({ ...metadata, retainedRoots: staged.map });
+  for (const root of staged.map.roots) await deleteRetainedRuntime(retainedBinding(metadata, root));
+}
+
 /** Durable recovery map is written before any provider copy or source deletion. */
-export async function retainAppRoots(metadata: InstallMetadata) {
+export async function retainAppRoots(metadata: InstallMetadata, missingRoots?: ReadonlyMap<string, string>) {
   const previous = await readRetainedInstallMetadata(metadata.appId);
   if (previous?.retainedRoots?.state === 'adopted') {
     await cleanupAdoptedRoots(previous);
@@ -124,23 +172,21 @@ export async function retainAppRoots(metadata: InstallMetadata) {
     if (previous.installationId !== metadata.installationId) throw new Error('Foreign retained installation');
     metadata.retainedRoots = previous.retainedRoots;
   }
+  // A restart may see both the pending install record and a retained
+  // record already published by the first keep. Never export the pending id.
+  const staged = metadata.removalRoots;
+  delete metadata.removalRoots;
   if (!metadata.retainedRoots) {
-    const owners = await runtimeOwners(metadata.appId);
-    const roots = [];
-    for (const [index, container] of metadata.containers.entries()) {
-      const ownerId = owners[`runtime:${container.containerName}`];
-      if (!isUuid(ownerId) || !isUuid(metadata.installationId)) throw new Error('Root data owner is unresolved');
-      roots.push({ sourceName: container.containerName, ownerId,
-        retainedName: `ye-retained-${metadata.installationId!.replaceAll('-', '')}-${index}`,
-        pool: await runtimeRootPool(container.containerName) });
-    }
-    metadata.retainedRoots = { schemaVersion: 1, state: 'preparing', roots };
+    metadata.retainedRoots = staged ? { ...staged.map, state: 'preparing' } : await rootMap(metadata, missingRoots);
     await saveRetainedInstallMetadata(metadata);
   }
-  for (const root of metadata.retainedRoots.roots) await retainRuntime(retainedBinding(metadata, root));
-  metadata.retainedRoots.state = 'ready';
-  await saveRetainedInstallMetadata(metadata);
+  for (const root of metadata.retainedRoots.roots) {
+    await retainRuntime(retainedBinding(metadata, root), missingRoots?.get(root.sourceName),
+      metadata.retainedRoots.state === 'preparing' ? staged?.operationId : undefined);
+  }
+  metadata.retainedRoots.state = metadata.missingData ? 'incomplete' : 'ready';
   await verifyRecord(metadata, 'retained');
+  await saveRetainedInstallMetadata(metadata);
 }
 
 /** Shape/version changes need an update or explicit recovery, not silent data adoption. */
@@ -168,6 +214,7 @@ export async function prepareRetainedAdoption(
     if (config.adoptRetainedData) throw new Error('No retained app data is available to adopt');
     return undefined;
   }
+  if (metadata.missingData) throw new Error(incompleteDataMessage(metadata.appId, metadata.missingData));
   if (config.adoptRetainedData !== true || !config.admissionActorId) {
     throw new Error('Retained data requires an explicit authenticated owner adoption');
   }
@@ -197,6 +244,7 @@ export async function prepareRetainedAdoption(
     if (result.exitCode !== 0 || result.stdout.trim() !== 'true') throw new Error('Retained shared database is missing');
   }
   return { skipSecrets: true, skipDatabase: true, skipConfigFiles: true,
+    keptInstallationId: metadata.installationId,
     sharedDatabaseCreated: metadata.databaseMode === 'shared' && metadata.sharedDatabaseCreated === true,
     retainedRuntimes: Object.fromEntries(metadata.retainedRoots!.roots.map(root =>
       [root.sourceName, { name: root.retainedName, ownerId: root.ownerId, pool: root.pool }])),

@@ -8,6 +8,8 @@ import { deleteSharedFolderVolume, listSharedFolderVolumes, sharedVolumeName } f
 import { appUpdateJournalStore, withAppInventory } from './update-admission';
 import { isAppUpdateExecutorLockBusy } from './update-executor-lock';
 import type { InstallMetadata } from './types';
+import { DRIVE_CONTAINER } from '@/lib/drive/constants';
+import type { FolderNames } from './household-dictionary';
 
 export interface SharedFolder {
   /** The group (`media`); the Incus volume is `ye-shared-<name>`. */
@@ -19,8 +21,15 @@ export interface SharedFolder {
   apps: string[];
   /** Removed apps whose kept data still counts it. */
   keptBy: string[];
-  /** Instances Incus says mount it that no installed app names (normally none). */
+  /** Instances Incus says mount it that no installed app names (normally none; Drive's own mount is not counted). */
   mountedBy: string[];
+  /** false: on storage that isn't connected (its size and mounts are not known then). */
+  available?: false;
+  /**
+   * A space of the household folders (docs/market.md "Household folders"): its names and its folders' names, from the
+   * box's record. Absent for a plain shared folder no dictionary names.
+   */
+  space?: { names: FolderNames; private?: true; folders: Array<{ kind: string; names: FolderNames }> };
 }
 
 export class SharedFolderRefusedError extends Error {
@@ -44,8 +53,12 @@ async function shareConsumers(group: string): Promise<string[]> {
 
 export async function listSharedFolders(): Promise<SharedFolder[]> {
   const [volumes, installed, retained] = await Promise.all([listSharedFolderVolumes(), listInstalledApps(), listRetainedApps()]);
+  // The household folders' names; an unreadable record leaves the plain list (a delete still needs it readable).
+  const { emptyHouseholdRecord, readHouseholdRecord } = await import('./household-folders');
+  const household = await readHouseholdRecord().catch(() => emptyHouseholdRecord());
   const folders: SharedFolder[] = [];
   for (const volume of volumes) {
+    const space = household.spaces[volume.group];
     const apps = installed.filter(meta => usesGroup(meta, volume.group)).map(meta => meta.appId).sort();
     const containers = new Set(installed.filter(meta => apps.includes(meta.appId))
       .flatMap(meta => meta.containers.map(container => container.containerName)));
@@ -58,7 +71,12 @@ export async function listSharedFolders(): Promise<SharedFolder[]> {
       sizeBytes: volume.sizeBytes,
       apps,
       keptBy: [...kept].filter(appId => !apps.includes(appId)).sort(),
-      mountedBy: volume.usedBy.filter(name => !containers.has(name)).sort(),
+      // Drive mounts every shared folder for people to reach it; it lets go of one that is deleted.
+      mountedBy: volume.usedBy.filter(name => !containers.has(name) && name !== DRIVE_CONTAINER).sort(),
+      ...(volume.available === false ? { available: false as const } : {}),
+      ...(space ? { space: { names: space.names, ...(space.private ? { private: true as const } : {}),
+        folders: Object.entries(household.folders).filter(([, folder]) => folder.space === volume.group)
+          .map(([kind, folder]) => ({ kind, names: folder.names })) } } : {}),
     });
   }
   return folders;
@@ -66,6 +84,7 @@ export async function listSharedFolders(): Promise<SharedFolder[]> {
 
 /** Why `folder` can't be deleted now, or null when nothing uses it. */
 export function sharedFolderInUse(folder: SharedFolder): string | null {
+  if (folder.available === false) return `${folder.name} is on storage that isn't connected; connect it first`;
   if (folder.apps.length) return `${folder.name} is used by ${folder.apps.join(', ')}; remove ${folder.apps.length === 1 ? 'that app' : 'those apps'} first`;
   if (folder.mountedBy.length) return `${folder.name} is mounted by ${folder.mountedBy.join(', ')}`;
   if (folder.keptBy.length) return `${folder.name} is counted by the kept data of ${folder.keptBy.join(', ')}; delete that kept data first`;
@@ -120,7 +139,12 @@ async function deleteUnderOperationLock(name: string, installing: () => string[]
       if (updating.length) {
         throw new SharedFolderRefusedError(`An app update is running (${updating.join(', ')}); try again when it finishes`);
       }
-      await deleteSharedFolderVolume(folder.pool, folder.name);
+      const { withoutDriveSharedFolder } = await import('@/lib/drive/folders');
+      await withoutDriveSharedFolder(folder.name, () => deleteSharedFolderVolume(folder.pool, folder.name)).catch(error => {
+        // Drive is being made or replaced (minutes, after a Control Panel update): no wait here, inside the admission.
+        if (error instanceof Error && error.name === 'DriveBusyError') throw new SharedFolderRefusedError(error.message);
+        throw error;
+      });
     });
     // Admission is held only for moments by others; wait for it a little rather than fail.
     for (let attempt = 0; ; attempt += 1) {
@@ -129,6 +153,14 @@ async function deleteUnderOperationLock(name: string, installing: () => string[]
         await new Promise(resolve => setTimeout(resolve, 250));
       }
     }
+    // The household folders in it go with it (a later app that declares one makes it again, empty), and so does who
+    // could see them.
+    const { forgetSpace, readHouseholdRecord, updateHouseholdRecord } = await import('./household-folders');
+    const { forgetLibraryFolders } = await import('@/lib/drive/service');
+    const recorded = await readHouseholdRecord();
+    await forgetLibraryFolders(Object.keys(recorded.folders).filter(kind => recorded.folders[kind].space === name));
+    await updateHouseholdRecord(record => record.spaces[name] || Object.values(record.folders).some(entry => entry.space === name)
+      ? forgetSpace(record, name) : null);
     return { name, sizeBytes: folder.sizeBytes };
   });
 }

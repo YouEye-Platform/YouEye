@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -259,6 +260,59 @@ func TestPreserveReinstallVerifiesBeforeWritesAndNeverFormatsPersistentPartition
 	}
 	if firstWrite < 7 {
 		t.Fatalf("preserve plan did not complete layout/state preflight before first write: %d", firstWrite)
+	}
+}
+
+// A reinstall that keeps the box's settings from the offline installer installs the bundle's release, so its files
+// come along: their room on State is checked before anything is written, and they are copied in the copy stage, in
+// stage order (a resumed install checks them by stage).
+func TestPreserveReinstallFromOfflineInstallerCopiesItsFiles(t *testing.T) {
+	assets := validCommandAssets()
+	assets.OfflineDir = "/run/youeye-appliance/offline"
+	commands, err := appliancePreserveCommandPlan(applianceInstallPlan{
+		TargetDiskPath: "/dev/vda", TargetSerial: "target", RootSlotBytes: applianceRootSlotBytes,
+	}, assets, applianceBundleManifest{
+		StateSchemaMin: applianceStateSchema, DataSchemaMin: applianceDataSchema,
+		DiskLayout: applianceManifestLayout{Version: 1}, RecoveryVersion: applianceRecoveryVersion,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check, copied, firstWrite, retain := -1, -1, -1, -1
+	for i, command := range commands {
+		switch {
+		case slices.Contains(command.Args, "youeye-offline-check"):
+			check = i
+		case slices.Contains(command.Args, "youeye-offline-copy"):
+			copied = i
+			if command.Stage != stageCopyOfflineFiles || !slices.Contains(command.Args, assets.RecoveryUKIPath) {
+				t.Fatalf("copy command %+v", command)
+			}
+		case strings.Contains(strings.Join(command.Args, " "), "core-selection.json") && retain < 0:
+			retain = i
+		case command.Stage == stageWriteSystemA && firstWrite < 0:
+			firstWrite = i
+		}
+	}
+	if check < 0 || copied < 0 || retain < 0 || check > firstWrite || check > retain {
+		t.Fatalf("check %d, copy %d, retain %d, first write %d", check, copied, retain, firstWrite)
+	}
+	last := applianceStageIndex(stageVerifyInputs)
+	for _, command := range commands {
+		if index := applianceStageIndex(command.Stage); index < last {
+			t.Fatalf("stage %s after a later stage", command.Stage)
+		} else {
+			last = index
+		}
+	}
+	plain, _ := appliancePreserveCommandPlan(applianceInstallPlan{
+		TargetDiskPath: "/dev/vda", TargetSerial: "target", RootSlotBytes: applianceRootSlotBytes,
+	}, validCommandAssets(), applianceBundleManifest{
+		StateSchemaMin: applianceStateSchema, DataSchemaMin: applianceDataSchema,
+		DiskLayout: applianceManifestLayout{Version: 1}, RecoveryVersion: applianceRecoveryVersion,
+	})
+	if strings.Contains(commandStrings(plain), "youeye-offline") {
+		t.Fatal("an online installer's reinstall copies offline files")
 	}
 }
 

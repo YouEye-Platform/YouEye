@@ -23,6 +23,9 @@
  * - The layout is the phone's own (user settings `phoneHome`, /api/v1/home/phone), so the desktop
  *   layout is never moved by it; it is saved once a tile is dropped. A tile that no longer fits a
  *   smaller screen moves to the next free place, or the next page.
+ * - The row of apps being installed (an admin's, docs/home.md) sits above the pages. The grid never changes for it:
+ *   the pages show less of it then, and scroll down to the last rows. Its room is kept while a tile is held, so
+ *   nothing moves under the finger.
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
@@ -38,6 +41,7 @@ import { BottomSheet } from "@/components/layout/bottom-sheet";
 import { EDIT_HOME_EVENT, HOME_EDITING_EVENT } from "@/components/layout/mobile-tab-bar";
 import { FLOATING_BAR_CLASS } from "@/components/layout/tab-parts";
 import { WidgetContainer } from "./widget-container";
+import { HOME_APPS_CHANGED_EVENT, InstallQueueRow } from "./install-queue-row";
 import { getWidgetMeta } from "@/components/widgets";
 import {
   PHONE_COLS as COLS,
@@ -89,8 +93,8 @@ type Item =
   | { key: string; kind: "widget"; size: PhoneTileSize; widget: WidgetData };
 
 /** A tile picked up: where the finger is (and was when it picked it up), where on the tile it holds
- *  it, the tile's box then, how far it lifts, the pages as they were when it was picked up, and the place
- *  it would go (once it has rested over one). */
+ *  it, the tile's box then, how far it lifts, the pages as they were when it was picked up, the `room` the
+ *  row of installs took above them then, and the place it would go (once it has rested over one). */
 interface Drag {
   key: string;
   x: number;
@@ -105,6 +109,7 @@ interface Drag {
   h: number;
   lift: number;
   base: PhoneHomePages;
+  room: number;
   target: PhoneHomeTarget | null;
 }
 
@@ -190,6 +195,7 @@ export function PhoneHome({
   onOpenWallpaper,
   wallpaperOpen = false,
   onOpenSettings,
+  isAdmin = false,
 }: {
   widgets: WidgetData[];
   initialLayout: PhoneHomeLayout | null;
@@ -199,6 +205,8 @@ export function PhoneHome({
   /** The wallpaper gallery is open over the home (Esc is its own then). */
   wallpaperOpen?: boolean;
   onOpenSettings: (widgetId: string) => void;
+  /** An admin's home shows the apps being installed ("Your apps", docs/home.md). */
+  isAdmin?: boolean;
 }) {
   const t = useTranslations("phoneHome");
   const shell = useTranslations("shell");
@@ -208,6 +216,8 @@ export function PhoneHome({
   const [addOpen, setAddOpen] = useState(false);
   const [rows, setRows] = useState(6);
   const [gridW, setGridW] = useState(0);
+  /** The pages are lower than the grid (the row of installs is above them): they scroll down. */
+  const [short, setShort] = useState(false);
   const [page, setPage] = useState(0);
   const [drag, setDrag] = useState<Drag | null>(null);
   const [sizing, setSizing] = useState<Sizing | null>(null);
@@ -243,6 +253,8 @@ export function PhoneHome({
   const pressed = useRef<{ el: HTMLElement; x: number; y: number } | null>(null);
   /** A hold fired during this touch: the finger never scrolls the pages and its lift is not a tap. */
   const holdFired = useRef(false);
+  /** Where the grid was when the finger went down: the row of installs may come or go above it under the finger. */
+  const gridAtPress = useRef(0);
   /** Until when a click is the end of a hold, not a tap (performance.now()). */
   const clickGuard = useRef(0);
 
@@ -252,14 +264,21 @@ export function PhoneHome({
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const delays = [2000, 6000, 15000, 30000];
+    let newest = 0;
+    let answered = 0;
     const load = async (attempt: number) => {
+      const turn = (newest += 1);
       const loaded = await loadHomeApps<HomeApp>(() => fetch("/api/v1/apps/drawer"));
-      if (stopped) return;
-      if (loaded) setApps(loaded);
-      else if (attempt < delays.length) timer = setTimeout(() => void load(attempt + 1), delays[attempt]);
+      // A later read has answered: this one may lack the app that one was asked for.
+      if (stopped || turn < answered) return;
+      if (loaded) { answered = turn; setApps(loaded); }
+      else if (turn === newest && attempt < delays.length) timer = setTimeout(() => void load(attempt + 1), delays[attempt]);
     };
     void load(0);
-    return () => { stopped = true; if (timer) clearTimeout(timer); };
+    // An install from the row above ended: the new app is a tile at once.
+    const reload = () => { if (timer) { clearTimeout(timer); timer = null; } void load(0); };
+    window.addEventListener(HOME_APPS_CHANGED_EVENT, reload);
+    return () => { stopped = true; if (timer) clearTimeout(timer); window.removeEventListener(HOME_APPS_CHANGED_EVENT, reload); };
   }, []);
 
   // Back from an app (or from the back/forward cache): the screen is covered at once, before the apps are known,
@@ -277,18 +296,25 @@ export function PhoneHome({
   }), []);
 
   // How many rows of the grid fit on a page: the pages' own height (the screen less the dots and the
-  // bar's room, safe area included), less the space above the grid; and how wide the grid is.
+  // bar's room, safe area included), less the space above the grid; and how wide the grid is. The row of
+  // installs above the pages does not count: the grid stays as it is, and the pages scroll down while it shows.
   useEffect(() => {
     const el = pagesRef.current;
-    if (!el) return;
+    const root = rootRef.current;
+    if (!el || !root) return;
     const measure = () => {
-      const fit = Math.floor((el.clientHeight - TOP + ROW_GAP) / (ROW + ROW_GAP));
-      setRows(Math.max(3, fit));
+      const height = Math.round(el.getBoundingClientRect().bottom - root.getBoundingClientRect().top);
+      const fit = Math.max(3, Math.floor((height - TOP + ROW_GAP) / (ROW + ROW_GAP)));
+      const lower = el.clientHeight < TOP + fit * ROW + (fit - 1) * ROW_GAP;
+      setRows(fit);
       setGridW(Math.max(0, el.clientWidth - 2 * SIDE));
+      setShort(lower);
+      if (!lower) el.scrollTop = 0;
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
+    observer.observe(root);
     return () => observer.disconnect();
   }, []);
 
@@ -428,6 +454,9 @@ export function PhoneHome({
   const live = useRef({ settled, spanFn, rows, gridW, pageCount, save, goTo, hidden: hiddenKeys ?? [] });
   useEffect(() => { live.current = { settled, spanFn, rows, gridW, pageCount, save, goTo, hidden: hiddenKeys ?? [] }; });
 
+  const gridTop = useCallback(() => { const el = pagesRef.current; return el ? el.getBoundingClientRect().top - el.scrollTop : 0; }, []);
+  const gridShifted = useCallback(() => Math.abs(gridTop() - gridAtPress.current) > MOVE_SLOP, [gridTop]);
+
   // ── Picking up and dragging ─────────────────────────────────────────────────────────────────────
   const cancelPress = () => { if (press.current) { clearTimeout(press.current.timer); press.current = null; } };
 
@@ -440,9 +469,11 @@ export function PhoneHome({
     const { x, y } = finger.current ?? { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     suppressClick.current = true;
     window.getSelection()?.removeAllRanges();
+    const pagesTop = pagesRef.current?.getBoundingClientRect().top ?? 0;
     const d: Drag = {
       key, x, y, x0: x, y0: y, dx: x - r.left, dy: y - r.top, left: r.left, top: r.top, w: r.width, h: r.height,
-      lift: key.startsWith("a:") ? LIFT.app : LIFT.widget, base: live.current.settled, target: null,
+      lift: key.startsWith("a:") ? LIFT.app : LIFT.widget, base: live.current.settled,
+      room: Math.max(0, pagesTop - (rootRef.current?.getBoundingClientRect().top ?? 0)), target: null,
     };
     dragRef.current = d;
     setDrag(d);
@@ -484,7 +515,14 @@ export function PhoneHome({
     finger.current = { x: e.clientX, y: e.clientY };
     const face = target.querySelector<HTMLElement>("[data-tile-face]");
     if (!editing && face) pressIn(face, e.clientX, e.clientY);
-    press.current = { x: e.clientX, y: e.clientY, timer: setTimeout(() => { press.current = null; startDrag(key, target); }, editing ? EDIT_HOLD_MS : LONG_PRESS_MS) };
+    press.current = { x: e.clientX, y: e.clientY, timer: setTimeout(() => {
+      press.current = null;
+      if (target.isConnected && !gridShifted()) { startDrag(key, target); return; }
+      // The row of installs came or went: another tile is under the finger now. Nothing is picked up, or opened on lifting.
+      releasePress();
+      holdFired.current = true;
+      suppressClick.current = true;
+    }, editing ? EDIT_HOLD_MS : LONG_PRESS_MS) };
   };
 
   /** Holding an empty spot starts editing too; tapping one while editing leaves. */
@@ -495,7 +533,7 @@ export function PhoneHome({
   };
 
   // Each press starts afresh: a click after a drag or a hold is not a tap.
-  const onRootPointerDownCapture = () => { if (!dragRef.current && !sizingRef.current) { suppressClick.current = false; sizedByDrag.current = false; holdFired.current = false; } };
+  const onRootPointerDownCapture = () => { if (!dragRef.current && !sizingRef.current) { gridAtPress.current = gridTop(); suppressClick.current = false; sizedByDrag.current = false; holdFired.current = false; } };
 
   /** Any press on the pages, on a tile or between them, may become a swipe (see the pointer listeners
    *  below); a widget's corner handle and the buttons on a tile keep theirs, and so do a field and
@@ -543,7 +581,11 @@ export function PhoneHome({
     let firstFinger: number | null = null;
     const onTouchStart = (e: TouchEvent) => { if (e.touches.length === 1) firstFinger = e.changedTouches[0]?.identifier ?? null; };
     const onTouchEnd = (e: TouchEvent) => {
-      if (!holdFired.current) return;
+      if (!holdFired.current) {
+        // A tap during which the row of installs came or went would open what is under the finger now.
+        if (e.type === "touchend" && e.cancelable && rootRef.current?.contains(e.target as Node) && gridShifted()) e.preventDefault();
+        return;
+      }
       if (e.touches.length === 0) holdFired.current = false;
       else if (![...e.changedTouches].some((t) => t.identifier === firstFinger)) return;
       clickGuard.current = performance.now() + HOLD_CLICK_GUARD_MS;
@@ -565,7 +607,7 @@ export function PhoneHome({
       document.removeEventListener("contextmenu", onContextMenu);
       document.removeEventListener("selectstart", onSelectStart);
     };
-  }, []);
+  }, [gridShifted]);
 
   useEffect(() => {
     /** The place the carried tile would go changed: the others make room (one FLIP). */
@@ -852,6 +894,15 @@ export function PhoneHome({
       const hidden = [...now.hidden.filter((k) => k !== key), key];
       now.save(pages, { hidden });
       live.current = { ...now, settled: pages, hidden };
+      // A tile picked up (or a widget resized) before this one had gone: it does not come back with them.
+      if (dragRef.current) {
+        dragRef.current = { ...dragRef.current, base: dragRef.current.base.map((p) => p.filter((s) => s.key !== key)) };
+        setDrag(dragRef.current);
+      }
+      if (sizingRef.current) {
+        sizingRef.current = { ...sizingRef.current, base: sizingRef.current.base.map((p) => p.filter((s) => s.key !== key)) };
+        setSizing(sizingRef.current);
+      }
     };
     const el = pagesRef.current?.querySelector<HTMLElement>(`[data-home-key="${CSS.escape(key)}"]`);
     const going = animate(el, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(0.3)" }], "reflow", { fill: "forwards" });
@@ -963,12 +1014,17 @@ export function PhoneHome({
   return (
     <div
       ref={rootRef}
+      data-home-apps-known={apps ? "" : undefined}
       onPointerDownCapture={onRootPointerDownCapture}
       onContextMenu={(e) => e.preventDefault()}
       className="fixed inset-0 z-10 flex select-none flex-col [-webkit-touch-callout:none] [-webkit-user-select:none]"
     >
+      {/* Above the pages, never over a tile: the pages get the room that is left and scroll (docs/home.md). */}
+      <InstallQueueRow isAdmin={isAdmin} variant="phone" hidden={editing || !!drag || !!sizing} />
+      {drag && drag.room > 0 && <div aria-hidden="true" className="shrink-0" style={{ height: drag.room }} />}
       <div
         ref={pagesRef}
+        data-home-pages=""
         onScroll={(e) => { const el = e.currentTarget; setPage(Math.round(el.scrollLeft / Math.max(1, el.clientWidth))); }}
         onPointerDownCapture={onPagesPointerDownCapture}
         onPointerDown={onEmptyPointerDown}
@@ -976,7 +1032,7 @@ export function PhoneHome({
         onClick={(e) => {
           if (editing && !suppressClick.current && performance.now() >= clickGuard.current && !(e.target as HTMLElement).closest("[data-home-key], button")) setEditing(false);
         }}
-        className="relative flex min-h-0 flex-1 touch-pan-y snap-x snap-mandatory overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className={`${short ? "overflow-y-auto overscroll-y-contain" : "overflow-y-hidden"} relative flex min-h-[106px] flex-1 touch-pan-y snap-x snap-mandatory overflow-x-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden`}
         aria-label={t("pages")}
       >
         {shown.map((spots, p) => (

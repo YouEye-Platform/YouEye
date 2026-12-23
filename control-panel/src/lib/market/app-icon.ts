@@ -10,9 +10,27 @@
 import { fileHashOf } from './market-format';
 
 const LUCIDE_NAME = /^[a-z0-9-]{1,60}$/;
-const DATA_URI = /^data:image\/(png|svg\+xml|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
+const DATA_URI = /^data:image\/(png|svg\+xml|jpeg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/;
 const MAX_ICON_BYTES = 512 * 1024;
 const MARKET_IMAGE_PREFIX = '/api/market/image?';
+
+export function installedAppIconData(icon: unknown) {
+  return typeof icon === 'string' && icon.length <= MAX_ICON_BYTES * 2 ? DATA_URI.exec(icon) : null;
+}
+
+/** The installed icon the dashboard registered, including pictures from apps added from a file. */
+export async function readDashboardAppRegistration(appId: string) {
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(appId)) throw new Error('Invalid app id');
+  const { execCommand } = await import('@/lib/incus/server');
+  const result = await execCommand('youeye-postgres', [
+    'psql', '-U', 'youeye', '-d', 'youeye_ui', '-At', '-v', 'ON_ERROR_STOP=1', '-c',
+    `SELECT json_build_object('icon', left(icon, ${MAX_ICON_BYTES * 2 + 1}), 'marketIcon', manifest->'metadata'->>'iconUrl', 'name', name)
+       FROM apps WHERE id='${appId}'`,
+  ], { timeout: 10_000 });
+  if (result.exitCode !== 0) throw new Error(`the dashboard database did not answer (${result.exitCode})`);
+  const output = result.stdout.trim();
+  return output ? JSON.parse(output) as { icon: string | null; marketIcon: string | null; name: string } : null;
+}
 
 export interface AppIconInput {
   appId: string;
@@ -44,11 +62,11 @@ export async function resolveAppIcon(
   const custom = input.customIcon?.trim();
   if (custom) {
     if (LUCIDE_NAME.test(custom)) return custom;
-    if (custom.length <= MAX_ICON_BYTES * 2 && DATA_URI.test(custom)) return custom;
+    if (installedAppIconData(custom)) return custom;
   }
   // An app from a file carries its picture: the file's, inlined when the file was added.
   const carried = input.iconUrl?.trim();
-  if (input.sourceId?.startsWith('file:') && carried && carried.length <= MAX_ICON_BYTES * 2 && DATA_URI.test(carried)) return carried;
+  if (input.sourceId?.startsWith('file:') && carried && installedAppIconData(carried)) return carried;
   const picture = marketIconPicture(input);
   if (picture) {
     try {

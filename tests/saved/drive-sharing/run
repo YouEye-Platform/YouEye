@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Sharing in Drive: their saved tests (cases.md). The Go tests of shares and Shared with me (the pages, WebDAV, SMB) and the
+# Library, then the Control Panel specs of the pages, of the folders' settings and of how they reach Drive.
+# From the repository root:
+#   tests/saved/drive-sharing/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/drive -count=1 \
+  -run 'TestShar|TestEndedName|TestOwnersOfOneName|TestSearchMeetsARename|TestOwnSave|TestWithMe|TestWithin|TestViewWithShares|TestLibrary|TestLostAccess|TestHousehold|TestLockUnder|TestOpenMasks|TestWidenMask|TestKeepAccess')
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/drive-web-shares.spec.ts tests/drive-web-library.spec.ts \
+  tests/drive-folders-route.spec.ts tests/drive-settings-library.spec.ts tests/drive-keeper.spec.ts

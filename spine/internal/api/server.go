@@ -66,6 +66,7 @@ type Server struct {
 	dnsCheck                dnsCheckService
 	controlRestart          *controlRestarter
 	supportReportBuild      SupportReportBuilder
+	appLogsRead             AppLogsReader
 	supportReport           supportReportStore
 	appExec                 appExecService
 	appExecManager          *appexec.Manager
@@ -195,6 +196,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/ui/sso", s.handleUISSO)
 	s.mux.HandleFunc("/api/core/ui", s.handleCoreUI)
 	s.mux.HandleFunc("/api/core/identity/restart", s.handleCoreIdentityRestart)
+	s.mux.HandleFunc("/api/core/api", s.handleCoreAPIStatus)
 	// UI updates are handled by the Control Panel directly (lxd-updater), not Spine
 	s.mux.HandleFunc("/api/config", s.handleYouEyeConfig)
 	s.mux.HandleFunc("/api/releases/channel", s.handleReleaseChannel)
@@ -216,6 +218,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/appliance/network/", s.handleNetworkStatus)
 	s.mux.HandleFunc("/api/appliance/usb", s.handleHostUSB)
 	s.mux.HandleFunc("/api/appliance/lan", s.handleHostLAN)
+	s.mux.HandleFunc("/api/appliance/lan-announce", s.handleLANAnnounce)
 	s.mux.HandleFunc("/api/appliance/dns-check", s.handleDNSCheck)
 	s.mux.HandleFunc("/api/appliance/incus/leftover-instance-path", s.handleIncusLeftoverPath)
 	s.mux.HandleFunc("/api/appliance/incus/rebase", s.handleIncusRebase)
@@ -224,6 +227,10 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/appliance/space", s.handleHostSpace)
 	s.mux.HandleFunc("/api/appliance/free-space", s.handleFreeSpace)
 	s.mux.HandleFunc("/api/appliance/shared-folders/access", s.handleSharedFolderAccess)
+	s.mux.HandleFunc("/api/appliance/drive-versions", s.handleDriveVersions)
+	s.mux.HandleFunc("/api/appliance/drive-versions/release", s.handleDriveVersionsRelease)
+	s.mux.HandleFunc("/api/appliance/storage/snapshot-use", s.handleSnapshotUse)
+	s.mux.HandleFunc("/api/appliance/shared-folders/places", s.handleSharedFolderPlaces)
 	s.mux.HandleFunc("/api/backup/run", s.handleBackupRun)
 	s.mux.HandleFunc("/api/backup/status", s.handleBackupStatus)
 	s.mux.HandleFunc("/api/backup/storage-driver", s.handleStorageDriver)
@@ -232,6 +239,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/backup/apply-volumes", s.handleBackupApplyVolumes)
 	s.mux.HandleFunc("/api/backup/incus/prepare", s.handleBackupIncusPrepare)
 	s.mux.HandleFunc("/api/backup/shared/restore", s.handleBackupSharedRestore)
+	s.mux.HandleFunc("/api/backup/home/restore", s.handleBackupHomeRestore)
 	s.mux.HandleFunc("/api/backup/incus/import-instance", s.handleBackupIncusImportInstance)
 	s.mux.HandleFunc("/api/backup/media", s.handleBackupMedia)
 	s.mux.HandleFunc("/api/backup/media/prepare", s.handleBackupMediaPrepare)
@@ -239,10 +247,12 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/backup/repository/store", s.handleBackupRepositoryStore)
 	s.mux.HandleFunc("/api/backup/repository/import", s.handleBackupRepositoryImport)
 	s.mux.HandleFunc("/api/backup/repository/catalog", s.handleBackupRepositoryCatalog)
+	s.mux.HandleFunc("/api/backup/repository/catalog/rebuild", s.handleBackupRepositoryCatalogRebuild)
 	s.mux.HandleFunc("/api/backup/recovery-key", s.handleBackupRecoveryKey)
 	s.mux.HandleFunc("/api/metrics", s.handleMetrics)
 	s.mux.HandleFunc("/api/support/report", s.handleSupportReport)
 	s.mux.HandleFunc("/api/support/report/", s.handleSupportReportFile)
+	s.mux.HandleFunc("/api/apps/logs", s.handleAppLogs)
 	s.mux.HandleFunc("/api/app-exec", s.handleAppExec)
 	s.mux.HandleFunc("/api/app-exec/", s.handleAppExec)
 }
@@ -1602,12 +1612,18 @@ func (s *Server) handleBackupRun(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, "staging_dir is required", http.StatusBadRequest)
 		return
 	}
-	if cfg.BackupType != "core" && cfg.BackupType != "app" && cfg.BackupType != "shared" {
-		errorResponse(w, "backup_type must be core, app or shared", http.StatusBadRequest)
+	if cfg.BackupType != "core" && cfg.BackupType != "app" && cfg.BackupType != "shared" && cfg.BackupType != "home" {
+		errorResponse(w, "backup_type must be core, app, shared or home", http.StatusBadRequest)
 		return
 	}
 	if cfg.BackupType == "shared" {
 		if err := backup.ValidateSharedBackup(cfg); err != nil {
+			errorResponse(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	if cfg.BackupType == "home" {
+		if err := backup.ValidateHomeBackup(cfg); err != nil {
 			errorResponse(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1761,12 +1777,56 @@ func (s *Server) handleBackupRepositoryCatalog(w http.ResponseWriter, r *http.Re
 		errorResponse(w, "media_id is required", http.StatusBadRequest)
 		return
 	}
-	points, err := backup.RecoveryPoints(mediaID)
+	points, readable, err := backup.RecoveryPoints(mediaID)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("Could not read recovery catalog: %v", err), http.StatusBadRequest)
 		return
 	}
-	jsonResponse(w, map[string]interface{}{"recovery_points": points})
+	// "unreadable": the drive's list was lost or damaged, or lacks some of the repository's snapshots, and its points
+	// are read back with the recovery key (POST …/catalog/rebuild); the list answered is then not the drive's whole.
+	catalog := "ok"
+	if !readable {
+		catalog = "unreadable"
+	}
+	jsonResponse(w, map[string]interface{}{"recovery_points": points, "catalog": catalog})
+}
+
+// handleBackupRepositoryCatalogRebuild reads a drive's recovery points back from its repository with the recovery key
+// and writes the drive's list again (backup.RebuildRecoveryCatalog).
+func (s *Server) handleBackupRepositoryCatalogRebuild(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		errorResponse(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var request struct {
+		MediaID             string `json:"media_id"`
+		Passphrase          string `json:"passphrase"`
+		UseStoredPassphrase bool   `json:"use_stored_passphrase"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&request) != nil || request.MediaID == "" {
+		errorResponse(w, "invalid recovery catalog rebuild request", http.StatusBadRequest)
+		return
+	}
+	if request.Passphrase == "" && request.UseStoredPassphrase {
+		stored, err := backup.ReadPassphrase("/var/lib/youeye/control/.deploy_secret")
+		if err != nil {
+			errorResponse(w, "stored recovery key is unavailable", http.StatusBadRequest)
+			return
+		}
+		request.Passphrase = stored
+	}
+	points, err := backup.RebuildRecoveryCatalog(stepRequestContext(r), request.MediaID, request.Passphrase)
+	if errors.Is(err, backup.ErrWrongRecoveryKey) {
+		errorResponse(w, "The recovery key does not open the backups on this drive", http.StatusUnprocessableEntity)
+		return
+	}
+	if err != nil {
+		errorResponse(w, fmt.Sprintf("Could not read the recovery points back from the drive: %v", err), http.StatusBadRequest)
+		return
+	}
+	jsonResponse(w, map[string]interface{}{"recovery_points": points, "catalog": "ok"})
 }
 
 func (s *Server) handleBackupRecoveryKey(w http.ResponseWriter, r *http.Request) {
@@ -1955,6 +2015,28 @@ func (s *Server) handleBackupSharedRestore(w http.ResponseWriter, r *http.Reques
 	result, err := backup.RestoreSharedFolder(stepRequestContext(r), request)
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("Shared folder restore failed: %v", err), http.StatusBadRequest)
+		return
+	}
+	jsonResponse(w, result)
+}
+
+// handleBackupHomeRestore puts a person's Home from a backup in place of their live Home (backup.RestoreHomeFolder).
+// The Control Panel has stopped Drive and starts it again.
+func (s *Server) handleBackupHomeRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		errorResponse(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var request backup.HomeFolderRestoreRequest
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || request.StagingDir == "" {
+		errorResponse(w, "invalid Home restore request", http.StatusBadRequest)
+		return
+	}
+	result, err := backup.RestoreHomeFolder(stepRequestContext(r), request)
+	if err != nil {
+		errorResponse(w, fmt.Sprintf("Home restore failed: %v", err), http.StatusBadRequest)
 		return
 	}
 	jsonResponse(w, result)

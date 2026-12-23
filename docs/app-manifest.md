@@ -57,7 +57,7 @@ listing:                         # store text only; not part of the digest
 image: ghcr.io/mealie-recipes/mealie@sha256:36c2…   # OCI image, pinned by digest (required; sidecars too)
 port: 9000                       # the web page; an app with only ports: has none (see "Ports on the box")
 health: /api/app/about           # or { path: /api/app/about, timeout: 120 }  (seconds; default 120)
-                                 # healthy = 2xx, 3xx, 401 or 403 (market/health.ts): pick a route that needs
+                                 # healthy = 2xx, 3xx, 401 or 403 (probes stay on the app): pick a route that needs
                                  # the app and its database, not one that only redirects to a login page
                                  # or { command: [curl, -fs, localhost:9000/health], timeout: 120 } (exit 0 is
                                  # healthy; YouEye 0.6.24+; see "Health commands")
@@ -90,6 +90,11 @@ shared:                          # shared folders, approved by the user at insta
                                  # apps write (household access, market.md#household-access): an app needs no
                                  # user or umask change to work on what another app downloaded
 
+folders:                         # the household folders the app uses (YouEye 0.11.0+; see "Household folders")
+  movies: /media/movies          # kind → path: that folder alone, read-only
+  photos: { path: /photos, write: true }   # one the app changes
+                                 # beside `shared: { media: /data }` a kind of that space takes no path: `movies: {}`
+
 env:                             # the main container's environment (sidecars have their own `env`);
                                  # sso.env, ai.env and smtp.env are merged into it
   BASE_URL: ${app.url}
@@ -104,6 +109,8 @@ secrets:                         # optional; any ${secret.<name>} used is genera
                                  # version declared is never made again (a missing one stops the update)
 credentials:                     # default accounts shown to the admin; an update shows the new release's
   - { label: Admin Account, username: changeme@example.com, password: admin_password }
+                                 # id + choose: the owner picks this account's user name and/or password
+                                 # (YouEye 0.11.0+; see "A sign-in the owner chooses" below)
 inputs:                          # values only the owner has (YouEye 0.6.21+; see "Values the owner types" below)
   client_id: { label: Client ID, required: true, link: "https://developer.example.com/apps" }
 
@@ -138,6 +145,14 @@ sso:                             # omit = no YouEye ID sign-in
     OIDC_CONFIGURATION_URL: ${sso.discovery_url}
     OIDC_CLIENT_ID: ${sso.client_id}
     OIDC_CLIENT_SECRET: ${sso.client_secret}
+  # public_issuer: true          # optional (YouEye 0.11.0+): the app's client gets the box's public https issuer,
+  #                              # https://id.<domain>/application/o/<slug>/, instead of the internal http one, for
+  #                              # OIDC clients that refuse an http issuer (go-oidc, several Python libraries).
+  #                              # ${sso.issuer}, ${sso.discovery_url} and the tokens' iss are then the https ones;
+  #                              # the app reaches them through the box's own address and trusts them through the
+  #                              # box's CA bundle (SSL_CERT_FILE and friends, set for every app with sso:). An
+  #                              # update that sets or clears it changes the installed app's client (see "Sign-in
+  #                              # added by an update" in market.md)
 ai:                              # the app can use Pointer (AI Settings at install)
   env:
     OPENAI_BASE_URL: ${ai.openai_base_url}
@@ -230,6 +245,10 @@ connects:                        # connections this app can make (approved by th
     setup: setup/connect-prowlarr.yaml    # optional: its connect file (an `app:` entry, or a `type:` entry from 0.6.24)
     port: 9696                   # optional: the peer's port (default 8080)
     proxy: { paths: [/api/*], methods: [GET] }   # optional: what a UI-gateway connection may call
+  - app: immich                  # key: person: the connect file gets the person's own Immich key as ${peer.api_key}
+    name: Immich                 # (YouEye 0.11.0+; see "Connections that carry a person's key")
+    key: person
+    setup: setup/connect-immich.yaml
   - type: search-engine          # many: true takes every installed provider of the type, one connection each
     name: Search engines         # (YouEye 0.6.24+; see "Connections by type, links and pages")
     many: true
@@ -240,21 +259,61 @@ connects:                        # connections this app can make (approved by th
     setup: setup/connect-page.yaml       # for: connect-type:page
 api_key: { secret: api_key }     # the secret that holds this app's API key (${peer.api_key} for peers)
 
-api:                             # groundwork for the YouEye API/MCP server; optional
+api:                             # the app's API, for the YouEye API/MCP server and people's own keys; optional
   base: /api
   spec: /openapi.json            # path | none
-  auth:
+  auth:                          # how the API takes a key (see "App keys")
     - { id: admin, principal: admin, scheme: bearer, provision: setup }
+    - id: own                    # a person's own key: one entry with principal: user and provision: setup or manual
+      principal: user            # user | admin
+      scheme: header:x-api-key   # bearer | basic | header:<Name>
+      provision: setup           # setup (setup/api-user.yaml makes it) | manual (the person pastes it) | identity
+      hint: Open your picture, then Account Settings → API Keys.   # optional (0.11.0+): where a person finds it
+      check: /api/users/me       # optional (0.11.0+): a GET that answers 2xx for a working key, 401/403 for a refused one
   identity: email
+  tools:                         # optional (0.11.0+), 1–32: calls AI agents may make as the person (see "Tools for AI agents")
+  mcp: { path: /mcp }            # optional (0.11.0+): the app's own MCP server, called as the person
 
 x-notes: {}                      # reserved; kept, never read
 ```
 
+### Private folders and backups
+
+| Declaration | Kept on update and removal with data | Backup and update checkpoint | Restore |
+| --- | --- | --- | --- |
+| `data`, `config` or `media` (default) | Yes | Included | Restored |
+| Same kinds with `backup: false` | Yes | Omitted | Created empty |
+| `cache` | No durable volume | Omitted | Temporary |
+
+Since YouEye 0.11.0 an app or sidecar can leave out a folder of downloads it can fetch again. For example, an
+Ollama package that keeps only public model downloads in `/models` could use this manifest fragment.
+
+```yaml
+requires: { youeye: ">=0.11.0" }
+env: { OLLAMA_MODELS: /models }
+data:
+  - /root/.ollama
+  - { path: /models, backup: false }
+```
+
+Generated `files:` entries require a backed-up folder, including through a sidecar alias.
+YouEye checks the destination after expanding `${app.id}`. Use a fixed path if another variable could
+select an excluded folder. Enable backups in a separate update before adding a generated file there.
+Keep personal files, locally trained models, keys and databases in backed-up folders. A rollback leaves the contents
+of an omitted folder as they are. Changing the setting updates the existing volume in place. Shared folders have
+their own backup policy. Set the option on the owning folder only, never on a cache or a `from: main` mount.
+
+Use `repository@sha256:…` for a pinned image, including a sidecar or GPU variant. Put the version tag in a comment
+above the pin. A reference with both a tag and a digest is rejected. Before stopping an app, YouEye checks that
+the image's runtime user can enter each `files:` folder and read its files. A script run by a non-root image
+typically needs `dir_mode: "0755"` and `mode: "0755"`. The default folder mode `0700` permits only root.
+An update also checks the modes on disk. Changing a file's declared mode cannot change its existing mode.
+
 **`from: main`** mounts the same Incus volume in the sidecar: one volume, attached to two of the app's containers,
-backed up and checkpointed once. It must name one of main's `data:` paths (not `kind: cache`, which is not a volume,
+backed up and checkpointed once unless the main folder opts out. It must name one of main's `data:` paths (not `kind: cache`, which is not a volume,
 and not a `shared:` folder: a sidecar mounts a shared folder with its own `shared:`). With sidecars every container's
 runtime name is `app-<id>-<name>` (main becomes `app-<id>-main`), and an update refuses container or storage topology
-changes (adding a shared folder is the one storage change it takes; see "Shared folders"), so adding a worker to an
+changes (the household's folders are the one storage change it takes; see "Shared folders" and "Household folders"), so adding a worker to an
 installed app means removing and reinstalling it.
 
 **Shared folders** (`shared:` on main or on a sidecar) are the household's: one Incus volume per group
@@ -276,6 +335,47 @@ older than the table of newer fields, so nothing adds the requirement for it, an
 update and refuse it with `unsupported-storage-topology-change`. (A `shared:` on a sidecar is in that table:
 `sidecars[].shared`, 0.9.0.)
 
+### Household folders
+
+`folders:` (YouEye 0.11.0+, on main and on sidecars) names the household folders a container uses, by the kinds of the
+Market's dictionary ([market-format.md](market-format.md#household-folders)). The person who installs the app reads what
+it will see and change; [market.md](market.md#household-folders) has what the box does with it.
+
+A player, which only reads:
+
+```yaml
+requires: { youeye: ">=0.11.0" }
+folders:
+  movies: /data/media/movies
+  tv: /data/media/tv
+```
+
+A download client or an organiser, which moves files between folders, and which its market lets mount the space whole:
+
+```yaml
+requires: { youeye: ">=0.11.0" }
+shared: { media: /data }
+folders:
+  downloads: {}
+  movies: {}
+```
+
+- **With a path** the folder alone is mounted there, read-only unless `write: true`. The path is neither the same as,
+  inside nor above another mount of the container; two folders may sit side by side (`/data/media/movies`,
+  `/data/media/tv`).
+- **Without a path**, for a container that mounts the folder's space whole through `shared:`: the folder is at
+  `<that path>/<its place>` (`/data/media/movies`). A path or `write` is refused there: a whole mount can change
+  everything in it.
+- **A folder with parts** (Downloads) is mounted as one subfolder per part: `downloads: /downloads` gives
+  `/downloads/torrents` and `/downloads/usenet`.
+- **Two folders mounted alone are two file systems to the app**: a rename or a hard link from one to the other fails
+  with `EXDEV`, even within one space, so the app has to copy. An app that relies on instant moves or hard links between
+  folders needs the whole space.
+- **A read-only folder is read-only for everything**: the app can't leave marker files, artwork or subtitles beside the
+  media. Turn such an option off in its setup, or declare `write: true`.
+- An update may add and drop folders, or replace a whole mount by folders of the same space. One that widens what the
+  app may do waits for an admin ([market.md](market.md#updates-and-household-folders)).
+
 **An app's own database** (`database: { sidecar: db, name, user }`) is a PostgreSQL server in one of the app's
 sidecars. An app update restores it from a snapshot of its volumes taken with the whole app cleanly stopped, never
 from a dump ([app-update-transactions.md](app-update-transactions.md#databases)). So:
@@ -288,7 +388,8 @@ from a dump ([app-update-transactions.md](app-update-transactions.md#databases))
   `requires: { youeye: ">=0.6.22" }`). The update then dumps the database with the old engine, starts the new image
   on the emptied data volume and loads the dump, checking every row count, and rolls the whole update back on any
   failure ([app-update-transactions.md](app-update-transactions.md#moving-an-apps-own-postgresql-to-a-newer-major)).
-  The sidecar keeps its name; the new image must carry every extension the database uses (checked before anything is
+  Keep the sidecar's database on a private, writable data volume with backups enabled. The update needs
+  its snapshot to restore the old engine's files. The sidecar keeps its name. The new image must carry every extension the database uses (checked before anything is
   emptied) and run the same or a newer major. Set the sidecar's `PGDATA` to its `data:` path when the new image keeps
   its files elsewhere by default (PostgreSQL 18's official image uses `/var/lib/postgresql/18/docker`), and keep its
   `POSTGRES_USER`. Declare it only in the version that changes the engine, or keep it while the engine stays: an
@@ -367,12 +468,13 @@ settings after a URL change, and connection wiring.
 
 ```yaml
 schema: youeye.setup.v1
-for: sso                         # sso | install | url-change | gpu | connect:<app> | connect-type:<type>
+for: sso                         # sso | install | url-change | gpu | api-user | connect:<app> | connect-type:<type>
 steps:
   - wait: { http: /health, timeout: 120 }
   - http:
       method: POST
       path: /Users/AuthenticateByName    # always relative; the app's own containers only
+      timeout: 90                       # seconds for a slow setup step (YouEye 0.11.0+)
       container: main                    # default main
       headers: { X-Emby-Authorization: 'MediaBrowser Client="YouEye"' }
       body: { Username: admin, Pw: "${secret.admin_password}" }   # an object/array body is sent as JSON
@@ -400,6 +502,8 @@ steps:
                                          # items: identityProviders  (optional dotted path when the list is nested)
   - file: { container: main, path: /config/oidc.json, json: { issuer: "${sso.issuer}" } }  # json|yaml|ini|text
   - exec: { container: main, run: [php, occ, user_oidc:provider, youeye] }                  # argv only, never a shell
+                                         # save: { id: $ } reads what it printed (0.11.0+; "App keys")
+  - keep: { into: secret, name: api_key, value: "${vars.key}" }  # keep a value after the run (0.11.0+; "App keys")
   - restart: main
   - sleep: 15
 remove:                          # optional: undo steps, run when the feature is turned off (e.g. SSO)
@@ -414,7 +518,13 @@ remove:                          # optional: undo steps, run when the feature is
   comes from the host side, never from the container: the NIC's DHCP lease matched by its MAC address
   (`appContainerAddress` in `control-panel/src/lib/incus/app-network.ts`). It must lie inside the app's own
   network (the peer's for `target: peer`) and must not be the network's gateway. Redirects are never followed: a
-  3xx fails the step unless it is listed in `ok`. A response may be at most 4 MiB, a request takes at most 30 s.
+  3xx fails the step unless it is listed in `ok`. A response may be at most 4 MiB. The default request limit is
+  30 seconds. Set `timeout:` (1–1200 seconds, YouEye 0.11.0+) for a longer or shorter HTTP step. If a setup file
+  uses this field in `steps:` or `remove:`, declare `requires: { youeye: ">=0.11.0" }` or higher in the app
+  manifest. The timeout covers the list request and all item requests in a `for_each`, and is capped by the
+  remaining time for the file. The runner retries a refused connection within the limit. A request that timed
+  out or received an HTTP error is sent only once by the `http` step.
+  Install messages report HTTP status, timeout or connection failures using the path template without its query.
 - Limits (`SETUP_LIMITS` in `setup-runner.ts`): a whole file run (`steps:` or `remove:`) has 20 minutes, every
   step, wait and `for_each` item included; past it the run fails even where a step has `allow_failure`. A
   `for_each` acts on at most 500 items. `exec` defaults to 60 s and `wait` to 120 s (both take `timeout:` in
@@ -509,6 +619,515 @@ remove:                          # optional: undo steps, run when the feature is
   way, once for each provider it is connected to, with that provider's `${peer.*}`; a link's file runs differently
   (next section).
 
+## App keys
+
+Each person can have their own key for an app's API, kept by YouEye in that person's **vault** and shown in their
+Settings → Keys and access (YouEye 0.11.0+). Other apps (a connection that works as the person), the person's AI
+agents and Drive use it. Drive holds no vault: it asks the Control Panel's door for the person's key each time it
+needs one ([drive.md](drive.md#apps-own-files)), which makes it on first need like a connection does and records the
+use, so its row says "Used by Drive". The app's `api.auth` says how its API takes a key:
+
+- `principal: user` is a person's own key, `admin` the app's own (YouEye's, e.g. `api_key:`).
+- `scheme`: `bearer` (`Authorization: Bearer <key>`), `token` (`Authorization: Token <key>`, Django REST framework
+  apps such as Paperless-ngx), `basic` (the person's user name, the key as the password) or `header:<Name>`
+  (`<Name>: <key>`).
+- `provision`: `setup` (YouEye makes it with `setup/api-user.yaml`), `manual` (the person pastes one they made in the
+  app), or `identity` (the app takes a YouEye ID token; no key is kept).
+- `hint` (`principal: user` only): where a person finds or makes their key in the app, shown beside "Add key".
+- `check` (`principal: user` only): a `GET` path YouEye sends with the key: 2xx means it works, 401 or 403 that the
+  app refuses it. Without it a pasted key is kept as it is.
+
+An app has at most one `principal: user` entry with `setup` or `manual`: the vault keeps one key per person and app.
+The strict parser (a market, an app added by URL) takes only these values; an installed app's frozen copy is read as
+it is, whatever it says (the first format had them as free text). `hint` and `check` need `requires: { youeye:
+">=0.11.0" }`.
+
+**`setup/api-user.yaml` (`for: api-user`)** makes one person's key. It runs as that person, on first need (a
+connection or an agent asks for the key, or the person taps "Make key"), never for everyone at install. It sees what an
+`install` file sees (the app's secrets and its admin sign-in, `${credential.<id>.username}`), plus the person:
+`${person.sub}` (their YouEye ID, the `sub` an app that signs in with YouEye ID keeps), `${person.username}`,
+`${person.email}`, `${person.name}`, and `${vault.<name>}` (what an earlier run kept). User name, email and display
+name are text the person can change: only in `body`, `form`, `set` and `if:`, which are encoded; `${person.sub}` (a
+UUID) may go anywhere, in a command too. The file must keep the key with a `keep` step:
+
+```yaml
+schema: youeye.setup.v1
+for: api-user
+steps:
+  - http:                                     # sign in as the app's admin
+      method: POST
+      path: /api/auth/login
+      body: { email: admin@example.test, password: "${secret.admin_password}" }
+      save: { token: accessToken }
+  - http:                                     # make the key for the person's account
+      method: POST
+      path: /api/admin/users/${person.sub}/keys
+      headers: { Authorization: "Bearer ${vars.token}" }
+      body: { name: YouEye }
+      save: { made: secret, made_id: id }
+  # or a command that prints the key (save: reads what it printed):
+  # - exec: { container: postgres, run: [psql, -tAc, "select make_key('${person.sub}')"], save: { made: $ } }
+  - http:                                     # check the key before keeping it: it is the person's
+      path: /api/users/me
+      headers: { Authorization: "Bearer ${vars.made}" }
+      save: { owner: oauthId }
+  - keep:                                     # kept in the person's vault entry once every step succeeded
+      into: vault
+      name: key                               # `key` is the key itself (required)
+      value: ${vars.made}
+      if: { equals: ["${vars.owner}", "${person.sub}"] }
+  - keep: { into: vault, name: key_id, value: "${vars.made_id}" }   # anything else is kept beside it: ${vault.key_id} later
+remove:                                       # optional: run when the key is removed (by the person, or with them)
+  - http:
+      method: DELETE
+      path: /api/keys/${vault.key_id}
+      allow_failure: true
+```
+
+- A person who has no account in the app yet (never opened it) makes the run fail: say so with a failing step, and
+  the person sees why and "Add key". A run that keeps no `key` (its `keep` step's `if:` did not hold) fails the same
+  way.
+- YouEye keeps the key only when every step succeeded. When an app refuses a key YouEye made (401 or 403), YouEye
+  makes a new one, once per refusal; when that one is refused too within a day of its making, the person sees "Add
+  key".
+- `remove:` runs (with `${vault.*}` of the entry being removed) for a key YouEye made, before a new key is made (a
+  refused one, or "Make a new one"), when the person removes it or replaces it with their own, and when the person's
+  removal is final; its failures are logged and never keep the key. A pasted key is only removed from the vault.
+  Without `remove:` (an app that hands out the person's one token, like Paperless-ngx) YouEye only forgets the key:
+  it keeps working in the app, and the next need fetches the same one again; the page says so (to stop it, the person
+  deletes it in the app). Its "Make a new one" runs the file again without removing anything: it keeps the key the app
+  has for the person now (the way back when the app refuses the kept one, e.g. after the person made a new token there).
+  So leave `remove:` out only when the file hands back the person's one token; a file that makes a new key at every
+  run needs `remove:`, or each "Make a new one" leaves the older key working in the app.
+  For a person YouEye ID no longer has (the hourly pass), only `${person.sub}` is known, so a `remove:` that needs
+  their user name, email or name fails and is logged; the entry still goes.
+
+**`keep`** (a step of its own, `steps:` only, YouEye 0.11.0+): `into`, `name`, `value` (text with variables, usually a
+`${vars.<name>}` an earlier step saved) and an optional `if:` (a condition as on `http` steps; the step is skipped when
+it does not hold). `into: vault` is for `api-user` files; `into: secret` writes one of the app's own secrets (declared
+under `secrets:`, e.g. an admin key the app only hands out through its API, which `api_key:` then names) and is never
+in an `api-user` file. A kept value is one line of up to 4096 characters; later steps of the same run see it as
+`${secret.<name>}` or `${vault.<name>}`. Two `keep` steps may keep the same name only when each has its own `if:`
+(alternatives). Nothing is kept from a run that fails. A `${vars.<name>}` a `keep` step keeps is redacted from what
+later steps print, like a secret.
+
+**`save:` on an `exec` step** (YouEye 0.11.0+) reads what the command printed on stdout into `${vars.<name>}`, like an
+`http` step's `save:`: the output (trimmed) when it is a JSON object, array or quoted string; else its last non-empty
+line, as JSON when it is one of those, else as text (`$`), trimmed. So a tool that logs before printing its answer
+works, and a key of digits stays text. stderr is never read.
+
+**The vault** is `/var/lib/youeye/vault/<app>/<person id>` on the box (`lib/vault/store.ts`): one JSON file per person
+and app (0600, folders 0700), written by the Control Panel only: the key, how it came (`made: setup` or `manual`), when,
+what the api-user file kept beside it, and whether the app refused it. It is removed with the person (when the
+removal is final, after the 7 days to restore them; a removed person's keys are never handed out meanwhile) and with
+the app's data (a removal that keeps the data keeps it; the removal that ends a failed update whose recovery failed
+takes it when it deletes the data, `lib/market/update-removal.ts`), and it is in the box's core backup (docs/control-panel.md). Restoring one app
+from its backup keeps it (`uninstallApp`'s `keepVault`): the app comes back, and its backup does not carry the keys.
+A key that cannot be removed at that moment because the app is busy (installing, updating, being removed) stays, and
+the hourly pass removes it later.
+
+**How a key is made and used** (`lib/vault/keys.ts`): the first time a connection, an agent or the person needs it,
+YouEye runs `setup/api-user.yaml` under the app's lock (one run per app at a time, so two needs at once make one key;
+making, adding, removing and recording a use of one app's keys all wait for each other, and a busy app answers `busy`).
+A first need that could not make one (the person never opened the app) is not tried again for 10 minutes; "Make
+key" tries at once. Making a new key runs the old one's `remove:` steps first (an app may keep one key per person),
+then the file's steps. A pasted key is tried on `check` with the header of its `scheme`: 401 or 403 is refused and not
+kept; another answer (the app is stopped), or a scheme this YouEye does not know, keeps it and says it was not
+checked. A key the app refused is never handed out; the person makes a new one or adds one. Replacing a key YouEye made with a
+pasted one runs the old one's `remove:` steps.
+
+**Settings → Keys and access, App keys** (`components/keys-access/app-keys-section.tsx`): one row per installed app
+whose api has a `principal: user` entry with `setup` or `manual`, for the person signed in (a YouEye ID person; the
+server's own account and the first-setup session have no keys). A row says how the key came ("Made by YouEye on 2 December", "Added by you on …",
+"YouEye makes your key the first time something needs it", or that it needs one from the person, first in the list),
+who used it (`personKeyFor`'s `by`, the 16 most recent) and when it was last used. Actions: **Make key** / **Make a new
+one** (confirmed; runs the file; without `remove:` it keeps the key the app has for the person now), **Add key** / **Replace**
+(paste, with the entry's `hint`; tried on `check` first) and **Remove** (confirmed; a key YouEye made is removed from
+the app too when the file has `remove:`, and the next need makes a new one; a pasted key, or one from an app without
+`remove:`, is only forgotten and the confirmation says it keeps working in the app; for the latter, also that YouEye
+fetches it again when something needs it). When **Make key** fails (`add_key`,
+e.g. the person never opened the app), the row says to sign in to the app once and try again, shows the reason, and
+opens **Add key** with the hint. On a phone a row shows its name, a short state and any action that needs the person; the rest opens
+under it. The routes are `GET /settings/api/vault/keys` (the rows, never a key) and `POST` (make), `PUT {key}` (add)
+and `DELETE` (remove) on `/settings/api/vault/keys/<app>`, each with the CSRF token and only for the person's own
+key; a refusal answers its code (`refused` 422, `add_key` 409, `busy` 409, `not_installed` 404). Making, adding,
+replacing or removing a key there also sets up again that person's connections to the app that use it or waited for it
+(below).
+
+## Connections that carry a person's key
+
+A connection can work as one person: ImmichFrame shows Anna's albums, so its connect file needs Anna's own Immich key,
+not Immich's. YouEye hands its file the **connection's person's** own key for the peer (App keys above) as
+`${peer.api_key}` (YouEye 0.11.0+, `lib/market/wire-runner.ts`):
+
+```yaml
+connects:
+  - app: immich
+    name: Immich
+    key: person                  # the only value; needs a setup file that uses ${peer.api_key}
+    setup: setup/connect-immich.yaml
+    port: 2283
+```
+
+- **`key: person`** (optional, on an `app:` or `type:` entry, not on a link) says the file always gets the person's
+  key, never the peer's own (`api_key:`). The peer's `api.auth` needs a `principal: user` entry with `setup` or
+  `manual`. The strict parser refuses any other value, an entry without `setup`, and a file whose `steps:` never use
+  `${peer.api_key}` (the key is had for `steps:`; `remove:` uses it only when it is had already); an installed app's
+  frozen copy keeps loading another lowercase word there (a later YouEye's; only `person` means anything). It needs `requires: { youeye: ">=0.11.0" }`. It is not `scope: user`: `scope` says who may use
+  the connection, `key` whose key its file sends.
+- **A peer with no key of its own** (no `api_key:`) whose `api.auth` takes a person's key: a file that uses
+  `${peer.api_key}` gets the connection's person's key the same way, without `key: person`. Without one the
+  variable is unset as before, and a failure says first that the person's key was missing.
+- **Whose key**: each connection records its person (`Bridge.person` in `bridges.json`): the YouEye ID person who
+  approved it in Settings, ticked it in the install dialog, installed the bundle that made it, or pressed Connect in
+  the Market. The server's own account, the CLI and the first setup have no person; such a connection becomes the
+  person's who adds their key for it, and so does one whose person has no keys any more (removed or turned off).
+  Approved again by someone else, it stays its person's; a provider switch keeps it (one whose person has no keys
+  becomes the switching person's); disconnecting and connecting again changes it. A restore keeps it while the box still has the connection; an
+  app backup does not carry it (a backup file could otherwise hand a connection someone else's key), so a connection
+  put back from the backup alone has no person and asks for a key.
+- **When the file runs** (activation, Try again, a rewire after an update or a restore): the person's key comes from
+  their vault, made on first need with the peer's `setup/api-user.yaml` (named after the consumer, e.g. "ImmichFrame",
+  in Keys and access). A removal (`remove:` steps) never makes a key: it uses the one kept, and without one a step that
+  needs it fails as an unset variable does (with `allow_failure`, the removal goes on). A key that could not be read
+  (YouEye ID or the vault not answering) counts as none for a removal and for a peer with no key of its own; a
+  `key: person` file stops with that error.
+- **A refused key**: a `target: peer` step that sends `${peer.api_key}` and answers 401 or 403 may mean the peer
+  refused the key. YouEye first tries the key on the peer's `check` path: when it still works there, the answer was
+  about something else (a right the person lacks in the app) and the run fails as any other. Otherwise YouEye makes
+  the person a new one once (only a key it made; a pasted one is not) and runs the file again, or runs it again with
+  the key another run or the person put there meanwhile; refused again, or no new one to be had, the run fails and
+  says so, and the key is marked refused in Keys and access.
+- **No working key**: with `key: person` and no key (no person, a person with no keys any more, a manual app, a first
+  make that failed) the file does not run. The connection is made and shows "Connected, but setup failed" with the reason, and its last run records
+  the app whose key it needs (`lastWiring.needsKey`). `GET /api/bridges` adds `keyNeeded: { app, name, hint, mine }`
+  to such a connection (`lib/bridges/connection-keys.ts`; `mine` when the person reading is its person, or it has
+  none; `anyone` when it has none or its person has no keys any more, so whoever signs in with YouEye and adds their
+  key makes it theirs).
+
+**Adding the key** (`components/connections/connection-key-form.tsx`): "Connect ImmichFrame to Immich", why, a field
+for "Your Immich key" with the app's `hint` under "Where to find it", **Skip for now** and **Connect**. The Market's
+app page shows it once the app is installed, for each of its connections that waits for the signed-in person's key
+(after the install's connections, a Connect or a Try again); Settings → Apps → Connections has **Add your key** on
+the row (a connection that is someone else's says it needs that person's key). Connect sends
+`PUT /api/bridges/<id>/key { key }` (admin, CSRF): the key is tried on the app's `check` and kept in the person's
+vault as Keys and access keeps it (a refused key answers `refused` 422 and is not kept), the connection becomes the
+person's when it had none, and its file runs again; the answer carries how that run went (`wiring`) and `unchecked`
+when the app did not answer the check. Only the connection's person may add it (`not_yours` 403), unless that person
+has no keys any more (removed or turned off): then whoever adds their key takes it over; without a YouEye
+ID person it is `no_person` 403; a connection whose last run did not fail is `not_needed` 409 (one that works is not
+anyone's to claim). The person's other connections to the same app that use the key or waited for it run
+again after it. A person who skips adds it later there or in Keys and access.
+
+**When the person's key changes** (`rewireAfterKey`): after a key is made, made new, added, replaced or removed in Keys
+and access, or added for a connection, each of that person's active connections to the app whose file sends their key
+(`${peer.api_key}`, as above) or that waited for it runs its file again in the background, one after the other, as Try
+again does: the consumer still holds the old key, which "Make a new one" or Remove took out of the app. Without a key
+any more the run says so and asks for one. When a person's removal is final, their connections that carried their key
+run again the same way and say that someone else's key is needed (or to connect them again).
+
+**Switching the provider** ("Use …", `POST /api/bridges/switch`): the new connection gets the old one's person (or the
+switching person's, when it had none). When its file needs that person's key for the new provider and has none, the
+switch fails like any failed setup: the old provider stays, and the answer says why (`needsKey`); the person adds
+their key in Keys and access and switches again.
+
+## Tools for AI agents
+
+An app can let the person's AI agents work in it as that person (YouEye 0.11.0+; [youeye-api.md](youeye-api.md)):
+search their documents, read their photos' details, add a note. The person ticks which apps an agent may use, and
+for each whether it may only search and read or also make changes, on the consent page or later in Settings → Keys
+and access. Every call carries the person's own key for the app (their vault entry, [App keys](#app-keys)) or a
+token YouEye ID signs for the app's sign-in, never a key of the agent's or the app's admin's, so the app shows the
+agent exactly what it shows the person.
+
+Two ways, either or both:
+
+- **`api.tools`**: calls to the app's HTTP API that YouEye makes for the agent. Each is a tool `<app id>__<name>`.
+- **`api.mcp`**: the app's own MCP server (Streamable HTTP). Its tools are offered as `<app id>__<tool>`; a tool
+  whose `annotations.readOnlyHint` is `true` counts as read, every other one as a change.
+
+Both need an `api.auth` entry for the person: `principal: user` with `provision: setup` or `manual` (the person's key;
+agents use it first), or `provision: identity` (a YouEye ID access token of 5 minutes issued to the app's own sign-in client, its
+`client_id` claim, as `Authorization: Bearer`; the app checks it at YouEye ID's userinfo as it checks the tokens of
+its own sign-in). Every app's tokens have the same audience (`youeye-userinfo`), so the app also checks that the
+token's `client_id` is its own: Canvas's `createAgentToolsHandler` does both. An app with tools and no such entry is
+refused by the strict parser.
+
+```yaml
+requires: { youeye: ">=0.11.0" }
+api:
+  auth:
+    - id: own
+      principal: user
+      scheme: token
+      provision: setup
+  tools:
+    - name: search_documents                  # [a-z][a-z0-9_]*, at most 40; <app id>__<name> at most 64
+      description: Full-text search of the person's documents; returns ids, titles and dates.
+      access: read                            # read | change: change tools only with the person's "Also make changes"
+      method: GET                             # GET POST PUT PATCH DELETE
+      path: /api/documents/                   # from the app's root (api.base is not added), {name} for path inputs
+      query: { page_size: "25" }              # fixed values sent with every call (they win over an input of that name)
+      input:                                  # what the agent fills in
+        query: { type: string, in: query, required: true, description: Words to search for }
+    - name: get_document
+      description: One document's details and its text, by its id from search_documents.
+      access: read
+      method: GET
+      path: /api/documents/{id}/
+      input:
+        id: { type: integer, in: path, description: The document's id }   # a path input is always required (required: false is refused)
+  mcp:                                        # optional: the app's own MCP server
+    path: /mcp
+    container: main                           # main (default) or a sidecar's name
+    port: 8000                                # default: that container's port
+```
+
+- **Inputs**: `type` `string`, `integer`, `number` or `boolean`; `in` `path`, `query` or `body` (a JSON object
+  with the `body:` fixed fields, for POST, PUT, PATCH and DELETE). The agent's arguments are checked against them
+  exactly (no other names, the right types); a wrong one gets a message saying what to fix and nothing is sent.
+  `{name}` places in `path` take path inputs only, never `.` or `..`. At most 32 tools, 48 KiB together as JSON;
+  names and inputs must be unique. A PUT, PATCH or DELETE tool changes things: it is `access: change` (the strict parser refuses it as `read`).
+- **Answers**: a 2xx body goes to the agent as compact JSON or text, cut at 100 KiB (it is told when); an answer of
+  more than 4 MiB is cut there. A 401 or 403 says the app refused the person's key and to make a new one in Settings
+  → Keys and access; a redirect is not followed (the key is never sent on); other answers give their status and the
+  start of the body. A call may take 30 s.
+- **No key yet**: the tool says so and tells the agent to have the person open Settings → Keys and access and press
+  Make key (or Add key); youeye-api only reads the vault and makes no keys. An app with only an MCP server offers one
+  `<app>__needs_key` tool that says it while the person has no key.
+- **An app's MCP server** gets the person's key as its `api.auth` scheme names (the same header as the app's API).
+  YouEye lists its tools at most once a minute per person (a failure, every 30 s), at most 64 of them over 5 pages,
+  and forwards each call with the agent's arguments as they are. A server that fails offers no tools meanwhile.
+- **Where**: YouEye calls the app at its own address on its own network (the main container's port; the MCP
+  server's container and port), from youeye-api, whose network rules reach the apps' networks (not the host's own
+addresses there); an app just installed is reached within a minute. Only apps installed
+  and settled are offered; an app being updated keeps what it offered.
+- **Who**: an app is offered only to a person who may open it (its admission, checked at every call). Everything the
+  agent calls is in its activity in Settings ("Lately"), with the app.
+
+## Files in Drive
+
+An app can show each person their own files in it in Drive (YouEye 0.11.0+; [drive.md](drive.md)): their Nextcloud
+files, their Immich photos and albums, their Paperless-ngx documents, each app as a folder under **Apps** in Drive's
+pages, over WebDAV and over SMB. Drive reads them with the person's own key for the app (their vault entry,
+[App keys](#app-keys)), so each person sees there exactly what the app shows them, and nobody else's. An app declares
+it once, in `drive:`; Drive has no code for any app.
+
+```yaml
+api:
+  auth:
+    - { id: own, principal: user, scheme: basic, provision: setup, check: /ocs/v2.php/cloud/user?format=json }
+drive:
+  auth: own                 # the api.auth entry whose key Drive sends: a person's own key (setup or manual)
+  view: files               # how Drive's pages show it: files, photos or documents
+  webdav:
+    path: /remote.php/dav/files/${vault.user}
+    user: ${vault.user}     # basic only: the user name sent with the key (default the person's user name)
+    write: true             # people may change, add, move and delete files there
+    open: /apps/files/files?dir={dir}   # "Open in Nextcloud" for a folder
+```
+
+`drive:` has one of:
+
+- **`webdav`**: the app serves the person's files over WebDAV (Nextcloud). Drive lists, reads and (with
+  `write: true`) changes them there; without `write` the folder is read only.
+- **`tree`**: the app has a JSON API only (Immich, Paperless-ngx). Up to 8 top folders, each made from the app's lists:
+
+```yaml
+drive:
+  auth: own
+  name: Photos              # the folder's name in Drive (default the app's name): no / or \, no leading dot
+  view: photos
+  tree:
+    - folder: All photos
+      files:
+        path: /api/search/metadata
+        method: POST                         # GET by default; POST sends body: as JSON
+        body: { size: 250, order: desc, withExif: true }
+        page: { param: page, start: 1, in: body }   # or next: <field with the next page's address>
+        items: assets.items                  # where the list is in the answer ($ for the answer itself)
+        id: id
+        name: originalFileName               # the file's name in Drive
+        changed: fileModifiedAt
+        taken: localDateTime                 # the date shown: when it was taken
+        size: exifInfo.fileSizeInByte
+        type: originalMimeType
+        download: /api/assets/{id}/original
+        thumbnail: /api/assets/{id}/thumbnail
+        thumbnail_query: { size: thumbnail }
+        open: /photos/{id}                   # "Open in Immich"
+        delete: { method: DELETE, path: /api/assets, body: { ids: ['{id}'] } }   # Immich keeps it in its trash
+      upload:                                # files people put in the folder are sent to the app
+        path: /api/assets
+        field: assetData
+        form: { deviceAssetId: 'drive-${file.name}-${file.size}', deviceId: youeye-drive,
+                fileCreatedAt: '${file.changed}', fileModifiedAt: '${file.changed}' }
+        types: [image/*, video/*]
+    - folder: Albums
+      each: { path: /api/albums, items: $, id: id, name: albumName, changed: updatedAt, open: /albums/{id} }
+      files:
+        path: /api/albums/{id}               # {id} here is the album's
+        items: assets
+        id: id
+        name: originalFileName
+        download: /api/assets/{id}/original
+        # … as above
+```
+
+- `files` is a list of files; `each` makes one folder per item of another list (an album, a tag) with `files` in it,
+  where `{id}` in `files`' `path`, `query` and `body` is that item's id.
+- Fields (`items`, `id`, `name`, …) are `$` or a dotted path into the answer (`exifInfo.fileSizeInByte`,
+  `results.0.id`). `{id}` stands for the item's id in `download`, `stat`, `thumbnail`, `open` and `delete` (and an
+  `each` list's `open`), and is sent encoded.
+- `documents` views show `title`, `taken` (the document's date) and `tags`; `tags` lists names, or ids that
+  `tag_names` (a list like `each`) turns into names; when the app refuses `tag_names` the documents show without
+  tags (ids it does not name are left out). `stat: { path, size }` is a GET per file for a list without
+  sizes.
+- `upload` is sent as a form, the file in `field`; `form` values may use `${file.name}`, `${file.size}`,
+  `${file.changed}` (RFC 3339) and `${file.type}`. Not on an `each` folder. A file whose type is not in `types` is
+  refused before it is sent.
+- `delete` deletes one item, into the app's own trash where it has one. Without it the folder's files can't be
+  deleted from Drive. Moving and renaming inside a `tree` folder are not offered.
+
+Variables in `drive:` are Drive's, not the app's: `${person.sub}`, `${person.username}` and `${vault.<name>}`, the
+values the app's `setup/api-user.yaml` kept beside the person's key (`keep: { into: vault }`), never `${vault.key}`
+(the key goes only in the `api.auth` header). A key the person pasted keeps no other values: `${vault.user}` is then
+the person's YouEye user name (what YouEye sends with a pasted key), and any other missing value leaves the app's
+folder saying that the key needs to be made again in Keys and access. Paths stay on the app (no scheme, host, `..`
+or `//`); a list's `next` address is followed only on the app.
+
+Drive shows each folder with what it can do: a person who has no key for the app yet sees "Open <app> once" (an app
+that makes keys makes it then) or "Add your key", and a folder whose app is stopped or unreachable says so. Paperless-ngx,
+the third kind:
+
+```yaml
+api:
+  auth:
+    - { id: own, principal: user, scheme: token, provision: setup, check: /api/profile/ }
+drive:
+  auth: own
+  view: documents
+  tree:
+    - folder: All documents
+      files:
+        path: /api/documents/
+        query: { page_size: '100', ordering: -created }
+        next: next
+        items: results
+        id: id
+        name: original_file_name
+        title: title
+        changed: modified
+        taken: created
+        tags: tags
+        tag_names: { path: /api/tags/, query: { page_size: '100' }, items: results, id: id, name: name, next: next }
+        download: /api/documents/{id}/download/
+        download_query: { original: 'true' }
+        thumbnail: /api/documents/{id}/thumb/
+        open: /documents/{id}/details
+        delete: { path: '/api/documents/{id}/' }
+      upload: { path: /api/documents/post_document/, field: document, form: { title: '${file.name}' } }
+    - folder: By tag
+      each: { path: /api/tags/, query: { page_size: '100' }, next: next, items: results, id: id, name: name }
+      files:
+        path: /api/documents/
+        query: { page_size: '100', tags__id__all: '{id}' }
+        # … as above
+```
+
+The strict parser (a market, an app added by URL) refuses a `drive:` Drive could not read: both or neither of
+`webdav` and `tree`, an `auth` that is not a person's own key, a `{id}` where no item stands, a variable Drive does not
+fill in, a `body` without `method: POST`. An installed app's frozen copy always loads; one whose `drive:` this YouEye
+can't read only has no folder in Drive. `drive:` needs `requires: { youeye: ">=0.11.0" }`.
+
+## Open with
+
+An app with a web port can tell Drive which files it opens. Set `requires: { youeye: ">=0.11.0" }` when using
+`opens`. The app receives access to the file the person chose. It gets no folder listing. Installing the app
+turns it on in Settings → Drive. People who can use both the app and the file can choose it or set it as their
+default for that file type.
+
+### WOPI
+
+For an office editor, give the discovery path on the main container's web port. Enable WOPI in the editor too.
+
+```yaml
+opens:
+  wopi:
+    discovery: /hosting/discovery
+```
+
+Drive reads the supported extensions and view and edit actions from discovery. The editor receives the WOPI
+source on its own network gateway and the access token in a form submission. Office suites open documents only from
+hosts their own settings name, so name that address there with `${opens.wopi_host}` (the port is 3004):
+
+```yaml
+env:
+  IP_FILTER_RULES: allow ${opens.wopi_host}            # ONLYOFFICE Docs
+  aliasgroup1: http://${opens.wopi_host}:3004          # Collabora Office for Web
+```
+
+A connected app is another WOPI host: the suite calls it at its own address on the suite's network, which no variable
+gives. A suite that opens both allows a pattern that covers both instead (Collabora:
+`aliasgroup1: 'http://10\.[0-9]+\.[0-9]+\.[0-9]+'`).
+
+Allow the editor to frame its page inside Drive. An editor behind the YouEye sign-in loses that form on a person's
+first visit, so an office app uses `public_access: true` (without a token it opens nothing).
+
+### File links
+
+List up to eight handlers under `opens.files`. Each has 1–32 lowercase file endings (each up to 32
+characters, without the dot) and a path with an optional query on the app's own web address. The optional `name` labels the handler.
+`by` defaults to `link` and `write` defaults to `false`. The separate top-level `files` list still creates files
+inside the app.
+
+```yaml
+opens:
+  files:
+    - types: [txt, md]
+      name: Text editor
+      url: '/edit?source=${open.read}&target=${open.save}&title=${open.name}&extension=${open.type}'
+      write: true
+```
+
+Drive URL-encodes each value when the person opens a file. `${open.name}` is the file name and `${open.type}`
+is its ending. Use `${open.read}` in the browser for GET or HEAD, including range reads. Use `${open.save}`
+only with `write: true` and write access to the file. Send a PUT with the file and the latest ETag in
+`If-Match`. A 412 means the file changed elsewhere. Send no cookies. Only the app's own origin can read
+the reply across origins. Keep these links out of logs. They expire when Drive ends the session, after
+five minutes without a heartbeat, or after twelve hours at most.
+
+### Messages
+
+Use `by: message` for an embedded editor that exchanges plain JSON with its parent page. The URL may
+contain only the file name and type variables. For example, this is draw.io's embed protocol.
+
+```yaml
+opens:
+  files:
+    - types: [drawio, dio]
+      by: message
+      write: true
+      url: '/?embed=1&proto=json&spin=1&saveAndExit=0&noExitBtn=1'
+      message:
+        ready: {event: init}
+        load: {action: load, xml: '${open.text}', title: '${open.name}', autosave: 1, readOnly: '${open.readonly}'}
+        save:
+          - {match: {event: save}, field: xml}
+          - {match: {event: autosave}, field: xml}
+        saved: {action: status, modified: false}
+        close: {event: exit}
+        encoding: json-text
+```
+
+Each message or match is a nonempty JSON object up to 4096 bytes. A match requires an equal value for
+every key it contains. Drive listens only to the editor frame on the app's own origin. On `ready` it sends
+`load`, replacing whole values with UTF-8 text (`${open.text}`), a data URL (`${open.dataurl}`), the name,
+the type or a boolean (`${open.readonly}`). `json-text` sends JSON strings by default. Choose `object` to
+send objects. Each of up to four `save` entries names a top-level field with the new text or data URL.
+Drive ignores saves for a read-only file. The optional `saved` reply acknowledges a write and an optional
+`close` match returns to Drive.
+
 ## Connections by type, links and pages
 
 From YouEye 0.6.24 (`requires: { youeye: ">=0.6.24" }`) a `type:` entry of `connects:` may have its own connect file,
@@ -540,7 +1159,7 @@ suggestions to approve in Settings → Apps → Connections, on the app's page i
 **`link: true`**: the consumer's file configures the consumer alone (a menu entry that opens the other app's page,
 a list of its addresses). No network path joins the apps: no connection NIC, no firewall rule, no gateway grant,
 so nothing is asked of the owner and no suggestion is made.
-- A link has no `scope`, `port`, `proxy` or `many`. Its file runs inside the consumer only: it may use `${peer.id}`,
+- A link has no `scope`, `port`, `proxy`, `many` or `key`. Its file runs inside the consumer only: it may use `${peer.id}`,
   `${peer.name}`, `${peer.public_url}` and, for `type: page`, `${peer.page.*}`, never `${peer.host}`, `${peer.url}`,
   `${peer.api_key}` or `${self.*}`, and no step has `target: peer` (refused when the app is read).
 - It is made on its own for every installed consumer with a link entry × every installed app it reaches, after an
@@ -672,8 +1291,11 @@ files:
 - **Install**: the dialog shows one field per input (in every market, and for apps added by URL); the CLI takes
   `youeye app install <id> --set name=value` (`name=-` types it without echo). A required input without a value
   refuses the install before anything is created (400 `input-required`, with the inputs to ask for). A restore or
-  a reinstall that keeps the old data uses the values kept with it; a value typed for it replaces the kept one, and
-  the files that use an input are written again (the rest of the kept configuration stays as it was). A bundle
+  a reinstall that keeps the old data uses the values kept with it; a value typed for it replaces the kept one. The
+  files that use an input are written again from the kept values at every install over kept data (the rest of the
+  kept configuration stays as it was), so they agree with them also after an earlier reinstall that failed put the
+  old values back. Keep what the app writes there itself out of such a file (its own settings, a key it makes): it
+  would be lost at the next reinstall or restore. A bundle
   with a member that has a required input installs nothing and names the member: install that app on its own first.
 - **Later**: Settings → Apps → the app → Keys and values (`youeye app inputs <id> [--set name=value]`,
   `GET`/`PUT /api/apps/<id>/inputs`) shows them (a secret one only as set or not) and changes them. A change renders
@@ -688,6 +1310,81 @@ files:
   update answers `input-required` with the inputs, Settings asks for them and updates again
   (`youeye app update <id> --set name=value`). A value given with an update is only for an input without one; a
   rollback removes exactly the values that update saved.
+
+## A sign-in the owner chooses (`credentials[].choose`)
+
+Some apps have one account the owner uses every day, and YouEye makes it at install: the app's dashboard login,
+not an admin account only setup uses. `choose:` lets the owner pick its user name and/or password in the install
+dialog (`youeye app install --sign-in`) instead of copying a generated one, and `change: restart` lets them change
+it later in Settings (YouEye 0.11.0+; `requires: { youeye: ">=0.11.0" }`).
+
+```yaml
+requires: { youeye: ">=0.11.0" }
+secrets:
+  admin_password: { length: 24 }   # generated when the owner leaves the password empty
+credentials:
+  - label: Dashboard
+    username: admin                # the default, used when the owner leaves the field as it is
+    password: admin_password       # the secret holding the password
+    id: signin                     # names the entry: ${credential.signin.username}, --sign-in signin.…
+    choose:
+      username: name               # name | email: the owner may choose the user name
+      password: true               # the owner may choose the password (empty: the generated one)
+      change: restart              # restart | none (default): changed later in Settings, or only in the app
+env:
+  DASHBOARD_USER: ${credential.signin.username}
+  DASHBOARD_PASSWORD: ${secret.admin_password}
+```
+
+- **`id`**: 1–40 characters of `[a-z0-9_]` starting with a letter, not `constructor`, one per entry of the app; an
+  entry with `choose:` must have one. `${credential.<id>.username}` is the user name the entry has now (the chosen
+  one, else `username`); the password stays `${secret.<password>}`, so env, files, setup files and connected apps
+  use the chosen password where they used the generated one. It works where `${input.…}` works (env, `command`,
+  `files[].template`, `install`, `sso` and `url-change` setup files) and never in a `connect:` file.
+- **`choose`**: `username` (`name` or `email`) and/or `password: true`; one of them at least. `password_chars:
+  url-safe` (letters, digits, `-`, `_`, `.`, `~` only, for a password that goes into a URL) and `min_length` (8–128,
+  default 8) need `password: true`. `change`: `restart` when the app reads the account from env, `command` or a file
+  YouEye writes, so a new value takes effect on a restart; `none` (the default) when the app keeps the account in
+  its own data after setup: then it is chosen at install only and changed in the app itself.
+- **Refused**: `choose.username` when the default `username` itself breaks its rule; a chosen user name that nothing
+  uses (`${credential.<id>.username}` in no env value, `command`, file or setup file); `change: restart` when a
+  choosable field is in no env value, `command` or `files[].template` of the containers (a restart would not apply
+  it; a job's env runs once and does not count); `choose.username` on an entry whose password is the app's
+  `api_key.secret` (only that password may be chosen); `choose.password` on `db_password` (YouEye sets it in the
+  database itself); and `choose.password` on a secret another entry uses without the same `choose.password` and
+  `change`.
+- **The values**: a user name of 1–64 letters, digits, dots, dashes or underscores starting with a letter or digit
+  (with `name`), or an email address of at most 64 characters of letters, digits and `. _ % + -` with one `@` and
+  a domain (with `email`); trimmed. A password of `min_length`–128 printable ASCII characters without spaces, quotes
+  (`'` `"` `` ` ``), `$` or a backslash, since manifests put it inside shell and YAML quotes; with `password_chars:
+  url-safe` only the URL-safe set. A generated password has only URL-safe characters, so before adding `choose`
+  to an app, check where its secret goes: inside a URL (`redis://:${secret.x}@…`), an unquoted YAML or INI value
+  (`#`, `&`, `{`, `%`) or a `sed` replacement it needs `password_chars: url-safe`, or quotes around it. Two entries
+  on one secret take one value.
+- **Where they are kept**: a chosen password is written to the entry's secret file, where a generated one would be;
+  a chosen user name to `/var/lib/youeye/app-<id>/sign-in/<entry id>` (folder 0700, files 0600), beside the secrets
+  and inputs, so updates, backups, restores and kept data carry them. Neither is written to `install.json`, events,
+  logs or an answer; Settings → Apps → the app → the sign-in shows them to administrators, as the generated ones.
+- **Install**: the dialog has a Sign-in section with the user name filled in with the default and the password
+  empty ("Leave empty for a strong generated password"), the rules under each field; `youeye app install <id>
+  --sign-in signin.username=<name> --sign-in signin.password=-` reads the password from standard input (hidden on a
+  terminal; a password after `=` on the command line is refused). The install routes take `signIn: { <id>: {
+  username?, password? } }`; a value this entry cannot take answers 400 `sign-in-invalid` (naming the entry and the
+  field, never the value) before anything is created. Over kept data (a restore, a reinstall that keeps it) only an
+  entry with `change: restart` takes a new value; the others keep what the app's data has. A kept `files[].template`
+  that uses a `change: restart` sign-in is written again at every install over kept data, from the secret file and
+  the sign-in store (as one that uses an input), so the app's files agree with them and the env, also after an
+  earlier reinstall that failed put the old values back (so, as there, the app should not write into that file
+  itself). A bundle installs its members with the defaults.
+- **Later** (`change: restart`): Settings → Apps → the app → the sign-in → Change, `youeye app sign-in <id> <entry id>
+  [--username <name>] [--password -]`, or `PUT /api/apps/<id>/sign-in` with `{ id, username?, password? }`
+  (administrators, CSRF token). The new values are written, what uses them is rendered again and the app restarts
+  unless it is stopped; when that fails the old values are written back. When the password is the app's API key,
+  or one of the app's own connect files (`for: connect:…`, `connect-type:…`) of a network connection uses its
+  secret, its connections are set up again with the new password (the Change form says so before Save); a file only
+  a link (`wants[].link`) uses is not run again. The PUT answers 400 `sign-in-invalid`, 409 `sign-in-fixed` (a
+  `change: none` entry), 409 `sign-in-not-set-up` (an account the box never made), 409 `app-busy`, 409
+  `recovery_required`, 409 `sign-in-render-failed` and 500 `sign-in-apply-failed` after putting the old values back.
 
 ## The home network and USB devices
 
@@ -868,10 +1565,11 @@ listing:
   protocol on the container that declared it (`port-<name>-tcp`, `port-<name>-udp`), listening on the box's LAN address
   (`HOST_IP`) and forwarding to the container's `eth0` address, which the install pins. The listen address is never a
   wildcard: on Incus 7.0.1 a wildcard NAT rule also catches the box's own outgoing connections to that port.
-- **Kept for the box:** every port below 1024, 3000–3003 (the dashboard and the apps' doorways), 5353 (mDNS), 5432
-  (PostgreSQL's doorway), 8443, 47080 and 47443 (`app-format/reserved-ports.ts`). A manifest that names one is refused,
-  and so is an owner's choice of one. An app declares at most 16 ports, sidecars included, with no two on the same box
-  port and protocol.
+- **Kept for the box:** every port below 1024, 3000–3004 (the dashboard and the apps' doorways), 5353 (mDNS), 3702 and
+  5357 (Windows discovery), 5432 (PostgreSQL's doorway), 8443, 47080 and 47443 (`app-format/reserved-ports.ts`). A
+  manifest that names one is refused, and so is an owner's choice of one. A 3004, 3702 or 5357 an app opened before the
+  box kept them stays open and listed until its owner closes it (with one of the last two, File Explorer may not list
+  the box meanwhile). An app declares at most 16 ports, sidecars included, with no two on the same box port and protocol.
 - **Not with `lan:` on its own container.** An app on the home network answers a device in the house through `lan0`,
   not back through the box, so a port the box forwards to it would never answer. Devices reach such an app at its own
   home-network address; only its sidecars may declare `ports:` (or be given one in its Ports section).
@@ -1247,11 +1945,20 @@ that reads it:
 | setup file | `for` of `connect-type:<type>` | 0.6.24 |
 | `youeye-app.yaml` | `platform` | 0.8.0 |
 | `youeye-app.yaml` | `image_file` | 0.8.0 |
+| `youeye-app.yaml` | `sso.public_issuer` | 0.11.0 |
 | `youeye-app.yaml` | `gate_bypass` (and `${access.youeye_sign_in}`) | 0.9.0 |
 | `youeye-app.yaml` | `sidecars[].shared` | 0.9.0 |
 | `youeye-app.yaml` | `gate_bypass[].paths[]` holding `{int}` | 0.10.0 |
 | `youeye-app.yaml` | `provides[].type` of `ai-models` | 0.10.0 |
 | `youeye-app.yaml` | `remote_access` (and `${remote_access.*}`, `${platform.lan_address}`, `${platform.lan_cidr}`) | 0.10.0 |
+| `youeye-app.yaml` | `credentials[].id` (and `${credential.<id>.username}`, which needs a declared id) | 0.11.0 |
+| `youeye-app.yaml` | `credentials[].choose` | 0.11.0 |
+| `youeye-app.yaml` | `api.auth[].hint`, `api.auth[].check` | 0.11.0 |
+| `youeye-app.yaml` | `connects[].key` | 0.11.0 |
+| `youeye-app.yaml` | `opens` | 0.11.0 |
+| `youeye-app.yaml` | `folders`, `sidecars[].folders` | 0.11.0 |
+| setup file | `for` of `api-user` (and `${person.*}`, `${vault.*}` in it) | 0.11.0 |
+| setup file | `steps[].keep` (a `keep` step), `steps[].exec.save`, `remove[].exec.save` | 0.11.0 |
 
 (`public_access` is 0.6.4: stable 0.6.3 is build 0.6.3-dev.20, made before the field.)
 
@@ -1263,6 +1970,8 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
 | `${exec.docker_host}` | 0.6.21 |
 | `${gpu.vendor}`, `${gpu.render}`, `${gpu.on}` | 0.6.22 |
 | `${peer.name}`, `${peer.public_url}`, `${peer.page.title}`, `${peer.page.icon}`, `${peer.page.audience}` | 0.6.24 |
+| `${person.sub}`, `${person.username}`, `${person.email}`, `${person.name}` (`setup/api-user.yaml` only) | 0.11.0 |
+| `${opens.wopi_host}` | 0.11.0 |
 
 - **Only fields newer than 0.6.11 need `requires`.** A market is read only by YouEye 0.6.11 or later
   (`OLDEST_MARKET_READER` in `since.ts`), and every such box knows the fields above, so these rows are kept as a
@@ -1275,7 +1984,7 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
   first ships it (`tests/app-format-since.spec.ts` checks every row against the schema), and ships that YouEye
   release before any market uses the field.
 - **The features apps can adopt** (sign-in with YouEye ID, mail, AI, the sign-in gate, pages inside other apps,
-  models in YouEye AI) are listed with their fields and first version in `app-format/integration-points.ts`;
+  models in YouEye AI, a sign-in the owner chooses) are listed with their fields and first version in `app-format/integration-points.ts`;
   `node --import tsx control-panel/scripts/integration-points.ts` prints them as JSON (`YOUEYE_ROOT` names the
   checkout whose `VERSION` it adds), for market tooling that looks for apps that could adopt one. A plan that adds
   such a feature adds its item (`tests/integration-points.spec.ts` checks each against the schema and this table).

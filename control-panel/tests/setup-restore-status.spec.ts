@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreStatus } from '../src/components/setup/restore-status';
+import { homeFoldersNotRestored, recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreStatus } from '../src/components/setup/restore-status';
 
 test('routing interruption and a missing early status cannot replay restore or imply success', async () => {
   let reads = 0, pauses = 0;
@@ -53,4 +53,13 @@ test('the wizard names only well-formed shared folders a completed restore went 
     { group: 'media', reason: 'no-space' }, { group: '<b>x</b>', reason: 'failed' },
     { group: 'books', reason: 'unknown' as 'failed' }, { group: 'photos', reason: 'no-copy' },
   ] }), [{ group: 'media', reason: 'no-space' }, { group: 'photos', reason: 'no-copy' }]);
+});
+
+test('the wizard counts only well-formed Homes a completed restore went on without', () => {
+  const done: SetupRestoreStatus = { operationId: 'fixture', status: 'completed', message: 'Restore complete.' };
+  assert.equal(homeFoldersNotRestored(done), 0, 'a status without the field names none');
+  assert.equal(homeFoldersNotRestored({ ...done, homeFoldersNotRestored: [
+    { person: '0b6d3c1e-4a2f-4e8b-9c1d-2f3e4a5b6c7d', reason: 'no-space' }, { person: '<b>x</b>', reason: 'failed' },
+    { person: 'abc', reason: 'unknown' as 'failed' }, { person: 'def', reason: 'failed' },
+  ] }), 2);
 });

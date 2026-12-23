@@ -9,14 +9,23 @@ export interface SetupRestoreStatus {
   appIds?: string[];
   messageCode?: string;
   /** The point's shared folders a completed restore went on without (since 0.6.22). */
-  sharedFoldersNotRestored?: Array<{ group: string; reason: 'no-space' | 'no-copy' | 'failed' }>;
+  sharedFoldersNotRestored?: Array<{ group: string; reason: 'no-space' | 'no-copy' | 'not-connected' | 'failed' }>;
+  /** The point's Homes a completed restore went on without (absent when none). */
+  homeFoldersNotRestored?: Array<{ person: string; reason: 'no-space' | 'no-copy' | 'not-connected' | 'failed' }>;
 }
 
 /** The shared folders a completed restore went on without, as the status names them; malformed entries are left out. */
-export function sharedFoldersNotRestored(status: SetupRestoreStatus): Array<{ group: string; reason: 'no-space' | 'no-copy' | 'failed' }> {
+export function sharedFoldersNotRestored(status: SetupRestoreStatus): Array<{ group: string; reason: 'no-space' | 'no-copy' | 'not-connected' | 'failed' }> {
   if (!Array.isArray(status.sharedFoldersNotRestored)) return [];
   return status.sharedFoldersNotRestored.filter(entry => !!entry && typeof entry.group === 'string'
-    && /^[a-z0-9][a-z0-9-]{0,62}$/.test(entry.group) && ['no-space', 'no-copy', 'failed'].includes(entry.reason)).slice(0, 100);
+    && /^[a-z0-9][a-z0-9-]{0,62}$/.test(entry.group) && ['no-space', 'no-copy', 'not-connected', 'failed'].includes(entry.reason)).slice(0, 100);
+}
+
+/** How many of the point's Homes a completed restore went on without, as the status names them. */
+export function homeFoldersNotRestored(status: SetupRestoreStatus): number {
+  if (!Array.isArray(status.homeFoldersNotRestored)) return 0;
+  return Math.min(1000, status.homeFoldersNotRestored.filter(entry => !!entry && typeof entry.person === 'string'
+    && /^[a-z0-9][a-z0-9-]{0,54}$/.test(entry.person) && ['no-space', 'no-copy', 'not-connected', 'failed'].includes(entry.reason)).length);
 }
 
 export interface SetupRestoreSelection { mediaId: string; backupId: string; appIds: string[] }

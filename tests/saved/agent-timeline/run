@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# AI agents reading a person's timeline: its saved tests (cases.md). youeye-api's timeline tools, the Control Panel's
+# consent page, Settings and seal keys, Lately in a real browser (the lockfile's Playwright Chromium), then YouEye ID's
+# and the dashboard's SQL on a PostgreSQL of its own (made in a temporary folder and removed). From the repository root:
+#   tests/saved/agent-timeline/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/tools -count=1 -run 'Timeline')
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/agent-consent-timeline.spec.ts tests/agent-timeline-seal.spec.ts \
+  tests/agent-settings-timeline.spec.ts tests/settings-api-routes.spec.ts
+YOUEYE_BROWSER_TEST=1 node --test tests/agent-lately.browser.mjs
+
+# The databases. PostgreSQL refuses to run as root, so root starts it as `postgres`.
+initdb=$(command -v initdb || ls -1 /usr/lib/postgresql/*/bin/initdb 2>/dev/null | tail -1 || true)
+[ -n "$initdb" ] || { echo "PostgreSQL's server programs are needed (initdb)" >&2; exit 1; }
+bin=$(dirname "$initdb")
+data=$(mktemp -d)
+as=()
+if [ "$(id -u)" = 0 ]; then as=(runuser -u postgres --); chown postgres "$data"; fi
+trap '(cd / && "${as[@]}" "$bin/pg_ctl" -D "$data/db" -m immediate stop) >/dev/null 2>&1 || true; rm -rf "$data"' EXIT
+port=$(node -e 'const s=require("node:net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')
+(cd / && "${as[@]}" "$initdb" -D "$data/db" -U postgres -A trust --no-sync >/dev/null &&
+  "${as[@]}" "$bin/pg_ctl" -D "$data/db" -l "$data/log" -w -o "-h 127.0.0.1 -p $port -k $data -F" start >/dev/null)
+url=postgresql://postgres@127.0.0.1:$port
+for name in youeye_identity_test_timeline agent_timeline_test; do
+  "$bin/psql" -qX "$url/postgres" -c "CREATE DATABASE $name"
+done
+YOUEYE_IDENTITY_TEST_DB_URL=$url/youeye_identity_test_timeline node --import tsx --test tests/identity-agent-timeline.test.ts
+cd "$top/ui"
+AGENT_TIMELINE_TEST_DATABASE_URL=$url/agent_timeline_test node --import tsx --test --test-concurrency=1 \
+  tests/agent-timeline-request.spec.ts tests/agent-timeline-database.spec.ts tests/timeline-index-database.spec.ts

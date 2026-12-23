@@ -423,6 +423,32 @@ func marketInfoPath(appID, source string) string {
 	return path
 }
 
+// marketSignInLines are the install flags of each sign-in the owner may choose (the listing's `signIn`: id, label,
+// default user name, what may be chosen; never a value), one "Sign-in: <label>" line each.
+func marketSignInLines(app map[string]interface{}) [][2]string {
+	prompts, _ := app["signIn"].([]interface{})
+	lines := [][2]string{}
+	for _, raw := range prompts {
+		prompt, _ := raw.(map[string]interface{})
+		choose, _ := prompt["choose"].(map[string]interface{})
+		id := textOf(prompt, "id")
+		if prompt == nil || choose == nil || !inputName.MatchString(id) {
+			continue
+		}
+		parts := []string{}
+		if textOf(choose, "username") != "" {
+			parts = append(parts, "--sign-in "+id+".username=<name> (default "+textOf(prompt, "username")+")")
+		}
+		if password, _ := choose["password"].(bool); password {
+			parts = append(parts, "--sign-in "+id+".password=- (default: a generated one)")
+		}
+		if len(parts) > 0 {
+			lines = append(lines, [2]string{"Sign-in: " + textOf(prompt, "label", "id"), strings.Join(parts, ", ")})
+		}
+	}
+	return lines
+}
+
 // marketInfoLines reads GET /api/market/app/<id> ({app: MarketApp, variants, installed}) into label/value lines.
 // Every value is text from a market or the Control Panel, cleaned for the terminal (textOf).
 func marketInfoLines(data map[string]interface{}) [][2]string {
@@ -459,6 +485,10 @@ func marketInfoLines(data map[string]interface{}) [][2]string {
 	}
 	if sso, ok := app["supportsSSO"].(bool); ok {
 		add("YouEye ID sign-in", yesNo(sso))
+	}
+	// The sign-in the owner may choose at install (`signIn`): how to give it to `youeye app install`.
+	for _, line := range marketSignInLines(app) {
+		add(line[0], line[1])
 	}
 	// `installed`: where the installed app takes its updates from, as its install recorded it
 	// ({sourceId, sourceName, sourceAddress, version, updateBlocked}; null when it is not installed).

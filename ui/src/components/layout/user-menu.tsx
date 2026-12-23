@@ -23,6 +23,13 @@ import {
   type ThemeMode,
 } from "@youeye/account";
 
+/** Handle plain clicks on Home locally. Elsewhere the link opens Home in the usual way. */
+export function startWalkthrough(event: React.MouseEvent) {
+  if (window.location.pathname !== "/" || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+  event.preventDefault();
+  window.dispatchEvent(new Event("youeye:walkthrough-start"));
+}
+
 interface UserMenuProps {
   username: string;
   email: string;
@@ -103,7 +110,7 @@ export function UserMenu({ username, email, isAdmin }: UserMenuProps) {
             portal, because the header's backdrop blur would hold a fixed cover inside it. */}
         {open && createPortal(<div aria-hidden="true" className="fixed inset-0 z-40" style={{ pointerEvents: "auto" }} />, document.body)}
         <PopoverPrimitive.Trigger asChild>
-          <AccountTrigger name={displayName} avatarUrl={avatarUrl} />
+          <AccountTrigger data-walkthrough="picture" name={displayName} avatarUrl={avatarUrl} />
         </PopoverPrimitive.Trigger>
         <PopoverPrimitive.Portal>
           <PopoverPrimitive.Content
@@ -121,6 +128,7 @@ export function UserMenu({ username, email, isAdmin }: UserMenuProps) {
               onNavigate={(item, event) => {
                 // Timeline is the dashboard's own page; Settings is another app on this address, so its link loads it.
                 setOpen(false);
+                if (item.key === "walkthrough") return startWalkthrough(event);
                 if (item.key !== "timeline" || event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
                 event.preventDefault();
                 router.push(item.href);

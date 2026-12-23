@@ -674,7 +674,13 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
                   {yenReadiness.readiness?.installation.state === 'degraded' && (
                     <p className="mt-0.5 text-sm text-muted-foreground">{translateInterface("mb85a195f16f0")}</p>
                   )}
-                  {!yenReadiness.reachable && <p className="mt-0.5 text-sm text-muted-foreground">{translateInterface("mafc99049b84a")}</p>}
+                  {!yenReadiness.reachable && <p className="mt-0.5 text-sm text-muted-foreground">{t('yenOfflineNote')}</p>}
+                  {/* With no internet (an offline installer's box, say) the home address is the way on. */}
+                  {!yenReadiness.reachable && !reusing && !lease && (
+                    <Button type="button" variant="outline" onClick={() => selectOwn('selfsigned')} className="mt-3 gap-2">
+                      <ShieldAlert className="h-4 w-4" /> {t('yenUseHomeAddress')}
+                    </Button>
+                  )}
                 </div>
               </div>
             )}

@@ -391,7 +391,9 @@ func (p NativeCoreCheckpoint) installedOwners() (map[string]bool, string, error)
 // app with `exec:` sidecars: Spine runs its commands as Incus exec operations (spine/internal/appexec), and the
 // checkpoint, health and release steps wait for every Incus operation to settle (requireProviderSettled).
 func (p NativeCoreCheckpoint) installedOwnersKeepable() (map[string]bool, map[string]bool, string, error) {
-	owned := map[string]bool{corepart.Control: true, corepart.Identity: true, corepart.UI: true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": false}
+	owned := map[string]bool{corepart.Control: true, corepart.Identity: true, corepart.UI: true, "youeye-postgres": true, "youeye-caddy": true, "youeye-pihole": true, "youeye-pointer": false,
+		// Made after an update commits, never inside one (youeye-api, youeye-drive): owned, and optional, as a box may not have them yet.
+		corepart.AgentServer: false, "youeye-drive": false}
 	keepable := map[string]bool{}
 	entries, err := os.ReadDir(p.DataRoot)
 	if err != nil {
@@ -559,6 +561,21 @@ type coreUpdateLabels struct {
 // pointerPrevious is YouEye AI's old container while the Control Panel replaces it (lib/pointer/runtime.ts).
 const pointerPrevious = "youeye-pointer" + corepart.PreviousSuffix
 
+// agentServerPrevious is youeye-api's old container while Spine replaces it (apihost: kept until the new one answers,
+// given back by the next Ensure when the replacement was cut short or giving it back failed).
+const agentServerPrevious = corepart.AgentServer + corepart.PreviousSuffix
+
+// keptPreviousOwner is what holds a stopped old container the checkpoint leaves where it is ("" for any other name).
+func keptPreviousOwner(name string) string {
+	switch name {
+	case pointerPrevious:
+		return "an unfinished YouEye AI update holds it; restart the Control Panel to settle it"
+	case agentServerPrevious:
+		return "an unfinished replacement of youeye-api holds it; Spine gives it back within a few minutes"
+	}
+	return ""
+}
+
 func coreCheckpointContainers(raw []byte, owned map[string]bool, updates coreUpdateLabels, snapshot string) ([]CoreCheckpointContainer, error) {
 	updateCopies := updates.Copies
 	var observed []struct {
@@ -573,12 +590,13 @@ func coreCheckpointContainers(raw []byte, owned map[string]bool, updates coreUpd
 	seen := map[string]bool{}
 	var out []CoreCheckpointContainer
 	for _, c := range observed {
-		if c.Name == pointerPrevious {
-			// YouEye AI's old container, left by an update of it the Control Panel has not settled yet (its
-			// replacement keeps it, stopped, until the new one is proven). It holds no state of its own (Pointer's is
-			// on the host, captured with Data) and is not a writer: the checkpoint leaves it where it is.
+		if holder := keptPreviousOwner(c.Name); holder != "" {
+			// YouEye AI's old container, left by an update of it the Control Panel has not settled yet, or
+			// youeye-api's, left by a replacement Spine has not settled yet (each replacement keeps it, stopped, until
+			// the new one is proven). Neither holds state of its own (Pointer's is on the host, captured with Data;
+			// youeye-api has none) and neither is a writer: the checkpoint leaves it where it is.
 			if c.Status != "Stopped" {
-				return nil, fmt.Errorf("%s is running: an unfinished YouEye AI update holds it; restart the Control Panel to settle it", pointerPrevious)
+				return nil, fmt.Errorf("%s is running: %s", c.Name, holder)
 			}
 			continue
 		}
@@ -686,14 +704,15 @@ func (p NativeCoreCheckpoint) Inspect(ctx context.Context, j CoreJournal) (CoreC
 
 // coreCheckpointKeepable: the containers an update with no host part leaves running. Caddy and Pi-hole hold no state
 // the checkpoint captures; Pi-hole keeps answering the apps' and the household's DNS. The Control Panel, the UI,
-// Pointer (their databases and files are captured and restored), the shared PostgreSQL (it runs for the capture
+// Pointer (their databases and files are captured and restored), youeye-api and youeye-drive (they serve what the
+// update changes), the shared PostgreSQL (it runs for the capture
 // anyway), retained roots and recovery copies (stopped and held) are never kept. A host update reboots, so it keeps
 // nothing (Inspect).
 func coreCheckpointKeepable(name string, keepableApps map[string]bool) bool {
 	switch name {
 	case "youeye-caddy", "youeye-pihole":
 		return true
-	case corepart.Control, corepart.Identity, corepart.UI, "youeye-postgres", "youeye-pointer":
+	case corepart.Control, corepart.Identity, corepart.UI, "youeye-postgres", "youeye-pointer", corepart.AgentServer, "youeye-drive":
 		return false
 	}
 	return keepableApps[name] && !strings.HasPrefix(name, "ye-retained-") && !strings.HasPrefix(name, "ye-rollback-")

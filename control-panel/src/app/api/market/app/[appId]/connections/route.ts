@@ -19,6 +19,8 @@ import { installedOrCatalogManifest } from '@/lib/market/frozen-manifest';
 import { getAllInstalledApps } from '@/lib/market/installed-apps';
 import { getSession } from '@/lib/auth/session';
 import { connectionsToOfferAtInstall, type InstallConnectionOffer } from '@/lib/bridges/suggestions';
+import type { FolderProblem } from '@/lib/market/household-dictionary';
+import type { HouseholdFolderView } from '@/lib/market/household-lines';
 
 export const dynamic = 'force-dynamic';
 
@@ -44,6 +46,11 @@ export interface ConnectionsResponse {
    * is ticked in the dialog unless `dismissed`; the ticked ones go with the install request (`connections`).
    */
   connectNow?: InstallConnectionOffer[];
+  /**
+   * The household folders the app would see (docs/market.md "Household folders"), with their names; `problems` are
+   * the sentences that would refuse the install (`refusals`: the same with codes). Absent for an app with no household or shared folders.
+   */
+  householdFolders?: { view: HouseholdFolderView; problems: string[]; refusals: FolderProblem[] };
 }
 
 export async function GET(
@@ -129,7 +136,13 @@ export async function GET(
       });
     }
 
-    return NextResponse.json({ outgoing, incoming, internet, ...(connectNow ? { connectNow } : {}) } satisfies ConnectionsResponse);
+    // Its market's dictionary names its folders (an app by URL or from a file: the official Market's).
+    const { previewHouseholdFolders } = await import('@/lib/market/household-folders');
+    const { OFFICIAL_MARKET_SOURCE_ID } = await import('@/lib/market/source');
+    const householdFolders = await previewHouseholdFolders(manifest, fromSource ?? (source ? null : OFFICIAL_MARKET_SOURCE_ID))
+      .catch((error) => { console.warn(`[Market] household folders of ${appId}:`, error); return null; });
+    return NextResponse.json({ outgoing, incoming, internet, ...(connectNow ? { connectNow } : {}),
+      ...(householdFolders ? { householdFolders } : {}) } satisfies ConnectionsResponse);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes('not found in catalog')) {

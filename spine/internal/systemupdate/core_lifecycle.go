@@ -512,11 +512,18 @@ func (b CoreLifecycleBarrier) checkQuiescent() error {
 				VerifiedAt string `json:"verifiedAt"`
 			} `json:"commit"`
 			RollbackVerifiedAt string `json:"rollbackVerifiedAt"`
+			RemovalRequestedAt string `json:"removalRequestedAt"`
+			EndedByRemovalAt   string `json:"endedByRemovalAt"`
 		}
 		if err := json.Unmarshal(raw, &record); err != nil {
 			return err
 		}
 		settled := (record.Commit != nil && record.Commit.VerifiedAt != "") || record.RollbackVerifiedAt != ""
+		// A removal can supersede even a committed or rolled-back update.
+		// Its own writes stay in flight until the removal receipt closes.
+		if record.RemovalRequestedAt != "" || record.EndedByRemovalAt != "" {
+			settled = record.CleanupComplete && record.Phase == "cleanup" && record.EndedByRemovalAt != ""
+		}
 		if record.Schema != "youeye.app-update.v1" || !settled {
 			return fmt.Errorf("unfinished app update must complete recovery before System activation")
 		}

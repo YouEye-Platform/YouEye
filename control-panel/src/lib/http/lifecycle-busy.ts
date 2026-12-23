@@ -107,10 +107,12 @@ export function queueStoppedResponse(error: unknown): NextResponse | null {
 export function lifecycleRefusalResponse(error: unknown): NextResponse | null {
   const busy = lifecycleBusyResponse(error);
   if (busy) return busy;
-  // A box still starting, or a server address change left unfinished (lib/health/box-ready.ts,
-  // lib/reconfigure/recovery.ts): the message says what the box does and when to try again.
+  // A box still starting, a server address change left unfinished (lib/health/box-ready.ts,
+  // lib/reconfigure/recovery.ts), one its apps refused before it moved anything, or one refused while a Control Panel
+  // restart is owed (lib/reconfigure/index.ts): the message says what the box does and when to try again.
   const code = error instanceof Error && 'code' in error ? (error as { code?: unknown }).code : undefined;
-  if (code === 'box_starting' || code === 'box_part_stopped' || code === 'names_unreachable' || code === 'rename_restore_pending' || code === 'rename_unfinished' || code === 'rename_running') {
+  if (code === 'box_starting' || code === 'box_part_stopped' || code === 'names_unreachable' || code === 'rename_restore_pending' || code === 'rename_unfinished' || code === 'rename_running'
+    || code === 'rename_apps_refused' || code === 'restart_owed') {
     // The parts a wait ended on (still starting, or stopped), for Settings to name.
     const parts = (error as { parts?: unknown; waitingFor?: unknown }).parts ?? (error as { waitingFor?: unknown }).waitingFor;
     return NextResponse.json({ error: (error as Error).message, code, ...(Array.isArray(parts) && parts.length ? { parts } : {}) }, { status: 409 });

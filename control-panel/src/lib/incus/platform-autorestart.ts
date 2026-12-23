@@ -1,5 +1,5 @@
 /**
- * Incus restarts the platform's crashed system containers itself (`boot.autorestart`): Caddy, Pi-hole, Pointer and
+ * Incus restarts the platform's crashed system containers itself (`boot.autorestart`): Caddy, Drive, Pi-hole, Pointer and
  * the shared PostgreSQL. Incus starts such a container again a few seconds after it exits by itself, up to 10 times a
  * minute, and leaves it stopped after a stop through its API (an update, the owner's stop, a restart route). Spine
  * sets the same key on its core parts (the Control Panel, the dashboard, YouEye ID).
@@ -15,7 +15,7 @@
 export const AUTORESTART_KEY = 'boot.autorestart';
 
 /** The system containers the Control Panel makes that Incus restarts after a crash. */
-export const PLATFORM_AUTORESTART: readonly string[] = ['youeye-caddy', 'youeye-pihole', 'youeye-pointer', 'youeye-postgres'];
+export const PLATFORM_AUTORESTART: readonly string[] = ['youeye-caddy', 'youeye-drive', 'youeye-pihole', 'youeye-pointer', 'youeye-postgres'];
 
 /** The instance config entry a manifest's `autorestart` asks for. Only the platform's own containers may carry it. */
 export function autorestartConfig(containerName: string, autorestart: boolean | undefined): Record<string, string> {

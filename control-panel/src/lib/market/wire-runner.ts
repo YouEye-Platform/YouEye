@@ -10,7 +10,11 @@
  *
  * Both apps' manifests come from their frozen installed copies, never the live catalog. An app's
  * API key (`${peer.api_key}`, `${self.api_key}`) is the secret its frozen manifest's `api_key:`
- * names, read from that app's own secret store.
+ * names, read from that app's own secret store. A connection that carries a person's key gets that person's own key
+ * for the peer as `${peer.api_key}` instead (`peerKeyUse`): the entry says `key: person`, or the peer has no `api_key:`
+ * and takes a person's key. The person is the one who made the connection (`Bridge.person`); their key comes from
+ * their vault, made on first need (`lib/vault/keys.ts`). A peer that refuses it (401 or 403 to a `target: peer`
+ * step) gets one new key and one more run; refused again, or none to be had, the run fails with `needsKey`.
  *
  * Non-fatal: a wiring failure is logged and never breaks connection approval; setup steps are
  * idempotent, so re-running is safe. A failure also says which step failed and why (`step`, `reason`, redacted), so
@@ -30,7 +34,8 @@ import { readInstallMetadata } from './metadata';
 import { setupContainers } from './setup-context';
 import { redactSetupText, secretTerms, SETUP_OUTPUT_LIMITS } from './setup-output';
 import { runSetup, SetupAbortedError, SetupStepError, type SetupTransport } from './setup-runner';
-import type { AppManifest, InstallMetadata, VariableContext } from './types';
+import type { AppManifest, InstallMetadata, SetupFile, VariableContext, WantSpec } from './types';
+import { personKeyAuthOf, PersonKeyError } from '@/lib/vault/keys';
 
 export interface WiringDeps {
   readManifest(appId: string): Promise<AppManifest>;
@@ -42,6 +47,15 @@ export interface WiringDeps {
   transport?: SetupTransport;
   /** Whether a container runs now (null when Incus can't say): asked only for an end with no address in a `remove:` run. */
   running?(container: string): Promise<boolean | null>;
+  /** The person who made the from→to connection (`Bridge.person`), when one did. */
+  connectionPerson?(fromAppId: string, toAppId: string): Promise<string | undefined>;
+  /**
+   * The person's own key for an app (`personKeyFor`): made on first need unless `make` is false; `by` is the consumer's
+   * name, shown on the person's Keys and access page. Throws `PersonKeyError` when there is none.
+   */
+  personKey?(appId: string, personId: string, by: string, options: { make: boolean }): Promise<{ key: string }>;
+  /** The app refused a key from the person's vault (`personKeyRefused`). */
+  personKeyRefused?(appId: string, personId: string, key: string): Promise<'ignored' | 'works' | 'remade' | 'add_key'>;
 }
 
 async function readSecrets(deps: Pick<WiringDeps, 'readSecret'>, manifest: AppManifest, appId: string): Promise<Record<string, string>> {
@@ -61,6 +75,17 @@ const defaultDeps: WiringDeps = {
       && bridge.approved && bridge.active);
   },
   readSecret: readAppSecret,
+  async connectionPerson(fromAppId, toAppId) {
+    return (await loadBridges()).find((bridge) => bridge.from === fromAppId && bridge.to === toAppId)?.person;
+  },
+  async personKey(appId, personId, by, options) {
+    const { personKeyFor } = await import('@/lib/vault/keys');
+    return personKeyFor(appId, personId, by, options);
+  },
+  async personKeyRefused(appId, personId, key) {
+    const { personKeyRefused } = await import('@/lib/vault/keys');
+    return personKeyRefused(appId, personId, key);
+  },
   async running(container) {
     const { incusRequest } = await import('@/lib/incus/server');
     try {
@@ -146,6 +171,60 @@ export interface WiringResult {
   reason?: string;
   /** With `error`: the run was cancelled (`options.signal`) before it ended; nothing about the file is known. */
   aborted?: boolean;
+  /**
+   * With `error`: the connection's person has no working key for this app (its id), which the file needed: once they
+   * add or make one, the file runs again.
+   */
+  needsKey?: string;
+}
+
+/** `${peer.api_key}` in a step (as JSON). */
+const PEER_KEY = /\$\{\s*peer\.api_key\s*\}/;
+
+/**
+ * Whether a connect file gets a person's own key for the peer as `${peer.api_key}`: `person` when the entry says
+ * `key: person`; `fallback` when the peer has no key of its own (`api_key:`) but takes a person's (`api.auth`), which
+ * is then the only key there is (without one the variable is unset, as before); null when the file (its `remove:`
+ * steps for a removal) does not use `${peer.api_key}`, or the peer's own key is the one.
+ */
+export function peerKeyUse(
+  want: Pick<WantSpec, 'key'>, peer: Pick<AppManifest, 'apiKey' | 'api'>, file: Pick<SetupFile, 'steps' | 'remove'>, remove = false,
+): 'person' | 'fallback' | null {
+  const steps = remove ? file.remove ?? [] : file.steps;
+  if (!PEER_KEY.test(JSON.stringify(steps))) return null;
+  if (want.key === 'person') return 'person';
+  return !peer.apiKey && personKeyAuthOf(peer.api) ? 'fallback' : null;
+}
+
+/**
+ * Whether the from→to connection's connect file sends its person's own key for the peer (`peerKeyUse` on its
+ * `steps:`): the connections a new, replaced or removed key of that person changes (`rewireAfterKey`). False when an
+ * app's manifest cannot be read or the connection has no connect file.
+ */
+export async function connectionCarriesPersonKey(
+  fromAppId: string, toAppId: string, deps: Pick<WiringDeps, 'readManifest'> = defaultDeps,
+): Promise<boolean> {
+  try {
+    const [fromManifest, toManifest] = await Promise.all([deps.readManifest(fromAppId), deps.readManifest(toAppId)]);
+    const entry = networkConnectEntry(fromManifest.wants.filter((w) => w.appId), toAppId, [])
+      ?? networkConnectEntry(fromManifest.wants, toAppId, toManifest.provides);
+    const file = entry ? connectFile(fromManifest, entry.want, entry.purpose) : null;
+    return !!entry && !!file && peerKeyUse(entry.want, toManifest, file) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A step of `file` that sends the person's key to the peer (`target: peer`, `${peer.api_key}`) failed with 401 or
+ * 403: the peer may have refused the key (the vault's `personKeyRefused` tells a refused key from a missing right).
+ */
+function peerRefused(error: unknown, file: Pick<SetupFile, 'steps' | 'remove'>, remove: boolean): boolean {
+  if (!(error instanceof SetupStepError)) return false;
+  const status = error.httpFailure?.statusCode;
+  if (status !== 401 && status !== 403) return false;
+  const step = (remove ? file.remove ?? [] : file.steps)[error.step - 1];
+  return !!step && 'http' in step && step.http.target === 'peer' && PEER_KEY.test(JSON.stringify(step));
 }
 
 /**
@@ -211,6 +290,8 @@ export async function runConnectionWiring(
 
   // The secrets the file could see, for the reason's redaction: known once both apps' values are read.
   let terms: string[] = [];
+  /** A `fallback` key that could not be had: the file ran without it, so a failure says that first. */
+  let missingKey: { reason: string; addKey: boolean } | undefined;
   try {
     if (!(await deps.isApproved(fromAppId, toAppId))) {
       const error = `connection ${fromAppId} → ${toAppId} is not approved`;
@@ -225,32 +306,109 @@ export async function runConnectionWiring(
       endpoint(toAppId, toManifest, toMeta, deps, toAppId, undefined, removing,
         want.type ? [want.type] : fromManifest.wants.flatMap((wanted) => (wanted.type && !wanted.link ? [wanted.type] : []))),
     ]);
-    const variables: Partial<VariableContext> = {
-      app: consumerAppValues(fromAppId, fromManifest, fromMeta),
-      secret: await readSecrets(deps, fromManifest, fromAppId),
-      self: self.values as VariableContext['self'],
-      peer: { ...peerValues(toAppId, want, toManifest, toMeta), ...peer.values },
+    const peerManifest = toManifest;
+    const peerName = peerManifest.metadata.name || toAppId;
+    const fromName = fromManifest.metadata.name || fromAppId;
+    // A person's own key for the peer, when the file gets one (`peerKeyUse`).
+    const keyUse = peerKeyUse(want, toManifest, file, removing);
+    const person = keyUse ? await deps.connectionPerson?.(fromAppId, toAppId) : undefined;
+    /** Why the person's key could not be had, and whether adding one would help (`needsKey`). */
+    let keyProblem: { reason: string; addKey: boolean } | undefined;
+    let personKey: string | undefined;
+    const fetchKey = async () => {
+      personKey = undefined;
+      keyProblem = undefined;
+      if (!keyUse) return;
+      if (!person || !deps.personKey) {
+        keyProblem = { reason: `nobody signed in made this connection, so it has no person's key for ${peerName}: `
+          + 'sign in with YouEye, then add your key for it in Settings → Apps → Connections, or connect it again', addKey: true };
+        return;
+      }
+      try {
+        personKey = (await deps.personKey(toAppId, person, fromName, { make: !removing })).key;
+      } catch (error) {
+        // A removal and a `fallback` file run without the key whatever kept it (YouEye ID or the vault not answering);
+        // a `key: person` file stops on such an error, as on any other.
+        if (!(error instanceof PersonKeyError) && keyUse === 'person' && !removing) throw error;
+        if (!(error instanceof PersonKeyError)) {
+          // Only logged: an error's text (a vault file that does not parse) could quote the key.
+          console.warn(`[wire] The person's ${toAppId} key for ${fromAppId} → ${toAppId} could not be read: ${describeErrorChainForLog(error)}`);
+        }
+        // A person with no keys any more (removed or turned off): whoever manages the connection adds their own key
+        // for it and takes it over (`addConnectionKey`), or connects it again.
+        keyProblem = error instanceof PersonKeyError && error.code === 'no_person'
+          ? { reason: 'the person who made this connection has no app keys any more (removed or turned off): add your own '
+            + `${peerName} key for it in Settings → Apps → Connections to make it yours, or disconnect it and connect it again`, addKey: true }
+          : error instanceof PersonKeyError
+          ? { reason: `${error.message}${error.code === 'add_key' ? `. Add your ${peerName} key in Settings → Keys and access` : ''}`, addKey: error.code === 'add_key' }
+          : { reason: `the person's ${peerName} key could not be read (YouEye ID or the key store did not answer)`, addKey: false };
+      }
     };
-    terms = secretTerms(variables);
+    await fetchKey();
+    if (keyUse === 'fallback' && !removing) missingKey = keyProblem;
+    // `key: person` needs the key: without one the file does not run (a removal still runs, and only what uses it fails).
+    if (keyUse === 'person' && keyProblem && !removing) {
+      const error = `Could not wire ${fromAppId} → ${toAppId}`;
+      console.error(`[wire] Failed to wire ${fromAppId} → ${toAppId}: ${keyProblem.reason}`);
+      return { ran: false, error, reason: keyProblem.reason, ...(keyProblem.addKey ? { needsKey: toAppId } : {}) };
+    }
     // A remove: step that failed with `allow_failure` did not block, but what it should have undone may still be
     // there: report it, unless it ran against the app that is leaving (being uninstalled) anyway.
     const missed: string[] = [];
-    const ran = await runSetup(fromManifest, purpose, {
-      appId: fromAppId,
-      containers: setupContainers(fromManifest, fromMeta),
-      variables,
-      file,
-      peer: { appId: toAppId, container: peer.container, port: peer.port },
-      remove: options.remove,
-      onAllowedFailure: removing
-        ? (failure) => { if (failure.appId !== options.leaving && !missed.includes(failure.appId)) missed.push(failure.appId); }
-        : undefined,
-      transport: deps.transport,
-      deadlineMs: options.deadlineMs,
-      signal: options.signal,
-      // `wait:` steps reach only the app's own containers.
-      ...(self.stopped ? { stopped: [self.container] } : {}),
-    });
+    const run = async () => {
+      const peerKey = personKey ?? (keyUse === 'person' ? undefined : peer.values.api_key);
+      // The peer's own key is not the person's: never handed on for `key: person`.
+      const peerOwn = { ...peer.values };
+      delete peerOwn.api_key;
+      const variables: Partial<VariableContext> = {
+        app: consumerAppValues(fromAppId, fromManifest, fromMeta),
+        secret: await readSecrets(deps, fromManifest, fromAppId),
+        self: self.values as VariableContext['self'],
+        peer: { ...peerValues(toAppId, want, peerManifest, toMeta), ...peerOwn, ...(peerKey ? { api_key: peerKey } : {}) },
+      };
+      terms = secretTerms(variables);
+      return runSetup(fromManifest, purpose, {
+        appId: fromAppId,
+        containers: setupContainers(fromManifest, fromMeta),
+        variables,
+        file,
+        peer: { appId: toAppId, container: peer.container, port: peer.port },
+        remove: options.remove,
+        onAllowedFailure: removing
+          ? (failure) => { if (failure.appId !== options.leaving && !missed.includes(failure.appId)) missed.push(failure.appId); }
+          : undefined,
+        transport: deps.transport,
+        deadlineMs: options.deadlineMs,
+        signal: options.signal,
+        // `wait:` steps reach only the app's own containers.
+        ...(self.stopped ? { stopped: [self.container] } : {}),
+      });
+    };
+    let ran: boolean;
+    try {
+      ran = await run();
+    } catch (error) {
+      // The peer refused the person's key: YouEye makes them a new one once (a key they pasted is not), then one more run.
+      if (!personKey || !person || removing || !peerRefused(error, file, removing) || !deps.personKeyRefused) throw error;
+      const refused = personKey;
+      const next = await deps.personKeyRefused(toAppId, person, refused);
+      // The key works on the app's check path: the step failed for something else (a right the person lacks there).
+      if (next === 'works') throw error;
+      if (next === 'add_key') throw new PersonKeyRefusedError(peerName, error);
+      // A new key ('remade'), or one made or added meanwhile ('ignored': another run or the person replaced it).
+      await fetchKey();
+      if (!personKey || personKey === refused) throw new PersonKeyRefusedError(peerName, error);
+      console.warn(`[wire] ${toAppId} refused the person's key of ${fromAppId} → ${toAppId}; running again with a new one`);
+      try {
+        ran = await run();
+      } catch (again) {
+        if (peerRefused(again, file, removing)
+          && await deps.personKeyRefused(toAppId, person, personKey).catch(() => 'add_key' as const) !== 'works') {
+          throw new PersonKeyRefusedError(peerName, again);
+        }
+        throw again;
+      }
+    }
     if (missed.length > 0) {
       console.warn(`[wire] Unwired ${fromAppId} → ${toAppId}, but remove steps against ${missed.join(', ')} failed`);
       return { ran, error: `Remove steps of ${fromAppId} → ${toAppId} failed against ${missed.join(', ')}` };
@@ -262,9 +420,29 @@ export async function runConnectionWiring(
       console.log(`[wire] Stopped ${action === 'wire' ? 'wiring' : 'unwiring'} ${fromAppId} → ${toAppId}: cancelled`);
       return { ran: false, error: `Could not ${action} ${fromAppId} → ${toAppId}`, reason: 'cancelled', aborted: true };
     }
+    if (err instanceof PersonKeyRefusedError) {
+      const failure = failureOf(err.cause, terms);
+      const reason = `${err.message}: add a working one in Settings → Keys and access (${failure.reason})`;
+      console.error(`[wire] Failed to ${action} ${fromAppId} → ${toAppId}: ${failure.step ? `${failure.step}: ` : ''}${reason}`);
+      return { ran: false, error: `Could not ${action} ${fromAppId} → ${toAppId}`, ...failure, reason, needsKey: toAppId };
+    }
     const failure = failureOf(err, terms);
+    // The file ran without the person's key it would have used (`fallback`): that is the likely cause, said first.
+    if (missingKey) {
+      failure.reason = `${missingKey.reason} (${failure.reason})`;
+      console.error(`[wire] Failed to ${action} ${fromAppId} → ${toAppId}: ${failure.step ? `${failure.step}: ` : ''}${failure.reason}`);
+      return { ran: false, error: `Could not ${action} ${fromAppId} → ${toAppId}`, ...failure, ...(missingKey.addKey ? { needsKey: toAppId } : {}) };
+    }
     console.error(`[wire] Failed to ${action} ${fromAppId} → ${toAppId}: ${failure.step ? `${failure.step}: ` : ''}${failure.reason}`);
     return { ran: false, error: `Could not ${action} ${fromAppId} → ${toAppId}`, ...failure };
+  }
+}
+
+/** The peer refused the person's key, and no new one could be had (or the new one was refused too). */
+class PersonKeyRefusedError extends Error {
+  constructor(peerName: string, readonly cause: unknown) {
+    super(`${peerName} refused the key of the person who made this connection`);
+    this.name = 'PersonKeyRefusedError';
   }
 }
 
