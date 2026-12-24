@@ -22,6 +22,7 @@ function page(session: unknown, person: Person | Error = null) {
     if (id === '@/lib/auth/session') return {async getSession() {return session;}};
     if (id === '@/lib/identity/store') return {async getUserByUsername() {if (person instanceof Error) throw person; return person;}};
     if (id === '@/lib/identity/greeting-name') return {greetingName};
+    if (id === '@/lib/page-title') return {async pageTitle(title: string) {return {title};}};
     if (id === '@/components/onboarding/onboarding-client') return {OnboardingClient() {}};
     throw Error('Unexpected onboarding dependency ' + id);
   }});

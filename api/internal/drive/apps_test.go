@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"golang.org/x/net/webdav"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -81,11 +83,30 @@ func newFakeApps(t *testing.T, stateDir string) *fakeApps {
 		_ = os.WriteFile(filepath.Join(dir, "Documents", user+".txt"), []byte("the notes of "+user), 0o644)
 		_ = os.WriteFile(filepath.Join(dir, ".hidden"), []byte("x"), 0o644)
 	}
-	f.dav = httptest.NewServer(http.HandlerFunc(f.serveDAV))
-	f.api = httptest.NewServer(http.HandlerFunc(f.serveAPI))
-	f.door = httptest.NewServer(http.HandlerFunc(f.serveDoor))
-	t.Cleanup(func() { f.door.Close(); f.dav.Close(); f.api.Close() })
+	f.dav, f.api, f.door = fakeServer(t, f.serveDAV), fakeServer(t, f.serveAPI), fakeServer(t, f.serveDoor)
 	return f
+}
+
+// fakeServer is a server whose connections have a receive buffer of a fixed size. Linux sizes them itself otherwise,
+// and shrinks one to 2 KB for good now and then, when the reader is slow and the machine busy: an upload then goes on
+// at some 10 KB a second, whoever sends it.
+func fakeServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	s := httptest.NewUnstartedServer(handler)
+	raw, err := s.Listener.(*net.TCPListener).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// (The connections take it over from the listener.)
+	if cerr := raw.Control(func(fd uintptr) { err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<20) }); cerr != nil || err != nil {
+		t.Fatal(cerr, err)
+	}
+	s.Start()
+	t.Cleanup(func() {
+		s.CloseClientConnections() // a request that goes on must not hold the end of the test
+		s.Close()
+	})
+	return s
 }
 
 func (f *fakeApps) username(person string) string {
@@ -467,9 +488,9 @@ func TestAppsEachSeesOnlyTheirOwn(t *testing.T) {
 	if got := names(bob.top()); strings.Join(got, ",") != "Cloud/,Docs/" {
 		t.Fatalf("bob's apps: %v", got)
 	}
-	// WebDAV: each their own files, a hidden name shown as _.
+	// WebDAV: each their own files, a hidden name by its own.
 	items, err := anna.List(ctx, "Cloud")
-	if err != nil || strings.Join(names(items), ",") != "Documents/,_.hidden" {
+	if err != nil || strings.Join(names(items), ",") != "Documents/,.hidden" {
 		t.Fatalf("anna's cloud: %v %v", names(items), err)
 	}
 	if items[0].Open != "/apps/files/files?dir=%2FDocuments" {
@@ -535,7 +556,7 @@ func TestAppsAtTheTop(t *testing.T) {
 	f.davTop = true
 	put(t, filepath.Join(f.root, "anna", "a.txt"), "a")
 	do := davAs(t, d, annaID)
-	if got := davList(t, do, "/dav/apps/Cloud"); !slices.Equal(got, []string{"Documents", "_.hidden", "a.txt"}) {
+	if got := davList(t, do, "/dav/apps/Cloud"); !slices.Equal(got, []string{".hidden", "Documents", "a.txt"}) {
 		t.Fatalf("%q", got)
 	}
 	if got := do("GET", at("/dav/apps/Cloud/Documents/anna.txt"), "").Body.String(); got != "the notes of anna" {

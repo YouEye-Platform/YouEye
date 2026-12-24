@@ -11,6 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { LogIn, AlertCircle } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { boxName } from "@youeye/branding/page-title";
 
 interface LoginCardProps {
   error?: string;
@@ -18,13 +19,13 @@ interface LoginCardProps {
   siteName?: string;
 }
 
-export function LoginCard({ error, ssoConfigured, siteName = 'YouEye' }: LoginCardProps) {
+export function LoginCard({ error, ssoConfigured, siteName }: LoginCardProps) {
   const t = useTranslations('login');
 
   return (
     <Card className="w-full max-w-sm">
       <CardHeader className="text-center">
-        <CardTitle className="text-2xl">{siteName}</CardTitle>
+        <CardTitle className="text-2xl">{boxName(siteName) || t('signInWithIdentity')}</CardTitle>
         <CardDescription>{t('signInDescription')}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">

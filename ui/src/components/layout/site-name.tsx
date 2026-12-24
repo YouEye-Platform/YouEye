@@ -12,6 +12,7 @@ import type { SiteNameStyle } from "@/lib/db/queries/branding";
 import { CHARACTER_SHAPE_PRESETS } from "@/lib/wordart-presets";
 import { FONT_CSS_MAP } from "@/lib/site-name-utils";
 import { Brand } from "@youeye/branding/brand";
+import { pageTitleInk } from "@youeye/branding/title-ink";
 
 // Re-export for any existing consumers
 export { FONT_CSS_MAP } from "@/lib/site-name-utils";
@@ -22,6 +23,8 @@ interface SiteNameProps {
   style: SiteNameStyle | null;
   className?: string;
   as?: "h1" | "span" | "div";
+  /** The title sits straight on the page's background: a colour that can't be read there gives way to the text colour. */
+  onPage?: boolean;
 }
 
 const DEFAULT_STYLE: SiteNameStyle = {
@@ -35,7 +38,7 @@ const DEFAULT_STYLE: SiteNameStyle = {
   textTransform: "none",
 };
 
-export function SiteName({ name, style, className, as: Tag = "span" }: SiteNameProps) {
+export function SiteName({ name, style, className, as: Tag = "span", onPage = false }: SiteNameProps) {
   const s = style ?? DEFAULT_STYLE;
 
   // Load the font CSS on mount
@@ -64,7 +67,12 @@ export function SiteName({ name, style, className, as: Tag = "span" }: SiteNameP
     backfaceVisibility: "hidden",
   };
 
-  if (s.gradient?.enabled) {
+  const ink = onPage && !s.mytitle ? pageTitleInk(s) : null;
+  const classes = [className, ink?.className].filter(Boolean).join(" ") || undefined;
+
+  if (ink) {
+    Object.assign(cssProps, ink.style);
+  } else if (s.gradient?.enabled) {
     cssProps.color = "transparent";
     cssProps.backgroundImage = `linear-gradient(${s.gradient.direction}, ${s.gradient.from}, ${s.gradient.to})`;
     cssProps.WebkitBackgroundClip = "text";
@@ -89,7 +97,7 @@ export function SiteName({ name, style, className, as: Tag = "span" }: SiteNameP
   if (charShape) {
     const intensity = s.charShapeIntensity ?? 1;
     return (
-      <Tag key={gKey} className={className} style={{ ...cssProps, display: 'inline-flex', alignItems: 'baseline' }}>
+      <Tag key={gKey} className={classes} style={{ ...cssProps, display: 'inline-flex', alignItems: 'baseline' }}>
         {name.split('').map((ch, i) => (
           <span key={i} style={{ display: 'inline-block', transform: charShape.charTransform(i, name.length, intensity) }}>
             {ch === ' ' ? '\u00A0' : ch}
@@ -100,7 +108,7 @@ export function SiteName({ name, style, className, as: Tag = "span" }: SiteNameP
   }
 
   return (
-    <Tag key={gKey} className={className} style={cssProps}>
+    <Tag key={gKey} className={classes} style={cssProps}>
       {name}
     </Tag>
   );

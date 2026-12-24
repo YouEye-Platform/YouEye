@@ -136,7 +136,9 @@ type Manager struct {
 	NewWiFi     func(wifi.Credentials) (wifi.Profile, error)
 	Root        string
 	NetworkFile string
-	Now         func() time.Time
+	// Ports lists the box's network ports (default /sys/class/net).
+	Ports string
+	Now   func() time.Time
 	// NetworkStep runs the boot network step (youeye boot network) on the saved
 	// profile: nil when its checks pass. On a failure the step has already put
 	// its previous network file and last-good profile back.
@@ -186,6 +188,13 @@ func (m *Manager) networkFile() string {
 		return DefaultNetworkFile
 	}
 	return m.NetworkFile
+}
+
+func (m *Manager) ports() string {
+	if m.Ports == "" {
+		return "/sys/class/net"
+	}
+	return m.Ports
 }
 
 // The files an undo puts back: the saved profile, the network file and both
@@ -269,6 +278,11 @@ func (m *Manager) write(record Record) error {
 		}
 	} else if err := atomicWrite(RecordPath(m.root()), raw, 0600); err != nil {
 		return err
+	}
+	if record.Phase == PhaseKept {
+		if err := forgetAnyPort(m.root()); err != nil {
+			m.logf("network change %s: the free choice of the port could not be removed: %v", record.ID, err)
+		}
 	}
 	if Final(record.Phase) {
 		// The decision is already visible. A sync or cleanup failure must
@@ -490,6 +504,11 @@ func (m *Manager) Start(request Request, requestedBy string) (Record, error) {
 			return Record{}, &FieldError{"adapter", "Choose a wired adapter."}
 		}
 		document["adapter_mac"], _ = json.Marshal(mac.String())
+	} else if candidate == nil && setting.Mode == "static" && AnyPort(m.root()) {
+		// A fixed address belongs to one port: the one the box uses now.
+		if mac := portInUse(m.networkFile(), m.ports()); mac != "" {
+			document["adapter_mac"], _ = json.Marshal(mac)
+		}
 	}
 	if !wasWiFi && candidate == nil && same(setting, previous) && requestedBy != "console" {
 		return Record{}, &ConflictError{"unchanged", "The box already uses this setting."}

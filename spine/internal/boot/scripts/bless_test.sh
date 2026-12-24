@@ -68,7 +68,15 @@ if [ "${FAIL_BLESS:-0}" = 1 ]; then
     exit 1
 fi
 EOF
-chmod 0755 "$tmp/bin/youeye" "$tmp/bin/systemd-bless-boot" "$tmp/bin/systemctl"
+# bootctl keeps its own log: it is not a step of the bless.
+cat > "$tmp/bin/bootctl" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$CALL_LOG.menu"
+[ "${FAIL_BOOTCTL:-0}" = 0 ]
+: > "$EFIVARS/LoaderConfigTimeout-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+EOF
+chmod 0755 "$tmp/bin/youeye" "$tmp/bin/systemd-bless-boot" "$tmp/bin/systemctl" "$tmp/bin/bootctl"
 
 run_bless() {
     YOUEYE_EFIVARS_DIR="$1" \
@@ -78,6 +86,8 @@ run_bless() {
 	YOUEYE_BOOT_ID_FILE="$tmp/boot-id" \
 	YOUEYE_FIRST_DEPLOY_COMPLETE="${9:-$tmp/first-deploy-complete}" \
 	YOUEYE_REBOOT_BIN="$tmp/bin/systemctl" \
+	YOUEYE_BOOTCTL_BIN="$tmp/bin/bootctl" \
+	EFIVARS="$1" \
     CALL_LOG="$3" \
     FAIL_HEALTH="${4:-0}" \
     FAIL_BLESS="${5:-0}" \
@@ -194,5 +204,46 @@ fi
 unset FAIL_CORE_GATE
 test "$(cat "$tmp/core-held-calls")" = reconcile
 test ! -e "$tmp/core-held-state/pending-bless.json"
+
+# The start menu goes with the first healthy start, whichever way the bless ends.
+menu_hidden() { [ "$(cat "$1.menu" 2>/dev/null || true)" = 'set-timeout menu-hidden' ]; }
+menu_untouched() { [ ! -e "$1.menu" ]; }
+menu_efivars() {
+    mkdir -p "$1"
+    : > "$1/LoaderBootCountPath-test"
+}
+menu_efivars "$tmp/menu-counted"
+run_bless "$tmp/menu-counted" "$tmp/menu-state" "$tmp/menu-calls-counted"
+menu_hidden "$tmp/menu-calls-counted" || { printf 'FAIL: the start menu stays after a counted start\n' >&2; exit 1; }
+# Set now (by us or by a person): never written again.
+run_bless "$tmp/menu-counted" "$tmp/menu-state" "$tmp/menu-calls-again"
+menu_untouched "$tmp/menu-calls-again" || { printf 'FAIL: a set start menu timeout was written again\n' >&2; exit 1; }
+
+mkdir -p "$tmp/menu-uncounted"
+run_bless "$tmp/menu-uncounted" "$tmp/menu-uncounted-state" "$tmp/menu-calls-uncounted"
+menu_hidden "$tmp/menu-calls-uncounted" || { printf 'FAIL: the start menu stays after an uncounted start\n' >&2; exit 1; }
+
+# The third way out: a bless that was cut off after systemd-bless-boot.
+menu_efivars "$tmp/menu-retry"
+if run_bless "$tmp/menu-retry" "$tmp/menu-retry-state" "$tmp/menu-calls-cut" 0 0 1; then
+    printf 'FAIL: slot commit failure was accepted\n' >&2
+    exit 1
+fi
+menu_untouched "$tmp/menu-calls-cut" || { printf 'FAIL: the start menu was hidden before the slot was committed\n' >&2; exit 1; }
+rm "$tmp/menu-retry/LoaderBootCountPath-test"
+run_bless "$tmp/menu-retry" "$tmp/menu-retry-state" "$tmp/menu-calls-retry"
+menu_hidden "$tmp/menu-calls-retry" || { printf 'FAIL: the start menu stays after a resumed bless\n' >&2; exit 1; }
+
+menu_efivars "$tmp/menu-unhealthy"
+if run_bless "$tmp/menu-unhealthy" "$tmp/menu-unhealthy-state" "$tmp/menu-calls-unhealthy" 1; then
+    printf 'FAIL: health failure was accepted\n' >&2
+    exit 1
+fi
+menu_untouched "$tmp/menu-calls-unhealthy" || { printf 'FAIL: an unhealthy start hid the start menu\n' >&2; exit 1; }
+
+menu_efivars "$tmp/menu-fails"
+FAIL_BOOTCTL=1 run_bless "$tmp/menu-fails" "$tmp/menu-fails-state" "$tmp/menu-calls-fails" 2>/dev/null ||
+    { printf 'FAIL: a failing bootctl failed the bless\n' >&2; exit 1; }
+jq -e '.status == "healthy"' "$tmp/menu-fails-state/last-bless.json" >/dev/null
 
 printf 'PASS: health-gated appliance boot blessing and uncounted slot reconciliation\n'

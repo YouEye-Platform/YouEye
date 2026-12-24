@@ -599,8 +599,8 @@
   .setup-app-group-title { margin-bottom: 8px; padding: 0; color: var(--muted-foreground); font-size: 14px; font-weight: 500; }
   .setup-app-row { display: flex; min-height: 64px; align-items: center; gap: 12px; padding: 10px 14px; cursor: pointer; touch-action: manipulation; }
   .setup-app-group:disabled .setup-app-row { cursor: default; }
-  @media (hover: hover) { .setup-app-group:not(:disabled) .setup-app-row:hover { background: color-mix(in srgb, var(--muted) 70%, transparent); } }
-  .setup-app-row:has(input:checked) { background: color-mix(in srgb, var(--first-run-brand) 8%, var(--card)); }
+  @media (hover: hover) { .setup-app-group:not(:disabled) .setup-app-item:has(.setup-app-row:hover) { background: color-mix(in srgb, var(--muted) 70%, transparent); } }
+  .setup-app-item:has(input:checked) { background: color-mix(in srgb, var(--first-run-brand) 8%, var(--card)); }
   .setup-app-row input { width: 20px; height: 20px; flex: none; margin: 0; accent-color: var(--first-run-brand); }
   .setup-app-row:has(input:focus-visible) { outline: 2px solid var(--ring); outline-offset: -2px; }
   .setup-app-icon { width: 36px; height: 36px; flex: none; border-radius: 8px; object-fit: contain; }
@@ -610,6 +610,8 @@
   .setup-app-text { display: grid; min-width: 0; gap: 2px; }
   .setup-app-does { color: var(--foreground); font-size: 15px; font-weight: 500; line-height: 1.35; }
   .setup-app-name { color: var(--muted-foreground); font-size: 13px; line-height: 1.4; }
+  /* Under the app's words: past the row's padding, the checkbox (18px in the shell) and the icon with their gaps. */
+  .setup-app-folders { padding: 0 14px 12px 92px; }
   .setup-picked-line { flex: 1 1 100%; color: var(--muted-foreground); font-size: 14px; line-height: 1.45; }
   @media (min-width: 640px) { .setup-picked-line { flex: 1 1 auto; align-self: center; } }
   .first-run-status { display: flex; align-items: center; gap: 10px; color: var(--muted-foreground); font-size: 14px; }

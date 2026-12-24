@@ -39,6 +39,7 @@ import { InstallPorts, installPortChoices, installPortsReady, keptOwnerPorts, ke
 import { displayAppVersion } from '@/lib/version';
 import { InstallConnections, defaultConnectChoices, tickedConnections, type ConnectChoices } from '@/components/market/install-connections';
 import { HouseholdFolderLines, useFolderRefusals } from '@/components/market/household-folder-lines';
+import { hasFolderLines } from '@/lib/market/household-lines';
 
 interface InstallDialogProps {
   app: MarketApp;
@@ -530,7 +531,7 @@ function formatBytes(value: number | null): string {
               <AlertDescription>{householdText("refused", { app: displayName || app.name,
                 reason: folderRefusals(connections.householdFolders.refusals) })}</AlertDescription>
             </Alert>
-          ) : (connections.householdFolders.view.folders.length > 0 || connections.householdFolders.view.whole.length > 0) && (
+          ) : hasFolderLines(connections.householdFolders.view) && (
             <section aria-labelledby="install-household" className="settings-section">
               <h3 id="install-household" className="settings-section-title">{householdText("title")}</h3>
               <HouseholdFolderLines app={displayName || app.name} view={connections.householdFolders.view} tense="install"

@@ -40,6 +40,7 @@ func TestReadStatusMapsEveryState(t *testing.T) {
 		{`{"state":"retrying","stage":"retrying","percent":40,"attempt":2}`, false, "retrying"},
 		{`{"state":"running","stage":"system_restart","percent":28,"attempt":1}`, false, "restarting"},
 		{`{"state":"needs_attention","stage":"needs_attention","percent":99,"attempt":8}`, false, "needs_attention"},
+		{`{"state":"waiting","stage":"network","reason":"no_cable","title":"Waiting for the network","detail":"Plug in a network cable.","percent":0,"attempt":0}`, false, "waiting"},
 		{`{"state":"running","stage":"setup","percent":98,"attempt":1}`, false, "complete"},
 		{`{"state":"complete","stage":"complete","percent":100,"attempt":1}`, true, "complete"},
 	}
@@ -54,6 +55,9 @@ func TestReadStatusMapsEveryState(t *testing.T) {
 		got := ReadStatus(root, nil)
 		if got.State != c.state {
 			t.Errorf("progress %s: state %q, want %q", c.progress, got.State, c.state)
+		}
+		if (got.Title != "") != (c.state == "waiting") {
+			t.Errorf("progress %s: title %q", c.progress, got.Title)
 		}
 		if got.MaxAttempts != MaxAttempts || got.Log == nil {
 			t.Errorf("progress %s: incomplete status %+v", c.progress, got)
@@ -181,6 +185,10 @@ func TestRetryOnlyWhenNeedsAttention(t *testing.T) {
 	}
 	if code := post(true); code != http.StatusConflict {
 		t.Fatalf("retry while running = %d", code)
+	}
+	writeState(t, root, "first-deploy/progress.json", `{"state":"waiting","stage":"network","title":"No internet","percent":0,"attempt":0}`)
+	if code := post(true); code != http.StatusConflict {
+		t.Fatalf("retry while waiting = %d", code)
 	}
 	writeState(t, root, "first-deploy/progress.json", `{"state":"needs_attention","stage":"needs_attention","percent":99,"attempt":8}`)
 	if code := post(false); code != http.StatusForbidden {

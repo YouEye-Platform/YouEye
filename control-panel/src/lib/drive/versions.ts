@@ -4,6 +4,7 @@ import { writeJsonAtomically } from '@/lib/bridges/atomic-json-store';
 import { DRIVE_SETTINGS_FILE } from './constants';
 import type { DriveAppUse, DriveHouseholdRecord } from './config';
 import type { DriveSettings } from './settings';
+import { VERSIONS_PAUSE_BELOW } from './backup-room';
 
 /**
  * Drive's older versions: an Incus snapshot of each Home and household space every hour, kept 48 hours, the first of
@@ -28,7 +29,7 @@ export const DAILY_KEEP_MS = 30 * 24 * 3600_000;
 export const GUARD_DELETE_BELOW = 0.15;
 export const GUARD_RESUME_AT = 0.20;
 /** Below this share none are made. */
-export const GUARD_PAUSE_BELOW = 0.10;
+export const GUARD_PAUSE_BELOW = VERSIONS_PAUSE_BELOW;
 /** Versions that together take less than this share of a pool are not what fills it: they stay. */
 export const GUARD_KEEP_SHARE = 0.01;
 /** At most this many deleted early in one pass (the pass after looks again). */

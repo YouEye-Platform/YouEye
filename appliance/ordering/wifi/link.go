@@ -184,6 +184,27 @@ func Join(ctx context.Context, p Profile, phase func(string)) (string, error) {
 	return name, waitLink(ctx, name, phase, command, time.Second)
 }
 
+// lookLimit is how long one look at the saved Wi-Fi waits for it. The
+// supplicant and systemd-networkd keep trying between looks.
+const lookLimit = 15 * time.Second
+
+// Look says whether the saved Wi-Fi is connected, without starting it over: a
+// box that waits for its network looks every few seconds, and a fresh join
+// each time would never let a slow router answer. Only a radio nobody has
+// started yet is joined.
+func Look(ctx context.Context, p Profile) (string, error) {
+	if err := checkWaitingRadio(waiting, p, Radio); err != nil {
+		return "", err
+	}
+	name := strings.TrimPrefix(read(Runtime+"/radio"), "RADIO=")
+	if r := Radio(p.MAC); !iface.MatchString(name) || r.State != "ready" || r.Adapter != name || run(ctx, "systemctl", "is-active", "--quiet", "youeye-wifi.service") != nil {
+		return Join(ctx, p, func(string) {})
+	}
+	ctx, cancel := context.WithTimeout(ctx, lookLimit)
+	defer cancel()
+	return name, waitLink(ctx, name, func(string) {}, command, time.Second)
+}
+
 type runner func(context.Context, ...string) (string, error)
 
 func linkState(ctx context.Context, name string, exec runner) string {
@@ -231,17 +252,7 @@ func waitLink(ctx context.Context, name string, phase func(string), exec runner,
 // reaching any host (an offline installation needs no internet).
 func Ready(ctx context.Context, name string) error {
 	if !iface.MatchString(name) || linkState(ctx, name, command) != "ready" {
-		return errors.New("Wi-Fi lost its connection. Retry or use Ethernet.")
-	}
-	return nil
-}
-
-func Check(ctx context.Context, name, host string) error {
-	if !iface.MatchString(name) || linkState(ctx, name, command) != "ready" {
-		return errors.New("Wi-Fi lost its connection. Retry or use Ethernet.")
-	}
-	if run(ctx, "resolvectl", "query", "-4", "--cache=no", "--interface="+name, "--", host) != nil {
-		return errors.New(Reason("dns"))
+		return errors.New("Wi-Fi lost its connection. Try again, or use a network cable.")
 	}
 	return nil
 }

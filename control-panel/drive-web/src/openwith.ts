@@ -90,15 +90,18 @@ export function editOf(pathname: string, search: string): { path: string; app: s
   return { path: `/${parts.join('/')}`, app: new URLSearchParams(search).get('app') ?? '' };
 }
 
-/** What an office app's message asks of the page around it. */
-export function readOfficeMessage(event: { origin: string; data: unknown }, origin: string, fromFrame: boolean): 'close' | 'ready' | null {
+/** What an office app's message asks of the page around it, or says about the file: it is open, or the app gave up on it. */
+export function readOfficeMessage(event: { origin: string; data: unknown }, origin: string, fromFrame: boolean): 'close' | 'ready' | 'loaded' | 'gave_up' | null {
   if (!origin || event.origin !== origin || !fromFrame) return null;
   let data = event.data;
   if (typeof data === 'string') {
     try { data = JSON.parse(data); } catch { return null; }
   }
-  const message = data as { MessageId?: unknown; Values?: { Status?: unknown } | null } | null;
+  const message = data as { MessageId?: unknown; Values?: { Status?: unknown; success?: unknown } | null } | null;
   if (!message || typeof message !== 'object') return null;
   if (message.MessageId === 'UI_Close' || message.MessageId === 'close') return 'close';
+  if (message.MessageId === 'Action_Load_Resp') {
+    return message.Values?.success === true ? 'loaded' : message.Values?.success === false ? 'gave_up' : null;
+  }
   return message.MessageId === 'App_LoadingStatus' && message.Values?.Status === 'Frame_Ready' ? 'ready' : null;
 }

@@ -16,6 +16,8 @@ import {
   refreshRecordedNames, resolveHouseholdFolders, resolveInstalledFolders, type HouseholdRecord,
 } from '../src/lib/market/household-folders';
 import { HouseholdPlaceRefusedError, refusedPlaceView } from '../src/lib/market/household-folders';
+import { buildDriveConfig } from '../src/lib/drive/config';
+import { emptyDriveSettings } from '../src/lib/drive/settings';
 import { householdFoldersAtStart, type HouseholdStartDeps } from '../src/lib/market/household-folders-start';
 import * as householdLines from '../src/lib/market/household-lines';
 import * as containerOrder from '../src/lib/apps/container-order';
@@ -494,19 +496,28 @@ test('an update: narrowing goes through; a private folder, a folder it now chang
 
 /** household-folders.ts with a record of its own, a dictionary the test changes, and the box's install records. */
 async function onBox(run: (box: { folders: Record<string, any>; forgotten: string[][]; file: string; set(dictionary: HouseholdDictionary): void;
-  apps: any[]; retained: Record<string, any> }) => Promise<void>) {
+  apps: any[]; retained: Record<string, any>; limited: { folders: Record<string, { people: string }> | null } }) => Promise<void>) {
   const file = path.join(mkdtempSync(path.join(tmpdir(), 'household-')), 'household-folders.json');
   process.env.YOUEYE_HOUSEHOLD_FOLDERS_PATH = file;
   let dictionary = DICTIONARY;
   const apps: any[] = [];
   const retained: Record<string, any> = {};
   const forgotten: string[][] = [];
+  // Who may see a folder, as Drive's settings have it (`null`: they can't be read).
+  const limited: { folders: Record<string, { people: string }> | null } = { folders: {} };
   try {
-    await run({ file, forgotten, apps, retained, set: (next) => { dictionary = next; }, folders: load('src/lib/market/household-folders.ts', {
+    await run({ file, forgotten, apps, retained, limited, set: (next) => { dictionary = next; }, folders: load('src/lib/market/household-folders.ts', {
       './household-dictionary': await import('../src/lib/market/household-dictionary'),
       './catalog': { householdDictionaryFor: async () => dictionary },
       './metadata': { listInstalledApps: async () => apps, readRetainedInstallMetadata: async (appId: string) => retained[appId] ?? null },
-      '../drive/service': { forgetLibraryFolders: async (ids: string[]) => { forgotten.push(ids); } },
+      '../drive/service': { forgetLibraryFolders: async (ids: string[]) => {
+        forgotten.push(ids);
+        for (const id of ids) delete limited.folders?.[id];
+      } },
+      '../drive/settings': { readDriveSettings: async () => {
+        if (!limited.folders) throw new Error('The Drive settings are damaged');
+        return { folders: structuredClone(limited.folders) };
+      } },
     }) });
   } finally {
     delete process.env.YOUEYE_HOUSEHOLD_FOLDERS_PATH;
@@ -605,6 +616,85 @@ test('an install or update that fails takes its folders out of the record again,
     assert.deepEqual(await kinds(), [['media', 'personal'], ['movies', 'tv', 'photos']]);
     await back();
     assert.deepEqual(await kinds(), [['media'], ['movies', 'tv']]);
+  });
+});
+
+test('an undone install leaves who may see a folder as it was before the install', async () => {
+  await onBox(async ({ folders, limited, forgotten }) => {
+    // The box's record was lost, and with it that Photos is a folder; Drive still keeps it to Anna alone.
+    const anna = '11111111-1111-4111-8111-111111111111';
+    const ben = '22222222-2222-4222-8222-222222222222';
+    const install = async (id: string, kinds: Record<string, unknown>) => (await folders.prepareHouseholdFolders(manifestOf({ id, folders: kinds }), 'official')).record();
+    const served = async () => buildDriveConfig({
+      people: [anna, ben].map((id, n) => ({ id, username: `person${n}`, is_active: true, groups: [] }) as any),
+      homes: [anna, ben].map((person, n) => ({ person, uid: 1_000_001 + n, pool: 'default' })) as any,
+      mountedHomes: new Set([anna, ben]), mountedShared: ['personal'], folders: [{ group: 'personal', pool: 'default' }],
+      settings: { ...emptyDriveSettings(), folders: structuredClone(limited.folders) as any }, apps: [], household: await folders.readHouseholdRecord(),
+    }).shared.map((space) => [space.group, space.members]);
+    limited.folders = { photos: { members: [anna] } as any };
+    assert.deepEqual(await served(), [['personal', []]], 'a limit on a folder the record lost: Personal is nobody\'s');
+    const undo = await install('immich', { photos: '/p' });
+    assert.ok((await folders.readHouseholdRecord()).folders.photos);
+    await undo();
+    assert.deepEqual((await folders.readHouseholdRecord()).folders, {});
+    assert.deepEqual(limited.folders, { photos: { members: [anna] } }, 'the limit was there before the install');
+    assert.deepEqual(await served(), [['personal', []]]);
+
+    // One an admin sets while the app installs goes with the install: it was for a folder the undo takes away.
+    limited.folders = {};
+    const again = await install('immich', { photos: '/p', movies: '/m' });
+    limited.folders = { photos: { members: [anna] } as any };
+    await again();
+    assert.deepEqual(limited.folders, {});
+
+    // Settings that can't be read before the install: what they say is not known, so the undo takes nothing of them.
+    limited.folders = null;
+    const blind = await install('immich', { photos: '/p' });
+    limited.folders = { photos: { members: [anna] } as any };
+    forgotten.length = 0;
+    await blind();
+    assert.deepEqual(limited.folders, { photos: { members: [anna] } });
+    assert.deepEqual(forgotten.flat(), []);
+    assert.deepEqual(await served(), [['personal', []]]);
+  });
+});
+
+test('before an install a shared folder no dictionary names is said by its own name', async () => {
+  await onBox(async ({ folders, file }) => {
+    const lines = async (options: Record<string, unknown>, change: (manifest: any) => void = () => {}) => {
+      const manifest = manifestOf({ id: 'scanner', ...options });
+      change(manifest);
+      const preview = await folders.previewHouseholdFolders(manifest, 'official');
+      assert.deepEqual(preview.problems, []);
+      return householdLines.folderLines(preview.view, { internet: true }).map((line) => householdLines.englishFolderLine(line, 'Scanner', 'install'));
+    };
+    const lookOnly = (group: string) => (manifest: any) => {
+      for (const volume of manifest.containers[0].volumes) if (volume.storageGroup === group) volume.read_only = true;
+    };
+    assert.deepEqual(await lines({ shared: { papers: '/papers' } }), ['Scanner can change everything in papers']);
+    assert.deepEqual(await lines({ shared: { papers: '/papers' } }, lookOnly('papers')), ["Scanner will see papers (can't change it)"]);
+    // Beside a household folder: on its line when the app may do the same with both, and never warned about (its files are of no kind).
+    assert.deepEqual(await lines({ shared: { papers: '/papers' }, folders: { movies: '/m' } }, lookOnly('papers')),
+      ["Scanner will see Movies and papers (can't change them)"]);
+    assert.deepEqual(await lines({ shared: { papers: '/papers', scans: '/scans' }, folders: { movies: '/m' } }, lookOnly('scans')),
+      ["Scanner will see Movies and scans (can't change them)", 'Scanner can change everything in papers']);
+    // One of its containers writes: the app can change it.
+    assert.deepEqual(await lines({ shared: { papers: '/papers' }, sidecars: [{ name: 'worker', image: IMAGE, shared: { papers: '/papers' } }] }, lookOnly('papers')),
+      ['Scanner can change everything in papers']);
+    // A space of the household's is said by its line, once; no shared folder, no line.
+    const whole = await folders.previewHouseholdFolders(manifestOf({ id: 'qbittorrent', shared: { media: '/data' } }), 'official');
+    assert.deepEqual([whole.view.whole.length, whole.view.plain], [1, undefined]);
+    assert.equal(await folders.previewHouseholdFolders(manifestOf({ id: 'memos' }), 'official'), null);
+    // A folder the box refuses: the refusal alone.
+    const refused = await folders.previewHouseholdFolders(manifestOf({ id: 'reader', shared: { papers: '/p' }, folders: { comics: '/c' } }), 'official');
+    assert.deepEqual([refused.problems.length, refused.view.plain], [1, undefined]);
+    // An update is no wider for one, and a bundle's member with nothing else has its lines.
+    const update = await folders.planUpdateHouseholdFolders(manifestOf({ id: 'scanner', shared: { papers: '/papers' } }), 'official', {});
+    assert.deepEqual([update.widens, update.problems], [false, []]);
+    const bundle = await folders.previewBundleFolders([{ manifest: manifestOf({ id: 'memos' }), sourceId: 'official' },
+      { manifest: manifestOf({ id: 'scanner', shared: { papers: '/papers' } }), sourceId: 'official' }]);
+    assert.deepEqual(bundle.map((member: any) => [member.appId, member.view.plain]), [['scanner', [{ space: 'papers', readOnly: false, names: householdLines.plainNames('papers') }]]]);
+    assert.throws(() => statSync(file), /ENOENT/, 'looking writes nothing');
   });
 });
 

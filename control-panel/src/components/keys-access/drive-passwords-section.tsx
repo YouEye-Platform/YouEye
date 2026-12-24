@@ -7,6 +7,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
+import { DriveChangeFailed, driveChangeFailed, refusalReason } from "@/lib/drive/refusals";
 import { CopyLine, csrfToken, useLastUsed } from "./agent-access-shared";
 
 /** One device password as Drive lists it (GET /settings/api/drive/devices). */
@@ -25,14 +26,7 @@ interface MyDriveView {
   devices: DriveDeviceView[];
 }
 
-/** A change the Control Panel refused: its status and, when the answer said why, the reason. */
-export class DriveRequestFailed extends Error {
-  constructor(readonly status: number, readonly reason: string | null) {
-    super(reason ?? String(status));
-  }
-}
-
-/** A change to /settings/api/drive/devices…; throws DriveRequestFailed with the answer's status and reason. */
+/** A change to /settings/api/drive/devices…; throws DriveChangeFailed with the answer's status and reason. */
 export async function driveRequest<T>(path: string, method: "POST" | "DELETE", body?: unknown): Promise<T> {
   const csrf = await csrfToken();
   const response = await fetch(`/settings/api/drive/devices${path}`, {
@@ -40,33 +34,31 @@ export async function driveRequest<T>(path: string, method: "POST" | "DELETE", b
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const answer = await response.json().catch(() => ({})) as { error?: unknown };
-  if (!response.ok) {
-    const reason = typeof answer.error === "string" && answer.error.trim() ? answer.error.trim() : null;
-    throw new DriveRequestFailed(response.status, reason);
-  }
-  return answer as T;
+  if (!response.ok) throw await driveChangeFailed(response);
+  return await response.json().catch(() => ({})) as T;
 }
 
 type Translate = (key: string, values?: Record<string, string>) => string;
 
-/** What the form says when a new password failed: Drive not running, else the reason when the answer gave one. */
-export function makeFailedText(failure: unknown, t: Translate): string {
-  if (!(failure instanceof DriveRequestFailed)) return t("makeFailed");
-  if (failure.status === 503) return t("starting");
-  return failure.reason ? t("makeFailedReason", { reason: failure.reason }) : t("makeFailed");
+/** What the form says when a new password failed: Drive not running, else why, when the answer said so. */
+export function makeFailedText(failure: unknown, t: Translate, why: Translate): string {
+  if (failure instanceof DriveChangeFailed && failure.status === 503) return t("starting");
+  const reason = refusalReason(failure, why);
+  return reason ? t("makeFailedReason", { reason }) : t("makeFailed");
 }
 
 /**
  * After a Remove that failed: what to say, and whether the list is read again. 404: the password is already gone (in
- * another tab), so the list just loses it. 500: Drive took it out of use but couldn't save that, so the list shows
- * whether it is still there, with the reason.
+ * another tab), so the list just loses it. 500: Drive may have taken it out of use without saving that (`not_saved`),
+ * so the list shows whether it is still there.
  */
-export function revokeFailure(failure: unknown, t: Translate): { reload: boolean; error: string } {
-  if (!(failure instanceof DriveRequestFailed)) return { reload: false, error: t("revokeFailed") };
+export function revokeFailure(failure: unknown, t: Translate, why: Translate): { reload: boolean; error: string } {
+  if (!(failure instanceof DriveChangeFailed)) return { reload: false, error: t("revokeFailed") };
   if (failure.status === 404) return { reload: true, error: "" };
-  const error = failure.reason ? t("revokeFailedReason", { reason: failure.reason }) : t("revokeFailed");
-  return { reload: failure.status >= 500 && failure.status !== 503, error };
+  const reload = failure.status >= 500 && failure.status !== 503;
+  if (failure.code === "not_saved") return { reload, error: why("not_saved") };
+  const reason = refusalReason(failure, why);
+  return { reload, error: reason ? t("revokeFailedReason", { reason }) : t("revokeFailed") };
 }
 
 /** `smb://host/share` as File Explorer writes it: `\\host\share`. */
@@ -82,6 +74,7 @@ function windowsPath(smb: string): string {
  */
 export function DrivePasswordsSection() {
   const t = useTranslations("driveAccess");
+  const why = useTranslations("driveRefusals");
   const lastUsed = useLastUsed();
   const [data, setData] = useState<MyDriveView | null>(null);
   const [phase, setPhase] = useState<"loading" | "ready" | "starting" | "failed">("loading");
@@ -116,7 +109,7 @@ export function DrivePasswordsSection() {
       setRevoking(null);
       await load();
     } catch (failure) {
-      const outcome = revokeFailure(failure, t);
+      const outcome = revokeFailure(failure, t, why);
       setRevoking(null);
       setError(outcome.error);
       if (outcome.reload) await load();
@@ -228,6 +221,7 @@ function NewDeviceForm({ onCancel, onMade }: {
   onMade: (result: { name: string; login: string; password: string }) => Promise<void>;
 }) {
   const t = useTranslations("driveAccess");
+  const why = useTranslations("driveRefusals");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -239,7 +233,7 @@ function NewDeviceForm({ onCancel, onMade }: {
       const answer = await driveRequest<{ device: DriveDeviceView; password: string }>("", "POST", { name: name.trim() });
       await onMade({ name: answer.device.name, login: answer.device.login, password: answer.password });
     } catch (failure) {
-      setError(makeFailedText(failure, t));
+      setError(makeFailedText(failure, t, why));
     } finally {
       setBusy(false);
     }

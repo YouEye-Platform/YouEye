@@ -10,7 +10,9 @@ StartLimitBurst=8
 
 [Service]
 Type=oneshot
-TimeoutStartSec=4h
+# It may wait for a network for days. Spine itself stops a deployment that takes
+# longer than four hours once the network is there.
+TimeoutStartSec=infinity
 ExecStart=/usr/local/bin/youeye boot first-deploy
 Restart=on-failure
 RestartSec=30

@@ -110,6 +110,9 @@ func loginNumber(login string) int {
 // ErrTooManyDevices is returned when a person already has MaxDevicesPerPerson device passwords.
 var ErrTooManyDevices = errors.New("too many device passwords")
 
+// ErrDeviceName is returned for a device without a name, or with one too long or not printable.
+var ErrDeviceName = errors.New("give the device a name of up to 64 characters")
+
 // ErrNoDevice is returned for a device that is not the person's.
 var ErrNoDevice = errors.New("no such device password")
 
@@ -117,7 +120,7 @@ var ErrNoDevice = errors.New("no such device password")
 func (s *Store) Add(person Person, name string) (Device, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || !printable(name, 64) {
-		return Device{}, "", errors.New("give the device a name of up to 64 characters")
+		return Device{}, "", ErrDeviceName
 	}
 	password, err := NewPassword()
 	if err != nil {

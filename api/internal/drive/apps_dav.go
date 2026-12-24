@@ -164,8 +164,8 @@ func (d *appDir) Stat() (os.FileInfo, error)     { return d.info, nil }
 func (d *appDir) Readdir(count int) ([]os.FileInfo, error) {
 	if !d.read {
 		l, err := d.view.Listing(d.ctx, d.rel)
-		if err == nil && l.more && !d.shown {
-			err = errAppTooMany
+		if err == nil && !d.shown {
+			err = l.whole()
 		}
 		if err != nil && (!d.shown || d.ctx.Err() != nil) {
 			return nil, osError(err)
@@ -259,6 +259,13 @@ func (r *appReader) Read(p []byte) (int, error) {
 		if err := r.open(r.pos); err != nil {
 			return 0, err
 		}
+		if r.size < 0 && r.pos == 0 && r.info.item.unmarked {
+			// (A copy asks for no size first. Its end is checked against the list's size then, below.)
+			if err := r.promise(); err != nil {
+				return 0, err
+			}
+			return r.Read(p)
+		}
 	}
 	if left := r.size - r.pos; r.size >= 0 && int64(len(p)) > left {
 		p = p[:left]
@@ -295,6 +302,34 @@ func nothingComes(body io.Reader) bool {
 	return n == 0 && err == io.EOF
 }
 
+// whole is an app's file read to be kept as a file of its own (a copy, a zip): one that says neither its length nor its
+// end has to have the size the app's list gives, so that a part never passes for it.
+func (v *appView) whole(rel string, it appItem, body io.Reader) (io.Reader, error) {
+	switch {
+	case !it.unmarked:
+		return body, nil
+	case it.Size < 0:
+		return nil, errAppNoSize
+	}
+	return &listedBody{Reader: body, left: it.Size, more: func() { v.notAsListed(rel, it) }}, nil
+}
+
+// listedBody is a download that is an error when more than left bytes of it come (unmarkedBody sees to fewer).
+type listedBody struct {
+	io.Reader
+	left int64
+	more func()
+}
+
+func (b *listedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if b.left -= int64(n); b.left < 0 {
+		b.more()
+		return n, errStreamCut
+	}
+	return n, err
+}
+
 // learnSize finds the file's size: what the start of its download tells (kept open for the read that follows; a GET
 // seeks to the end for the size, then back to the start), else what the app's list says.
 func (r *appReader) learnSize() error {
@@ -304,6 +339,11 @@ func (r *appReader) learnSize() error {
 	if err := r.open(0); err != nil {
 		return err
 	}
+	return r.promise()
+}
+
+// promise takes the size of the download that was just opened at the file's start as the file's.
+func (r *appReader) promise() error {
 	it := r.info.item
 	if it.Size < 0 {
 		// No size anywhere: an error, never an empty file a sync client would keep.
@@ -319,7 +359,7 @@ func (r *appReader) learnSize() error {
 }
 
 // errAppNoSize is a file whose size neither the app's list nor its download tells.
-var errAppNoSize = errors.New("the app tells no size for this file")
+var errAppNoSize = &apiError{http.StatusUnprocessableEntity, "app_no_size"}
 
 func (r *appReader) Seek(offset int64, whence int) (int64, error) {
 	var pos int64
@@ -466,9 +506,13 @@ func (w *appWriter) fetch() error {
 	if !w.pending {
 		return nil
 	}
-	body, _, err := w.view.Open(w.ctx, w.rel, 0)
+	body, it, err := w.view.Open(w.ctx, w.rel, 0)
 	if err == nil {
-		_, err = io.Copy(w.staging, body)
+		// (What is copied in here goes back to the app with the change.)
+		var whole io.Reader
+		if whole, err = w.view.whole(w.rel, it, body); err == nil {
+			_, err = io.Copy(w.staging, whole)
+		}
 		body.Close()
 	}
 	whence := io.SeekStart
@@ -648,7 +692,7 @@ func (w *appWriter) Flush() error {
 		// Taken away first, so the whole one gets its name. An app that deletes nothing keeps both.
 		ctx := noSizes(w.ctx)
 		if it, err := w.view.Stat(ctx, w.rel); err == nil && it.ref == w.empty && it.Write && w.view.nothingIn(w.ctx, w.rel, it) {
-			if w.view.Delete(w.ctx, w.rel) == nil {
+			if w.view.delete(w.ctx, w.rel) == nil { // (the file open here is this one)
 				// Listed without it before the whole one is there: its name is free from then on (letGo).
 				_, _ = w.view.Stat(ctx, w.rel)
 			}

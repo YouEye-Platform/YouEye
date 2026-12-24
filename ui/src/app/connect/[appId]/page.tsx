@@ -15,6 +15,7 @@ import { CopyAddress } from "@/components/apps/copy-address";
 import { appConnect, dashboardAddress, type AppConnect, type ConnectProtocol } from "@/lib/apps/connect";
 import { getTranslations } from "next-intl/server";
 import { resolveTitle } from "@youeye/branding/appearance";
+import { boxName } from "@youeye/branding/page-title";
 
 export default async function ConnectPage({ params }: { params: Promise<{ appId: string }> }) {
   const session = await getSession();
@@ -56,7 +57,8 @@ export default async function ConnectPage({ params }: { params: Promise<{ appId:
           remote={connect.remoteAccess}
           howToConnect={connect.howToConnect}
           app={{ id: app.id, name }}
-          box={title.name}
+          // A box nobody named goes by its address.
+          box={boxName(title.name) || home?.slice("https://".length) || title.name}
           home={home}
           isAdmin={session.isAdmin}
           t={t}

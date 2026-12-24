@@ -234,7 +234,7 @@ for (const directory of provenanceDirectories) {
     assert.equal(createHash('sha256').update(bytes).digest('hex'), file.sha256, `digest changed: ${directory}/${file.file}`);
   }
 }
-for (const directory of ['ui/public/fonts/plex', 'installer/internal/installer/web/fonts', 'control-panel/public/settings/fonts/plex']) {
+for (const directory of ['ui/public/fonts/plex', 'installer/internal/installer/web/fonts', 'installer/internal/boxscreen/fonts', 'control-panel/public/settings/fonts/plex']) {
   assert.ok(provenanceDirectories.has(directory), `IBM Plex copy without provenance.json: ${directory}`);
 }
 

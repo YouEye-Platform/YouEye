@@ -628,6 +628,7 @@ export default function SetupPage() {
 
         {step === 'restore' && (
           <SetupRestore
+            onStart={appPicks.forget}
             onComplete={() => { window.location.assign('/login'); }}
             onBack={() => goToStep(-1, 'back')}
           />

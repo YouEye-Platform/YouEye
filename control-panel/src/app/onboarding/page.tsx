@@ -1,8 +1,13 @@
+import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/auth/session";
 import { getUserByUsername } from "@/lib/identity/store";
 import { greetingName } from "@/lib/identity/greeting-name";
 import { OnboardingClient } from "@/components/onboarding/onboarding-client";
+import { pageTitle } from "@/lib/page-title";
+
+/** A person's first steps with YouEye: until the box has a name, the title is the product's. */
+export const generateMetadata = (): Promise<Metadata> => pageTitle("YouEye");
 
 export default async function OnboardingPage() {
   const session = await getSession();

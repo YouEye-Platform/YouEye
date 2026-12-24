@@ -28,6 +28,8 @@ func init() {
 		out := map[string]string{"repository": policy.Repository, "channel": policy.Channel}
 		if receipt, err := (systemupdate.CoreManager{Root: systemupdate.CoreStatePath}).ReadReceipt(); err == nil {
 			out["installed_version"] = receipt.Release.Version
+		} else if !policy.Chosen() {
+			out["release"] = "not chosen yet: the first start chooses it once the box is online"
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
 	}})

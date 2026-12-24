@@ -428,7 +428,7 @@ func TestAppsManyEqualNames(t *testing.T) {
 			items[i] = appItem{Name: "Scan.pdf", ref: fmt.Sprint(from + i)}
 		}
 		begun := time.Now()
-		s.nameItems("docs", items, less, true)
+		s.nameItems("docs", items, less, titled)
 		if took := time.Since(begun); took > 3*time.Second {
 			t.Fatalf("%d items from %d: named in %s", n, from, took)
 		}
@@ -562,7 +562,7 @@ func TestAppsNamesThroughHistories(t *testing.T) {
 			for ref, it := range live {
 				items = append(items, appItem{Name: it.name, Dir: it.dir, ref: ref})
 			}
-			s.nameItems("k", items, less, true)
+			s.nameItems("k", items, less, titled)
 			whose, now := map[string]string{}, map[string]string{}
 			for _, it := range items {
 				key := strings.ToLower(it.Name)
@@ -602,7 +602,7 @@ func TestAppsNamesOfManyFolders(t *testing.T) {
 		for i, ref := range refs {
 			items[i] = appItem{Name: "scan.pdf", ref: ref}
 		}
-		s.nameItems(folder, items, less, true)
+		s.nameItems(folder, items, less, titled)
 		out := make([]string, len(items))
 		for i, it := range items {
 			out[i] = it.ref + "=" + it.Name
@@ -725,9 +725,9 @@ func TestAppsListingsOfManyFolders(t *testing.T) {
 	}
 	// What is dropped at a change is counted: later ones stay.
 	s.forgetApp(annaID, "cloud")
-	look("a", 150000)
+	look("a", 60000)
 	look("b", 40000)
-	if got := held(); got != 190000 {
+	if got := held(); got != 100000 {
 		t.Fatalf("%d items held after a change", got)
 	}
 }
@@ -751,7 +751,7 @@ func renameToItsOwnName(t *testing.T, by string) {
 		}
 		_ = os.WriteFile(filepath.Join(docs, dir, "in "+dir+".txt"), []byte(dir), 0o644)
 	}
-	for _, file := range []string{"Scan.pdf", "scan.pdf", ".draft"} {
+	for _, file := range []string{"Scan.pdf", "scan.pdf", "draft."} {
 		_ = os.WriteFile(filepath.Join(docs, file), []byte("the file "+file), 0o644)
 	}
 	anna := signIn(t, d, sub, annaID)
@@ -782,7 +782,7 @@ func renameToItsOwnName(t *testing.T, by string) {
 		}
 		return view().Move(ctx, at[6:]+from, at[6:]+to, false)
 	}
-	if got := list(""); got != "Scan.pdf, Trip, _.draft, scan (2).pdf, trip (2)" {
+	if got := list(""); got != "Scan.pdf, Trip, draft, scan (2).pdf, trip (2)" {
 		t.Fatalf("listed %s", got)
 	}
 	// While the other one is there its name is taken.
@@ -794,7 +794,7 @@ func renameToItsOwnName(t *testing.T, by string) {
 	if code, out := anna.json("POST", "/api/delete", map[string]any{"paths": []string{at + "Scan.pdf", at + "Trip"}}); code != 200 {
 		t.Fatalf("delete: %d %v", code, out)
 	}
-	if got := list(""); got != "_.draft, scan (2).pdf, trip (2)" {
+	if got := list(""); got != "draft, scan (2).pdf, trip (2)" {
 		t.Fatalf("the numbers did not stay: %s", got)
 	}
 	// Over WebDAV it is one place by two names (over SMB too for a rename that may not replace), and a move of it onto itself is refused: the file stays.
@@ -807,7 +807,7 @@ func renameToItsOwnName(t *testing.T, by string) {
 			t.Fatalf("%s to %s: %v", from, to, err)
 		}
 	}
-	if got := list(""); got != "_.draft, scan.pdf, trip" {
+	if got := list(""); got != "draft, scan.pdf, trip" {
 		t.Fatalf("listed %s", got)
 	}
 	if got := list("trip"); got != "in trip.txt" {
@@ -817,10 +817,10 @@ func renameToItsOwnName(t *testing.T, by string) {
 		t.Fatalf("the file is %q", got)
 	}
 	// Its shown name again changes nothing, and a name Drive can't show stays shown its way.
-	if err := view().MoveOver(ctx, at[6:]+"_.draft", at[6:]+".draft"); err != nil {
-		t.Fatalf(".draft: %v", err)
+	if err := view().MoveOver(ctx, at[6:]+"draft", at[6:]+"draft."); err != nil {
+		t.Fatalf("draft.: %v", err)
 	}
-	if got := list(""); got != "_.draft, scan.pdf, trip" {
+	if got := list(""); got != "draft, scan.pdf, trip" {
 		t.Fatalf("listed %s", got)
 	}
 }
@@ -1037,7 +1037,7 @@ func TestAppsWideFolder(t *testing.T) {
 		if l, err := v.Listing(context.Background(), "Cloud/Documents"); err == nil {
 			t.Fatalf("%s: %d items and no error", what, len(l.items))
 		}
-		if err := v.Rmdir(context.Background(), "Cloud/Documents"); err == nil {
+		if err := v.rmdir(context.Background(), "Cloud/Documents"); err == nil {
 			t.Fatalf("%s: the folder was taken for an empty one, and removed", what)
 		}
 	}
@@ -1227,18 +1227,18 @@ func TestAppsListedAccentsInEitherForm(t *testing.T) {
 	}
 }
 
-// ".й.txt" is shown as "_.й.txt", and a real "_.й.txt" with a number: the name shown comes first, in either form.
+// " й.txt" is shown as "й.txt", and a real "й.txt" with a number: the name shown comes first, in either form.
 func TestAppsShownNameBeforeOwnName(t *testing.T) {
 	d, c, f, _ := appsDrive(t)
 	dir := filepath.Join(f.root, "anna", "Documents")
-	for _, n := range []string{".\u0439.txt", "_.\u0439.txt"} {
+	for _, n := range []string{" \u0439.txt", "\u0439.txt"} {
 		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	v := d.appsService().appsFor(c, c.People[0])
-	for _, name := range []string{"_.\u0439.txt", "_.\u0438\u0306.txt"} {
-		if it, err := v.Stat(context.Background(), "Cloud/Documents/"+name); err != nil || it.ref != ".\u0439.txt" {
+	for _, name := range []string{"\u0439.txt", "\u0438\u0306.txt"} {
+		if it, err := v.Stat(context.Background(), "Cloud/Documents/"+name); err != nil || it.ref != " \u0439.txt" {
 			t.Fatalf("%+q is %+q, %v", name, it.ref, err)
 		}
 	}

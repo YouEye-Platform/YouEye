@@ -90,7 +90,7 @@ test('only an admin, only with the CSRF token', async () => {
 
 test('a space the box does not have is 404, a wrong body 400, and nothing changes', async () => {
   const box = world();
-  assert.deepEqual(await box.patch({ spaces: { films: true } }), { status: 404, body: { error: 'No such space' } });
+  assert.deepEqual(await box.patch({ spaces: { films: true } }), { status: 404, body: { error: 'No such space', code: 'no_such_folder' } });
   assert.equal((await box.patch({ spaces: { 'Bad Name': true } })).status, 404);
   for (const body of [{}, { homes: 'yes' }, { spaces: { media: 1 } }, { spaces: [true] }, { homes: true, other: 1 }, 'not json', null]) {
     assert.equal((await box.patch(body)).status, 400, JSON.stringify(body));

@@ -160,7 +160,7 @@ func (model applianceConsoleModel) screenMayTurnOff() bool {
 
 // consoleReady is the "Ready" state: set up, claimed, nothing needs attention.
 func consoleReady(snapshot applianceConsoleSnapshot) bool {
-	return snapshot.Complete && !snapshot.ConsoleUnclaimed && snapshot.Stage != "needs_attention" && snapshot.NetworkPhase != "needs_attention"
+	return snapshot.Complete && !snapshot.ConsoleUnclaimed && !consoleNeedsAttention(snapshot)
 }
 
 // screenTick runs only while the screen is off: it notices a switch to another VT soon.
@@ -237,7 +237,7 @@ func (model applianceConsoleModel) screenCheck(previous applianceConsoleSnapshot
 }
 
 func consoleNeedsAttention(snapshot applianceConsoleSnapshot) bool {
-	return snapshot.Stage == "needs_attention" || snapshot.NetworkPhase == "needs_attention"
+	return snapshot.Stage == "needs_attention" || snapshot.NetworkPhase == "needs_attention" || snapshot.Attention != ""
 }
 
 func (model applianceConsoleModel) clock() time.Time {

@@ -2,10 +2,13 @@
 
 /**
  * "While you wait: what would you like your server to do?" on "Setting up your home": the starter apps by group, each
- * a checkbox with the app's icon, what it does and its name (docs/control-panel.md, "Apps picked during setup").
+ * a checkbox with the app's icon, what it does and its name; a ticked app says below which household folders it will
+ * see (docs/control-panel.md, "Apps picked during setup").
  */
 import { Loader2 } from 'lucide-react';
 import { useTranslations } from 'next-intl';
+import { HouseholdFolderLines } from '@/components/market/household-folder-lines';
+import { folderLines } from '@/lib/market/household-lines';
 import { starterAppMessageKey, type PickerList } from '@/lib/setup/app-picks-view';
 
 export default function SetupAppPicker({ list, picks, readOnly = false, onToggle }: {
@@ -35,24 +38,35 @@ export default function SetupAppPicker({ list, picks, readOnly = false, onToggle
           <div className="first-run-group">
             {group.apps.map((app) => {
               const id = `setup-app-${app.id}`;
+              const checked = picked.has(app.id);
+              const folders = checked && app.folders && folderLines(app.folders.view, { internet: app.folders.internet }).length > 0
+                ? app.folders : null;
               return (
-                <label key={app.id} htmlFor={id} className="setup-app-row">
-                  <input
-                    id={id}
-                    type="checkbox"
-                    checked={picked.has(app.id)}
-                    onChange={(event) => onToggle(app.id, event.target.checked)}
-                  />
-                  {app.icon
-                    // A sign-in-only picture from the box's Market copy: nothing for next/image to optimise.
-                    // eslint-disable-next-line @next/next/no-img-element
-                    ? <img className="setup-app-icon" src={app.icon} alt="" width={36} height={36} loading="lazy" decoding="async" />
-                    : <span className="setup-app-icon" aria-hidden="true" />}
-                  <span className="setup-app-text">
-                    <span className="setup-app-does">{t(`apps.${starterAppMessageKey(app.id)}`)}</span>
-                    <span className="setup-app-name">{app.name}</span>
-                  </span>
-                </label>
+                <div key={app.id} className="setup-app-item">
+                  <label htmlFor={id} className="setup-app-row">
+                    <input
+                      id={id}
+                      type="checkbox"
+                      checked={checked}
+                      aria-describedby={folders ? `${id}-folders` : undefined}
+                      onChange={(event) => onToggle(app.id, event.target.checked)}
+                    />
+                    {app.icon
+                      // A sign-in-only picture from the box's Market copy: nothing for next/image to optimise.
+                      // eslint-disable-next-line @next/next/no-img-element
+                      ? <img className="setup-app-icon" src={app.icon} alt="" width={36} height={36} loading="lazy" decoding="async" />
+                      : <span className="setup-app-icon" aria-hidden="true" />}
+                    <span className="setup-app-text">
+                      <span className="setup-app-does">{t(`apps.${starterAppMessageKey(app.id)}`)}</span>
+                      <span className="setup-app-name">{app.name}</span>
+                    </span>
+                  </label>
+                  {folders && (
+                    <div id={`${id}-folders`} className="setup-app-folders">
+                      <HouseholdFolderLines app={app.name} view={folders.view} internet={folders.internet} tense="install" />
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>

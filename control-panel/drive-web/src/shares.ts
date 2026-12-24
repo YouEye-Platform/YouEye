@@ -43,6 +43,18 @@ export function reach(share: Pick<MyShare, 'everyone' | 'people'>, people: Share
   return { count: share.people.length, names: names(share.people.map(person => person.name)) };
 }
 
+/** The share that ended because something else has its item's name now: what is at `path` is not shared, though the
+ * person may think so (none once that is shared again). */
+export function endedAt(shares: Shares | null, path: string): MyShare | undefined {
+  if (shareAt(shares, path)) return undefined;
+  return shares?.mine.find(share => share.path === path && share.state === 'not_found' && share.replaced);
+}
+
+/** How many of the person's shares nobody can open because their item isn't found. */
+export function endedCount(shares: Shares | null): number {
+  return shares?.mine.filter(share => share.state === 'not_found').length ?? 0;
+}
+
 /** The share of an item in the person's Home (none while it can't be found, or can't be told from a copy). */
 export function shareAt(shares: Shares | null, path: string): MyShare | undefined {
   return shares?.mine.find(share => share.path === path && (share.state === 'served' || share.state === 'unavailable'));

@@ -364,7 +364,7 @@ is not recorded per app and is never "changed": after a lane change apps compare
 | Bundle install: `POST /api/market/bundles/<id>/install[?source=<id>]` | the bundle's market, else the official Market | the rule above; every member installs from that market and is recorded with it |
 | App update: `POST /api/apps/<id>/update`, `POST /api/market/update`, `POST /settings/api/apps/<id>/update` (all `updateMarketApp`) | the app's recorded source, else the official Market | the rule above; `source-changed` when the source id now names another address; an app added by URL: `setup-changed` without `allowSetup` |
 | Update check (every 6 hours plus jitter, `youeye app check-updates`) | the app's recorded source, else the official Market | a refused or missing source gives no offer and `updateBlocked`; a changed address gives no offer and `updateBlocked` (`source-changed`); it writes a source into an app only when it is the recorded one or the official one |
-| Source switch ("Change"): `PATCH /api/market/app/<id>/source` `{ sourceId, acceptUnverifiedPublisher?, allowSetup? }` | the named source | admin with CSRF token; the rule above; 409 `requires-newer-youeye` when that market's version needs a newer YouEye. The whole switch holds the platform lifecycle (a Control Panel restart waits for it); the source is resolved first, and the record is then changed inside the app's lifecycle lock: 409 `operation_in_progress` when the app is busy (after a 30 s wait), 409 `recovery_required` when it has an unfinished update. Only the source identity changes (id, name, market address): the installed copy and its digest stay until the next update |
+| Source switch ("Change"): `PATCH /api/market/app/<id>/source` `{ sourceId, acceptUnverifiedPublisher?, allowSetup? }` | the named source | admin with CSRF token; the rule above; 409 `requires-newer-youeye` when that market's version needs a newer YouEye. The whole switch holds the platform lifecycle (a Control Panel restart waits for it); the source is resolved first, and the record is then changed inside the app's lifecycle lock: 409 `operation_in_progress` when the app is busy (after a 30 s wait), 409 `recovery_required` when it has an unfinished update. Only the source identity changes (id, name, market address): the installed copy and its digest stay until the next update. What the old source offered, or why it offered nothing (`updateBlocked`), goes with it, and the app is checked against the new source before the answer: 5 seconds at most, then the switch answers with `checking: true` and the check goes on by itself |
 | Restore, independent copy | none | a restore rebuilds the app from its backed-up frozen manifest; a copy reads no source |
 
 ## Core containers are not Market apps
@@ -452,7 +452,8 @@ to 30 s for the lifecycle lock and then failed with `operation_in_progress`.
   typed, such as an API key, stay in the file only while the job waits or runs; a file that can't be read is removed,
   said in the log). A job that was running when the
   Control Panel stopped ends `failed` (`interrupted`): an update's journal recovers it as before, an install's
-  leftovers are removed, and the job says so. A person's waiting jobs carry on in their order after the restart and
+  leftovers are removed, and the job says so. An update that was finished and only waited until its app answers ends
+  `done`, with its operation's id. A person's waiting jobs carry on in their order after the restart and
   are checked again at their turn; one that no longer holds (the app was removed meanwhile, its market changed) ends
   `failed` with the reason ([troubleshooting](troubleshooting.md#an-install-or-update-that-waited-failed-after-a-restart)).
   The night's waiting updates and the GPU watch's end `cancelled`: they ask again on their next pass.
@@ -469,9 +470,10 @@ to 30 s for the lifecycle lock and then failed with `operation_in_progress`.
   "Waiting its turn" forever. The night's updates count it as busy, not as a skipped night. Fix what the reason names,
   then restart the Control Panel.
 - **The night's updates and the GPU watch** queue their jobs as `background`; the screens show them as an automatic
-  update. They never wait: with anything running or waiting, or the queue paused for a backup or a System update,
-  they are refused busy (or end `cancelled` with `busy` when the queue pauses before their turn), and ask again on
-  their next pass in the update window.
+  update. They never wait for other work: with anything running or waiting, or the queue paused for a backup or a
+  System update, they are refused busy (or end `cancelled` with `busy` when the queue pauses before their turn), and
+  ask again on their next pass (the night's in the update window). A running job that is finished and only waits for
+  its app to answer is not ahead of them: the next one queues right behind it, so a pass goes on from app to app.
 
 ## Installing an app
 
@@ -1242,13 +1244,18 @@ The progress stream never carries the engine's own messages, which can hold comm
 names the stage the update is in (`updateStage`), each once and in this order, with that stage's fixed text and the
 percent: `download` "Downloading the new version", `stopping` "Stopping the app", `restore-point` "Making a restore
 point", `new-image` "Putting the new version in place", `starting` "Starting the app", `health-check` "Checking that
-the app works", `done` "Finishing" (`lib/market/update-stages.ts`). Settings → Apps, the dashboard and the Market say
+the app works", `done` "Finishing", `answering` "Waiting for the app to be ready" (`lib/market/update-stages.ts`). Settings → Apps, the dashboard and the Market say
 the stage in the screen's language; the CLI prints one line per stage with its percent ("Stopping the app (30%)"),
 and its place in the queue once. Steps the updater writes only from fixed words and names it knows are also shown as
 they are (`shown`): the new image's download ("Downloading the new version of `<app>`... 45%") and an own-database
 move's stages ("Moving the database to PostgreSQL 18: saving the database...", then "Moved the database from
 PostgreSQL 16 to PostgreSQL 18"); the CLI prints one of those again only when its words change, not its number. A
-finished update says "Update complete; the app's data was kept." Since 0.9.0; from 0.6.22 every other step said
+finished update says "Update complete; the app's data was kept." once the app answers. When the app does not answer
+within its health check's own time (at most two minutes), the message ends with "`<App>` is still starting; it opens
+once it is ready." (`stillStarting` in the stream, with the rest of the message as `finished`; `still_starting` in the
+JSON answer; [app-update-transactions.md](app-update-transactions.md#after-the-commit-the-app-answers)). Settings →
+Apps keeps the update's row until then, though the new version is already recorded.
+Since 0.9.0; from 0.6.22 every other step said
 "Updating application...".
 
 The CLI's progress stream is only a view: a dropped stream of a Market app's update (`unexpected EOF`, a reset, or
@@ -1770,7 +1777,8 @@ read-only unless `write: true`; a folder with parts becomes one per part. A cont
 
 **The record.** `config/household-folders.json` (`youeye.household-folders.v1`, `lib/market/household-folders.ts`) holds
 the spaces and folders this box has. A folder is recorded when the first app that declares it is installed (just before
-its place is made; an install or update that fails takes back what it added, unless another app uses it). From then on its
+its place is made; an install or update that fails takes back what it added, unless another app uses it, with what an
+admin set for it in Drive meanwhile; a limit that was there before stays). From then on its
 space, its place (or parts) and whether the space is private never change on this box, whatever the dictionary says
 later. Its names, icon, people's access and `working` follow the official Market at each catalog read. Removing an app
 never forgets a folder; deleting the space in Settings → Apps → Shared folders does. At its start the Control Panel adds
@@ -1795,7 +1803,8 @@ inside or above another folder of the box. A restore checks this before it remov
 
 The install dialog says these in the reader's language (`refusals`: a code with the names, beside the English `problems`).
 
-A shared folder no dictionary names stays a plain [shared folder](#shared-folders), with none of these rules.
+A shared folder no dictionary names stays a plain [shared folder](#shared-folders), with none of these rules; before an
+install it is named like the others (below).
 
 **Making the places.** Incus mounts a place only when it exists, and makes a missing one closed to everyone but root. So
 before the containers of an app with household folders are made, updated, restored or started (from Settings, by the
@@ -1819,6 +1828,11 @@ The install dialog, the Market's question before a bundle installs ([Bundles](#c
 will see Movies and TV shows (can't change them)", "Radarr can change Movies", "qBittorrent can change everything in
 Media". When the app sees a folder of a private space and may reach the internet, a warning follows: "Immich can see
 Photos and can reach the internet".
+
+Before an install, a plain shared folder (`shared: {papers: …}`, no kind and no space of the household's) is on these
+lines too, by its own name: "Paperless can change everything in papers", or with what it only sees when every container
+mounts it read-only (`view.plain`). The app's page names it on its line of shared folders instead, and an update is no
+wider for one.
 
 #### Updates and household folders
 

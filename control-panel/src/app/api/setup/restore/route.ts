@@ -13,6 +13,7 @@ import { readFile } from 'node:fs/promises';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { spineClient, SpineAPIError } from '@/lib/spine/client';
 import { withSetupMutation } from '@/lib/setup/lifecycle';
+import { dropSetupAppPicks } from '@/lib/setup/app-picks';
 import { fullRestore } from '@/lib/backup/full-restore';
 import { restoreSetSharedFolders } from '@/lib/backup/shared-restore';
 import { holdDriveForSetup, restoreSetHomeFolders } from '@/lib/backup/home-restore';
@@ -134,6 +135,14 @@ export async function POST(request: NextRequest) {
   }
   let backupPath: string;
   async function importRecoveryPoint(expectedSource?: string): Promise<string> {
+    // The apps picked for a new setup go first: this box gets the backup's apps and no others. Nothing is imported
+    // yet when they can't be removed, so the same restore can be resumed.
+    try {
+      await dropSetupAppPicks();
+    } catch (error) {
+      console.error('[setup/restore] the picked apps could not be cleared:', error instanceof Error ? error.message : error);
+      throw new SetupRestoreError('import-failed');
+    }
     const fresh = await importFreshSetupRestoreSource({
       backupId: body.backupId!, appIds: body.appIds!, expectedSource,
       importBackup: async () => {
@@ -167,7 +176,11 @@ export async function POST(request: NextRequest) {
             await runSetupRestore(identity, body.action ?? 'start', {
               store: restoreStore, importSource: importRecoveryPoint, settle,
               setupCompleted: async () => (await spineClient.getConfig()).setup_completed === true,
-              completeSetup: async () => { await spineClient.patchConfig({ setup_completed: true }); },
+              completeSetup: async () => {
+                // Again: another tab of the setup may have saved picks before the backup's people replaced its owner.
+                await dropSetupAppPicks();
+                await spineClient.patchConfig({ setup_completed: true });
+              },
               restartControl: async () => { await spineClient.restartControl(5); },
               restore: async (checkpoint) => {
                 const relay = (event: BackupEvent) => {

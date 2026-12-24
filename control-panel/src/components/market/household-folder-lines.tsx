@@ -25,8 +25,8 @@ export function useFolderRefusals() {
 /**
  * What an app sees of the household folders, in the reader's language: "Jellyfin will see Movies and TV shows (can't
  * change them)", "Radarr can change Movies", "qBittorrent can change everything in Media", and the warning "Immich
- * can see Photos and can reach the internet". The install dialog, the app's page and an update that asks for more use
- * it (docs/market.md "Household folders").
+ * can see Photos and can reach the internet". The install dialog, setup's app picker, the app's page and an update that asks
+ * for more use it (docs/market.md "Household folders").
  */
 export function HouseholdFolderLines({ app, view, internet, tense, className }: {
   app: string;

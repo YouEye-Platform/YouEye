@@ -211,7 +211,7 @@ test('a rollback of an update that added a shared folder unmounts it and leaves 
   const canonical = f.instances.get('app-fixture');
   canonical.devices = { ...canonical.devices, 'shared-media': { type: 'disk', pool: 'default', source: 'ye-shared-media', path: '/media' } };
   f.record.steps.push({ id: 'ensure-shared-folders', phase: 'applying', state: 'completed' } as any,
-    { id: 'attach-shared-folders-0', phase: 'applying', state: 'completed' } as any);
+    { id: 'change-folder-mounts-0', phase: 'applying', state: 'completed' } as any);
   f.current.value = { ...f.metadata, installedVersion: '2.0.0', sharedFolders: ['media'], storageVolumes: [own,
     { appId: 'fixture', pool: 'default', name: 'ye-shared-media', logicalName: 'media', containerName: 'app-fixture',
       containerPath: '/media', type: 'media', sharedGroup: 'media', readOnly: false, backup: true }] };
@@ -221,6 +221,28 @@ test('a rollback of an update that added a shared folder unmounts it and leaves 
   assert.deepEqual(restored.storageVolumes, [own], 'the record names only what is mounted');
   assert.equal(Object.hasOwn(restored, 'sharedFolders'), false, 'the release before used no shared folder');
   assert.ok(f.effects.every((effect) => !/storage-pools/.test(effect)), 'the folder itself stays (household storage)');
+});
+
+test('a rollback of an update that put the whole space where a folder was mounts the folder again', async () => {
+  const f = fixture();
+  const folder = { type: 'disk', pool: 'default', source: 'ye-shared-media/media/movies', path: '/media', readonly: 'true' };
+  f.original.devices = { ...f.original.devices, volume1: folder };
+  f.instances.set('retained', { ...structuredClone(f.original), name: 'retained',
+    config: { ...f.original.config, 'user.youeye.update_operation': f.id, 'user.youeye.update_source': 'app-fixture' } });
+  const mount = { appId: 'fixture', pool: 'default', name: 'ye-shared-media', containerName: 'app-fixture', containerPath: '/media',
+    type: 'media', sharedGroup: 'media', backup: true };
+  const before = { ...mount, logicalName: 'folder-movies', readOnly: true, sourcePath: 'media/movies' };
+  f.metadata.storageVolumes = [before];
+  f.metadata.sharedFolders = ['media'];
+  const canonical = f.instances.get('app-fixture');
+  const { volume1: _dropped, ...rest } = structuredClone(f.original.devices);
+  canonical.devices = { ...rest, 'shared-media': { type: 'disk', pool: 'default', source: 'ye-shared-media', path: '/media' } };
+  f.record.steps.push({ id: 'change-folder-mounts-0', phase: 'applying', state: 'completed' } as any);
+  f.current.value = { ...f.metadata, installedVersion: '2.0.0', storageVolumes: [{ ...mount, logicalName: 'media', readOnly: false }] };
+  await f.provider.restore(f.record);
+  assert.deepEqual(f.instances.get('app-fixture').devices, f.original.devices);
+  assert.deepEqual(f.instances.get('app-fixture').devices.volume1, folder);
+  assert.deepEqual(f.saved.at(-1)!.storageVolumes, [before]);
 });
 
 test('a rollback of an app that had credentials shows the ones it had', async () => {

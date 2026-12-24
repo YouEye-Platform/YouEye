@@ -514,16 +514,26 @@ server is ready, and the admin's home shows them installing ([home.md](home.md#y
   messages, `starterApps.*`), not a Market field, so older boxes read the same Market. Only apps the accepted
   official Market lists are offered, and never one whose install would ask something or need another app or part (a
   credential to choose, a required input, `ai:`, a required connection, a GPU it can't do without, `remote_access`,
-  a bundle);
+  a bundle), nor one whose household folders this box would refuse (its reason is in the Control Panel log);
   `tests/setup-starter-apps.test.ts` refuses such an app in the list, and `scripts/check-starter-apps.ts
-  <AppMarket checkout>` checks the Market. No Market answer: one line says the list can't be loaded, and setup goes
+  <AppMarket checkout>` checks the Market, its dictionary of household folders (`catalog.yaml` `spaces` and
+  `folders`) included. No Market answer: one line says the list can't be loaded, and setup goes
   on as before.
+- **Household folders:** a ticked app says under its row what it will see of the household folders ("Jellyfin will see
+  Movies and TV shows (can't change them)", and the warning when it can see a private folder and reach the internet),
+  in the install dialog's own lines ([market.md](market.md#household-folders)); the checkbox is linked to them. An
+  app without household folders says nothing.
 - **Kept picks:** `GET`/`PUT /api/setup/app-picks` (`?list=0` leaves the groups out) and
   `GET /api/setup/app-picks/icon/<id>`, for the claim's setup session only (an SSO or CLI session gets 403, a write
   needs its CSRF token). The page saves each change (debounced) into `/var/lib/youeye/state/setup/app-picks.json`
   (0600 in a 0700 folder of its own, written atomically) and sends it again until the Control Panel answers after
   its restart, so a reload or the restart keeps them; a file that can't be read as picks is written over by the next
   save. A box set up before this release has no file and sees nothing new.
+- **A backup restored instead** drops the picks: `POST /api/setup/restore` removes the file before it starts or resumes,
+  and again before it marks setup done (another tab may have saved meanwhile), and the page forgets what was ticked. The
+  box then has the backup's apps and no others. A restore refused before it starts keeps them; a file that can't be
+  removed stops the restore. A setup session from before the restore is nobody's on the restored box, so the
+  hand-off below answers the dashboard's address for it.
 - **Ready:** the bar says "Your server is ready." and the picker stays; the actions show what is picked ("2 picked:
   Immich and Vaultwarden") and a **Continue** button instead of the automatic jump to `/setup-complete`. A reload
   of a finished setup with unconfirmed picks opens this ready screen again (`/setup` stays open to the setup session
@@ -559,7 +569,7 @@ Keys the CP uses:
 
 | Key | Meaning |
 |---|---|
-| `site_name` | server name shown in titles |
+| `site_name` | server name shown in titles; `YouEye` counts as no name there ([title-studio.md](title-studio.md#the-boxs-name-in-titles)) |
 | `domain` | the box's domain, e.g. `sandy-spring.ui.bingo` |
 | `subdomains` | `identity` (YouEye ID host, setup proposes `id`), `control`, `dns`, optional `ui` |
 | `setup_completed` | the setup wizard finished |

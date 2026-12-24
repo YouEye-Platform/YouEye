@@ -398,6 +398,15 @@ function incusWorld(options: { pools?: string[]; unplugged?: string[]; volumes?:
       if (method === 'PUT') {
         assert.equal(body.expanded_devices, undefined, 'a PUT never sends expanded_devices back');
         const devices = structuredClone(body.devices);
+        // Incus refuses the whole write when two disks use one container path.
+        const paths = new Map<string, string>();
+        for (const [name, device] of Object.entries(devices) as Array<[string, Record<string, string>]>) {
+          if (device.type !== 'disk') continue;
+          if (paths.has(device.path)) {
+            return { type: 'error', error_code: 400, error: `Invalid devices: Device validation failed for "${name}": More than one disk device uses the same path "${device.path}"` };
+          }
+          paths.set(device.path, name);
+        }
         if (options.readBackDrops) for (const name of Object.keys(devices)) if (/^(shared|folder)-/.test(name)) delete devices[name];
         current.devices = devices;
         return { type: 'sync', metadata: {} };
@@ -500,17 +509,17 @@ test('an update mounts an added shared folder as shared-<group>, once, and refus
     'app-kavita-reader': { 'shared-media': { type: 'disk', pool: 'default', source: 'ye-shared-other', path: '/books' } },
   } });
   const media = { group: 'media', pool: 'default', name: 'ye-shared-media', containerPath: '/data' };
-  await storage.attachSharedFolders('app-audiobookshelf', [media]);
+  await storage.changeFolderMounts('app-audiobookshelf', { shared: [media] });
   assert.deepEqual(instances.get('app-audiobookshelf')?.devices, {
     volume0: { type: 'disk', pool: 'default', source: 'ye-app-audiobookshelf-main-config', path: '/config' },
     'shared-media': { type: 'disk', pool: 'default', source: 'ye-shared-media', path: '/data' },
   });
   const puts = calls.filter(call => call.startsWith('PUT')).length;
-  await storage.attachSharedFolders('app-audiobookshelf', [media]);
+  await storage.changeFolderMounts('app-audiobookshelf', { shared: [media] });
   assert.equal(calls.filter(call => call.startsWith('PUT')).length, puts, 'already mounted: nothing written');
-  await assert.rejects(storage.attachSharedFolders('app-kavita-reader', [{ ...media, containerPath: '/books' }]),
+  await assert.rejects(storage.changeFolderMounts('app-kavita-reader', { shared: [{ ...media, containerPath: '/books' }] }),
     /device named shared-media that is not the shared folder media/);
-  await assert.rejects(storage.attachSharedFolders('app-gone', [media]), /could not be read/);
+  await assert.rejects(storage.changeFolderMounts('app-gone', { shared: [media] }), /could not be read/);
 });
 
 test('an update changes household mounts: drops exactly the ones named, adds each at its place, read-only unless it writes', async () => {
@@ -523,28 +532,55 @@ test('an update changes household mounts: drops exactly the ones named, adds eac
     { ...media, logicalName: 'folder-movies', sourcePath: 'media/movies', containerPath: '/data/media/movies', readOnly: true },
     { ...media, logicalName: 'folder-tv', sourcePath: 'media/tv', containerPath: '/data/media/tv', readOnly: false },
   ] };
-  await storage.changeHouseholdMounts('app-jellyfin', narrow);
+  await storage.changeFolderMounts('app-jellyfin', narrow);
   assert.deepEqual(instances.get('app-jellyfin')?.devices, {
     volume0: own,
     'folder-folder-movies': { type: 'disk', pool: 'default', source: 'ye-shared-media/media/movies', path: '/data/media/movies', readonly: 'true' },
     'folder-folder-tv': { type: 'disk', pool: 'default', source: 'ye-shared-media/media/tv', path: '/data/media/tv' },
   });
   const puts = calls.filter(call => call.startsWith('PUT')).length;
-  await storage.changeHouseholdMounts('app-jellyfin', narrow);
+  await storage.changeFolderMounts('app-jellyfin', narrow);
   assert.equal(calls.filter(call => call.startsWith('PUT')).length, puts, 'done already: nothing written');
   // Read-only becomes writable: the old mount goes, the new one takes its device.
-  await storage.changeHouseholdMounts('app-jellyfin', { drop: [{ ...media, sourcePath: 'media/movies', containerPath: '/data/media/movies' }],
+  await storage.changeFolderMounts('app-jellyfin', { drop: [{ ...media, sourcePath: 'media/movies', containerPath: '/data/media/movies' }],
     add: [{ ...narrow.add[0], readOnly: false }] });
   assert.equal(instances.get('app-jellyfin')?.devices['folder-folder-movies'].readonly, undefined);
-  await assert.rejects(storage.changeHouseholdMounts('app-gone', narrow), /could not be read/);
+  await assert.rejects(storage.changeFolderMounts('app-gone', narrow), /could not be read/);
   const lost = incusWorld({ readBackDrops: true, instances: { 'app-jellyfin': {} } });
-  await assert.rejects(lost.storage.changeHouseholdMounts('app-jellyfin', { ...narrow, drop: [] }), /did not read back as set/);
+  await assert.rejects(lost.storage.changeFolderMounts('app-jellyfin', { ...narrow, drop: [] }), /did not read back as set/);
+});
+
+test('a folder that becomes the whole space at the same path is one write, and so is the way back', async () => {
+  const media = { pool: 'default', name: 'ye-shared-media' };
+  const own = { type: 'disk', pool: 'default', source: 'ye-app-films-main-config', path: '/config' };
+  // `folders: { movies: /data }` as an install mounts it.
+  const folder = { type: 'disk', pool: 'default', source: 'ye-shared-media/media/movies', path: '/data', readonly: 'true' };
+  const { storage, instances, calls } = incusWorld({ instances: { 'app-films': { volume0: own, volume1: folder } } });
+  const devices = () => instances.get('app-films')?.devices;
+  const writes = () => calls.filter(call => call.startsWith('PUT')).length;
+  const toWhole = { shared: [{ ...media, group: 'media', containerPath: '/data' }],
+    drop: [{ ...media, sourcePath: 'media/movies', containerPath: '/data' }] };
+  await storage.changeFolderMounts('app-films', toWhole);
+  const whole = { volume0: own, 'shared-media': { type: 'disk', pool: 'default', source: 'ye-shared-media', path: '/data' } };
+  assert.deepEqual(devices(), whole);
+  assert.equal(writes(), 1);
+  await storage.changeFolderMounts('app-films', toWhole);
+  assert.equal(writes(), 1, 'done already: nothing written');
+  // `shared: { media: /data }` becomes folders again.
+  await storage.changeFolderMounts('app-films', { drop: [{ ...media, containerPath: '/data' }],
+    add: [{ ...media, logicalName: 'folder-movies', sourcePath: 'media/movies', containerPath: '/data', readOnly: true }] });
+  assert.deepEqual(devices(), { volume0: own, 'folder-folder-movies': folder });
+  assert.equal(writes(), 2);
+  // A path something else of the container has: refused by Incus, and the container keeps what it had.
+  await assert.rejects(storage.changeFolderMounts('app-films', { shared: [{ ...media, group: 'media', containerPath: '/config' }] }),
+    /More than one disk device/);
+  assert.deepEqual(devices(), { volume0: own, 'folder-folder-movies': folder });
 });
 
 test('a mount that does not read back as set fails the step', async () => {
   const { storage } = incusWorld({ readBackDrops: true, instances: { 'app-audiobookshelf': {} } });
-  await assert.rejects(storage.attachSharedFolders('app-audiobookshelf',
-    [{ group: 'media', pool: 'default', name: 'ye-shared-media', containerPath: '/data' }]), /did not read back as set/);
+  await assert.rejects(storage.changeFolderMounts('app-audiobookshelf',
+    { shared: [{ group: 'media', pool: 'default', name: 'ye-shared-media', containerPath: '/data' }] }), /did not read back as set/);
 });
 
 test('the updater makes the added folders first, mounts each container\'s before its rebuild, and records them with the release', () => {
@@ -555,7 +591,7 @@ test('the updater makes the added folders first, mounts each container\'s before
     return match.index;
   };
   const ensure = at(/transaction\.mutate\('ensure-shared-folders', \(\) => ensureSharedFolderVolumes\(/);
-  const attach = at(/transaction\.mutate\(`attach-shared-folders-\$\{i\}`, \(\) => attachSharedFolders\(/);
+  const attach = at(/transaction\.mutate\(`change-folder-mounts-\$\{i\}`, \(\) => changeFolderMounts\(/);
   assert.ok(ensure < at(/── Step 5: Update containers by type/) && attach < at(/── Step 5/), 'both before the containers change');
   // OCI: stopped, then mounted, then rebuilt (its image volumes are made around the mounts it has).
   const oci = updater.slice(at(/transaction\.mutate\(`stop-runtime-\$\{i\}`/), at(/transaction\.mutate\(`oci-replace-\$\{i\}`/));

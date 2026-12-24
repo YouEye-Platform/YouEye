@@ -1840,7 +1840,7 @@
     "m6a8bcb8d2639": "Failed to load users",
     "m802f5286af98": "Who can sign in to this server",
     "md7647966904f": "No people yet. Add the first person above.",
-    "m78a523a3e0ab": " · deactivated",
+    "m78a523a3e0ab": " (deactivated)",
     "m4cd374a24e2c": "Create an account and choose its role.",
     "m856d470da6f0": "Active (can sign in)",
     "me0edfeb3a71a": "Reset password",
@@ -4060,7 +4060,10 @@
     "stageNewImage": "Putting the new version in place",
     "stageStarting": "Starting the app",
     "stageHealthCheck": "Checking that the app works",
-    "stageDone": "Finishing"
+    "stageDone": "Finishing",
+    "stageAnswering": "Waiting for the app to be ready",
+    "stillStarting": "{app} is updated and still starting. It opens once it is ready.",
+    "dataKept": "The app’s data was kept."
   },
   "hostSpace": {
     "stateWarningTitle": "YouEye’s own storage is filling up",
@@ -4320,7 +4323,7 @@
     "starting": "Drive isn't running right now. Try again in a minute.",
     "settingUp": "Drive is being set up for you. Try again in a few minutes.",
     "makeFailed": "Couldn't make the password. Try again in a moment.",
-    "makeFailedReason": "Couldn't make the password: {reason}",
+    "makeFailedReason": "Couldn't make the password. {reason}",
     "addresses": "Addresses",
     "smbHint": "Finder, the Files app and Linux file managers",
     "windowsHint": "File Explorer on Windows",
@@ -4330,7 +4333,7 @@
     "revokeTitle": "Remove the password for {name}?",
     "revokeBody": "The device is signed out at once and can't open your Drive folders again until you make it a new password.",
     "revokeFailed": "Couldn't remove the password. Try again in a moment.",
-    "revokeFailedReason": "Couldn't remove the password: {reason}"
+    "revokeFailedReason": "Couldn't remove the password. {reason}"
   },
   "agentAccess": {
     "consentTitle": "{agent} wants to use your YouEye",
@@ -4530,6 +4533,7 @@
     "backupOff": "Off",
     "backupOn": "On, {limit} per person",
     "backupRoom": "A Mac fills the space it’s given before it deletes old backups. {free} is free on this box now, so a smaller limit leaves more room for apps and files.",
+    "backupPausesVersions": "If backups use all of that limit, less than 10% stays free, and Drive makes no older versions until there is more room.",
     "backupHint": "Each person gets a private space for Mac backups. Turning this off keeps existing backups. They’re excluded from box backups and older versions.",
     "backupTitle": "Time Machine",
     "title": "Drive",
@@ -4610,9 +4614,11 @@
     "save": "Save",
     "cancel": "Cancel",
     "saveFailed": "That couldn't be saved. Try again.",
-    "saveFailedReason": "That couldn't be saved: {reason}",
+    "saveFailedReason": "That couldn't be saved. {reason}",
     "deleteFailed": "{name}'s Home couldn't be deleted. Try again.",
-    "deleteFailedReason": "{name}'s Home couldn't be deleted: {reason}",
+    "deleteFailedReason": "{name}'s Home couldn't be deleted. {reason}",
+    "backupDeleteFailed": "{name}'s Time Machine backups couldn't be deleted. Try again.",
+    "backupDeleteFailedReason": "{name}'s Time Machine backups couldn't be deleted. {reason}",
     "versions": {
       "heading": "Older versions",
       "description": "Drive keeps a copy of each Home and shared folder every hour for 48 hours, and one a day for 30 days. People bring back a file from its menu in Drive, see a folder as it was, or use Previous Versions on Windows.",
@@ -4631,9 +4637,29 @@
       "turnedOn": "Older versions of {name} are kept from the next hour.",
       "turnedOff": "No new older versions of {name} are made. Those already kept stay until they expire.",
       "failed": "Older versions of {name} couldn't be changed. Try again.",
-      "failedReason": "Older versions of {name} couldn't be changed: {reason}",
+      "failedReason": "Older versions of {name} couldn't be changed. {reason}",
       "foot": "Older versions use the box's disk, not a person's space. When less than 15 % of the disk is free, the oldest go first; under 10 %, none are made. Restoring a Home or a shared folder from a backup removes its older versions from before the restore."
     }
+  },
+  "driveRefusals": {
+    "password_limit": "You already have as many Drive passwords as one person can. Remove one you no longer use, then make the new one.",
+    "no_such_password": "This password is no longer there.",
+    "bad_name": "Give the device a name of up to 64 characters.",
+    "setting_up": "Drive is still being set up. Try again in a few minutes.",
+    "not_saved": "The device can't use Drive any more, but Drive couldn't save that. If the password shows up here again later, remove it once more.",
+    "not_running": "Drive isn't running right now. Try again in a minute.",
+    "no_such_person": "Someone chosen here is no longer on this server. Reload the page, then try again.",
+    "no_such_home": "This Home is no longer there. Reload the page.",
+    "no_such_folder": "This folder is no longer there. Reload the page.",
+    "no_such_app": "This app is no longer installed. Reload the page.",
+    "no_such_disk": "These backups are no longer there. Reload the page.",
+    "home_in_use": "This person still has an account and uses this Home. Remove the person first.",
+    "still_in_use": "Drive is still using it. Try again in a minute.",
+    "storage_not_connected": "Its storage isn't connected. Connect it, then try again.",
+    "storage_refused": "The storage didn't allow it. Try again in a minute.",
+    "limit_refused": "The storage didn't accept this size. A Home can't be made smaller than what is already in it.",
+    "backup_over_limit": "Someone's backup already takes more than that, or its size can't be read right now. Choose a larger limit.",
+    "time_machine_on": "Turn off Time Machine first."
   },
   "householdFolders": {
     "title": "Household folders",

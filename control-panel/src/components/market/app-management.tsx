@@ -95,11 +95,16 @@ function useMarketApp(appId: string, again = 0, seen?: (installed: MarketAppInst
   return { app, variants, installed, loaded, reload };
 }
 
+/** How often the page looks what a new update source offers, when the switch's answer didn't wait for it. */
+const NEW_SOURCE_LOOKS = 6;
+
 /** `updateInfo`: what the waiting update is, when there is one (the update itself is started from Settings → Apps). */
-export function AppUpdateSource({ appId, updateInfo, blocked, again = 0 }: {
+export function AppUpdateSource({ appId, updateInfo, blocked, again = 0, onSwitched }: {
   appId: string; updateInfo?: string | null; again?: number;
   /** The code of what the app list says keeps updates away (null: nothing; undefined: not known). */
   blocked?: string | null;
+  /** The app has another source now, and with it another update on offer, or none. */
+  onSwitched?: () => void;
 }) {
   const translateInterface = useInterfaceTranslations('interface');
   const t = useInterfaceTranslations('settingsApps');
@@ -110,6 +115,9 @@ export function AppUpdateSource({ appId, updateInfo, blocked, again = 0 }: {
   const [consent, setConsent] = useState<Record<string, boolean>>({});
   const [syncing, setSyncing] = useState(false);
   useWhileWaiting(unsure && switching === null, () => void reload(), { ...UNREAD, again });
+  // The box may still be asking the new source what it offers: looked at this many times more.
+  const [looks, setLooks] = useState(0);
+  useWhileWaiting(looks > 0 && switching === null, () => { setLooks((left) => left - 1); onSwitched?.(); }, UNREAD);
   const [message, setMessage] = useState<string | null>(null);
   // The list changed its word (a market came back, or went): looked up again, once for each change.
   const saysBlocked = useRef<string | null>(null);
@@ -150,9 +158,11 @@ export function AppUpdateSource({ appId, updateInfo, blocked, again = 0 }: {
     setMessage(null);
     lost.begin();
     let res: Response | null = null;
-    const switched = (name?: unknown) => {
+    const switched = (name?: unknown, checked = false) => {
       setMessage(translateInterface('me1c329162f46', { source: String(name || target.sourceName || target.sourceId) }));
       setChoosing(false);
+      setLooks(checked ? 0 : NEW_SOURCE_LOOKS);
+      onSwitched?.();
     };
     try {
       const agreed = consent[target.sourceId] === true;
@@ -165,7 +175,7 @@ export function AppUpdateSource({ appId, updateInfo, blocked, again = 0 }: {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || translateInterface('m5aa40c1a8a54'));
-      switched(data.sourceName);
+      switched(data.sourceName, data.checking !== true);
       await reload(true);
     } catch (err) {
       lost.failed({ error: err instanceof Error ? err.message : translateInterface('m5aa40c1a8a54'), answer: res,

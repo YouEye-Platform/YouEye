@@ -166,3 +166,63 @@ test("several changes of a section are looked for at the same time, each with it
   changes.quiet();
   assert.deepEqual(shown.errors, {});
 });
+
+test("a change somebody else's came before can't be made any more: it is no longer looked for", () => {
+  const { shown, changes, fail } = section();
+  changes.begin("save");
+  fail("save", true);
+  changes.seen({ save: false });
+  assert.equal(shown.unsure, true);
+  // What is shown from now on is somebody else's: the error is said of the answer that tells, and goes with the next.
+  changes.tooLate("save", true);
+  assert.deepEqual(shown, { errors: { save: "save?" }, unsure: true });
+  changes.seen({ save: false });
+  assert.deepEqual(shown, { errors: {}, unsure: false });
+
+  // One the person has to know of stays said, as a refusal does, and is not asked about either.
+  changes.begin("only");
+  fail("only", true);
+  changes.seen({ only: false });
+  changes.tooLate("only", false);
+  changes.seen({ only: false });
+  assert.deepEqual(shown, { errors: { only: "only?" }, unsure: false });
+  changes.begin("usb");
+  assert.deepEqual(shown.errors, {});
+
+  // Found made, or one there is nothing of: nothing changes.
+  changes.begin("gpu");
+  fail("gpu", true);
+  changes.seen({ gpu: true });
+  changes.tooLate("gpu", true);
+  changes.tooLate("none", true);
+  assert.deepEqual(shown, { errors: {}, unsure: true });
+});
+
+test("refused, and not known whether there was anything to change: the first answer that tells says it", () => {
+  for (const there of [true, false]) {
+    const shown = { errors: {} as Record<string, string>, unsure: false };
+    const changes = createLostAnswers<{ list: string[] | null }>((errors, unsure) => Object.assign(shown, { errors, unsure }));
+    changes.begin("revoke");
+    changes.failed({ key: "revoke", error: "revoke?", answer: { ok: false, status: 503 }, unread: true, made: ({ list }) => list ? !list.length : undefined });
+    for (let look = 0; look < 20; look += 1) changes.seen({ list: null });
+    assert.deepEqual(shown, { errors: { revoke: "revoke?" }, unsure: true });
+    changes.seen({ list: there ? ["a"] : [] });
+    assert.deepEqual(shown, { errors: there ? { revoke: "revoke?" } : {}, unsure: false });
+    // Settled: given again later, it is no old error.
+    changes.seen({ list: [] });
+    changes.seen({ list: ["a"] });
+    assert.deepEqual(shown.errors, there ? { revoke: "revoke?" } : {});
+  }
+});
+
+test("refused twice before an answer tells: the first that does still settles it", () => {
+  const shown = { errors: {} as Record<string, string>, unsure: false };
+  const changes = createLostAnswers<{ list: string[] | null }>((errors, unsure) => Object.assign(shown, { errors, unsure }));
+  for (let tries = 0; tries < 2; tries += 1) {
+    changes.begin("revoke");
+    changes.failed({ key: "revoke", error: "revoke?", answer: { ok: false, status: 503 }, unread: true, made: ({ list }) => list ? !list.length : undefined });
+    changes.seen({ list: null });
+  }
+  changes.seen({ list: ["a"] });
+  assert.deepEqual(shown, { errors: { revoke: "revoke?" }, unsure: false });
+});

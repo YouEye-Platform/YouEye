@@ -14,6 +14,8 @@ const LANGUAGES = ['en', 'de', 'es', 'fr', 'ru'];
 const messages = (locale: string) => JSON.parse(readFileSync(join(ROOT, 'messages', `${locale}.json`), 'utf8'));
 const t = createTranslator({ locale: 'en', messages: messages('en'), namespace: 'driveAccess' }) as
   unknown as (key: string, values?: Record<string, string>) => string;
+const why = createTranslator({ locale: 'en', messages: messages('en'), namespace: 'driveRefusals' }) as
+  unknown as (key: string) => string;
 const source = readFileSync(join(ROOT, 'src/components/keys-access/drive-passwords-section.tsx'), 'utf8');
 
 /** The failure driveRequest throws when the Control Panel answers `status` with `body`. */
@@ -34,24 +36,29 @@ async function failureOf(method: 'POST' | 'DELETE', status: number, body: unknow
 }
 
 test('a new password Drive refuses says why: the 51st device is told to remove one, not to try again', async () => {
-  const full = await failureOf('POST', 409, { error: 'remove a device password before you make another' });
-  assert.equal(makeFailedText(full, t), "Couldn't make the password: remove a device password before you make another");
-  assert.doesNotMatch(makeFailedText(full, t), /Try again/);
-  assert.equal(makeFailedText(await failureOf('POST', 503, { error: 'Drive is not running' }), t), t('starting'));
-  assert.equal(makeFailedText(await failureOf('POST', 502, '<html>Bad gateway</html>'), t), t('makeFailed'));
-  assert.equal(makeFailedText(new TypeError('Failed to fetch'), t), t('makeFailed'));
+  const full = await failureOf('POST', 409, { code: 'password_limit', error: 'remove a device password before you make another' });
+  assert.equal(makeFailedText(full, t, why), `Couldn't make the password. ${why('password_limit')}`);
+  assert.doesNotMatch(makeFailedText(full, t, why), /Try again/);
+  assert.equal(makeFailedText(await failureOf('POST', 503, { code: 'not_running', error: 'Drive is not running' }), t, why), t('starting'));
+  assert.equal(makeFailedText(await failureOf('POST', 502, '<html>Bad gateway</html>'), t, why), t('makeFailed'));
+  assert.equal(makeFailedText(new TypeError('Failed to fetch'), t, why), t('makeFailed'));
+  // A reason in English alone (an older Drive, or one no page has words for) is not shown.
+  assert.equal(makeFailedText(await failureOf('POST', 409, { error: 'remove a device password' }), t, why), t('makeFailed'));
+  assert.equal(makeFailedText(await failureOf('POST', 409, { code: 'new_one', error: 'something new' }), t, why), t('makeFailed'));
 });
 
 test('a Remove answering 404 (removed in another tab) or 500 (out of use but not saved) reloads the list', async () => {
-  assert.deepEqual(revokeFailure(await failureOf('DELETE', 404, { error: 'no such device password' }), t), { reload: true, error: '' });
-  assert.deepEqual(revokeFailure(await failureOf('DELETE', 500, { error: 'the device store could not be saved' }), t),
-    { reload: true, error: "Couldn't remove the password: the device store could not be saved" });
-  assert.deepEqual(revokeFailure(await failureOf('DELETE', 409, { error: 'Drive is busy' }), t),
-    { reload: false, error: "Couldn't remove the password: Drive is busy" });
-  assert.deepEqual(revokeFailure(new TypeError('Failed to fetch'), t), { reload: false, error: t('revokeFailed') });
+  const after = async (status: number, body: object) => revokeFailure(await failureOf('DELETE', status, body), t, why);
+  assert.deepEqual(await after(404, { code: 'no_such_password', error: 'no such device password' }), { reload: true, error: '' });
+  // Out of use, but not saved: never "couldn't remove".
+  assert.deepEqual(await after(502, { code: 'not_saved', error: 'the device store could not be saved' }), { reload: true, error: why('not_saved') });
+  assert.deepEqual(await after(502, { error: 'smbpasswd is read-only' }), { reload: true, error: t('revokeFailed') });
+  assert.deepEqual(await after(503, { code: 'not_running', error: 'Drive is not running' }),
+    { reload: false, error: `Couldn't remove the password. ${why('not_running')}` });
+  assert.deepEqual(revokeFailure(new TypeError('Failed to fetch'), t, why), { reload: false, error: t('revokeFailed') });
   // The page does what it says: the reload, and the message.
-  assert.match(source, /catch \(failure\) \{\s*const outcome = revokeFailure\(failure, t\);\s*setRevoking\(null\);\s*setError\(outcome\.error\);\s*if \(outcome\.reload\) await load\(\);/);
-  assert.match(source, /catch \(failure\) \{\s*setError\(makeFailedText\(failure, t\)\);/);
+  assert.match(source, /catch \(failure\) \{\s*const outcome = revokeFailure\(failure, t, why\);\s*setRevoking\(null\);\s*setError\(outcome\.error\);\s*if \(outcome\.reload\) await load\(\);/);
+  assert.match(source, /catch \(failure\) \{\s*setError\(makeFailedText\(failure, t, why\)\);/);
 });
 
 test('the Remove dialog\'s Cancel is in the page\'s language', () => {

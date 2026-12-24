@@ -36,7 +36,20 @@ type appNames struct {
 	// at is its place in appsService.namesUsed, and count how many names it had when they were counted last.
 	at    *lru.Element
 	count int
+	kind  naming
 }
+
+// naming is what the names in a folder are.
+type naming int
+
+const (
+	// namedOnce are the apps' own folders.
+	namedOnce naming = iota
+	// titled are the titles of items the app knows by an id: the name of one that is gone is held for a while.
+	titled
+	// fileNames are the names the app itself knows its files by: a new file of a name is the same one to everybody.
+	fileNames
+)
 
 type shownName struct {
 	own  string // the item's own name in the app, made safe
@@ -50,10 +63,8 @@ type heldName struct {
 	until time.Time
 }
 
-// nameItems gives every item of a folder its name (uniqueNames); one that had a name here keeps it. hold is for apps
-// that know their items by an id: the name of an item that is gone is held for a while. (Where the name is all the app
-// knows an item by, a new item of that name is the same one to everybody.)
-func (s *appsService) nameItems(key string, items []appItem, less func(a, b string) bool, hold bool) {
+// nameItems gives every item of a folder its name (giveNames); one that had a name here keeps it.
+func (s *appsService) nameItems(key string, items []appItem, less func(a, b string) bool, kind naming) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -63,13 +74,13 @@ func (s *appsService) nameItems(key string, items []appItem, less func(a, b stri
 		s.names[key] = was
 	}
 	s.namesUsed.MoveToFront(was.at)
-	was.used = now
+	was.used, was.kind = now, kind
 	for name, h := range was.held {
 		if !now.Before(h.until) {
 			delete(was.held, name)
 		}
 	}
-	if hold {
+	if kind == titled {
 		// (Held first, so that what came in the same moment doesn't get it.)
 		left := make(map[string]bool, len(items))
 		for _, it := range items {
@@ -125,7 +136,11 @@ func (s *appsService) ownName(key, ref string) {
 // keeps is whether an item is there as before, so its name stays.
 func (n *appNames) keeps(it appItem) bool {
 	old, ok := n.shown[it.ref]
-	return ok && old.own == safeAppName(it.Name, it.ref) && old.dir == it.Dir
+	return ok && old.own == n.safe(it.Name, it.ref) && old.dir == it.Dir
+}
+
+func (n *appNames) safe(name, fallback string) string {
+	return safeAppName(name, fallback, n.kind == fileNames)
 }
 
 // letGo gives a name held in an app's folders back: the person puts something new there.
@@ -135,7 +150,7 @@ func (s *appsService) letGo(person, app, name string) {
 	prefix := listKey(person, app, "")
 	for k, n := range s.names {
 		if strings.HasPrefix(k, prefix) {
-			delete(n.held, strings.ToLower(safeAppName(name, name)))
+			delete(n.held, strings.ToLower(n.safe(name, name)))
 		}
 	}
 }
@@ -154,7 +169,7 @@ func giveNames(items []appItem, less func(a, b string) bool, was *appNames) map[
 	for i := range items {
 		it := &items[i]
 		keeps := was.keeps(*it)
-		it.Name = safeAppName(it.Name, it.ref)
+		it.Name = was.safe(it.Name, it.ref)
 		own[strings.ToLower(it.Name)] = true
 		if keeps {
 			old := was.shown[it.ref]

@@ -96,9 +96,7 @@ func (p Parts) UndoTry(ctx context.Context, name string) (tried, stillTry bool, 
 		if err := p.Restore(ctx, name, false); err != nil {
 			return true, false, err
 		}
-		if err := p.PruneImage(ctx, current.Config["volatile.base_image"]); err != nil {
-			return true, false, err
-		}
+		p.tidyImage(ctx, name, current.Config["volatile.base_image"])
 	}
 	if path := MarkerPath(name); path != "" && hasMarker && marker != "" {
 		if _, err := WriteFile(path, []byte(marker)); err != nil {

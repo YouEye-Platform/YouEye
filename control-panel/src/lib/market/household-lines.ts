@@ -2,7 +2,8 @@
  * What an admin reads about an app's household folders (docs/market.md "Household folders"): "Jellyfin will see
  * Movies and TV shows (can't change them)", "Radarr can change Movies", "qBittorrent can change everything in Media",
  * and, for a folder of a private space when the app may reach the internet, "Immich can see Photos and can reach the
- * internet". The install dialog, the app's page in Settings and an update's result use the same lines.
+ * internet". The install dialog, setup's app picker, the app's page in Settings and an update's result use the same
+ * lines. Before an install a shared folder no dictionary names (`shared: {papers: …}`) is said by its own name.
  *
  * Plain data, safe in the browser: the server sends a `HouseholdFolderView` (the app's folders with their names from
  * the box's record), and each screen words its lines with its own messages (`householdFolders` in messages/*.json).
@@ -27,9 +28,17 @@ export interface SpaceView {
   names: FolderNames;
 }
 
+/** A shared folder of the app's own naming (`shared: {papers: …}`), other apps may keep the household's files in. */
+export interface PlainFolderView extends SpaceView {
+  /** Every container mounts it to look at only. */
+  readOnly: boolean;
+}
+
 export interface HouseholdFolderView {
   folders: FolderView[];
   whole: SpaceView[];
+  /** In a view read before an install (or an agent's request) only: the app's page names them on a line of its own. */
+  plain?: PlainFolderView[];
 }
 
 /** A household folder whose place is a link or a file, so the app that mounts it is off: what Settings says about it. */
@@ -70,20 +79,32 @@ export function folderView(
 /**
  * The lines for a view: what it sees (read-only), what it changes, the spaces it changes whole, and the internet
  * warning for the folders of a private space when the app may reach the internet. A folder inside a whole space is
- * said by that space's line.
+ * said by that space's line. A plain shared folder is on the line of what the app may do in it.
  */
 export function folderLines(view: HouseholdFolderView, options: { internet: boolean }): FolderLine[] {
   const wholeSpaces = new Set(view.whole.map((space) => space.space));
   const shown = view.folders.filter((folder) => folder.access !== 'whole' && !wholeSpaces.has(folder.space));
   const lines: FolderLine[] = [];
-  const sees = shown.filter((folder) => folder.access === 'read').map((folder) => folder.names);
+  const plain = view.plain ?? [];
+  const sees = [...shown.filter((folder) => folder.access === 'read'), ...plain.filter((folder) => folder.readOnly)].map((folder) => folder.names);
   const changes = shown.filter((folder) => folder.access === 'write').map((folder) => folder.names);
   if (sees.length) lines.push({ kind: 'sees', names: sees });
   if (changes.length) lines.push({ kind: 'changes', names: changes });
-  if (view.whole.length) lines.push({ kind: 'whole', names: view.whole.map((space) => space.names) });
+  const whole = [...view.whole, ...plain.filter((folder) => !folder.readOnly)].map((space) => space.names);
+  if (whole.length) lines.push({ kind: 'whole', names: whole });
   const exposed = view.folders.filter((folder) => folder.private).map((folder) => folder.names);
   if (options.internet && exposed.length) lines.push({ kind: 'internet', names: exposed });
   return lines;
+}
+
+/** The names of a shared folder no dictionary names: its own, in every language. */
+export function plainNames(space: string): FolderNames {
+  return { en: space, ru: space, es: space, de: space, fr: space };
+}
+
+/** Whether there is anything to say of a view. */
+export function hasFolderLines(view: HouseholdFolderView): boolean {
+  return folderLines(view, { internet: false }).length > 0;
 }
 
 /**

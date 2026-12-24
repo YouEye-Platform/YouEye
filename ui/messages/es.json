@@ -104,7 +104,7 @@
       "open": "Abrir tus archivos",
       "usedOf": "{used} de {limit} en uso",
       "used": "{used} en uso",
-      "off": "Drive aún no está configurado en este servidor."
+      "off": "Drive aún no está disponible en este servidor."
     }
   },
   "settings": {

@@ -10,8 +10,8 @@ import { CopyField, Dialog } from './ui';
 import { codeText, errorText } from './errors';
 
 /** Asks for a name (a new folder, a rename); `onSave` throws a DriveError to show. */
-export function NameDialog({ title, label, initial = '', action, onSave, onClose }: {
-  title: string; label: string; initial?: string; action: string; onSave: (name: string) => Promise<void>; onClose: () => void;
+export function NameDialog({ title, label, initial = '', dots, action, onSave, onClose }: {
+  title: string; label: string; initial?: string; /** The name may start with a dot (an app's folder). */ dots?: boolean; action: string; onSave: (name: string) => Promise<void>; onClose: () => void;
 }) {
   const [value, setValue] = useState(initial);
   const [error, setError] = useState('');
@@ -22,11 +22,12 @@ export function NameDialog({ title, label, initial = '', action, onSave, onClose
     const dot = initial.lastIndexOf('.');
     input.current?.setSelectionRange(0, dot > 0 ? dot : initial.length);
   }, [initial]);
+  const badName = () => t(dots ? 'errors.bad_name_app' : 'errors.bad_name');
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     const name = value.trim();
-    if (!validName(name)) {
-      setError(t('errors.bad_name'));
+    if (!validName(name, dots)) {
+      setError(badName());
       return;
     }
     if (name === initial) { onClose(); return; }
@@ -35,7 +36,7 @@ export function NameDialog({ title, label, initial = '', action, onSave, onClose
       await onSave(name);
       onClose();
     } catch (err) {
-      setError(errorText(err));
+      setError(err instanceof DriveError && err.code === 'bad_name' ? badName() : errorText(err));
       setSaving(false);
     }
   };

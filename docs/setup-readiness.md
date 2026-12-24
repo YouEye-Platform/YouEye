@@ -78,6 +78,8 @@ A fresh box can be set up from a backup drive (`POST /api/setup/restore`; `lib/s
   (`[{ person, reason }]`, only when a Home did not come back).
   - A running operation reports `status: running`, `recovery: none`; keep polling.
   - An interrupted one reports `status: failed` with `recovery: resume`, `finalize` or `operator-required`.
+- The apps picked during setup go before the recovery point is read, and once more before setup counts as done, so
+  the box gets the backup's apps and no others (see [control-panel.md](control-panel.md), "Apps picked during setup").
 - A wrong recovery key fails validation and can be resumed with the right key.
 - Each retry re-imports the recovery point from the drive (an old import is moved aside first, so changed bytes
   on the drive are never hidden) and skips completed steps.

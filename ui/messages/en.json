@@ -104,7 +104,7 @@
       "open": "Open your files",
       "usedOf": "{used} of {limit} used",
       "used": "{used} used",
-      "off": "Drive isn't set up on this server yet."
+      "off": "Drive isn't available on this server yet."
     }
   },
   "settings": {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
+	"github.com/youeye-platform/YouEye/spine/internal/firstdeploy"
 	"github.com/youeye-platform/YouEye/spine/internal/networkchange"
 	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"golang.org/x/term"
@@ -24,6 +25,9 @@ func init() {
 	networkCmd.AddCommand(
 		&cobra.Command{Use: "prepare", Hidden: true, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 			if err := newNetworkChangeManager().RestoreBeforeDHCP(); err != nil {
+				return err
+			}
+			if err := networkchange.PrepareSparePorts(networkchange.DefaultRoot, networkchange.SparePortsFile); err != nil {
 				return err
 			}
 			p, err := wifi.Load(networkchange.DefaultRoot)
@@ -54,7 +58,12 @@ func init() {
 			if err != nil {
 				return err
 			}
-			name, err := wifi.Join(ctx, p, func(string) {})
+			var name string
+			if os.Getenv("YOUEYE_NETWORK_RUN") == "wait" {
+				name, err = wifi.Look(ctx, p)
+			} else {
+				name, err = wifi.Join(ctx, p, func(string) {})
+			}
 			if err != nil {
 				return err
 			}
@@ -190,6 +199,10 @@ func editEthernet(cmd *cobra.Command, ask func(string) string) error {
 	return startConsoleChange(cmd, req)
 }
 
+// firstDeployLockWait is longer than one look at the network takes; joining a
+// Wi-Fi is the longest one.
+const firstDeployLockWait = wifi.JoinLimit + 30*time.Second
+
 func startConsoleChange(cmd *cobra.Command, req networkchange.Request) error {
 	m := cliNetworkChangeManager()
 	var lock *os.File
@@ -206,8 +219,16 @@ func startConsoleChange(cmd *cobra.Command, req networkchange.Request) error {
 			return err
 		}
 		defer lock.Close()
-		if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-			return errors.New("First deployment is running. Retry when it stops.")
+		// While the box waits for its network the lock is taken only for a
+		// look at a time.
+		for deadline, told := time.Now().Add(firstDeployLockWait), false; syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil; time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(deadline) || firstdeploy.Deploying(dir) {
+				return errors.New("YouEye is being set up right now. Try again when it stops or waits.")
+			}
+			if !told {
+				fmt.Fprintln(cmd.OutOrStdout(), "One moment: the box is checking its connection…")
+				told = true
+			}
 		}
 	}
 	record, err := m.Start(req, "console")

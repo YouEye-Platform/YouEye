@@ -111,6 +111,8 @@ type proxmoxGuestProgress struct {
 	Percent   int    `json:"percent"`
 	Attempt   int    `json:"attempt"`
 	UpdatedAt string `json:"updated_at"`
+	Reason    string `json:"reason,omitempty"`
+	Title     string `json:"title,omitempty"`
 }
 
 type proxmoxCommandRunner interface {
@@ -1247,7 +1249,7 @@ func readProxmoxGuestProgress(vmid int, runner proxmoxCommandRunner) (proxmoxGue
 	decoder := json.NewDecoder(strings.NewReader(result.OutData))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&record); err != nil || record.Schema != "youeye.installer.progress.v1" || record.Operation != "first-deploy" ||
-		record.Percent < 0 || record.Percent > 100 || record.Attempt < 1 || len(record.Stage) > 64 || len(record.Detail) > 256 ||
+		record.Percent < 0 || record.Percent > 100 || record.Attempt < 0 || len(record.Stage) > 64 || len(record.Detail) > 512 || len(record.Reason) > 64 || len(record.Title) > 128 ||
 		!regexp.MustCompile(`^[a-z][a-z0-9_]*$`).MatchString(record.Stage) || !validProxmoxGuestProgressState(record.State) {
 		return proxmoxGuestProgress{}, false
 	}
@@ -1256,7 +1258,7 @@ func readProxmoxGuestProgress(vmid int, runner proxmoxCommandRunner) (proxmoxGue
 
 func validProxmoxGuestProgressState(state string) bool {
 	switch state {
-	case "running", "retrying", "needs_attention", "complete":
+	case "running", "retrying", "waiting", "needs_attention", "complete":
 		return true
 	default:
 		return false
@@ -1277,7 +1279,7 @@ func terminalProxmoxGuestProgressError(vmid int, progress proxmoxGuestProgress) 
 
 func friendlyGuestProgressStage(stage string) string {
 	labels := map[string]string{
-		"network": "Check wired network", "release_convergence": "Verify platform release",
+		"network": "Check the network", "system_image": "Download the updated System", "release_convergence": "Verify platform release",
 		"system_restart": "Restart into updated System", "storage": "Prepare storage",
 		"incus": "Start Incus", "system_core": "Start System core",
 		"server_interface": "Install Server interface", "database": "Prepare Database",

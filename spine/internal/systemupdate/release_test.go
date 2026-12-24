@@ -1,13 +1,16 @@
 package systemupdate
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Release files are checked by digest, so any HTTPS host may serve them.
@@ -68,5 +71,28 @@ func TestDownloadFollowsSignedGitHubRedirect(t *testing.T) {
 	got, err := os.ReadFile(path)
 	if err != nil || string(got) != "signed metadata" {
 		t.Fatalf("download=%q err=%v", got, err)
+	}
+}
+
+// A release document's size isn't known before it is read, so a left-over
+// that is already whole shows only in the server's refusal of the rest.
+func TestDownloadStartsOverWhenThereIsNothingLeftToSend(t *testing.T) {
+	document := []byte("the release document")
+	asked := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Header.Get("Range"))
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(document))
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(path+".part", document, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := New(Config{HTTPClient: server.Client()})
+	if err := m.downloadSourceAtMost(context.Background(), server.URL+"/manifest.json", path+".part", path, 1024); err != nil {
+		t.Fatal(err, asked)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, document) || len(asked) != 2 || asked[1] != "" {
+		t.Fatalf("%q %v, asked %q", got, err, asked)
 	}
 }

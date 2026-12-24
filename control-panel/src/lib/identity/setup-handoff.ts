@@ -11,7 +11,7 @@ export type SetupHandoffAnswer =
   | { status: 409 | 503; body: { error: string } };
 
 export interface SetupHandoffDeps {
-  /** The appliance owner's id when the request carries a setup session, else null. */
+  /** The appliance owner's id when the request carries that owner's setup session, else null. */
   setupOwnerId(): Promise<string | null>;
   /** Whether the request's CSRF token belongs to its session. Asked only with a setup session. */
   csrfValid(): Promise<boolean>;

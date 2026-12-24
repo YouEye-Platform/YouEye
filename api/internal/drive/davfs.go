@@ -292,7 +292,7 @@ func (f *davFS) moveTo(oldName, newName string, over bool) error {
 	if err := f.taking(from, oldRel, func() error { return moveBetween(from, oldRel, to, newRel, over) }); err != nil {
 		return err
 	}
-	f.renamed(from, oldRel, to, newRel)
+	f.renamed(from, oldRel, to, newRel, true)
 	if was != "" {
 		f.shares.goOn(to.box(), was, to.stored(newRel))
 	}
@@ -378,7 +378,7 @@ func (f *davFS) copyMoveRefused(r *http.Request) int {
 		if srcApp != dstApp {
 			return between()
 		}
-		// One place in the app can have two names here ("_.config" is ".config" there): compared as the app has it.
+		// One place in the app can have two names here ("note" is "note." there): compared as the app has it.
 		if srcRel, err = f.apps.shownAs(r.Context(), srcRel); err == nil {
 			dstRel, err = f.apps.shownAs(r.Context(), dstRel)
 		}
@@ -605,6 +605,8 @@ type refusals struct {
 	refused, full bool
 	// taken is a new file whose name something else took meanwhile: nothing was written over it.
 	taken bool
+	// inUse is an app's file a computer is writing at this moment.
+	inUse bool
 
 	// dav and dest are set for a COPY or MOVE: dest is where it goes. The handler deletes a destination that is there
 	// before it copies or moves. An app's file is not deleted (kept): the copy writes over it once it has come whole, and
@@ -653,7 +655,7 @@ func (f *refusals) setAside(ctx context.Context) error {
 	}
 	f.aside, f.was = aside, rel
 	if it.ref != "" {
-		f.was = dir + it.ref // (".config" is shown as "_.config")
+		f.was = dir + it.ref // ("note." is shown as "note")
 	}
 	return nil
 }
@@ -666,19 +668,33 @@ func (f *refusals) settleApp(whole bool) {
 	aside := f.aside
 	f.aside = ""
 	var err error
+	// (A computer may be writing in it just now: a moment later it isn't.)
+	free := func(do func() error) error {
+		for {
+			err := do()
+			if !errors.Is(err, errAppInUse) || ctx.Err() != nil {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
 	if whole {
-		err = f.dav.appsRemove(ctx, aside)
+		err = free(func() error { return f.dav.appsRemove(ctx, aside) })
 	} else {
 		rel, _ := f.dav.appsRel(f.dest)
 		if f.made {
-			if err = f.dav.appsRemove(ctx, rel); errors.Is(err, os.ErrNotExist) {
+			if err = free(func() error { return f.dav.appsRemove(ctx, rel) }); errors.Is(err, os.ErrNotExist) {
 				err = nil
 			}
 		}
 		if err == nil {
 			// (A name of the app's own that Drive can't give, or shows for something else: then the shown one.)
-			if err = f.dav.appsRename(ctx, aside, f.was, false); err != nil && f.was != rel {
-				err = f.dav.appsRename(ctx, aside, rel, false)
+			err = free(func() error { return f.dav.appsRename(ctx, aside, f.was, false) })
+			if err != nil && f.was != rel {
+				err = free(func() error { return f.dav.appsRename(ctx, aside, rel, false) })
 			}
 		}
 	}
@@ -797,6 +813,8 @@ func (f *refusals) note(err error) error {
 		f.refused = true
 	case errors.Is(err, errFull), errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		f.full = true
+	case errors.Is(err, errAppInUse):
+		f.inUse = true
 	}
 	return err
 }
@@ -916,8 +934,8 @@ func (f *refusals) Rename(ctx context.Context, oldName, newName string) error {
 	return f.note(f.FileSystem.Rename(ctx, oldName, newName))
 }
 
-// denied is the answer to a change: 403 (507 without space, 409 when something else took a new file's name) in the place
-// of the handler's error when the file system refused it.
+// denied is the answer to a change: 403 (507 without space, 409 when something else took a new file's name, 423 for a
+// file being written) in the place of the handler's error when the file system refused it.
 type denied struct {
 	http.ResponseWriter
 	fs       *refusals
@@ -931,13 +949,15 @@ func (w *denied) WriteHeader(status int) {
 			status = http.StatusInternalServerError
 		}
 	}
-	if (w.fs.refused || w.fs.full || w.fs.taken) && (status == http.StatusNotFound || status == http.StatusMethodNotAllowed ||
-		status == http.StatusInternalServerError || status == http.StatusForbidden) {
+	if (w.fs.refused || w.fs.full || w.fs.taken || w.fs.inUse) && (status == http.StatusNotFound ||
+		status == http.StatusMethodNotAllowed || status == http.StatusInternalServerError || status == http.StatusForbidden) {
 		w.replaced = true
 		status = http.StatusForbidden
 		switch {
 		case w.fs.full:
 			status = http.StatusInsufficientStorage
+		case w.fs.inUse:
+			status = http.StatusLocked
 		case w.fs.taken && !w.fs.refused:
 			status = http.StatusConflict
 		}
@@ -975,11 +995,15 @@ func (l listedLocks) Create(now time.Time, details webdav.LockDetails) (string, 
 	return l.LockSystem.Create(now, details)
 }
 
-// listedName is the path a listing shows for a path that goes through another name of a folder; any other stays.
+// listedName is the path a listing shows for a path that goes through another name of a folder, or another way to write
+// its accents; any other stays.
 func (f *davFS) listedName(name string) string {
 	n, rel := f.dav.find(path.Clean("/" + name))
 	if n == nil || !n.hidden {
-		return name
+		if isASCII(name) {
+			return name
+		}
+		return f.dav.spelled(path.Clean("/" + name))
 	}
 	var look func(in *node, at string) string
 	look = func(in *node, at string) string {

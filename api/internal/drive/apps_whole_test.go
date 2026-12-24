@@ -61,16 +61,16 @@ func waiting(t *testing.T) []string {
 	return left
 }
 
-// A move or copy onto the same thing by its other name (".config" is shown as "_.config") is refused before anything
+// A move or copy onto the same thing by its other name ("config." is shown as "config") is refused before anything
 // is deleted.
 func TestAppsOnePlaceTwoNames(t *testing.T) {
 	d, c, f, _ := appsDrive(t)
 	do := davClient(t, d, c)
 	docs := filepath.Join(f.root, "anna", "Documents")
-	if rec := do("MKCOL", inDocs+".config", nil); rec.Code != http.StatusCreated {
+	if rec := do("MKCOL", inDocs+"config.", nil); rec.Code != http.StatusCreated {
 		t.Fatal(rec.Code)
 	}
-	if rec := do("PUT", inDocs+".config/a.txt", strings.NewReader("settings")); rec.Code != http.StatusCreated {
+	if rec := do("PUT", inDocs+"config./a.txt", strings.NewReader("settings")); rec.Code != http.StatusCreated {
 		t.Fatal(rec.Code)
 	}
 	for _, name := range []string{"Report.txt", "report.txt"} {
@@ -78,12 +78,12 @@ func TestAppsOnePlaceTwoNames(t *testing.T) {
 	}
 	d.apps.forgetApp(annaID, "cloud")
 	for _, method := range []string{"MOVE", "COPY"} {
-		for _, pair := range [][2]string{{"_.config", ".config"}, {".config", "_.config"}, {"_.config/", ".config/"}, {"_.config/a.txt", ".config"},
-			{".config", "_.config/deeper"}, {"_.config/a.txt", ".config/a.txt"}, {"report%20(2).txt", "report.txt"}} {
+		for _, pair := range [][2]string{{"config", "config."}, {"config.", "config"}, {"config/", "config./"}, {"config/a.txt", "config."},
+			{"config.", "config/deeper"}, {"config/a.txt", "config./a.txt"}, {"report%20(2).txt", "report.txt"}} {
 			if rec := do(method, inDocs+pair[0], nil, "Destination", toDocs(pair[1]), "Overwrite", "T"); rec.Code != http.StatusForbidden {
 				t.Errorf("%s %s onto %s: %d", method, pair[0], pair[1], rec.Code)
 			}
-			if raw, _ := os.ReadFile(filepath.Join(docs, ".config", "a.txt")); string(raw) != "settings" {
+			if raw, _ := os.ReadFile(filepath.Join(docs, "config.", "a.txt")); string(raw) != "settings" {
 				t.Fatalf("%s %s onto %s: the folder's file is %q", method, pair[0], pair[1], raw)
 			}
 			if raw, _ := os.ReadFile(filepath.Join(docs, "report.txt")); string(raw) != "report.txt" {
@@ -92,10 +92,10 @@ func TestAppsOnePlaceTwoNames(t *testing.T) {
 		}
 	}
 	// Beside it is another place.
-	if rec := do("MOVE", inDocs+"_.config", nil, "Destination", toDocs("config"), "Overwrite", "T"); rec.Code != http.StatusCreated {
+	if rec := do("MOVE", inDocs+"config", nil, "Destination", toDocs("other"), "Overwrite", "T"); rec.Code != http.StatusCreated {
 		t.Fatalf("a real move: %d", rec.Code)
 	}
-	if raw, _ := os.ReadFile(filepath.Join(docs, "config", "a.txt")); string(raw) != "settings" {
+	if raw, _ := os.ReadFile(filepath.Join(docs, "other", "a.txt")); string(raw) != "settings" {
 		t.Fatalf("moved: %q", raw)
 	}
 }
@@ -481,7 +481,7 @@ func TestAppsSetAsideGoesBack(t *testing.T) {
 		t.Helper()
 		f.hook(nil, nil)
 		_ = os.RemoveAll(docs)
-		for _, name := range []string{"Album", "Other", ".config"} {
+		for _, name := range []string{"Album", "Other", "settings."} {
 			_ = os.MkdirAll(filepath.Join(docs, name), 0o755)
 			_ = os.WriteFile(filepath.Join(docs, name, "in.txt"), []byte(name), 0o644)
 		}
@@ -561,10 +561,10 @@ func TestAppsSetAsideGoesBack(t *testing.T) {
 	// A folder shown under another name keeps its own.
 	reset()
 	answer("MOVE", "/Other", http.StatusInsufficientStorage)
-	if rec := do("MOVE", inDocs+"Other", nil, "Destination", toDocs("_.config"), "Overwrite", "T"); rec.Code != http.StatusInsufficientStorage {
+	if rec := do("MOVE", inDocs+"Other", nil, "Destination", toDocs("settings"), "Overwrite", "T"); rec.Code != http.StatusInsufficientStorage {
 		t.Errorf("a folder shown under another name: %d", rec.Code)
 	}
-	holds(".config/in.txt", ".config")
+	holds("settings./in.txt", "settings.")
 	if got := appFiles(t, f); strings.Contains(got, "replaced") {
 		t.Errorf("left: %s", got)
 	}

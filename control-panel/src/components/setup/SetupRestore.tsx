@@ -23,6 +23,8 @@ interface RestoreStep {
 }
 
 interface Props {
+  /** A restore is started (or resumed): what was chosen for a new setup no longer counts. */
+  onStart: () => void;
   onComplete: () => void;
   onBack: () => void;
 }
@@ -40,7 +42,7 @@ interface RecoveryPoint {
 /** A drive whose list of recovery points was lost or damaged; its points are read back with the recovery key. */
 interface UnreadableDrive { mediaId: string; driveName: string }
 
-export default function SetupRestore({ onComplete, onBack }: Props) {
+export default function SetupRestore({ onStart, onComplete, onBack }: Props) {
   const locale = useLocale();
 
   const translateInterface = useInterfaceTranslations("interface");
@@ -205,6 +207,7 @@ export default function SetupRestore({ onComplete, onBack }: Props) {
       setHasOperation(true);
       sessionStorage.setItem('youeye-setup-restore-operation', id);
       submitted = true;
+      onStart();
       const res = await fetch('/api/setup/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfBody.csrfToken },

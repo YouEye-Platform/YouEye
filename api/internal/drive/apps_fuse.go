@@ -256,8 +256,10 @@ func fuseErrno(err error) syscall.Errno {
 		return syscall.EXDEV
 	case errors.Is(err, errFull), errors.Is(err, errOwnerFull):
 		return syscall.ENOSPC
-	case errors.Is(err, errBadName), errors.Is(err, errBadRequest), errors.Is(err, os.ErrInvalid):
+	case errors.Is(err, errBadName), errors.Is(err, errBadRequest), errors.Is(err, errIntoItself), errors.Is(err, os.ErrInvalid):
 		return syscall.EINVAL
+	case errors.Is(err, errAppInUse):
+		return syscall.EBUSY
 	case errors.Is(err, errForbidden), errors.Is(err, errAppReadOnly), errors.Is(err, errTop), errors.Is(err, errAppRefusedFile),
 		errors.Is(err, os.ErrPermission):
 		return syscall.EACCES
@@ -439,7 +441,7 @@ func (n *fuseNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrO
 	}
 	it, err := v.Stat(ctx, rel)
 	if errors.Is(err, errNotFound) {
-		if unsent, ok := n.d.writers.unsent(attrsKey(p.ID, rel)); ok {
+		if unsent, ok := n.d.writers.unsent(v.openKey(ctx, rel)); ok {
 			it, err = unsent, nil
 		}
 	}
@@ -468,7 +470,7 @@ func (n *fuseNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	it, err := v.Stat(ctx, rel)
 	if errors.Is(err, errNotFound) {
 		// Being written, and not in the app yet: Samba looks a file up by its name before it deletes it.
-		if unsent, ok := n.d.writers.unsent(attrsKey(p.ID, rel)); ok {
+		if unsent, ok := n.d.writers.unsent(v.openKey(ctx, rel)); ok {
 			it, err = unsent, nil
 		}
 	}
@@ -526,8 +528,8 @@ func (n *fuseNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 }
 
 // isUnsent: rel is a new file someone is still writing, so nothing can be opened of it yet.
-func (n *fuseNode) isUnsent(p Person, rel string) bool {
-	_, ok := n.d.writers.unsent(attrsKey(p.ID, rel))
+func (n *fuseNode) isUnsent(ctx context.Context, v *appView, rel string) bool {
+	_, ok := n.d.writers.unsent(v.openKey(ctx, rel))
 	return ok
 }
 
@@ -543,7 +545,7 @@ func (n *fuseNode) writer(ctx context.Context, v *appView, p Person, rel string,
 	w, err := openAppWriter(ctx, v, home, true, rel, flags)
 	if err != nil {
 		_ = home.root.Close()
-		if errors.Is(err, os.ErrNotExist) && n.isUnsent(p, rel) {
+		if errors.Is(err, os.ErrNotExist) && n.isUnsent(ctx, v, rel) {
 			return nil, syscall.EBUSY
 		}
 		return nil, fuseErrno(err)
@@ -553,7 +555,7 @@ func (n *fuseNode) writer(ctx context.Context, v *appView, p Person, rel string,
 		h.pid = int(c.Pid)
 	}
 	h.unsent.Store(w.fresh)
-	h.open.add(h, attrsKey(p.ID, rel))
+	h.open.add(h, v.openKey(ctx, rel))
 	return h, 0
 }
 
@@ -574,7 +576,7 @@ func (n *fuseNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 		return w, fuse.FOPEN_DIRECT_IO, 0
 	}
 	it, err := v.Stat(ctx, rel)
-	if errors.Is(err, errNotFound) && n.isUnsent(p, rel) {
+	if errors.Is(err, errNotFound) && n.isUnsent(ctx, v, rel) {
 		return nil, 0, syscall.EBUSY
 	}
 	if err != nil {
@@ -639,7 +641,7 @@ func (n *fuseNode) Unlink(ctx context.Context, name string) syscall.Errno {
 			return syscall.EISDIR
 		}
 		if err == nil {
-			err = v.Delete(ctx, rel)
+			err = v.delete(ctx, rel)
 		}
 		if errors.Is(err, errNotFound) && open.unsent("") {
 			return nil
@@ -655,7 +657,7 @@ func (n *fuseNode) Rmdir(ctx context.Context, name string) syscall.Errno {
 		if open.unsent("") {
 			return syscall.ENOTEMPTY // a new file in it is still being written
 		}
-		err := v.Rmdir(ctx, rel)
+		err := v.rmdir(ctx, rel)
 		if !errors.Is(err, syscall.ENOTEMPTY) {
 			return err
 		}
@@ -663,22 +665,22 @@ func (n *fuseNode) Rmdir(ctx context.Context, name string) syscall.Errno {
 		if listErr != nil {
 			return listErr
 		}
-		if in.more || slices.ContainsFunc(in.items, func(it appItem) bool { return it.Dir || !litterName(it.Name) }) {
+		if in.whole() != nil || slices.ContainsFunc(in.items, func(it appItem) bool { return it.Dir || !litterName(it.Name) }) {
 			return err
 		}
 		for _, it := range in.items {
-			if err := v.Delete(ctx, rel+"/"+it.Name); err != nil {
+			if err := v.delete(ctx, rel+"/"+it.Name); err != nil {
 				return err
 			}
 		}
-		return v.Rmdir(ctx, rel)
+		return v.rmdir(ctx, rel)
 	})
 }
 
 func (n *fuseNode) remove(ctx context.Context, name string, del func(ctx context.Context, v *appView, rel string, open heldWriters) error) syscall.Errno {
 	ctx, cancel := limited(ctx)
 	defer cancel()
-	v, p, errno := n.view(ctx)
+	v, _, errno := n.view(ctx)
 	if errno != 0 {
 		return errno
 	}
@@ -686,26 +688,14 @@ func (n *fuseNode) remove(ctx context.Context, name string, del func(ctx context
 	if !strings.Contains(rel, "/") {
 		return syscall.EACCES
 	}
-	key := attrsKey(p.ID, rel)
-	// A file deleted while it is open for writing is gone: Samba deletes such a file before it closes it, and what was
-	// written must not make it again.
-	open, free := n.d.writers.hold(key)
-	defer open.letGo()
-	if !free {
-		return syscall.EBUSY
-	}
-	if err := del(ctx, v, rel, open); err != nil {
-		return fuseErrno(err)
-	}
-	open.gone(n.login, key)
-	n.d.attrs.forget(key)
-	return 0
+	// (Samba deletes a file that is to go at its close before it closes it.)
+	return fuseErrno(v.takeAway(ctx, n.login, rel, func(open heldWriters) error { return del(ctx, v, rel, open) }))
 }
 
 func (n *fuseNode) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
 	ctx, cancel := limited(ctx)
 	defer cancel()
-	v, p, errno := n.view(ctx)
+	v, _, errno := n.view(ctx)
 	if errno != 0 {
 		return errno
 	}
@@ -717,36 +707,8 @@ func (n *fuseNode) Rename(ctx context.Context, name string, newParent fs.InodeEm
 	if !strings.Contains(from, "/") || !strings.Contains(dest, "/") || litterName(newName) {
 		return syscall.EACCES
 	}
-	fromKey, destKey := attrsKey(p.ID, from), attrsKey(p.ID, dest)
-	// A file still open for writing keeps being that file: what is written to it goes to the new name.
-	open, free := n.d.writers.hold(fromKey)
-	defer open.letGo()
-	if !free {
-		return syscall.EBUSY
-	}
-	// One open at the new name is of the file this one replaces: it is gone then.
-	var replaced heldWriters
-	if destKey != fromKey && !strings.HasPrefix(destKey, fromKey+"/") && !strings.HasPrefix(fromKey, destKey+"/") {
-		replaced, free = n.d.writers.hold(destKey)
-		defer replaced.letGo()
-		if !free {
-			return syscall.EBUSY
-		}
-	}
-	var err error
-	if flags&unixRenameNoReplace != 0 {
-		err = v.Move(ctx, from, dest, false)
-	} else {
-		// rename(2) replaces a file at the new name: editors save that way (a new file renamed over the old one).
-		err = v.MoveOver(ctx, from, dest)
-	}
-	if err != nil {
-		return fuseErrno(err)
-	}
-	replaced.gone(n.login, destKey)
-	open.moved(from, dest)
-	n.d.attrs.moved(fromKey, destKey)
-	return 0
+	// rename(2) replaces a file at the new name: editors save that way (a new file renamed over the old one).
+	return fuseErrno(v.rename(ctx, n.login, from, dest, flags&unixRenameNoReplace == 0))
 }
 
 // Setattr changes a file's size (through a file open for writing, or by opening one); times and modes stay as the app
@@ -836,17 +798,15 @@ func openFuseReader(ctx context.Context, v *appView, rel string) (*fuseReader, e
 	dctx, end := context.WithCancel(context.Background())
 	stop := context.AfterFunc(ctx, end)
 	body, it, err := v.Open(dctx, rel, 0)
-	if !stop() {
-		if err == nil {
-			body.Close()
-		}
-		return nil, ctx.Err()
-	}
 	if err == nil && it.Size < 0 {
 		err = errAppNoSize
 	} else if err == nil && it.Size == 0 && !it.told && !nothingComes(body) {
+		// (Also one that sends nothing until the request's time is over.)
 		v.notAsListed(rel, it)
 		err = errStreamCut
+	}
+	if !stop() && !errors.Is(err, errStreamCut) {
+		err = ctx.Err()
 	}
 	if err != nil {
 		if body != nil {
@@ -1003,14 +963,17 @@ func (o *openWriters) hold(key string) (heldWriters, bool) {
 	return held, true
 }
 
-// moved gives them their names after a rename of from, a file or a folder they are in, to dest.
-func (w heldWriters) moved(from, dest string) {
+// moved gives them their names after a rename of what is at the key from, a file or a folder they are in, to the path
+// dest, whose key is to.
+func (w heldWriters) moved(from, to, dest string) {
+	if w.open == nil {
+		return
+	}
 	w.open.mu.Lock()
 	defer w.open.mu.Unlock()
 	for _, h := range w.files {
-		person, _, _ := strings.Cut(w.open.keys[h], "\x00")
-		h.w.rel = dest + strings.TrimPrefix(h.w.rel, from)
-		w.open.keys[h] = attrsKey(person, h.w.rel)
+		inside := strings.TrimPrefix(w.open.keys[h], from)
+		h.w.rel, w.open.keys[h] = dest+inside, to+inside
 	}
 }
 
@@ -1022,6 +985,9 @@ func (w heldWriters) unsent(login string) bool {
 // gone notes that what is at key was deleted through login: nothing more of them goes to the app, and their names are
 // free.
 func (w heldWriters) gone(login, key string) {
+	if w.open == nil {
+		return // nothing was held
+	}
 	w.open.mu.Lock()
 	keys := maps.Clone(w.open.keys)
 	w.open.mu.Unlock()

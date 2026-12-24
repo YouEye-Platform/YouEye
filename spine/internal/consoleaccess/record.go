@@ -59,6 +59,9 @@ type Record struct {
 	// never). A value this Spine doesn't allow is kept as written and read as
 	// the default.
 	ScreenOffAfterMinutes *int `json:"screen_off_after_minutes,omitempty"`
+	// TextScreen: the box's own screen shows the plain text console instead of
+	// the drawn one (absent = drawn). youeye-installer screen reads it too.
+	TextScreen bool `json:"text_screen,omitempty"`
 	// skipped holds accounts this Spine can't use (a newer Spine may write
 	// another hash format or name rule): they are kept as written, never
 	// rendered, and their names and uids stay reserved.
@@ -172,6 +175,7 @@ func Load(path string) (Record, error) {
 		Claimed          bool              `json:"claimed"`
 		Accounts         []json.RawMessage `json:"accounts"`
 		ScreenOffAfter   *int              `json:"screen_off_after_minutes"`
+		TextScreen       bool              `json:"text_screen"`
 	}
 	if err := json.Unmarshal(raw, &document); err != nil {
 		return Record{Schema: Schema}, fmt.Errorf("console access record is unreadable: %w", err)
@@ -180,7 +184,7 @@ func Load(path string) (Record, error) {
 		return Record{Schema: Schema}, fmt.Errorf("unsupported console access record %q", document.Schema)
 	}
 	record.RootPasswordHash, record.PasswordSSH, record.Claimed = document.RootPasswordHash, document.PasswordSSH, document.Claimed
-	record.ScreenOffAfterMinutes = document.ScreenOffAfter
+	record.ScreenOffAfterMinutes, record.TextScreen = document.ScreenOffAfter, document.TextScreen
 	for _, rawAccount := range document.Accounts {
 		var a Account
 		if json.Unmarshal(rawAccount, &a) != nil || record.accountValid(a) != nil {

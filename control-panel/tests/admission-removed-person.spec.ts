@@ -8,14 +8,18 @@ import { promisify } from 'node:util';
 import { withIdentityDatabase } from '../src/lib/identity/database';
 import { createPlatformDatabase } from '../src/lib/postgres/platform-transport';
 
-// Who may enter an app, on a real PostgreSQL 17 (the major boxes run), after somebody chosen was removed.
+// Who may enter an app, on a real PostgreSQL 17 (the major boxes run), after somebody chosen, or its owner, was removed.
 
 const run = promisify(execFile);
 const BIN = '/usr/lib/postgresql/17/bin';
 const PORT = 55400 + (process.pid % 400);
 const usable = existsSync(`${BIN}/initdb`) && process.getuid?.() === 0 && process.platform === 'linux';
 
-test('somebody chosen and then removed keeps nobody from changing who may enter', { skip: !usable }, () => withIdentityDatabase('test', async () => {
+type Box = { people: string[]; change(more: object): Promise<{ mode: string; ownerId: string; publicAccess?: boolean }>;
+  enters(who: string): Promise<boolean>; settle(): Promise<unknown>; identityCommand(sql: string): Promise<unknown> };
+
+/** App "app-a", owned by the administrator anna, with ben and cleo active and dan not. */
+const onBox = (work: (box: Box) => Promise<void>) => withIdentityDatabase('test', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'admission-pg-'));
   const journal = mkdtempSync(path.join(tmpdir(), 'admission-journal-'));
   const id = async (flag: string) => Number((await run('id', [flag, 'postgres'])).stdout);
@@ -51,31 +55,7 @@ test('somebody chosen and then removed keeps nobody from changing who may enter'
       return now;
     };
     const enters = async (who: string) => (await evaluateAppAdmission('app-a', who)).allowed;
-    await change({ mode: 'users', userIds: [ben, cleo], publicAccess: true });
-    assert.equal(await enters(cleo), true);
-
-    await identityCommand(`UPDATE identity_users SET is_active = false WHERE id = '${cleo}'`);
-    await settle();
-    assert.equal((await change({ publicAccess: false })).publicAccess, false, 'the switch closes the app');
-    assert.equal((await change({ mode: 'all_users' })).mode, 'all_users');
-    assert.equal(await enters(cleo), false, 'removed: let in nowhere');
-    await change({ mode: 'users' });
-    // Nobody inactive is added, not even beside one who is there.
-    await assert.rejects(change({ userIds: [ben, cleo, dan] }), /invalid principal/);
-    // Restored, they may enter as before.
-    await identityCommand(`UPDATE identity_users SET is_active = true WHERE id = '${cleo}'`);
-    await settle();
-    assert.equal(await enters(cleo), true);
-    // Taken off while removed, they are not put back.
-    await identityCommand(`UPDATE identity_users SET is_active = false WHERE id = '${cleo}'`);
-    await change({ userIds: [ben] });
-    await assert.rejects(change({ userIds: [ben, cleo] }), /invalid principal/);
-    // Gone for good, still chosen.
-    await identityCommand(`UPDATE identity_users SET is_active = true WHERE id = '${cleo}'`);
-    await change({ userIds: [ben, cleo] });
-    await identityCommand(`UPDATE identity_users SET is_active = false WHERE id = '${cleo}'; DELETE FROM identity_users WHERE id = '${cleo}'`);
-    await settle();
-    assert.equal((await change({ mode: 'owner' })).mode, 'owner');
+    await work({ people: [anna, ben, cleo, dan], change, enters, settle, identityCommand });
   } finally {
     await state[key]?.close().catch(() => undefined);
     state[key] = undefined;
@@ -84,4 +64,57 @@ test('somebody chosen and then removed keeps nobody from changing who may enter'
     await exited;
     for (const made of [dir, journal]) rmSync(made, { recursive: true, force: true });
   }
+});
+
+test('somebody chosen and then removed keeps nobody from changing who may enter', { skip: !usable }, () => onBox(async ({ people, change, enters, settle, identityCommand }) => {
+  const [, ben, cleo, dan] = people;
+  await change({ mode: 'users', userIds: [ben, cleo], publicAccess: true });
+  assert.equal(await enters(cleo), true);
+
+  await identityCommand(`UPDATE identity_users SET is_active = false WHERE id = '${cleo}'`);
+  await settle();
+  assert.equal((await change({ publicAccess: false })).publicAccess, false, 'the switch closes the app');
+  assert.equal((await change({ mode: 'all_users' })).mode, 'all_users');
+  assert.equal(await enters(cleo), false, 'removed: let in nowhere');
+  await change({ mode: 'users' });
+  // Nobody inactive is added, not even beside one who is there.
+  await assert.rejects(change({ userIds: [ben, cleo, dan] }), /invalid principal/);
+  // Restored, they may enter as before.
+  await identityCommand(`UPDATE identity_users SET is_active = true WHERE id = '${cleo}'`);
+  await settle();
+  assert.equal(await enters(cleo), true);
+  // Taken off while removed, they are not put back.
+  await identityCommand(`UPDATE identity_users SET is_active = false WHERE id = '${cleo}'`);
+  await change({ userIds: [ben] });
+  await assert.rejects(change({ userIds: [ben, cleo] }), /invalid principal/);
+  // Gone for good, still chosen.
+  await identityCommand(`UPDATE identity_users SET is_active = true WHERE id = '${cleo}'`);
+  await change({ userIds: [ben, cleo] });
+  await identityCommand(`UPDATE identity_users SET is_active = false WHERE id = '${cleo}'; DELETE FROM identity_users WHERE id = '${cleo}'`);
+  await settle();
+  assert.equal((await change({ mode: 'owner' })).mode, 'owner');
+}));
+
+test('an owner whose account is turned off keeps nobody from changing who may enter', { skip: !usable }, () => onBox(async ({ people, change, enters, settle, identityCommand }) => {
+  const [anna, ben, cleo, dan] = people;
+  await change({ ownerId: ben, mode: 'owner', publicAccess: true });
+  assert.equal(await enters(ben), true);
+  await identityCommand(`UPDATE identity_users SET is_active = false WHERE id = '${ben}'`);
+  await settle();
+  assert.equal((await change({ publicAccess: false })).publicAccess, false, 'the switch closes the app');
+  assert.equal(await enters(ben), false, 'turned off: let in nowhere, their own app included');
+  assert.equal((await change({ mode: 'all_users' })).mode, 'all_users');
+  assert.equal(await enters(ben), false);
+  assert.equal(await enters(cleo), true);
+  const chosen = await change({ mode: 'users', userIds: [cleo] });
+  assert.deepEqual([chosen.mode, chosen.ownerId], ['users', ben]);
+  // It is handed to somebody who can sign in, and to nobody else.
+  await assert.rejects(change({ ownerId: dan }), /invalid principal/);
+  await assert.rejects(change({ ownerId: '10000000-0000-4000-8000-000000000009' }), /invalid principal/);
+  assert.equal((await change({ ownerId: anna })).ownerId, anna);
+  // No longer theirs, it is not given back while the account is off.
+  await assert.rejects(change({ ownerId: ben }), /invalid principal/);
+  await identityCommand(`UPDATE identity_users SET is_active = true WHERE id = '${ben}'`);
+  await settle();
+  assert.equal((await change({ ownerId: ben })).ownerId, ben);
 }));

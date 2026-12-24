@@ -235,7 +235,14 @@ func (d *Drive) wopiPutFile(w http.ResponseWriter, r *http.Request, q wopiReques
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	info, err := d.saveOpened(q.session, q.token, q.person, pacedBody(w, r), r.ContentLength, r.Header.Get("X-WOPI-Lock"), nil)
+	lock := r.Header.Get("X-WOPI-Lock")
+	d.withOpens(func(s *openStore, _ time.Time) bool {
+		if held := s.Locks[q.session.File].Lock; held != "" && held == lock {
+			s.heard[q.session.File] = lock
+		}
+		return false
+	})
+	info, err := d.saveOpened(q.session, q.token, q.person, pacedBody(w, r), r.ContentLength, lock, nil)
 	if err != nil {
 		if locked := (*lockedError)(nil); errors.As(err, &locked) {
 			lockConflict(w, locked.held, "The document is locked by another editor")
@@ -284,19 +291,51 @@ func (d *Drive) lockOf(file string) (string, bool) {
 	return "", false
 }
 
+// restarted is whether an app that asks for a file's lock under a name of its own was started anew, and nobody holds the
+// lock it had: a System update takes Drive and the app away together, so the app can't give its lock back. The file is
+// open in this page alone, in this app, and nobody named the old lock since Drive runs. (An app that kept running still
+// has its lock, and names it when the page opens the file there again.)
+func (s *openStore) restarted(by openSession, now time.Time) bool {
+	held, ok := s.Locks[by.File]
+	if !ok || held.App != by.App || s.heard[by.File] == held.Lock {
+		return false
+	}
+	for _, open := range s.Sessions {
+		if open.File == by.File && open.Write && open.ID != by.ID && !open.over(now) {
+			return false
+		}
+	}
+	return true
+}
+
 // mayStillSave is whether the person of an open file may still change it, and use the app. (An app that is away for now
-// comes back to what it had open, and so does a disk.)
+// comes back to what it had open, and so does a disk. So does a file whose name alone is missing, in a folder that is
+// there: another program may be putting a new version in its place. One that is gone for good keeps its lock until that
+// ends by itself.)
 func (d *Drive) mayStillSave(s openSession) bool {
 	c := d.currentConfig()
 	p, here := c.Person(s.Person)
 	if !here || c.handler(s.App, s.Person) == nil && !c.away(s.App) {
 		return false
 	}
-	fsys, t, _, err := d.openedFile(s, p)
+	fsys := d.filesFor(c, p)
+	defer fsys.Close()
+	t, _, err := openable(fsys, s.Path)
+	if errors.Is(err, fs.ErrNotExist) {
+		var folder fs.FileInfo
+		if t, err = resolve(fsys, s.Path); err == nil && (t.sole || t.top()) {
+			return false
+		}
+		if err == nil {
+			folder, err = t.root.root.Lstat(path.Dir(t.rel))
+		}
+		if err == nil && !folder.IsDir() {
+			return false
+		}
+	}
 	if err != nil {
 		return fileError(err) == errStorage
 	}
-	defer fsys.Close()
 	file, err := d.fileID(t)
 	return err == nil && file == s.File && mayChange(fsys, s.Path)
 }
@@ -346,6 +385,9 @@ func (d *Drive) wopiOverride(w http.ResponseWriter, r *http.Request, q wopiReque
 	defer d.opens.saving.Unlock()
 	held, _ := d.lockOf(q.session.File)
 	d.withOpens(func(s *openStore, now time.Time) bool {
+		if override == "LOCK" && old == "" && held != lock && s.restarted(q.session, now) {
+			held = "" // (the app forgot the lock it had)
+		}
 		expected := lock
 		if override == "LOCK" && old != "" {
 			expected = old // (unlock and lock again in one call)
@@ -358,6 +400,7 @@ func (d *Drive) wopiOverride(w http.ResponseWriter, r *http.Request, q wopiReque
 			delete(s.Locks, q.session.File)
 		} else {
 			s.Locks[q.session.File] = openLock{Lock: lock, Expires: now.Add(lockFor), App: q.session.App}
+			s.heard[q.session.File] = lock
 		}
 		return true
 	})

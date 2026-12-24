@@ -18,7 +18,7 @@ export interface WatchDeps extends GuardDeps {
   open(onReady: () => void): Duplex;
   waitForIncus(): Promise<void>;
   onInstanceStarted?(name: string): void;
-  /** Before each sweep: `yelan` back on the box's wired interface when its own is gone. */
+  /** Before each sweep: `yelan` back on the box's wired interface when its own is gone or lost its cable to it. */
   homeNetwork?(): Promise<void>;
 }
 
@@ -102,8 +102,8 @@ let shared: Promise<{ deps: WatchDeps; guard: ReturnType<typeof createDefaultRou
 let lanParentCache: { at: number; value: { address: string; gateway?: string } } | undefined;
 
 /**
- * `yelan` follows the box's wired interface when the one it was made on is gone (`home-network.ts`); on a box
- * with `yelan`, every app on it lists only its app network's DNS server (`home-network-dns.ts`).
+ * `yelan` follows the box's wired interface when the one it was made on is gone or the cable moved to another one
+ * (`home-network.ts`); on a box with `yelan`, every app on it lists only its app network's DNS server (`home-network-dns.ts`).
  */
 function homeNetworkCheck(): () => Promise<void> {
   let check: Promise<() => Promise<unknown>> | undefined;
@@ -127,6 +127,7 @@ function homeNetworkCheck(): () => Promise<void> {
           appReconciler().resetCrashLoop(appId);
           appReconciler().request(appId, 'start', 'the home network moved to the wired interface');
         },
+        restartApp: (appId) => appReconciler().request(appId, 'restart', 'the home network moved to the wired interface'),
       });
       return async () => {
         if (await repair.check() !== 'none') await dns.check();

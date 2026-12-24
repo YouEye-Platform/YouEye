@@ -717,59 +717,114 @@ func TestFuseWriterRevoked(t *testing.T) {
 }
 
 // TestFuseWriterCutOff: Drive stops, or ends one computer's connection, in the middle of a save over SMB. smbd closes
-// the file then, as for a client that is done, but nothing of it goes to the app: what was there stays.
+// the file then, as for a client that is done, but nothing of it goes to the app: what was there stays. Each case has a
+// Drive and an app of its own, so that one case's end never stands in for another's.
 func TestFuseWriterCutOff(t *testing.T) {
-	d, _, f, anna, _ := appsDevices(t)
-	running, stop := context.WithCancel(context.Background())
-	defer stop()
-	d.writers.until = running
-	from, in, save := smbSaves(t, d, f, anna)
-	// One connection is ended: its save is cut off, another computer's goes on.
-	cut, other := save(7, "anna.txt", "hal"), save(8, "other.txt", "whole")
-	d.writers.cut(7)
-	if errno := cut.Flush(from(7)); errno == 0 || in("anna.txt") != "the notes of anna" {
-		t.Fatalf("on the ended connection: %v, the app has %q", errno, in("anna.txt"))
+	type drive struct {
+		in   func(string) string
+		save func(string, string) *fuseWriter
+		d    *Drive
+		f    *fakeApps
+		stop context.CancelFunc
 	}
-	if errno := other.Flush(from(8)); errno != 0 || in("other.txt") != "whole" {
-		t.Fatalf("on the other: %v, the app has %q", errno, in("other.txt"))
+	const pid = 9
+	start := func(t *testing.T) drive {
+		d, _, f, anna, _ := appsDevices(t)
+		running, stop := context.WithCancel(context.Background())
+		t.Cleanup(stop)
+		d.writers.until = running
+		from, in, save := smbSaves(t, d, f, anna)
+		return drive{in: in, d: d, f: f, stop: stop, save: func(name, text string) *fuseWriter {
+			h := save(pid, name, text)
+			t.Cleanup(func() { stop(); h.Release(from(pid)) }) // (the stop first: it ends a close that still waits)
+			if h.until.Err() != nil {
+				t.Fatalf("%s counts as cut off before anything ended", name)
+			}
+			return h
+		}}
 	}
-	cut.Release(from(7))
-	other.Release(from(8))
-	// Drive stops: a file only emptied so far, a new one, and one whose send has begun (smbd heard of the stop first).
-	emptied, fresh, begun := save(7, "anna.txt", ""), save(7, "new.txt", "ha"), save(8, "other.txt", "WH")
-	f.hook(func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Method == http.MethodPut {
+	// closed is a close by smbd: its answer has to come within seconds.
+	closed := func(t *testing.T, h *fuseWriter) syscall.Errno {
+		t.Helper()
+		answer := make(chan syscall.Errno, 1)
+		go func() { answer <- h.Flush(context.Background()) }()
+		select {
+		case errno := <-answer:
+			return errno
+		case <-time.After(5 * time.Second):
+			t.Fatal("the close still waits after 5 s")
+			return 0
+		}
+	}
+	kept := func(t *testing.T, s drive, name, want string, errno syscall.Errno) {
+		t.Helper()
+		if errno == 0 || s.in(name) != want {
+			t.Errorf("%s: errno %d, the app has %q; want an error and %q", name, errno, s.in(name), want)
+		}
+	}
+	t.Run("one connection ends", func(t *testing.T) {
+		s := start(t)
+		h := s.save("anna.txt", "hal")
+		s.d.writers.cut(pid)
+		kept(t, s, "anna.txt", "the notes of anna", closed(t, h))
+	})
+	t.Run("another connection ends", func(t *testing.T) {
+		s := start(t)
+		h := s.save("anna.txt", "whole")
+		s.d.writers.cut(pid + 1)
+		if errno := closed(t, h); errno != 0 || s.in("anna.txt") != "whole" {
+			t.Errorf("errno %d, the app has %q", errno, s.in("anna.txt"))
+		}
+	})
+	t.Run("Drive stops: a file only emptied so far", func(t *testing.T) {
+		s := start(t)
+		h := s.save("anna.txt", "")
+		s.stop()
+		kept(t, s, "anna.txt", "the notes of anna", closed(t, h))
+	})
+	t.Run("Drive stops: a new file", func(t *testing.T) {
+		s := start(t)
+		h := s.save("new.txt", "ha")
+		s.stop()
+		kept(t, s, "new.txt", "none", closed(t, h))
+	})
+	t.Run("smbd closes the file just before Drive hears of the stop", func(t *testing.T) {
+		// A machine that stood still until the close no longer waited shows nothing: again then.
+		for range 5 {
+			s := start(t)
+			h := s.save("anna.txt", "")
+			began := time.Now()
+			time.AfterFunc(20*time.Millisecond, s.stop)
+			errno := closed(t, h)
+			if errno == 0 || s.in("anna.txt") != "the notes of anna" {
+				if time.Since(began) >= stopHeard {
+					continue
+				}
+				kept(t, s, "anna.txt", "the notes of anna", errno)
+			}
+			return
+		}
+		t.Error("sent in five tries, each after the whole wait")
+	})
+	t.Run("Drive stops: a send that has begun", func(t *testing.T) {
+		s := start(t)
+		h := s.save("anna.txt", "WH")
+		over := make(chan struct{})
+		defer close(over)
+		s.f.hook(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPut {
+				return false
+			}
 			_, _ = io.Copy(io.Discard, r.Body)
-			stop()
-			<-r.Context().Done()
+			s.stop()
+			select {
+			case <-r.Context().Done():
+			case <-over:
+			}
 			return true
-		}
-		return false
-	}, nil)
-	if errno := begun.Flush(from(8)); errno == 0 || in("other.txt") != "whole" {
-		t.Fatalf("a send that had begun: %v, the app has %q", errno, in("other.txt"))
-	}
-	begun.Release(from(8))
-	f.hook(nil, nil)
-	for h, name := range map[*fuseWriter]string{emptied: "anna.txt", fresh: "new.txt"} {
-		if errno := h.Flush(from(7)); errno == 0 {
-			t.Errorf("%s was saved while Drive stopped", name)
-		}
-		h.Release(from(7))
-	}
-	if in("anna.txt") != "the notes of anna" || in("new.txt") != "none" {
-		t.Fatalf("after the stop: anna.txt %q, new.txt %q", in("anna.txt"), in("new.txt"))
-	}
-	// smbd closes a file for the stop just before Drive hears of it.
-	running, stop = context.WithCancel(context.Background())
-	defer stop()
-	d.writers.until = running
-	early := save(7, "anna.txt", "")
-	defer early.Release(from(7))
-	time.AfterFunc(20*time.Millisecond, stop)
-	if errno := early.Flush(from(7)); errno == 0 || in("anna.txt") != "the notes of anna" {
-		t.Fatalf("closed just before the stop was heard: %v, the app has %q", errno, in("anna.txt"))
-	}
+		}, nil)
+		kept(t, s, "anna.txt", "the notes of anna", closed(t, h))
+	})
 }
 
 // TestFuseMount mounts the apps folder (as root, where /dev/fuse is): a login's folder is its person's alone, files

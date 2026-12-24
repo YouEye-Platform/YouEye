@@ -137,13 +137,14 @@
         "control-panel/public/onboarding-fonts",
         "ui/public/onboarding-fonts",
         "ui/public/fonts/plex",
-        "installer/internal/installer/web/fonts"
+        "installer/internal/installer/web/fonts",
+        "installer/internal/boxscreen/fonts"
       ],
       "upstream": "https://github.com/IBM/plex",
       "version": "71f558992315a12ca1f06a2215d57962a1992162",
       "license": "OFL-1.1",
       "notice": "control-panel/public/onboarding-fonts/LICENSE.txt",
-      "review": "unmodified complete WOFF2 distributions and SHA-256 inventory retained beside assets"
+      "review": "unmodified complete WOFF2 and TTF distributions and SHA-256 inventory retained beside assets"
     },
     {
       "id": "settings-ibm-plex-variable",

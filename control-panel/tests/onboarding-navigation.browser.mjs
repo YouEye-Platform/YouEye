@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { sourceAlias } from "./helpers/source-alias.mjs";
 
 test("rapid navigation cannot save a newly exposed avatar, including reduced motion", {
   skip: process.env.YOUEYE_BROWSER_TEST !== "1", timeout: 60000,
@@ -25,16 +26,15 @@ test("rapid navigation cannot save a newly exposed avatar, including reduced mot
       import {OnboardingClient} from "./control-panel/src/components/onboarding/onboarding-client";
       // The app's layout gives every page its messages; the fixture gives the English ones the same way.
       createRoot(document.getElementById("root")).render(
-        <NextIntlClientProvider locale="en" messages={messages}><OnboardingClient username="fixture"/></NextIntlClientProvider>);
+        <NextIntlClientProvider locale="en" messages={messages}><OnboardingClient name="fixture"/></NextIntlClientProvider>);
     ` },
     bundle: true, platform: "browser", format: "iife", write: false, jsx: "automatic",
     nodePaths: [join(root, "control-panel/node_modules")],
     define: { "process.env.NODE_ENV": '"production"' },
     loader: { ".css": "empty" },
-    plugins: [{
+    plugins: [sourceAlias(() => join(root, "control-panel/src")), {
       name: "fixture-resolution",
       setup(build) {
-        build.onResolve({ filter: /^@\// }, args => ({ path: require.resolve(join(root, "control-panel/src", args.path.slice(2))) }));
         build.onResolve({ filter: /^next\/image$/ }, () => ({ path: "image", namespace: "fixture" }));
         build.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
           contents: 'import React from "react"; export default function Image({unoptimized,...props}) { return <img {...props}/> }',

@@ -132,12 +132,12 @@ func (r Runner) check(ctx context.Context, part Part) (healed bool, err error) {
 			return healed, fmt.Errorf("%s%s is there: a System update's replacement of %s is not committed (youeye update core prune removes what a finished update left)", name, corepart.PreviousSuffix, name)
 		}
 	}
-	// A try cut short left the image it loaded: it goes unless a container uses it.
+	// A try cut short left the image it loaded: it goes unless a container uses it. One that can't be removed now
+	// keeps its name for the next command and holds up nothing.
 	if raw, err := os.ReadFile(corepart.TryImagePath()); err == nil {
 		if err := r.Parts.PruneImage(ctx, strings.TrimSpace(string(raw))); err != nil {
-			return healed, err
-		}
-		if err := os.Remove(corepart.TryImagePath()); err != nil {
+			r.say("the image a cut-short try loaded was not removed: %v", err)
+		} else if err := os.Remove(corepart.TryImagePath()); err != nil {
 			return healed, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -249,6 +249,14 @@ func (r Runner) Try(ctx context.Context, partName, file, expect string, keep boo
 			return errors.Join(err, prune)
 		}
 		return err
+	}
+	// An image that was there already may have gone with another part's commit before it was named: loaded again.
+	if held, err := r.Parts.HasImage(ctx, image.Fingerprint); err != nil {
+		return refuse(err)
+	} else if !held {
+		if image, err = r.Load(ctx, file, expect); err != nil {
+			return err
+		}
 	}
 	if same, err := r.allRun(ctx, part, image); err != nil {
 		return refuse(err)

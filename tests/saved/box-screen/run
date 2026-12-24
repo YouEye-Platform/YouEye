@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# What the box's own screen says: its saved tests (cases.md). From the repository root:
+#   tests/saved/box-screen/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+cd "$top/installer"
+go test ./internal/installer ./internal/boxscreen -count=1 -run 'BoxScreen|ApplianceConsole|LiveWiFi|Page|Sheet'

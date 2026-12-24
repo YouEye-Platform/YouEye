@@ -96,6 +96,8 @@ export const idsOf = (path: string, entry: Pick<Entry, 'id'>): ItemIds | undefin
  * the app has more in it than Drive lists. */
 export interface AppPlace {
   id: string; view: 'files' | 'photos' | 'documents'; kind: 'webdav' | 'tree'; write: boolean; upload: boolean; more?: boolean;
+  /** Some items here could not be read from the app; `entries` has the others. */
+  unread?: boolean;
 }
 export interface Listing {
   path: string; entries: Entry[]; app?: AppPlace;
@@ -143,6 +145,8 @@ export interface Opened {
   /** The app's public address, where its frame's messages come from. */
   origin: string;
   url: string; token?: string; token_ttl?: number; file?: string; message?: MessageContract; write: boolean;
+  /** Which run of Drive opened it: another one answers after Drive was away. */
+  run?: string;
 }
 /** Something another person shares with this one. */
 export interface SharedItem {
@@ -192,7 +196,7 @@ function pathIn(url: string, body: unknown) {
 }
 
 /** timeoutMs gives up a call that has no answer by then (a half-open connection) as a network error. */
-export async function call<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
+export async function call<T>(method: string, path: string, body?: unknown, timeoutMs?: number, readHeaders?: (headers: Headers) => void): Promise<T> {
   let response: Response;
   try {
     response = await fetch(path, {
@@ -211,6 +215,7 @@ export async function call<T>(method: string, path: string, body?: unknown, time
   if (response.status === 401) signInAgain();
   const data = await response.json().catch(() => ({})) as Record<string, unknown>;
   if (!response.ok) throw new DriveError(typeof data.error === 'string' ? data.error : 'other', response.status, { path: pathIn(path, body), ...data });
+  readHeaders?.(response.headers);
   return data as T;
 }
 
@@ -245,7 +250,12 @@ export const api = {
   openIn: (path: string, app: string, mobile: boolean) => call<Opened>('POST', '/api/open', { path, app, mobile }, 60_000),
   /** The person's app for a type: an app's id, "ask", or "" (none picked). */
   openDefault: (type: string, app: string) => call<void>('PUT', '/api/open/default', { type, app }),
-  openAlive: (id: string) => call<void>('POST', `/api/open/${encodeURIComponent(id)}/alive`, undefined, 30_000),
+  /** Answers which run of Drive said so. */
+  openAlive: async (id: string) => {
+    let run = '';
+    await call<void>('POST', `/api/open/${encodeURIComponent(id)}/alive`, undefined, 30_000, headers => { run = headers.get('X-Drive-Run') ?? ''; });
+    return run;
+  },
   signOut: () => call<{ redirect: string }>('POST', '/auth/sign-out'),
 };
 

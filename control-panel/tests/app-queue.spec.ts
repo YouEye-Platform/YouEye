@@ -269,6 +269,7 @@ test('a job that let go of the platform with its own end (an installed app still
     writeRunning(first.id, 0, {});
     writeRunning('job-memos-0000000b', 1, { ifInterrupted: undefined });
     writeRunning('job-memos-0000000c', 2, { ifInterrupted: { state: 'cancelled', message: 'x' } });
+    writeRunning('job-memos-0000000d', 3, { ifInterrupted: { ...end, operationId: 'op-1' } });
     queue.resetAppQueueForTests();
     queue.configureAppQueue({
       directory: jobs, hold: () => admission.holdPlatformLifecycle(journal), backupRunning: () => false,
@@ -279,9 +280,10 @@ test('a job that let go of the platform with its own end (an installed app still
       async run() { throw new Error('a running job never runs again'); },
     });
     await queue.startAppQueue();
-    const [connecting, plain, unknown] = await Promise.all([first.id, 'job-memos-0000000b', 'job-memos-0000000c'].map((id) => queue.waitForAppJob(id)));
+    const [connecting, plain, unknown, updated] = await Promise.all([first.id, 'job-memos-0000000b', 'job-memos-0000000c', 'job-memos-0000000d'].map((id) => queue.waitForAppJob(id)));
     assert.equal(connecting.state, 'done');
     assert.deepEqual(connecting.result, { success: true, message: end.message });
+    assert.deepEqual(updated.result, { success: true, message: end.message, operationId: 'op-1' }, 'an update\'s follower knows it as its own');
     assert.equal(plain.state, 'failed');
     assert.equal(plain.result?.errorCode, 'interrupted');
     assert.match(plain.reason ?? '', /install it again/);
@@ -464,6 +466,46 @@ test('the box\'s own jobs never wait: refused busy with anything ahead, ended bu
     await queue.appQueueIdle();
     assert.equal(queue.appQueueBlockedBy(), null, 'an empty lane is not marked as paused');
     assert.deepEqual(ran, ['immich', 'notes', 'wiki']);
+  }));
+
+test('two background updates in a row: the next one waits behind one that is finished and only waits for its app', () =>
+  world(async ({ ran }) => {
+    const answers = deferred();
+    const finished = deferred();
+    const release = deferred();
+    queue.registerAppJobExecutor('update', {
+      interrupted: 'interrupted',
+      async run(job, context) {
+        ran.push(job.appId);
+        if (job.appId === 'immich') {
+          await release.promise;
+          context.releaseHold?.({ state: 'done', message: 'Update complete' });
+          finished.resolve();
+          await answers.promise;
+        }
+        return { state: 'done' };
+      },
+    });
+    await queue.startAppQueue();
+    const update = (appId: string) => queue.enqueueAppJob({ kind: 'update', appId, name: appId, origin: 'background', request: {} }).job;
+    try {
+      const first = update('immich');
+      await until(() => ran.includes('immich'), 'the first update runs');
+      assert.throws(() => update('notes'), /busy/, 'an update that still works is ahead');
+      release.resolve();
+      await finished.promise;
+      const second = update('notes');
+      assert.equal(second.state, 'waiting');
+      assert.deepEqual(ran, ['immich'], 'one job at a time still');
+      assert.throws(() => update('wiki'), /busy/, 'a waiting job is ahead');
+      answers.resolve();
+      assert.equal((await queue.waitForAppJob(first.id)).state, 'done');
+      assert.equal((await queue.waitForAppJob(second.id)).state, 'done');
+      assert.deepEqual(ran, ['immich', 'notes']);
+    } finally {
+      release.resolve();
+      answers.resolve();
+    }
   }));
 
 test('the gap also follows a job asked for only after the last one ended (the night\'s updates, one by one)', () =>

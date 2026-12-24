@@ -9,10 +9,13 @@ import (
 	"github.com/youeye-platform/YouEye/installer/internal/installer/theme"
 )
 
-type completeModel struct{ width, height int }
+type completeModel struct {
+	width, height int
+	offline       bool // the installer carried the whole release
+}
 
-func newCompleteModel() completeModel     { return completeModel{} }
-func (model completeModel) Init() tea.Cmd { return nil }
+func newCompleteModel(offline bool) completeModel { return completeModel{offline: offline} }
+func (model completeModel) Init() tea.Cmd         { return nil }
 func (model completeModel) Update(message tea.Msg) (completeModel, tea.Cmd) {
 	if size, ok := message.(tea.WindowSizeMsg); ok {
 		model.width, model.height = size.Width, size.Height
@@ -20,6 +23,10 @@ func (model completeModel) Update(message tea.Msg) (completeModel, tea.Cmd) {
 	return model, nil
 }
 func (model completeModel) View() string {
+	first := []string{"The first start downloads the rest of YouEye and says on", "its screen when it is ready."}
+	if model.offline {
+		first = []string{"The first start sets YouEye up and says on its screen when", "it is ready."}
+	}
 	rows := []string{
 		theme.Done.Render("YouEye installed"),
 		"",
@@ -29,8 +36,8 @@ func (model completeModel) View() string {
 		theme.Title.Render("Remove the USB stick or press Enter:"),
 		theme.Title.Render("the machine turns off."),
 		"",
-		theme.Dim.Render("First boot installs the exact platform release set."),
-		theme.Dim.Render("Web setup appears only after durable health checks pass."),
+		theme.Dim.Render(first[0]),
+		theme.Dim.Render(first[1]),
 		theme.Dim.Render("The owner and admins sign in on the console (Ctrl+Alt+F2)"),
 		theme.Dim.Render("with their YouEye ID password. Root is for emergencies and"),
 		theme.Dim.Render("stays locked unless you set a root password."),

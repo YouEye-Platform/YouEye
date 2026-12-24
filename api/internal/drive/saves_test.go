@@ -727,7 +727,7 @@ func TestSearchAndSaveInTurn(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		d.shares.follow(annaID, map[string][]string{id: {"Backup/Budget.docx"}})
+		d.shares.follow(annaID, time.Now(), map[string][]string{id: {"Backup/Budget.docx"}})
 	}()
 	select {
 	case <-done:

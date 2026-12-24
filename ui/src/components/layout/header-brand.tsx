@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useTranslations } from "next-intl";
+import { headerTitle } from "@youeye/branding/page-title";
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
 import { SiteName } from "./site-name";
 import { subscribeAppearanceChanges } from "@youeye/branding/appearance-events";
@@ -13,7 +15,9 @@ export interface HeaderBranding {
 
 /** Re-read the acting user's title after saves and when returning to an open tab. */
 export function HeaderBrand({ initial }: { initial: HeaderBranding }) {
+  const t = useTranslations("shell");
   const [branding, setBranding] = useState(initial);
+  const title = headerTitle(branding.site_name, branding.site_name_style, t("home"));
   useEffect(() => {
     let active = true;
     let request = 0;
@@ -32,6 +36,6 @@ export function HeaderBrand({ initial }: { initial: HeaderBranding }) {
   }, [initial]);
   return <>
     {branding.logo_url && <img src={branding.logo_url} alt="" className="w-6 h-6 object-contain" />}
-    <SiteName name={branding.site_name} style={branding.site_name_style} />
+    <SiteName name={title.name} style={title.style} onPage />
   </>;
 }

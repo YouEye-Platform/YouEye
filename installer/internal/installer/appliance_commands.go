@@ -41,9 +41,13 @@ type applianceImageAssets struct {
 	ImageVersion    string
 	TransactionID   string
 	WiFiPath        string
-	Network         applianceAnswerNetwork
-	AnswerPath      string
-	AuthorizedKeys  []string
+	// AnyWiredPort: nobody chose a port, so the box uses whichever wired port
+	// has the cable; WiredPort is the one that has it now ("" when none has).
+	AnyWiredPort   bool
+	WiredPort      string
+	Network        applianceAnswerNetwork
+	AnswerPath     string
+	AuthorizedKeys []string
 	// OfflineDir: the offline installer's verified bundle, copied to State
 	// (empty for an ordinary installer).
 	OfflineDir string
@@ -376,7 +380,9 @@ adapter_mac="$8"
 answer="$9"
 shift 9
 wifi_path="$1"
-shift
+any_port="$2"
+wired_port="$3"
+shift 3
 
 install -d -m 0700 "$state_root/installer" "$state_root/bootstrap" "$state_root/root/.ssh"
 if [ -n "$wifi_path" ]; then
@@ -401,6 +407,10 @@ chmod 0644 "$state_root/etc/hostid"
 network_match='Name=en* eth*'
 if [ -n "$adapter_mac" ]; then
   network_match="MACAddress=$adapter_mac"
+fi
+if [ -n "$any_port" ]; then
+  if [ -n "$wired_port" ]; then network_match="Name=$wired_port"; fi
+  install -m 0600 /dev/null "$state_root/bootstrap/wired-any-port"
 fi
 if [ "$network_mode" = static ]; then
   cat > "$state_root/etc/systemd/network/20-youeye.network" <<EOF
@@ -493,12 +503,16 @@ fi`
 	if mode == "" {
 		mode = "dhcp"
 	}
+	anyPort := ""
+	if assets.AnyWiredPort {
+		anyPort = "1"
+	}
 	args := []string{
 		"-c", script, "youeye-state-init", systemMount, stateMount,
 		assets.ManifestPath, mode,
 		assets.Network.Address, assets.Network.Gateway, assets.Network.DNS,
 		assets.Network.AdapterMAC,
-		assets.AnswerPath, assets.WiFiPath,
+		assets.AnswerPath, assets.WiFiPath, anyPort, assets.WiredPort,
 	}
 	return append(args, assets.AuthorizedKeys...)
 }

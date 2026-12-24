@@ -16,6 +16,8 @@
     "./fonts": "./lib/fonts.ts",
     "./coverage": "./lib/coverage.ts",
     "./appearance": "./appearance.ts",
+    "./page-title": "./page-title.ts",
+    "./title-ink": "./title-ink.ts",
     "./appearance-events": "./appearance-events.ts",
     "./server": "./server.ts"
   },

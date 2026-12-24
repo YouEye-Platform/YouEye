@@ -78,6 +78,10 @@ export function AppAccessSettings({ appId, appName, again = 0, onSignInChanged }
   const form = useRef({ data, draft });
   // Saves of who may enter that failed, and that the box may still have made (`entryChoices`, the last one last).
   const saves = useRef<string[]>([]);
+  // The revision each change was sent for: the box makes none for an older one than it has.
+  const sentFor = useRef(new Map<string, number>());
+  // The revision with which the form last showed somebody else's choice instead of this person's.
+  const theirs = useRef(0);
   useEffect(() => { form.current = { data, draft }; }, [data, draft]);
   // Who may enter, once saved, is not taken back by the box: what differs later is somebody else's change.
   const onceMade = (made: (now: AccessData) => boolean) => {
@@ -87,6 +91,8 @@ export function AppAccessSettings({ appId, appName, again = 0, onSignInChanged }
   // What the box has now; choices not saved yet stay, unless somebody else changed who may enter.
   const take = (current: AccessData) => {
     const next = accessAfterPowerChange(form.current, current, saves.current);
+    const shown = form.current.data?.policy;
+    if (shown && current.policy && current.policy.revision > shown.revision && next.draft === current.policy) theirs.current = current.policy.revision;
     // (Each was for the revision shown then: past it, none can be made any more.)
     if ((current.policy?.revision ?? 0) > (form.current.data?.policy?.revision ?? 0)) saves.current = [];
     form.current = next;
@@ -101,6 +107,9 @@ export function AppAccessSettings({ appId, appName, again = 0, onSignInChanged }
       if (!form.current.data) setLoadError('');
       take(current);
       change.seen(current);
+      sentFor.current.forEach((revision, key) => {
+        if ((current.policy?.revision ?? 0) > revision) change.tooLate(key, key === 'save' && theirs.current > revision);
+      });
     }).catch(err => { if (read.failed() && !form.current.data) setLoadError(err.message); });
   };
   useEffect(() => { void readAgain(); }, [url, again, reads]);
@@ -122,6 +131,7 @@ export function AppAccessSettings({ appId, appName, again = 0, onSignInChanged }
     const key = disposition ? `aside ${disposition}` : 'save';
     setSaving(true); setLoadError('');
     change.begin(key);
+    sentFor.current.set(key, data.policy.revision);
     let response: Response | null = null;
     try {
       response = await authenticatedFetch(url, {
@@ -156,6 +166,7 @@ export function AppAccessSettings({ appId, appName, again = 0, onSignInChanged }
       const result = await putOnlyUsers({
         load,
         put: async (body) => {
+          sentFor.current.set('onlyUsers', body.expectedRevision);
           response = await authenticatedFetch(url, {
             method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
           });
@@ -290,7 +301,9 @@ export function AppAccessSettings({ appId, appName, again = 0, onSignInChanged }
             <span className="font-medium">{translateInterface("m7e00070b3601")}</span>
             <select className={selectClass} value={draft.ownerId}
               disabled={saving} onChange={event => setDraft({ ...draft, ownerId: event.target.value })}>
-              {data.users.filter(user => user.active).map(user => <option key={user.id} value={user.id}>{user.label} ({user.username})</option>)}
+              {/* The owner it has is there also when deactivated, so the list never shows somebody else as chosen. */}
+              {data.users.filter(user => user.active || user.id === data.policy?.ownerId || user.id === draft.ownerId).map(user =>
+                <option key={user.id} value={user.id}>{user.label} ({user.username}){user.active ? '' : translateInterface("m78a523a3e0ab")}</option>)}
             </select>
           </label>
         </div>

@@ -10,7 +10,8 @@ top=$(git -C "$here" rev-parse --show-toplevel)
 cd "$top/control-panel"
 CONTROL_PANEL_ROOT=$PWD node --import tsx --test tests/setup-starter-apps.test.ts tests/setup-app-picks.spec.ts \
   tests/setup-app-picker.spec.ts tests/setup-install-next.spec.ts tests/setup-host-paths.spec.ts \
-  tests/setup-complete-handoff.spec.ts tests/ui-install-queue.spec.ts
+  tests/setup-complete-handoff.spec.ts tests/ui-install-queue.spec.ts tests/setup-restore-route.spec.ts \
+  tests/check-starter-apps.test.ts
 
 cd "$top/ui"
 node --import tsx --test tests/install-queue-row.spec.ts tests/phone-home-layout.spec.ts

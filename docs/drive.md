@@ -264,11 +264,20 @@ still theirs, and counts on their limit. There are no links for people outside.
   change Drive did not make itself (the owner's, over SMB), Drive looks for the mark in the owner's Home: at most once
   in 5 minutes for each owner, up to 200,000 files and folders, never through a link. Until it is found the share is
   not served.
-- **When it is not found** the owner sees it in Shared by me as Not found, with Stop sharing. If something else has its
-  name now, the page offers to share that instead: some programs save by putting a new file in the old one's place.
-  When that goes through Drive (a rename over the shared file, over WebDAV or by someone in a shared folder), the new
-  file gets the mark and stays shared. The owner's saves over SMB go past Drive, and a program that first renames its
-  old file away takes the mark with it: the new file has none then.
+- **When it is not found** the owner sees it in Shared by me as Not found, with Stop sharing, and Shared by me carries a
+  count of such shares until each is shared again or stopped. If something else has its name now, that file says **No
+  longer shared** in Home, with **Share again** there and in Shared by me: the same people and levels, for what is there
+  now.
+- **When the owner saves it from a computer** it stays shared. Many programs save by putting a new file in the old one's
+  place: they rename the old file away or delete it, then give a new one its name. Over the shared file itself
+  (WebDAV, someone in a shared folder) Drive makes that rename and gives the new file the mark. The owner's saves over
+  SMB go past Drive, so it watches the folders shared files are in (inotify, `shares_watch.go`; at most 1,000 folders).
+  The new file takes over the share, and the old one loses its mark, only when Drive saw both steps: the file with the
+  mark went from its name, renamed or deleted from a computer, and within a minute a regular file of the owner's with
+  no share of its own came to the same name in the same folder. In every other case nothing is attached, and the file
+  is one that says No longer shared: a name that comes back later, a link or a folder, someone else's file, something
+  the owner renamed or put in the trash on Drive's pages, a save made while Drive wasn't running, or more changes at
+  once than the kernel reports. A recipient's save holds the share by itself ([Shared with me](#shared-with-me)).
 - **Two items with one mark** (a copy made with its attributes): the one at the recorded path is served until a search
   meets the other. From then on neither is, until one of them is gone. While a program that saves has the shared file
   renamed away, no search takes a copy for it.
@@ -376,7 +385,8 @@ own volume's, a shared folder its owner's Home's.
 extended attributes). An app has nowhere for them, so under Apps they are kept in memory only, and the small files the
 Finder and Windows leave in folders (`._*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`) are refused there.
 
-**WebDAV** shows the same four folders at `/dav/`. The addresses from before (`/dav/home/…`, `/dav/apps/…` and each
+**WebDAV** shows the same four folders at `/dav/`. Their names, those of Library folders, people and apps, are found
+in either way of writing an accent (one character, or a letter and an accent after it, as Macs write them). The addresses from before (`/dav/home/…`, `/dav/apps/…` and each
 shared folder without kinds) still answer and are not listed. A move between two disks (Home and the Library, or
 someone else's Home) is answered 502, so the client copies and deletes instead; a move or copy onto a folder that
 holds the source, or into the source, is refused (403).
@@ -406,7 +416,9 @@ The disk is announced over `_adisk._tcp` only while Drive serves Time Machine.
 Each person with Drive access has their own Incus volume, `ye-timemachine-<person>`, made on the storage location their
 Home is on (`lib/drive/time-machine.ts`). Its size is the limit (a refquota on ZFS), and Drive mounts it at
 `/drive/timemachine/<person>`. A Mac sees what is really free there: the rest of the limit, or less when the box is
-fuller. It fills that space before it deletes old backups, so Settings says when the limits on one storage location are together more than is free there. Only that person's device logins get the `Time Machine` share, over SMB: it is never in
+fuller. It fills that space before it deletes old backups, so Settings says when the limits on one storage location are
+together more than is free there, or, where [older versions](#older-versions) are kept, would leave less than the 10 % free
+below which those pause. Only that person's device logins get the `Time Machine` share, over SMB: it is never in
 Drive's pages or WebDAV, has no older versions and is in no box backup. An admin sees the space each one uses.
 
 - **Another limit** resizes the disks of the people who can use Drive. A limit under what one of them holds is refused. A disk whose size could not be
@@ -453,7 +465,11 @@ confirmation page) while that session is live, and the dashboard when it has alr
 and the apps that use those folders: nothing else, admins included (Drive has no admin view of files or shares; admins
 see only space, in Settings → Drive). Paths are `/<root>/<path>`, where the root is `home`, a Library folder's id or a
 shared folder's name; a shared item is `/with-me/<share id>/<name>[/<path>]`. Names that
-start with `.` are hidden, and Drive's own folder in each root (`.youeye-drive`: the trash and uploads in progress) is
+start with `.` are hidden (in an app whose files go by their names they are shown, [Names](#apps-own-files)). So is what
+programs leave beside files: `.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini` and Office's lock files (`~$…`). Those are
+in no list, search or Recent, but still there over SMB and WebDAV, where Office needs its lock files; they count in the
+space used and go along when their folder is moved, deleted or restored, and a folder that holds nothing else is shown
+as empty. Drive's own folder in each root (`.youeye-drive`: the trash and uploads in progress) is
 never listed or reached.
 
 | Page | Address | What |
@@ -509,9 +525,13 @@ The names are kept in memory, one index per Home and per shared folder (`api/int
   one at a time. Drive's own changes (pages, WebDAV, Shared with me over SMB, files saved from apps) are in it at once;
   what is saved over SMB or by an app shows after the next reading. While a first reading runs, or a large folder that was
   just moved in is still being read, `partial` is true and the page says that results may be missing.
+- A repeated reading doesn't keep a quiet disk awake while the file system still has the folders in its memory: with
+  100,000 files in a Home it read nothing from the disk and took about 0.9 s of processor time (measured over 48 minutes
+  with the reading and 48 without). The second reading after the files arrived still read about 9 MB. When there is too
+  little memory for them, expect the disk to be read again.
 - A disk that doesn't answer holds up only its own folders: after 30 seconds the next one is read beside it, and after 3
   seconds a search is answered without it (`partial`). Starred shows what is on it as last known.
-- Left out: names that start with `.`, links, pipes and the like, and other file systems. A folder whose storage goes
+- Left out: names that start with `.`, what programs leave beside files (`Thumbs.db`, `~$plan.docx`), links, pipes and the like, and other file systems. A folder whose storage goes
   away keeps its names, which nobody is shown until it is back.
 - At most 1,000,000 names a box (about 85 MB). Beyond that a reading stops with the names it has, and Drive logs it once.
 
@@ -566,21 +586,26 @@ key's hash from the file, so the list of people is always today's. The dashboard
 - **The app drawer.** `platform-drive` ("Drive", `/icons/drive.svg`, opening Drive's address in the same tab) is in
   the drawer, All apps and their search for a person on the list. Unlike Market and Settings it shows in All apps
   and counts there; it can be pinned, and a pin of Drive on a box that no longer has Drive is skipped.
-- **The widget** and `GET /api/v1/drive` show Drive only for a person on the list, with Drive's icon.
+- **The widget** and `GET /api/v1/drive` show Drive only for a person on the list, with Drive's icon. The widget asks
+  for the address at every refresh: once an app holds `drive.<domain>` it has no link and asks that app nothing.
 
 ### The icon
 
-Drive's icon is `packages/branding/icons/drive.svg` (in the YouEye brand's frame and colours).
+Drive's icon is `packages/branding/icons/drive.svg`: a plain blue folder with no frame, so it stands on whatever is
+behind it.
 `node ui/scripts/render-drive-icons.mjs` renders from it `control-panel/public/icons/drive/icon-192.png`,
-`icon-512.png`, `maskable-512.png` (the frame fills the square, the glyph inside the maskable safe zone) and
-`apple-180.png` (full square, no transparency), and copies it to `ui/public/icons/drive.svg`; all are committed.
+`icon-512.png` (transparent around the folder), `maskable-512.png` and `apple-180.png` (the folder on white, inside
+the maskable safe zone), and copies it to `ui/public/icons/drive.svg`; all are committed.
 `--check` renders again and fails when a committed file differs (a ui test runs it). A new icon is that one SVG and
 its renders.
 
 **Viewing files.** Switch between the list and grid in the folder bar. Drive remembers the choice on this device.
 Only visible tiles request pictures or video frames. Open a photo, video, song or text file to view it full screen.
 The arrow buttons, keyboard arrows and swipes move through supported files in the order shown. Double-tap or pinch
-to zoom a photo and drag to pan. Text previews read and show up to the first 1 MiB. The viewer includes Download and the
+to zoom a photo and drag to pan. Text previews read and show up to the first 1 MiB. A text is read as its mark says
+(UTF-8 or UTF-16), else as UTF-8 when it is that, else with the old Windows letters: Cyrillic (windows-1251) on a
+Russian page, Western (windows-1252) on the others. The choice under the text reads the file on screen another way;
+nothing is written, and Download gives the file as it is. The viewer includes Download and the
 file menu. Video playback depends on the browser’s codecs. If a video cannot play, download it to open elsewhere.
 
 **Music.** Opening a track queues the folder’s audio in the displayed order. Close the viewer to keep listening
@@ -724,6 +749,13 @@ Drive's control API listens on port 8091, which only `youeye-control` reaches, a
 `control-token`: `GET /internal/v1/status`, `POST /internal/v1/reload`, `GET|POST /internal/v1/people/<person>/devices`,
 `DELETE /internal/v1/people/<person>/devices[/<device>]`.
 
+**Refusals.** A refused change answers `{error, code}`: `error` is English, for logs and older readers, and `code` says
+why. The pages show the code's sentence in the person's language (`driveRefusals` in `control-panel/messages/`, the
+codes in `lib/drive/refusals.ts`), never `error`. Drive's control API sends `password_limit` (409), `bad_name` (400),
+`setting_up` and `no_such_password` (404) and `not_saved` (500), which the Control Panel passes on; the others are the
+Control Panel's own. Without a code, or with one the page doesn't know, it says only what didn't work. A new refusal
+needs its code in `refusals.ts` and its sentence in all five languages.
+
 ## Older versions
 
 Drive keeps older versions of the Homes and shared folders as Incus snapshots of their volumes, so a file changed or
@@ -853,8 +885,13 @@ app it was made for. When the app publishes proof keys, its calls must be signed
 so people who have it in the Library, or shared from someone's Home, edit it together in the same app. A lock lasts 30 minutes unless it is
 renewed; a save under another lock is refused (409), and so is one by a link or by messages while an office app has
 the file locked (`open_in_office`). It takes the right to change the file (401 without), and ends when nobody who has the
-file open in that app may change it any more (their share ended, or is to look at only). No other app can reach the doorway, and an older Drive that doesn't know of it
-answers nothing there.
+file open in that app may change it any more (their share ended, or is to look at only). It stays while only the file's
+name is missing, in a folder that is there and may be changed: another program may be putting a new version in its place.
+No other app can reach the doorway, and an older Drive that doesn't know of it
+answers nothing there. An office app that was started again doesn't know its lock's name any more: it may take the lock
+with a new one, when no one else has the file open for writing in it and the old name was not used since Drive's own
+start. So after both were restarted the document can be changed again. Two people who had it open together wait until the
+old lock runs out.
 
 **Links.** `${open.read}` and `${open.save}` are `https://drive.<domain>/open/<token>/file`: GET (with ranges) and
 HEAD read it, PUT saves it, only when the app declares `write` and the person may change the file. Only the app's
@@ -868,6 +905,18 @@ written asks first, and still sends them when they are under 60 kB. A file that 
 that takes it as text. If the file changed elsewhere in the meantime, saving stops and the page offers the person's
 own version as a download and the file to open again. A save that could not be sent for 15 seconds is still tried
 every five, and the page offers that download meanwhile.
+
+**When Drive was away** (a System update starts it again, often together with the office app) the page brings the
+document back (`reopen.ts`). An office app that says it could not get the file (`Action_Load_Resp` with
+`success: false`, as Collabora does) is opened again in a fresh frame once Drive answers, under the same token. Drive
+answers the page before the app's doorway to it is set up (in a System update up to a minute earlier), so an app that
+still can't get the file, says nothing for 15 seconds because it isn't there yet, or starts and doesn't say within a
+minute whether it has the file, is tried again with growing pauses, eight times at most; once it says that it has the
+file, nothing more is tried. That happens by itself once for an open document; when the app gives up another time, the
+page says so, with **Open again**. An app that never says whether it has the file (ONLYOFFICE) is not opened again by itself: after Drive
+was away the page shows a line with **Open again**. Each answer to the page's "still open" names the run of Drive that
+gave it (`X-Drive-Run`), which is how the page knows. An app that still works is left alone, since it holds what was
+typed; what it holds is also there when the person presses **Open again**.
 
 **The page's rules** (CSP) let it show and send forms to the web addresses of the person's apps only, and show
 YouEye ID (an app behind the YouEye sign-in goes through it on a first visit). A page that was open before an app
@@ -911,7 +960,13 @@ delete or an open by name over WebDAV or SMB is of the item that was shown. The 
 `tree` app goes to no other item for an hour (unless the person puts a new file there under it). Drive remembers this in
 memory, for a folder that was looked into in the last 24 hours, and for the 4,096 folders and 200,000 names looked into
 last. In the pages, renaming an item to its own name in the app takes the number away, once no other item goes by that
-name; over WebDAV and SMB the item answers to its own name as well, so a client may hear that the name exists. Drive's
+name; over WebDAV and SMB the item answers to its own name as well, so a client may hear that the name exists. In an app
+whose files go by their names (`webdav`) a name that starts with a dot is shown and used as it is, on the pages, over
+WebDAV and SMB and in zips, so a mirror tool finds the `.config` it put there. Copied to Home on the pages, where such
+names are hidden, it becomes `_.config`; a copy over WebDAV or SMB keeps its name. The titles in a `tree` app are not file names: a leading dot is shown as `_.` there, as
+are Drive's own names (`.youeye-drive`, `.zfs`) in every app. Drive still has to change a name with a dot or space at
+its end, one with `\`, and one of two that differ only in capitals: a tool that mirrors a folder into an app must not
+meet those. Drive's
 pages also send each item's `id` (what the app knows it by) with its path: Drive takes the item with that id in that
 folder, by whatever name it has now, or answers `not_found`.
 
@@ -946,7 +1001,7 @@ there replaces it in the app itself (`Overwrite: T`), over Drive's WebDAV and ov
 new one is, and the app keeps what it keeps of it (Nextcloud a version). A copy or move onto a folder in an app, or of
 a folder onto a file there, first renames the old one to "<name> (replaced xxxxxxxx)" beside it: it is deleted once the
 new one is whole, and gets its name back when that fails. (One that the app then won't delete or rename stays there
-under that name.) A file shown under another name (a leading `.` shown as `_`) is written under its real name (a folder
+under that name.) A file shown under another name (a number after it, say) is written under its real name (a folder
 that replaces one gets the shown name), and a name that Drive would show changed is written as the person gave it. Over
 SMB only an empty folder can be removed as a folder (what a client deletes in it first goes to the app's trash file by
 file).
@@ -966,8 +1021,10 @@ answers an error, never a hung client); the upload at a close goes on while it m
 as Apps, where what a computer keeps beside a file is held in memory only. A new file is in the app once it is closed:
 until then its name shows it as it is so far, but it can't be renamed or opened a second time, and its folder can't be
 removed. A file deleted while it is open for writing stays deleted, whatever is still written to it, and one that a
-rename puts another file over is gone the same way. When another computer of the same person did that, a save of it
-answers an error. The unlisted `apps` share's path is `/drive/apps/%U`, for the device logins of people with any app's
+rename puts another file over is gone the same way; a file renamed or moved meanwhile is saved under its new name. That
+holds whoever of the person's doors does it (another computer, WebDAV, the pages), also for a folder the file is in.
+When it wasn't the computer that has the file open, a save of a deleted one answers an error. In the moment a file is
+written or sent to the app, the others are told that it is busy (`in_use`, 423; EBUSY over SMB). The unlisted `apps` share's path is `/drive/apps/%U`, for the device logins of people with any app's
 files; it stores no extended attributes or DOS attributes, and its locks are Samba's alone. Drive mounts it when it
 starts and checks it every 30 seconds (so `/dev/fuse` added to a running Drive is used within half a minute); without
 `/dev/fuse` Drive runs with no Apps over SMB, and the pages and WebDAV still show the apps. At a stop Drive lets the
@@ -984,8 +1041,8 @@ again once.
 **Caching and limits.** A door's answer is kept in memory for 5 minutes (a state without a key for 30 seconds, so a
 key added shows soon; a door that can't be reached for 5 seconds); Drive asks the door one question per person and app
 at a time, and a request waits for it only as long as its own limit (then `busy`). A listing is used for 60 seconds
-and stays in memory for the sizes the next one takes from it: the 4,096 listings and 200,000 items used last, those older
-than two days going when another folder is looked into. A change made through Drive drops it at once, and a listing or
+and leaves memory within a minute after that; only the sizes Drive had to ask for stay, for the next one to take from it,
+up to two days. All of them together hold at most 4,096 listings, 200,000 items and about 32 MB, those used last. A change made through Drive drops it at once, and a listing or
 answer fetched while a change or a reload happened is used once and not kept. A config reload that no longer lets the person see an app (removed, disabled, no longer
 admitted, the app removed) drops both at once for new requests (a file already open finishes), and their SMB folder
 goes. Each call to an app ends within 30 seconds; a download ends when nothing arrives for a minute, and an upload
@@ -997,7 +1054,10 @@ folder opens after about 20 with the sizes told by then, and the others come int
 list is read again, only new and changed files are asked for (by the declared `changed`; without one, every file is,
 and shows the size known before until then). A list that is longer says so: the pages show what is there with "<app>
 has more here than Drive shows" and the way to the app, and a zip or a copy of the whole folder is refused
-(`app_too_many`), never made of a part. WebDAV and SMB have no way to say so: a folder shows its first 10,000 items
+(`app_too_many`), never made of a part. When a WebDAV app gives some items of a folder and says of others that it can't,
+the pages show those it gave with a line that some could not be read, WebDAV and SMB list them, and a zip, copy or move
+of the whole folder is refused (`app_unread`); one that says nothing of the folder itself is an error, never an empty
+folder. WebDAV and SMB have no way to say so: a folder shows its first 10,000 items
 there, and a WebDAV listing of a whole tree at once (`Depth: infinity`) shows a folder inside it that can't be read now
 as empty (asked for itself, it answers an error). So nothing that deletes what it no longer finds, such as a mirror or
 two-way sync, should run on the apps folder of a library that big. A zip whose file is cut off on the way breaks, so
@@ -1005,7 +1065,9 @@ the browser says that it failed. (An app's declaration should give `size` or `st
 until a download tells it, kept for 60 seconds: the pages show no size and send the whole file, so a player's next
 request gets its part; a WebDAV listing shows 0 and a `GET` learns it; over SMB a listing shows 0 and opening the file
 learns it; a file whose download tells no size answers an error over WebDAV and SMB, never an empty file. A download
-that tells neither its length nor its end and stops before the size listed is an error everywhere.) The rest of a
+that tells neither its length nor its end and stops before the size listed is an error everywhere. With no size listed
+either, nobody can tell whether it is whole: the browser downloads it, but it is not copied or moved to Home, nor put in
+a zip, `app_no_size`.) The rest of a
 download that broke off (`If-Range`) is given only when the app says that the file is still the same; else the whole
 file is. The size a download tells is the file's: when a file changed in the app since it was listed, the open file has
 its new size, and its folder is read again. Several requests for one listing at the same time are one call to the app.

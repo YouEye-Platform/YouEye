@@ -8,7 +8,8 @@ import test from 'node:test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { driveAppIcon } from '../src/lib/drive/keeper';
-import { backupRooms, openerRow, sharedFolderRows } from '../src/lib/drive/service';
+import { tightRoom } from '../src/lib/drive/backup-room';
+import { backupRooms, openerRow, sharedFolderRows, versionPools } from '../src/lib/drive/service';
 import { driveIcon } from '../src/lib/drive/config';
 
 const ROOT = join(import.meta.dirname, '..');
@@ -186,6 +187,38 @@ test('Connect shows each platform its address and offers Time Machine only on a 
 test('Time Machine\'s space is counted per storage location: a disk\'s own, or the one a new disk would be made on', () => {
   const homes = [{ person: 'anna', pool: 'default' }, { person: 'ben', pool: 'big' }, { person: 'carl', pool: 'default' }, { person: 'dora', pool: 'away' }];
   const disks = [{ person: 'carl', pool: 'big', used: 40 }, { person: 'gone', pool: 'big', used: 7 }];
-  assert.deepEqual(backupRooms(['anna', 'ben', 'carl', 'dora', 'new'], homes, disks, new Map([['default', 500], ['big', 8000]])),
-    [{ people: 1, used: 0, free: 500 }, { people: 2, used: 40, free: 8000 }]);
+  const space = new Map([['default', { free: 500, size: 900 }], ['big', { free: 8000, size: null }]]);
+  assert.deepEqual(backupRooms(['anna', 'ben', 'carl', 'dora', 'new'], homes, disks, space, new Set(['default'])),
+    [{ people: 1, used: 0, free: 500, size: 900, versions: true }, { people: 2, used: 40, free: 8000, size: null, versions: false }]);
+});
+
+test('Time Machine\'s limits leave room for older versions, where those are kept', () => {
+  const GB = 1e9;
+  const room = { people: 2, used: 0, free: 700 * GB, size: 1000 * GB, versions: true };
+  // 1 TB with 700 GB free: more than is free; 60 GB left of the 100 GB older versions need; 200 GB left.
+  assert.deepEqual(tightRoom([room], 500 * GB), { free: 700 * GB, pausesVersions: true });
+  assert.deepEqual(tightRoom([room], 320 * GB), { free: 700 * GB, pausesVersions: true });
+  assert.equal(tightRoom([room], 250 * GB), null);
+  assert.equal(tightRoom([room], 300 * GB), null);
+  // What the disks take now is not free, and part of their limit.
+  assert.equal(tightRoom([{ ...room, used: 50 * GB }], 320 * GB), null);
+  // No older versions there, or its size isn't known: only what doesn't fit at all.
+  for (const other of [{ ...room, versions: false }, { ...room, size: null }]) {
+    assert.deepEqual(tightRoom([other], 500 * GB), { free: 700 * GB, pausesVersions: false });
+    assert.equal(tightRoom([other], 320 * GB), null);
+  }
+  // Two locations: the free space of the fullest tight one, and older versions paused on either.
+  assert.deepEqual(tightRoom([room, { ...room, free: 600 * GB, versions: false }], 320 * GB), { free: 600 * GB, pausesVersions: true });
+  assert.equal(tightRoom([], 500 * GB), null);
+});
+
+test('where older versions are kept: the Homes\' and the spaces\' storage, as they are on, where it can', () => {
+  const homes = [{ pool: 'default' }];
+  const shared = [{ group: 'photos', pool: 'big' }, { group: 'movies', pool: 'slow' }, { group: 'photos', pool: 'plain' }];
+  const row = (group: string, on: boolean) => ({ group, on, chosen: null, defaultOn: true, bytes: 0 });
+  const kept = (on: boolean, available = true) => ({ available, homes: { on, chosen: null, bytes: 0 }, spaces: [row('photos', true), row('movies', false)] });
+  const state = { pools: { plain: { notZfs: true as const } } };
+  assert.deepEqual([...versionPools(kept(true), homes, shared, state)], ['default', 'big']);
+  assert.deepEqual([...versionPools(kept(false), homes, shared, state)], ['big']);
+  assert.deepEqual([...versionPools(kept(true, false), homes, shared, state)], ['big']);
 });

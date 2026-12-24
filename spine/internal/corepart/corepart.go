@@ -12,10 +12,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/youeye-platform/YouEye/spine/internal/logging"
 )
 
 const (
@@ -542,7 +545,7 @@ func (p Parts) Restore(ctx context.Context, name string, start bool) error {
 }
 
 // Commit removes the old container a replacement kept, and its image when no container uses it any more. Nothing
-// pending is no error.
+// pending is no error, and neither is an image that stays: the replacement is finished once the old container is gone.
 func (p Parts) Commit(ctx context.Context, name string) error {
 	previous := name + PreviousSuffix
 	instance, found, err := p.Inspect(ctx, previous)
@@ -557,26 +560,83 @@ func (p Parts) Commit(ctx context.Context, name string) error {
 	if err := p.API.Do(ctx, "DELETE", instancePath(previous), nil); err != nil && !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("remove %s: %w", previous, err)
 	}
-	return p.PruneImage(ctx, instance.Config["volatile.base_image"])
+	p.tidyImage(ctx, name, instance.Config["volatile.base_image"])
+	return nil
 }
 
-// PruneImage removes an image no container uses (the image of a committed -previous container). An image a
-// container, a snapshot or anything else still names stays.
+// tidyImage is PruneImage once the part itself is settled: an image that could not be removed only takes space, so
+// it is said in the log and fails nothing. The image a try names is left to that try: it runs beside other parts'
+// commits (youeye-api's keeper), and no container is made from the image yet.
+func (p Parts) tidyImage(ctx context.Context, name, fingerprint string) {
+	if named, err := os.ReadFile(TryImagePath()); err == nil && strings.TrimSpace(string(named)) == fingerprint {
+		return
+	}
+	if err := p.PruneImage(ctx, fingerprint); err != nil {
+		logging.Linef("core-part", "", "%s: its replaced image was not removed: %v", name, err)
+	}
+}
+
+// PruneImage removes an image no container needs (the image of a committed -previous container). An image any
+// container (stopped and -previous ones included) or container snapshot was made from stays: core parts share
+// images, and a part is made again from its image. When the containers cannot all be read, nothing is removed.
 func (p Parts) PruneImage(ctx context.Context, fingerprint string) error {
 	if fingerprint == "" || strings.ContainsAny(fingerprint, "/?#") {
 		return nil
 	}
-	var image struct {
-		UsedBy []string `json:"used_by"`
-	}
-	found, err := p.API.Get(ctx, "/1.0/images/"+fingerprint, &image)
-	if err != nil || !found || len(image.UsedBy) > 0 {
+	found, err := p.API.Get(ctx, "/1.0/images/"+fingerprint, nil)
+	if err != nil || !found {
 		return err
+	}
+	needed, err := p.imageNeeded(ctx, fingerprint)
+	if err != nil {
+		return fmt.Errorf("image %.12s stays: %w", fingerprint, err)
+	}
+	if needed {
+		return nil
 	}
 	if err := p.API.Do(ctx, "DELETE", "/1.0/images/"+fingerprint, nil); err != nil && !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("remove image %.12s: %w", fingerprint, err)
 	}
 	return nil
+}
+
+// HasImage is true while Incus holds the image.
+func (p Parts) HasImage(ctx context.Context, fingerprint string) (bool, error) {
+	return p.API.Get(ctx, "/1.0/images/"+fingerprint, nil)
+}
+
+// imageNeeded is true when a container or container snapshot of any project was made from the image. It asks the
+// containers: Incus leaves an image's own used_by empty, also while containers made from it run.
+func (p Parts) imageNeeded(ctx context.Context, fingerprint string) (bool, error) {
+	var instances []struct {
+		Name      string            `json:"name"`
+		Config    map[string]string `json:"config"`
+		Snapshots []struct {
+			Config map[string]string `json:"config"`
+		} `json:"snapshots"`
+	}
+	found, err := p.API.Get(ctx, "/1.0/instances?recursion=2&all-projects=true", &instances)
+	if err != nil {
+		return false, fmt.Errorf("list the containers: %w", err)
+	}
+	if !found {
+		return false, errors.New("list the containers: no answer")
+	}
+	for _, instance := range instances {
+		// Incus lists a container it cannot read with its name and no configuration.
+		if len(instance.Config) == 0 {
+			return false, fmt.Errorf("the container %s cannot be read", instance.Name)
+		}
+		if instance.Config["volatile.base_image"] == fingerprint {
+			return true, nil
+		}
+		for _, snapshot := range instance.Snapshots {
+			if snapshot.Config["volatile.base_image"] == fingerprint {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // ImageDigest is the OCI manifest digest a core container was made from ("" for one made otherwise).

@@ -15,7 +15,7 @@ import (
 // Every built image and installer ISO carries this marker, so a real install
 // always freezes a complete System selection before disk writes. Only the
 // provider test fixtures run without it.
-const coreSelectionRequiredPath = "/usr/share/youeye/core-selection-required"
+var coreSelectionRequiredPath = "/usr/share/youeye/core-selection-required"
 
 func prepareCoreInstallInput(ctx context.Context, input applianceInstallInput, bundle verifiedApplianceBundle, client *http.Client, required bool) (applianceInstallInput, error) {
 	if input.Offline != nil {
@@ -92,6 +92,7 @@ type coreMediaMismatchError struct {
 	release      string // the selected release's version
 	channel      string // set when the release came from the channel's head
 	repository   string
+	choosing     bool // the owner is still choosing the channel on screen
 }
 
 func (e *coreMediaMismatchError) Error() string {
@@ -114,8 +115,12 @@ func (e *coreMediaMismatchError) Error() string {
 	if strings.Contains(e.imageVersion, "-dev.") {
 		hint = " (for a build named like this one, usually Dev)"
 	}
-	return fmt.Sprintf("%s the %s offers %s. Nothing on the drive was changed. Turn off, start the installer again and choose the channel this ISO came from%s, or download the %s ISO.",
-		iso, channel, release, hint, channelTitle(e.channel))
+	advice := "Turn off, start the installer again and choose"
+	if e.choosing {
+		advice = "Choose"
+	}
+	return fmt.Sprintf("%s the %s offers %s. Nothing on the drive was changed. %s the channel this ISO came from%s, or download the %s ISO.",
+		iso, channel, release, advice, hint, channelTitle(e.channel))
 }
 
 func channelTitle(channel string) string {

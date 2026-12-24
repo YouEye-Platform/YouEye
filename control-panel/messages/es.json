@@ -1840,7 +1840,7 @@
     "m6a8bcb8d2639": "No se pudieron cargar los usuarios",
     "m802f5286af98": "Quién puede iniciar sesión en este servidor",
     "md7647966904f": "Aún no hay personas. Añade la primera arriba.",
-    "m78a523a3e0ab": " · desactivado",
+    "m78a523a3e0ab": " (desactivado)",
     "m4cd374a24e2c": "Crea una cuenta y elige su rol.",
     "m856d470da6f0": "Activo (puede iniciar sesión)",
     "me0edfeb3a71a": "Restablecer contraseña",
@@ -4060,7 +4060,10 @@
     "stageNewImage": "Instalando la nueva versión",
     "stageStarting": "Iniciando la aplicación",
     "stageHealthCheck": "Comprobando que la aplicación funciona",
-    "stageDone": "Finalizando"
+    "stageDone": "Finalizando",
+    "stageAnswering": "Esperando a que la aplicación esté lista",
+    "stillStarting": "{app} está actualizada y aún se está iniciando. Se abrirá cuando esté lista.",
+    "dataKept": "Se conservaron los datos de la aplicación."
   },
   "hostSpace": {
     "stateWarningTitle": "El almacenamiento propio de YouEye se está llenando",
@@ -4320,7 +4323,7 @@
     "starting": "Drive no está en marcha ahora mismo. Inténtalo de nuevo en un minuto.",
     "settingUp": "Drive se está preparando para ti. Inténtalo de nuevo en unos minutos.",
     "makeFailed": "No se pudo crear la contraseña. Inténtalo de nuevo en un momento.",
-    "makeFailedReason": "No se pudo crear la contraseña: {reason}",
+    "makeFailedReason": "No se pudo crear la contraseña. {reason}",
     "addresses": "Direcciones",
     "smbHint": "Finder, la app Archivos y los gestores de archivos de Linux",
     "windowsHint": "Explorador de archivos en Windows",
@@ -4330,7 +4333,7 @@
     "revokeTitle": "¿Quitar la contraseña de {name}?",
     "revokeBody": "El dispositivo se desconecta al instante y no podrá abrir tus carpetas de Drive hasta que le crees una contraseña nueva.",
     "revokeFailed": "No se pudo quitar la contraseña. Inténtalo de nuevo en un momento.",
-    "revokeFailedReason": "No se pudo quitar la contraseña: {reason}"
+    "revokeFailedReason": "No se pudo quitar la contraseña. {reason}"
   },
   "agentAccess": {
     "consentTitle": "{agent} quiere usar tu YouEye",
@@ -4530,6 +4533,7 @@
     "backupOff": "Desactivado",
     "backupOn": "Activado, {limit} por persona",
     "backupRoom": "Un Mac llena todo el espacio que se le da antes de borrar copias antiguas. Ahora hay {free} libres en el servidor: con un límite menor queda más sitio para apps y archivos.",
+    "backupPausesVersions": "Si las copias lo llenan, quedará libre menos del 10 % y Drive no guardará versiones anteriores hasta que haya más espacio.",
     "backupHint": "Cada persona tiene un espacio privado para las copias del Mac. Al desactivar esta opción se conservan las copias. Se excluyen de las copias del servidor y de las versiones anteriores.",
     "backupTitle": "Time Machine",
     "title": "Drive",
@@ -4610,9 +4614,11 @@
     "save": "Guardar",
     "cancel": "Cancelar",
     "saveFailed": "No se pudo guardar. Vuelve a intentarlo.",
-    "saveFailedReason": "No se pudo guardar: {reason}",
+    "saveFailedReason": "No se pudo guardar. {reason}",
     "deleteFailed": "No se pudo borrar la carpeta Home de {name}. Vuelve a intentarlo.",
-    "deleteFailedReason": "No se pudo borrar la carpeta Home de {name}: {reason}",
+    "deleteFailedReason": "No se pudo borrar la carpeta Home de {name}. {reason}",
+    "backupDeleteFailed": "No se pudieron eliminar las copias de Time Machine de {name}. Vuelve a intentarlo.",
+    "backupDeleteFailedReason": "No se pudieron eliminar las copias de Time Machine de {name}. {reason}",
     "versions": {
       "heading": "Versiones anteriores",
       "description": "Drive guarda una copia de cada Home y carpeta compartida cada hora durante 48 horas, y una al día durante 30 días. Así se recupera un archivo desde su menú en Drive, se ve una carpeta como estaba o se usan las Versiones anteriores de Windows.",
@@ -4631,9 +4637,29 @@
       "turnedOn": "Las versiones anteriores de {name} se guardan desde la próxima hora.",
       "turnedOff": "Ya no se crean versiones anteriores nuevas de {name}. Las ya guardadas se quedan hasta que caduquen.",
       "failed": "No se pudieron cambiar las versiones anteriores de {name}. Inténtalo de nuevo.",
-      "failedReason": "No se pudieron cambiar las versiones anteriores de {name}: {reason}",
+      "failedReason": "No se pudieron cambiar las versiones anteriores de {name}. {reason}",
       "foot": "Las versiones anteriores ocupan el disco de la caja, no el espacio de cada persona. Con menos del 15 % libre, las más antiguas se borran primero; por debajo del 10 % no se crean. Restaurar un Home o una carpeta compartida desde una copia de seguridad borra sus versiones anteriores a la restauración."
     }
+  },
+  "driveRefusals": {
+    "password_limit": "Ya tienes todas las contraseñas de Drive que puede tener una persona. Quita una que ya no uses y crea la nueva.",
+    "no_such_password": "Esta contraseña ya no existe.",
+    "bad_name": "Ponle al dispositivo un nombre de hasta 64 caracteres.",
+    "setting_up": "Drive todavía se está preparando. Inténtalo de nuevo en unos minutos.",
+    "not_saved": "El dispositivo ya no puede usar Drive, pero no se pudo guardar el cambio. Si la contraseña vuelve a aparecer aquí más tarde, quítala otra vez.",
+    "not_running": "Drive no está en marcha ahora mismo. Inténtalo de nuevo en un minuto.",
+    "no_such_person": "Alguna de las personas elegidas ya no está en este servidor. Recarga la página e inténtalo de nuevo.",
+    "no_such_home": "Esta carpeta Home ya no existe. Recarga la página.",
+    "no_such_folder": "Esta carpeta ya no existe. Recarga la página.",
+    "no_such_app": "Esta app ya no está instalada. Recarga la página.",
+    "no_such_disk": "Estas copias ya no existen. Recarga la página.",
+    "home_in_use": "Esta persona todavía tiene cuenta y usa esta carpeta Home. Elimina primero a la persona.",
+    "still_in_use": "Drive todavía lo está usando. Inténtalo de nuevo en un minuto.",
+    "storage_not_connected": "Su almacenamiento no está conectado. Conéctalo e inténtalo de nuevo.",
+    "storage_refused": "El almacenamiento no lo permitió. Inténtalo de nuevo en un minuto.",
+    "limit_refused": "El almacenamiento no aceptó este tamaño. Una carpeta Home no puede ser más pequeña que lo que ya contiene.",
+    "backup_over_limit": "La copia de alguien ya ocupa más, o ahora no se puede leer su tamaño. Elige un límite mayor.",
+    "time_machine_on": "Desactiva primero Time Machine."
   },
   "householdFolders": {
     "title": "Carpetas del hogar",

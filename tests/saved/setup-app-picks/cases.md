@@ -28,3 +28,7 @@ next page. Most cases below came from that. Now the grid never changes for the r
 | Helper review 3 | A phone held sideways (568x320): the pages were lower than one app | ui install-row.browser "568x320" |
 | Range review round 1 | Kavita installed, removed, then Mealie installed: "1 of 2 ready" with a tile for Kavita | control-panel ui-install-queue "an app removed since its install" |
 | Range review round 1 (found while fixing it) | An app removed while another one was being installed: its tile stayed until the lane next changed | control-panel ui-install-queue "a removal that worked sends the row again" |
+| Picks and a restored backup | Apps picked, then a backup restored in setup, and the picks saved again from another tab meanwhile: they are gone before setup is done | control-panel setup-restore-route "a restore drops the apps picked for a new setup…" |
+| Picks and a restored backup | A restore refused before it starts keeps the picks; a resumed one drops them | control-panel setup-restore-route "a resumed restore drops them too…" |
+| Picks and a restored backup | The picks can't be removed: the restore stops before anything is imported, and can be resumed | control-panel setup-restore-route "picks that can't be removed stop the restore…" |
+| Picks and a restored backup | A starter app the Market doesn't let use all of Media is found before a release | control-panel check-starter-apps "an app that mounts all of Media fails…" |

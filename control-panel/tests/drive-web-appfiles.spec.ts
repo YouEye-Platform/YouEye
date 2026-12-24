@@ -5,7 +5,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AppPlace, Entry, Me, MeApp } from '../drive-web/src/api';
-import { appAbilities, appKindText, appOfPath, keysPage, sendTargets, stateNote, stateOf } from '../drive-web/src/appfiles';
+import { appAbilities, appKindText, appOfPath, keysPage, sendTargets, showsDotNames, stateNote, stateOf } from '../drive-web/src/appfiles';
+import { codeText } from '../drive-web/src/errors';
+import { validName } from '../drive-web/src/format';
+import { catalogs } from '../drive-web/src/i18n';
+import { hiddenName } from '../drive-web/src/upload';
 
 const file = (write: boolean): Entry => ({ name: 'Scan.pdf', dir: false, size: 3, modified: '2026-12-01T09:00:00Z', write } as Entry);
 const cloud: MeApp = { id: 'nextcloud', name: 'Nextcloud', url: 'https://cloud.example.com/', files: { folder: 'Nextcloud', kind: 'webdav', view: 'files', write: true, upload: true } } as MeApp;
@@ -33,6 +37,31 @@ test('a writable tree app takes uploads and deletes of what it marks, never fold
   assert.deepEqual([can.upload, can.mkdir, can.rename, can.move], [true, false, false, false]);
   assert.equal(can.remove(file(true)), true);
   assert.equal(can.remove(file(false)), false);
+});
+
+test('in an app whose files go by their names, one that starts with a dot is shown, named and sent like any other', () => {
+  assert.deepEqual(['/apps/Nextcloud', '/apps/Nextcloud/Docs', '/apps/Immich', '/apps', '/apps/Gone', '/home/Nextcloud'].map(path => showsDotNames(me, path)),
+    [true, true, false, false, false, false]);
+  assert.deepEqual(['.config', '.', '..', '.a/b', 'plan.txt'].map(name => [validName(name), validName(name, true)]),
+    [[false, true], [false, false], [false, false], [false, false], [true, true]]);
+  assert.deepEqual(['.config', '.DS_Store', '._plan.txt', 'plan.txt'].map(name => [hiddenName(name), hiddenName(name, true)]),
+    [[true, false], [true, true], [true, true], [false, false]]);
+});
+
+test('what a computer leaves behind is neither uploaded nor a name to give: Drive\'s lists never show it', () => {
+  for (const name of ['Thumbs.db', 'desktop.ini', '~$plan.docx', '._plan.docx']) {
+    assert.deepEqual([hiddenName(name), hiddenName(name, true), validName(name), validName(name, true)], [true, true, false, false], name);
+  }
+  assert.deepEqual([hiddenName('~plan.docx'), validName('~plan.docx'), hiddenName('Thumbs.db.txt')], [false, true, false]);
+});
+
+test('what an app can\'t give whole, and what a computer is saving, have words of their own in every language', () => {
+  for (const code of ['app_no_size', 'app_unread', 'in_use']) {
+    assert.notEqual(codeText(code), codeText('other'), code);
+    const said = Object.values(catalogs).map(catalog => (catalog.errors as Record<string, unknown>)[code]);
+    assert.equal(new Set(said).size, 5, code);
+  }
+  assert.equal(new Set(Object.values(catalogs).map(catalog => catalog.appUnread)).size, 5);
 });
 
 test('a state comes from a listing code or an entry state, and nothing else is a state', () => {

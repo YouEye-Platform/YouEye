@@ -20,12 +20,27 @@ max_attempts=${YOUEYE_NETWORK_MAX_ATTEMPTS:-6}
 # Data): with them, a box sets itself up with no internet.
 offline_bundles=${YOUEYE_OFFLINE_BUNDLES:-/var/lib/youeye/offline/bundle.json /var/lib/youeye-state/offline/bundle.json}
 base_delay=${YOUEYE_NETWORK_RETRY_SECONDS:-5}
-# "change" when a network change in Settings runs this step (to check the new
-# setting, or the previous one it puts back); otherwise it is first deployment
-# or boot.
+# Who runs this step: "change", a network change in Settings (to check the new
+# setting, or the previous one it puts back); "wait", the first start, which
+# looks again and again until the network is there, so one run is one look and
+# leaves alone what is already applied; "port", Spine, when the network cable
+# was moved to another port of an installed box (chooses the port and applies
+# it, asks nothing of the internet). Otherwise a person ran it.
 network_run=${YOUEYE_NETWORK_RUN:-}
+# The box may use whichever wired port has the cable: written by the
+# installer's own screens when nobody chose a port. It counts only while the
+# saved profile is an automatic address with no port of its own.
+any_port_marker=${YOUEYE_NETWORK_ANY_PORT:-/var/lib/youeye-state/bootstrap/wired-any-port}
+spare_file=${YOUEYE_NETWORK_SPARE_FILE:-/run/systemd/network/30-youeye-spare.network}
+port_seconds=${YOUEYE_NETWORK_PORT_SECONDS:-12}
+sysfs=${YOUEYE_NETWORK_SYSFS:-/sys/class/net}
+source_seconds=30
+# The first start tells a network that is not there yet (3, with its code in
+# the status) from a setting that can't work (1).
+not_yet=1
+if [ "$network_run" = wait ]; then source_seconds=10 not_yet=3; fi
 
-case "$max_attempts:$base_delay" in
+case "$max_attempts:$base_delay:$port_seconds" in
     *[!0-9:]*) exit 2 ;;
 esac
 [ "$max_attempts" -ge 1 ] && [ "$max_attempts" -le 20 ] || exit 2
@@ -42,6 +57,9 @@ write_status() {
     attempt=$4
     percent=$5
     internet=${6:-true}
+    # The first start looks every few seconds: what it found last stays
+    # readable until a look finds something else.
+    if [ "$network_run" = wait ] && [ "$phase" = checking ] && [ -s "$status_file" ]; then return 0; fi
     temp="${status_file}.tmp"
     jq -n \
         --arg kind "$kind" --arg phase "$phase" --arg code "$code" --arg detail "$detail" --arg internet "$internet" \
@@ -75,7 +93,7 @@ source_index="${status_dir}/release-index.json"
 fetch_source_index() {
     set --
     if [ "$kind" = wifi ]; then set -- --interface "if!$interface" --ipv4; fi
-    $curl_bin "$@" --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 30 \
+    $curl_bin "$@" --silent --show-error --location --proto '=https' --tlsv1.2 --max-time "$source_seconds" \
         --write-out '%{http_code}' --output "${source_index}.tmp" "$source_url" 2>/dev/null || true
 }
 
@@ -135,6 +153,9 @@ if [ "$offline" = true ] && [ "$network_run" = change ]; then
     esac
 fi
 
+# A box on Wi-Fi stays on it.
+if [ "$network_run" = port ] && [ -e "$status_dir/wifi.json" ]; then exit 0; fi
+
 if [ -e "${YOUEYE_WIFI_MARKER:-/usr/lib/youeye/wifi}" ]; then
     if [ -e "$status_dir/wifi.json" ]; then
         kind=wifi
@@ -145,14 +166,14 @@ if [ -e "${YOUEYE_WIFI_MARKER:-/usr/lib/youeye/wifi}" ]; then
     if ! interface=$("${YOUEYE_BIN:-/usr/local/bin/youeye}" network connect); then
         interface=
         write_status needs_attention wifi_failed "Could not join Wi-Fi. Check the password, signal and router." 1 10
-        exit 1
+        exit "$not_yet"
     fi
 fi
 
 if [ "$kind" = ethernet ]; then
 mode=$(jq -r '.ipv4.mode' "$profile")
 selector=$(jq -r '.adapter_mac // ""' "$profile")
-interface=$($ip_bin -j link show | jq -r --arg selector "$selector" '
+wired_ports=$($ip_bin -j link show | jq -r --arg selector "$selector" '
   [.[] |
     select(.ifname != "lo") |
     select((.ifname | test("^(wl|incusbr|lxdbr|docker|virbr|veth|br-|fwbr|tap|tun)")) | not) |
@@ -160,15 +181,18 @@ interface=$($ip_bin -j link show | jq -r --arg selector "$selector" '
     select($selector == "" or ((.address // "") | ascii_downcase) == $selector) |
     .ifname] | sort | .[]
 ' | while IFS= read -r name; do
-    dev="${YOUEYE_NETWORK_SYSFS:-/sys/class/net}/$name"
+    dev="$sysfs/$name"
     if [ ! -e "$dev/wireless" ] && [ ! -e "$dev/phy80211" ]; then
         printf '%s\n' "$name"
-        break
     fi
 done)
+interface=$(printf '%s\n' "$wired_ports" | head -n 1)
+any_port=false
+if [ -e "$any_port_marker" ] && [ "$mode" = dhcp ] && [ -z "$selector" ]; then any_port=true; fi
+if [ "$network_run" = port ] && [ "$any_port" = false ]; then exit 0; fi
 if [ -z "$interface" ]; then
     write_status needs_attention no_adapter "No supported wired Ethernet adapter was found" 1 0
-    exit 1
+    exit "$not_yet"
 fi
 
 candidate="${network_file}.candidate"
@@ -178,6 +202,28 @@ if [ -e "$network_file" ]; then
     cp -p "$network_file" "$backup"
 fi
 
+keep_last_good() {
+    cp -p "$network_file" "${last_good}.tmp"
+    chmod 0600 "${last_good}.tmp"
+    mv -f "${last_good}.tmp" "$last_good"
+    cp -p "$profile" "${last_good_profile}.tmp"
+    chmod 0600 "${last_good_profile}.tmp"
+    mv -f "${last_good_profile}.tmp" "$last_good_profile"
+    rm -f "$backup"
+}
+
+port_linked() {
+    [ "$(cat "$sysfs/$1/carrier" 2>/dev/null || true)" = 1 ]
+}
+
+port_addressed() {
+    $ip_bin -4 -j addr show dev "$1" 2>/dev/null | jq -e 'any(.[].addr_info[]?; .scope == "global" and .local != "")' >/dev/null 2>&1
+}
+
+# Writes the network file for $interface and makes systemd-networkd use it.
+# The first start leaves a setting that is already applied alone, so looking
+# again never takes the address away.
+apply_network_file() {
 network_match="Name=$interface"
 if [ -n "$selector" ]; then
     network_match="MACAddress=$selector"
@@ -215,9 +261,112 @@ LinkLocalAddressing=ipv4
 EOF
 fi
 chmod 0644 "$candidate"
+if [ "$network_run" = wait ] && cmp -s "$candidate" "$network_file" && [ "$($networkctl_bin --json=short status "$interface" 2>/dev/null | jq -r '.NetworkFile // ""' 2>/dev/null)" = "$network_file" ]; then
+    rm -f "$candidate"
+    return 0
+fi
 mv -f "$candidate" "$network_file"
 $networkctl_bin reload
 $networkctl_bin reconfigure "$interface"
+applied=$interface
+}
+
+# The other ports are only switched on, without an address, so a cable in one
+# of them is seen. Its name sorts after the box's own network file and the
+# Wi-Fi's files, which win where they match.
+write_spare_file() {
+    spare="[Match]
+Name=en* eth*
+
+[Link]
+ActivationPolicy=up
+RequiredForOnline=no
+
+[Network]
+DHCP=no
+LinkLocalAddressing=no
+IPv6AcceptRA=no"
+    if [ "$(cat "$spare_file" 2>/dev/null || true)" = "$spare" ]; then return 0; fi
+    install -d -m 0755 "$(dirname "$spare_file")"
+    printf '%s\n' "$spare" > "${spare_file}.tmp"
+    chmod 0644 "${spare_file}.tmp"
+    mv -f "${spare_file}.tmp" "$spare_file"
+    $networkctl_bin reload
+}
+
+# Chooses the port: the one in use while its cable is in and it has an
+# address, else the first with a cable that gets one. Only one port has an
+# address at a time. Without any, the box stays on the port it had.
+choose_port() {
+    write_spare_file
+    used=$(sed -n 's/^Name=//p' "$network_file" 2>/dev/null | head -n 1)
+    if ! printf '%s\n' "$wired_ports" | grep -Fqx -- "${used:-.}"; then used=; fi
+    if [ -n "$used" ]; then interface=$used; fi
+    if [ -n "$used" ] && port_linked "$used" && port_addressed "$used"; then return 0; fi
+    first=$interface
+    linked=
+    waited=0
+    while :; do
+        for port in $used $wired_ports; do
+            case " $linked " in *" $port "*) continue ;; esac
+            if port_linked "$port"; then linked="$linked $port"; fi
+        done
+        # Ports that were just switched on need a moment to see their cable.
+        # The first start looks again by itself.
+        if [ -n "$linked" ] || [ "$network_run" = wait ] || [ "$waited" -ge "$port_seconds" ]; then break; fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if [ -z "$linked" ]; then return 0; fi
+    before=$used
+    for port in $linked; do
+        interface=$port
+        apply_network_file
+        # The port left behind gives its address back.
+        if [ -n "$before" ] && [ "$before" != "$port" ]; then $networkctl_bin reconfigure "$before" || true; fi
+        before=$port
+        waited=0
+        while ! port_addressed "$port"; do
+            if [ "$waited" -ge "$port_seconds" ] || ! port_linked "$port"; then break; fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if port_addressed "$port"; then return 0; fi
+    done
+    interface=$first
+    if ! port_linked "$first"; then interface=$(printf '%s\n' $linked | head -n 1); fi
+    if [ "$before" != "$interface" ]; then
+        apply_network_file
+        $networkctl_bin reconfigure "$before" || true
+    fi
+}
+
+applied=
+if [ "$any_port" = true ]; then choose_port; fi
+if [ "$network_run" = port ]; then
+    if port_linked "$interface" && port_addressed "$interface"; then
+        keep_last_good
+        if jq --arg interface "$interface" '.interface = $interface' "$status_file" > "${status_file}.tmp" 2>/dev/null; then
+            chmod 0600 "${status_file}.tmp"
+            mv -f "${status_file}.tmp" "$status_file"
+        else
+            rm -f "${status_file}.tmp"
+        fi
+        $systemctl_bin try-restart youeye-mdns.service >/dev/null 2>&1 || true
+        printf '%s\n' "$interface"
+        exit 0
+    fi
+    # No port gives an address: back to the port the box used, so its own
+    # cable works again as soon as it is plugged in.
+    if [ -n "$applied" ] && [ -e "$backup" ]; then
+        mv -f "$backup" "$network_file"
+        $networkctl_bin reload || true
+        $networkctl_bin reconfigure "$applied" || true
+    fi
+    rm -f "$backup"
+    exit 1
+fi
+if [ "$applied" != "$interface" ]; then apply_network_file; fi
 fi
 
 source_url=$(release_source_url)
@@ -232,13 +381,7 @@ source_host=$(printf '%s' "$source_url" | sed -E 's#^https://([^/:]+).*$#\1#')
 # itself up from them and updates once online).
 network_ready() {
     if [ "$kind" = ethernet ]; then
-    cp -p "$network_file" "${last_good}.tmp"
-    chmod 0600 "${last_good}.tmp"
-    mv -f "${last_good}.tmp" "$last_good"
-    cp -p "$profile" "${last_good_profile}.tmp"
-    chmod 0600 "${last_good_profile}.tmp"
-    mv -f "${last_good_profile}.tmp" "$last_good_profile"
-    rm -f "$backup"
+    keep_last_good
     fi
     if [ "$1" = false ]; then
         write_status ready "" "No internet ($last_detail); YouEye sets itself up from the installer's files and updates once online" "$attempt" 100 false
@@ -249,12 +392,19 @@ network_ready() {
     $systemctl_bin try-restart youeye-mdns.service >/dev/null 2>&1 || true
 }
 
+# The first start looks once and comes back; with an offline installer's files
+# twice (below).
+if [ "$network_run" = wait ]; then
+    max_attempts=1
+    if [ "$offline" = true ]; then max_attempts=2; fi
+fi
+
 last_code=unavailable
 last_detail="Connectivity is not ready"
 attempt=1
 while [ "$attempt" -le "$max_attempts" ]; do
     write_status checking "" "" "$attempt" 10
-    carrier=${YOUEYE_NETWORK_CARRIER:-/sys/class/net/$interface/carrier}
+    carrier=${YOUEYE_NETWORK_CARRIER:-$sysfs/$interface/carrier}
     if [ ! -r "$carrier" ] || [ "$(cat "$carrier" 2>/dev/null || true)" != 1 ]; then
         last_code=link_down
         last_detail="The adapter has no link"
@@ -302,6 +452,9 @@ while [ "$attempt" -le "$max_attempts" ]; do
                 exit 0 ;;
         esac
     fi
+    if [ "$network_run" = wait ]; then
+        case "$last_code" in link_down|address_unavailable) break ;; esac
+    fi
     if [ "$attempt" -lt "$max_attempts" ]; then
         delay=$((base_delay * attempt))
         [ "$delay" -le 30 ] || delay=30
@@ -310,6 +463,15 @@ while [ "$attempt" -le "$max_attempts" ]; do
     attempt=$((attempt + 1))
 done
 
+if [ "$network_run" = wait ]; then
+    # Nothing to put back: the setting is the only one the box has.
+    rm -f "${network_file}.previous"
+    if ! jq -e --arg code "$last_code" --arg interface "$interface" \
+        '.phase == "needs_attention" and .error_code == $code and .interface == $interface' "$status_file" >/dev/null 2>&1; then
+        write_status needs_attention "$last_code" "$last_detail" 1 10
+    fi
+    exit "$not_yet"
+fi
 if [ "$kind" = wifi ]; then
     write_status needs_attention "$last_code" "$last_detail" "$max_attempts" 10
     exit 1

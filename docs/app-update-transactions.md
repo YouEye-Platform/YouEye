@@ -123,7 +123,7 @@ rule: at once, and the update says so). The update:
    made there stays when the update is undone: it is household storage, deleted only in Settings → Apps → Shared
    folders;
 3. mounts each container's added folders as disk devices `shared-<group>` in a journaled step per container
-   (`attach-shared-folders-<i>`): an OCI container once it has stopped and before its rebuild, so image volumes are
+   (`change-folder-mounts-<i>`, one write to Incus together with the container's household folder changes below): an OCI container once it has stopped and before its rebuild, so image volumes are
    laid out around them; a native container before it moves onto the current Debian base and takes its new package
    (it may still run: Incus adds a disk to a running container); an app's own database container, which the update
    does not rebuild, as it is;
@@ -145,7 +145,9 @@ Whether it may is decided before the restore point: a release that widens access
 `folders-widened`, and one whose folders this box can't give as `folders-refused`, with nothing changed. Then, where the
 steps above make and mount added shared folders, the update records the new folders and makes their places (Spine's places route), and changes each
 container's disk devices to what the release declares: a folder added or dropped, read-only or not, a whole mount
-replaced by folders of the same space. A folder whose place would move is refused
+replaced by folders of the same space, a folder replaced by its whole space. All of a container's changes are one
+write: Incus refuses two disks at one container path, so the old mount goes and the new one comes together (`/data` as
+Movies becoming `/data` as all of Media). A folder whose place would move is refused
 (`unsupported-storage-topology-change`). The install metadata step records the mounts and `householdFolders`; a rollback
 puts the devices and the install record back as they were, and takes the folders only this update recorded out of
 `household-folders.json`.
@@ -296,7 +298,8 @@ containing `postgres`, `mysql`, `mariadb`, `mongo` or `database`, or the word `d
   restored next)". Before the apply phase nothing is restored, so nothing is killed: the stop stays clean and
   recovery is retried. A restore point is never taken from a killed container.
 - **Reopen** after a commit uses clean stops only: the data is live, so a container that does not stop leaves the
-  reopen pending (retried by recovery) instead of being killed.
+  reopen pending (retried by recovery) instead of being killed. The update then waits until the app answers
+  ([below](#after-the-commit-the-app-answers)).
 - **The migration runner's** idle init (`trap : 1 2 3 15 28 30 37; sleep 86400 & wait`) ends on the signals a
   clean stop sends; a bare `sleep` as PID 1 would ignore them and wait out the timeout.
 
@@ -373,6 +376,26 @@ image before a way back has run.
    started by recovery.
 8. Clean up only what the operation owns (copies, snapshots, staging). A cleanup failure cannot undo committed
    data.
+
+### After the commit: the app answers
+
+The reopen starts the app's containers once more, and some apps need half a minute or longer before they serve a page.
+So "Update complete" comes once the app answers (`lib/market/app-answers.ts`, called by `updateMarketApp`): each
+container that ran before the update and declares a health check is waited for in start order, as long as its check
+allows and all of them together at most two minutes.
+
+- The wait is outside the transaction and after everything the update records: the app's lock and the platform
+  lifecycle are free, so the app can be stopped or removed and a System update can start. An app stopped or removed
+  meanwhile ends the wait.
+- It never changes how the update ended. An app that does not answer in time is updated all the same; its message adds
+  that it is still starting (`UpdateResult.stillStarting`).
+- A Control Panel restart during the wait leaves the update done: its queue job recorded that end, with the
+  operation's id, before the wait.
+- An automatic update's caller gets the result before the wait (nobody watches it), so the night's history does not
+  depend on the app answering. It may ask for the next app's update at once: that one runs when this wait ends.
+- A stopped app, a rollback and an update that changed nothing (already up to date, a move to the Market) do not wait.
+
+### An interruption before the commit
 
 On an uncommitted interruption, recovery restores the whole set instead of re-running hooks or SQL:
 

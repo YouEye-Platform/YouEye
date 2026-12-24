@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -82,10 +83,14 @@ type appList struct {
 	items []appItem
 	// more is whether the app has more there than Drive reads (itemsMax).
 	more bool
+	// unread is whether the app gave an error for some of it.
+	unread bool
 	// until is when it is asked for again: listKeep after it came, unless what it was made with ends before.
 	until time.Time
 	// size asks the app for one file's size, where its list does not give them (-1 in items; askSizes).
 	size func(ctx context.Context, ref string) (int64, bool)
+	// sized is whether the app was asked that way (tidyLists keeps the answers).
+	sized bool
 }
 
 // appsService is Drive's one way to the apps: the door, the HTTP client and the listings in memory.
@@ -97,9 +102,12 @@ type appsService struct {
 
 	mu    sync.Mutex
 	lists map[string]appListing // person/app/inner → listing (keepList, dropList)
-	// listsUsed are their keys, the one used last first; listsCount is how many items they hold.
+	// listsUsed are their keys, the one used last first; listsCount is how many items they hold, and listsBytes what
+	// that takes in memory. listsTimer drops the expired ones, while there are any (tidyLists).
 	listsUsed  *lru.List
 	listsCount int
+	listsBytes int
+	listsTimer *time.Timer
 	// fetches are the listings being fetched now: everyone who wants one waits for the same.
 	fetches map[string]*appFetch
 	// sizes are file sizes a download told and its list did not, or told differently (person/app/listing, ref).
@@ -115,6 +123,11 @@ type appsService struct {
 	// namesUsed are their keys, the folder looked into last first; namesCount is how many names they hold.
 	namesUsed  *lru.List
 	namesCount int
+
+	// writers are the apps' files computers have open for writing over SMB (apps_fuse.go), and attrs what computers keep
+	// beside files (apps_attrs.go): Drive's own, told of every delete and rename (takeAway, rename).
+	writers *openWriters
+	attrs   *fileAttrs
 }
 
 // genOf is a person's app's change count (s.mu held): it goes up at a change of that app and at every reload.
@@ -128,8 +141,38 @@ type appSize struct {
 
 type appListing struct {
 	appList
-	at   time.Time
-	used *lru.Element // its place in appsService.listsUsed
+	at    time.Time
+	used  *lru.Element // its place in appsService.listsUsed
+	bytes int
+	// known are the sizes the app was asked for one by one, all that is left of a listing whose time is over (knownSizes).
+	known []knownSize
+}
+
+// knownSize is a file's size as an earlier listing had it.
+type knownSize struct {
+	ref      string
+	size     int64
+	modified time.Time
+	dated    bool
+}
+
+// inMemory is about how much memory a listing takes.
+func (l *appListing) inMemory() int {
+	n := 0
+	for i := range l.items {
+		it := &l.items[i]
+		n += int(unsafe.Sizeof(*it)) + len(it.Name) + len(it.ref) + len(it.Type) + len(it.Title)
+		for _, tag := range it.Tags {
+			n += int(unsafe.Sizeof(tag)) + len(tag)
+		}
+		if i == 0 || it.Open != l.items[i-1].Open {
+			n += len(it.Open) // (a folder's files share its page's address)
+		}
+	}
+	for i := range l.known {
+		n += int(unsafe.Sizeof(l.known[i])) + len(l.known[i].ref)
+	}
+	return n
 }
 
 // appFetch is one listing being fetched, for everyone who waits for it.
@@ -194,7 +237,7 @@ func (s *appsService) asFar(f *appFetch) appList {
 func newAppsService(stateDir string) *appsService {
 	return &appsService{door: newDoorClient(stateDir), client: newAppClient(), now: time.Now, log: slog.Default(),
 		lists: map[string]appListing{}, listsUsed: lru.New(), fetches: map[string]*appFetch{}, sizes: map[string]appSize{}, gens: map[string]uint64{},
-		asking: map[string]chan struct{}{}, names: map[string]*appNames{}, namesUsed: lru.New()}
+		asking: map[string]chan struct{}{}, names: map[string]*appNames{}, namesUsed: lru.New(), writers: &openWriters{}, attrs: &fileAttrs{}}
 }
 
 func listKey(person, app, inner string) string { return person + "/" + app + "/" + inner }
@@ -289,38 +332,95 @@ func (s *appsService) fetchListing(ctx context.Context, f *appFetch, k, prefix, 
 	s.keepList(k, list)
 }
 
-// listsStay is how long a listing nobody uses any more stays in memory: past listKeep only its sizes are taken
-// (knownSizes), so someone who looks into a folder once a day doesn't wait for all of them each time. listsMost and
-// listedMost are how many listings, and how many items in all of them, stay: those used last. A computer that looks
-// through a whole app (Properties, a search, a backup) would make it all of them otherwise.
+// A listing goes within listsTidy of its end (listKeep); the sizes in it that the app was asked for one by one stay for
+// listsStay (knownSizes), so someone who looks into a folder once a day doesn't wait for all of them each time.
+// listsMost, listedMost and listsBytesMost are how many listings stay, how many items in all of them, and how much memory
+// they take: those used last. A computer that looks through a whole app (Properties, a search, a backup) would make it
+// all of them otherwise.
 const (
-	listsStay  = 48 * time.Hour
-	listsMost  = 4096
-	listedMost = 200000
+	listsTidy      = time.Minute
+	listsStay      = 48 * time.Hour
+	listsMost      = 4096
+	listedMost     = 200000
+	listsBytesMost = 32 << 20
 )
 
 // keepList keeps a listing, and drops the ones used longest ago when there are too many (s.mu held).
 func (s *appsService) keepList(k string, list appList) {
 	s.dropList(k)
-	kept := s.listsUsed.PushFront(k)
-	s.lists[k] = appListing{appList: list, at: s.now(), used: kept}
-	s.listsCount += len(list.items)
-	for last := s.listsUsed.Back(); last != kept; last = s.listsUsed.Back() {
-		key := last.Value.(string)
-		if len(s.lists) <= listsMost && s.listsCount <= listedMost && s.now().Sub(s.lists[key].at) <= listsStay {
+	s.putList(k, appListing{appList: list, at: s.now(), used: s.listsUsed.PushFront(k)})
+	for at := s.listsUsed.Back(); at != nil && at != s.listsUsed.Front(); {
+		key, next := at.Value.(string), at.Prev()
+		if len(s.lists) <= listsMost && s.listsCount <= listedMost && s.listsBytes <= listsBytesMost &&
+			s.now().Sub(s.lists[key].at) <= listsStay {
 			break
 		}
-		s.dropList(key)
+		if s.fetches[key] == nil { // (someone waits for it: its sizes are being taken over)
+			s.dropList(key)
+		}
+		at = next
 	}
+	if s.listsTimer == nil {
+		s.listsTimer = time.AfterFunc(listsTidy, s.tidyLists)
+	}
+}
+
+// putList puts a listing in memory (s.mu held).
+func (s *appsService) putList(k string, l appListing) {
+	l.bytes = l.inMemory()
+	s.lists[k] = l
+	s.listsCount += len(l.items) + len(l.known)
+	s.listsBytes += l.bytes
 }
 
 // dropList drops a listing (s.mu held).
 func (s *appsService) dropList(k string) {
 	if l, ok := s.lists[k]; ok {
 		s.listsUsed.Remove(l.used)
-		s.listsCount -= len(l.items)
+		s.uncount(l)
 		delete(s.lists, k)
 	}
+}
+
+func (s *appsService) uncount(l appListing) {
+	s.listsCount -= len(l.items) + len(l.known)
+	s.listsBytes -= l.bytes
+}
+
+// tidyLists drops the listings whose time is over, each minute for as long as any is kept.
+func (s *appsService) tidyLists() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for k, l := range s.lists {
+		switch {
+		case now.Before(l.until) || s.fetches[k] != nil:
+		case !l.sized && l.known == nil, now.Sub(l.at) > listsStay:
+			s.dropList(k)
+		case l.known == nil:
+			s.uncount(l)
+			l.known = make([]knownSize, 0, len(l.items))
+			for _, it := range l.items {
+				if size := s.sizeIn(k, it); size >= 0 && !it.Dir {
+					l.known = append(l.known, knownSize{it.ref, size, it.Modified, it.dated})
+				}
+			}
+			l.appList = appList{until: l.until}
+			s.putList(k, l)
+		}
+	}
+	s.listsTimer = nil
+	if len(s.lists) > 0 {
+		s.listsTimer = time.AfterFunc(listsTidy, s.tidyLists)
+	}
+}
+
+// sizeIn is a file's size in the listing k: the one its download told, if there is one (s.mu held).
+func (s *appsService) sizeIn(k string, it appItem) int64 {
+	if learnt, ok := s.sizes[k+"\x00"+it.ref]; ok && learnt.listed == it.Size && s.now().Before(learnt.until) {
+		return learnt.size
+	}
+	return it.Size
 }
 
 // statAtOnce is how many files' sizes Drive asks a person's app at a time, for lists without sizes; statBudget is how
@@ -335,7 +435,7 @@ var statBudget = time.Minute
 // answer tells it (openRange).
 func (s *appsService) askSizes(ctx context.Context, f *appFetch, k, prefix string, list appList) bool {
 	size := list.size
-	list.size = nil
+	list.size, list.sized = nil, true
 	s.mu.Lock()
 	if f.wait == 0 {
 		s.mu.Unlock()
@@ -416,14 +516,14 @@ type unsizedFile struct {
 // the app has not changed since has its size; one of an app that doesn't say when a file changed has it until it is
 // told anew, so that none comes and goes.
 func (s *appsService) knownSizes(f *appFetch, k, prefix string, items []appItem) []unsizedFile {
-	known := map[string]appItem{}
+	known := map[string]knownSize{}
 	if s.genOf(prefix) == f.gen {
+		for _, was := range s.lists[k].known {
+			known[was.ref] = was
+		}
 		for _, it := range s.lists[k].items {
-			if learnt, ok := s.sizes[k+"\x00"+it.ref]; ok && learnt.listed == it.Size && s.now().Before(learnt.until) {
-				it.Size = learnt.size
-			}
-			if it.Size >= 0 {
-				known[it.ref] = it
+			if size := s.sizeIn(k, it); size >= 0 {
+				known[it.ref] = knownSize{it.ref, size, it.Modified, it.dated}
 			}
 		}
 	}
@@ -434,12 +534,12 @@ func (s *appsService) knownSizes(f *appFetch, k, prefix string, items []appItem)
 		}
 		was, ok := known[it.ref]
 		switch {
-		case !ok || was.dated != it.dated || (it.dated && !was.Modified.Equal(it.Modified)):
+		case !ok || was.dated != it.dated || (it.dated && !was.modified.Equal(it.Modified)):
 			ask = append(ask, unsizedFile{i, it.ref})
 		case it.dated:
-			items[i].Size = was.Size
+			items[i].Size = was.size
 		default:
-			items[i].Size = was.Size
+			items[i].Size = was.size
 			again = append(again, unsizedFile{i, it.ref})
 		}
 	}
@@ -619,7 +719,7 @@ func (s *appsService) appsFor(c *Config, p Person) *appView {
 	for i, a := range mine {
 		items[i] = appItem{Name: a.Files.Name, ref: a.ID, Dir: true}
 	}
-	s.nameItems(p.ID, items, func(a, b string) bool { return a < b }, false)
+	s.nameItems(p.ID, items, func(a, b string) bool { return a < b }, namedOnce)
 	for i, a := range mine {
 		v.apps[items[i].Name] = a
 		v.names = append(v.names, items[i].Name)
@@ -884,13 +984,80 @@ func (v *appView) Mkdir(ctx context.Context, rel string) error {
 
 // Move moves (or copies) inside one app's folder.
 func (v *appView) Move(ctx context.Context, from, to string, copy bool) error {
-	return v.move(ctx, from, to, copy, false)
+	if copy {
+		return v.move(ctx, from, to, true, false)
+	}
+	return v.rename(ctx, "", from, to, false)
 }
 
 // MoveOver moves a file inside an app onto a name that may be taken, replacing that file in one step in the app (an
 // editor's save over SMB: write a new file, rename it over the old one).
 func (v *appView) MoveOver(ctx context.Context, from, to string) error {
-	return v.move(ctx, from, to, false, true)
+	return v.rename(ctx, "", from, to, true)
+}
+
+// errAppInUse is a file a computer is writing, or Drive sending to the app, at this moment.
+var errAppInUse = &apiError{http.StatusLocked, "in_use"}
+
+// openKey is what a file is known by among those open for writing (openWriters): its place by the names Drive shows,
+// whichever name of it was asked for.
+func (v *appView) openKey(ctx context.Context, rel string) string {
+	if shown, err := v.shownAs(noSizes(ctx), rel); err == nil {
+		rel = shown
+	}
+	return attrsKey(v.person.ID, rel)
+}
+
+// takeAway is every door's delete of a file or folder: del deletes it. A file in it that a computer has open for writing
+// is gone too: what is written to it does not make it again. login is the device login it is deleted through ("": the
+// pages or WebDAV).
+func (v *appView) takeAway(ctx context.Context, login, rel string, del func(open heldWriters) error) error {
+	key := v.openKey(ctx, rel)
+	open, free := v.s.writers.hold(key)
+	defer open.letGo()
+	if !free {
+		return errAppInUse
+	}
+	if err := del(open); err != nil {
+		return err
+	}
+	open.gone(login, key)
+	v.s.attrs.forget(key)
+	return nil
+}
+
+// rename is every door's move inside an app (login as for takeAway). A file open for writing stays that file: what is
+// written to it goes to its new name.
+func (v *appView) rename(ctx context.Context, login, from, to string, over bool) error {
+	fromKey, toKey := v.openKey(ctx, from), v.openKey(ctx, to)
+	open, free := v.s.writers.hold(fromKey)
+	defer open.letGo()
+	if !free {
+		return errAppInUse
+	}
+	// One open at the new name is of the file this one replaces: it is gone then.
+	var replaced heldWriters
+	if toKey != fromKey && !strings.HasPrefix(toKey, fromKey+"/") && !strings.HasPrefix(fromKey, toKey+"/") {
+		replaced, free = v.s.writers.hold(toKey)
+		defer replaced.letGo()
+		if !free {
+			return errAppInUse
+		}
+		// The app does not know of a new file that a computer is still writing there.
+		if !over && replaced.unsent("") {
+			return errAppInUse
+		}
+	}
+	if err := v.move(ctx, from, to, false, over); err != nil {
+		return err
+	}
+	replaced.gone(login, toKey)
+	if len(open.files) > 0 {
+		toKey = v.openKey(ctx, to) // (an item that only got its own name back was at both)
+		open.moved(fromKey, toKey, to)
+	}
+	v.s.attrs.moved(fromKey, toKey)
+	return nil
 }
 
 func (v *appView) move(ctx context.Context, from, to string, copy, over bool) error {
@@ -914,6 +1081,10 @@ func (v *appView) move(ctx context.Context, from, to string, copy, over bool) er
 
 // Delete deletes a file or folder (into the app's own trash, where it has one).
 func (v *appView) Delete(ctx context.Context, rel string) error {
+	return v.takeAway(ctx, "", rel, func(heldWriters) error { return v.delete(ctx, rel) })
+}
+
+func (v *appView) delete(ctx context.Context, rel string) error {
 	a, inner, s, err := v.changing(ctx, rel)
 	if err != nil {
 		return err
@@ -925,9 +1096,9 @@ func (v *appView) Delete(ctx context.Context, rel string) error {
 	return s.remove(ctx, inner)
 }
 
-// Rmdir deletes a folder with nothing in it, as rmdir(2) does: looked at afresh in the app, never by a listing in memory
+// rmdir deletes a folder with nothing in it, as rmdir(2) does: looked at afresh in the app, never by a listing in memory
 // (someone may just have put a file there). ENOTEMPTY when it holds something.
-func (v *appView) Rmdir(ctx context.Context, rel string) error {
+func (v *appView) rmdir(ctx context.Context, rel string) error {
 	a, inner, s, err := v.changing(ctx, rel)
 	if err != nil {
 		return err
@@ -948,7 +1119,7 @@ func (v *appView) Rmdir(ctx context.Context, rel string) error {
 	if err != nil {
 		return err
 	}
-	if len(l.items) > 0 || l.more {
+	if len(l.items) > 0 || l.whole() != nil {
 		return syscall.ENOTEMPTY
 	}
 	return s.remove(ctx, inner)
@@ -967,7 +1138,7 @@ func find(items []appItem, name string) (appItem, bool) {
 }
 
 // findReal is find, and an item by its own name in the app when Drive shows it under another one: a program that just
-// made ".draft" finds it by that name, though the folder lists it as "_.draft". An accented letter is the same one
+// made "note." finds it by that name, though the folder lists it as "note". An accented letter is the same one
 // written as one character or as a letter and its mark (a Mac's names; Nextcloud keeps every name in the first form).
 // The names shown come first, in either form.
 func findReal(items []appItem, name string) (appItem, bool) {
@@ -1009,9 +1180,11 @@ func isASCII(s string) bool {
 	return true
 }
 
-// safeAppName is a name from an app as Drive shows it: no "/", NUL or control characters, a leading "." shown as
-// "_." (it is not hidden), trailing dots and spaces trimmed, at most 255 bytes; fallback when nothing is left.
-func safeAppName(s, fallback string) string {
+// safeAppName is a name from an app as Drive shows it: no "/", NUL or control characters, trailing dots and spaces
+// trimmed, at most 255 bytes; fallback when nothing is left. A leading "." is shown as "_." where the name is a title
+// (it is not hidden). A file's own name (file) keeps it, so a program that put ".config" there finds what it put; only
+// the names Drive keeps for itself don't.
+func safeAppName(s, fallback string, file bool) string {
 	if !utf8.ValidString(s) {
 		s = strings.ToValidUTF8(s, "_")
 	}
@@ -1026,13 +1199,13 @@ func safeAppName(s, fallback string) string {
 		return r
 	}, s)
 	s = strings.TrimRight(strings.TrimSpace(s), ". ")
-	if strings.HasPrefix(s, ".") {
+	if strings.HasPrefix(s, ".") && (!file || hiddenTop(s)) {
 		s = "_" + s
 	}
 	s = truncateName(s, 255)
 	if s == "" || s == internalDir || !validName(s) {
 		if fallback != "" && fallback != s {
-			return safeAppName(fallback, "")
+			return safeAppName(fallback, "", file)
 		}
 		return "_"
 	}

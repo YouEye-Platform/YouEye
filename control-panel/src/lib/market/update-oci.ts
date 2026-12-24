@@ -27,6 +27,15 @@ function retrying(request: typeof fetch, delays = [2_000, 5_000]): typeof fetch 
   }) as typeof fetch;
 }
 
+/**
+ * Registries whose tokens another host gives (host → token host): Docker Hub's own, and LinuxServer's address, which
+ * serves ghcr.io's images under its name. Any other registry gives its tokens itself.
+ */
+const TOKEN_HOSTS: ReadonlyMap<string, string> = new Map([
+  ['docker.io', 'auth.docker.io'],
+  ['lscr.io', 'ghcr.io'],
+]);
+
 /** A public registry repository: its reads authenticate once (a pull-only token kept in memory) and are retried. */
 function openRegistry(image: string, fetchImpl: typeof fetch, retryDelays?: number[]) {
   const request = retrying(fetchImpl, retryDelays);
@@ -54,9 +63,9 @@ function openRegistry(image: string, fetchImpl: typeof fetch, retryDelays?: numb
     if (!realm || !service) throw new Error('OCI artifact authentication is unsupported');
     const tokenURL = new URL(realm);
     // Registry challenges cannot redirect token traffic to a foreign owner.
-    const dockerAuth = origin.hostname === 'docker.io' && tokenURL.hostname === 'auth.docker.io';
+    const tokenHost = TOKEN_HOSTS.get(origin.host);
     if (tokenURL.protocol !== 'https:' || tokenURL.username || tokenURL.password
-      || (!dockerAuth && tokenURL.origin !== registry)) throw new Error('OCI token authority does not match registry');
+      || tokenURL.origin !== (tokenHost ? `https://${tokenHost}` : registry)) throw new Error('OCI token authority does not match registry');
     tokenURL.searchParams.set('service', service);
     tokenURL.searchParams.set('scope', `repository:${repository}:pull`);
     const tokenResponse = await request(tokenURL, { redirect: 'error' });

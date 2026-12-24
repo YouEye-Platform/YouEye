@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -29,18 +30,20 @@ const propfindBody = `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d=
 	`<d:getcontentlength/><d:getlastmodified/><d:getcontenttype/></d:prop></d:propfind>`
 
 type davResponse struct {
-	Href     string `xml:"href"`
-	Propstat []struct {
-		Prop struct {
-			ResourceType struct {
-				Collection *struct{} `xml:"collection"`
-			} `xml:"resourcetype"`
-			Length   string `xml:"getcontentlength"`
-			Modified string `xml:"getlastmodified"`
-			Type     string `xml:"getcontenttype"`
-		} `xml:"prop"`
-		Status string `xml:"status"`
-	} `xml:"propstat"`
+	Href     string        `xml:"href"`
+	Propstat []davPropstat `xml:"propstat"`
+}
+
+type davPropstat struct {
+	Prop struct {
+		ResourceType struct {
+			Collection *struct{} `xml:"collection"`
+		} `xml:"resourcetype"`
+		Length   string `xml:"getcontentlength"`
+		Modified string `xml:"getlastmodified"`
+		Type     string `xml:"getcontenttype"`
+	} `xml:"prop"`
+	Status string `xml:"status"`
 }
 
 // davResponses hands each item of a multistatus answer to each, as it is read; false from it ends the reading: a folder
@@ -114,7 +117,7 @@ func (w *webdavSource) real(ctx context.Context, inner string) (string, error) {
 }
 
 // realNew is the path of a name in a folder to write or move to: the app's own name of a file already listed under
-// that name (Drive may show a name the app does not have: "_.bashrc", "report (2).docx"), else the name as given.
+// that name (Drive may show a name the app does not have: "note" for "note.", "report (2).docx"), else the name as given.
 func (w *webdavSource) realNew(ctx context.Context, inner string) (string, error) {
 	dir, name := path.Split(inner)
 	dir = strings.TrimSuffix(dir, "/")
@@ -187,7 +190,8 @@ func (w *webdavSource) propfind(ctx context.Context, inner, dirPath string) (app
 		}
 		p := strings.TrimSuffix(u.Path, "/")
 		if p == self { // (self is "" for a root of "/")
-			known = true
+			// (With an error for the folder itself, it says nothing of what is in it.)
+			known = known || slices.ContainsFunc(r.Propstat, func(ps davPropstat) bool { return strings.Contains(ps.Status, " 2") })
 			return true
 		}
 		if strings.TrimSuffix(path.Dir(p), "/") != self {
@@ -241,9 +245,9 @@ func (w *webdavSource) propfind(ctx context.Context, inner, dirPath string) (app
 		return appList{}, &apiError{http.StatusBadGateway, "app_failed"}
 	}
 	more = more || cut
-	w.view.s.nameItems(w.namesKey(inner), items, func(a, b string) bool { return a < b }, false)
+	w.view.s.nameItems(w.namesKey(inner), items, func(a, b string) bool { return a < b }, fileNames)
 	sortItems(items)
-	return appList{items: items, more: more}, nil
+	return appList{items: items, more: more, unread: unread}, nil
 }
 
 func (w *webdavSource) stat(ctx context.Context, inner string) (appItem, error) {
@@ -456,7 +460,7 @@ func (w *webdavSource) move(ctx context.Context, from, to string, copy, over boo
 
 // moveToOwnName is a move to the name the item has in the app already: nothing changes there. An item shown with a number
 // ("scan (2).pdf", which is "scan.pdf" there) loses it, unless another one is shown by that name. (A name Drive can't
-// show stays as it is: ".draft" is shown as "_.draft".)
+// show stays as it is: "note." is shown as "note".)
 func (w *webdavSource) moveToOwnName(ctx context.Context, to string, it appItem) error {
 	dir, name := path.Split(to)
 	if n := norm.NFC.String(name); n != norm.NFC.String(it.ref) || n == it.Name {
@@ -467,8 +471,8 @@ func (w *webdavSource) moveToOwnName(ctx context.Context, to string, it appItem)
 	if err != nil {
 		return err
 	}
-	// (As Drive would show it: "note." is shown as "note".)
-	shown := strings.ToLower(safeAppName(name, name))
+	// (As Drive would show it.)
+	shown := strings.ToLower(safeAppName(name, name, true))
 	for _, other := range l.items {
 		if other.ref != it.ref && strings.ToLower(other.Name) == shown {
 			return errExists

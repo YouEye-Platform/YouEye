@@ -83,7 +83,7 @@ func (model Model) Update(message tea.Msg) (Model, tea.Cmd) {
 					model.phase = phaseError
 					return model, nil
 				}
-				model.complete = newCompleteModel()
+				model.complete = newCompleteModel(model.installer.offline != nil)
 				model.complete.width, model.complete.height = model.width, model.height
 				model.phase = phaseComplete
 				return model, nil

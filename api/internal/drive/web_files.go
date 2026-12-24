@@ -254,8 +254,13 @@ type Entry struct {
 
 var itemsMax = 10000
 
-// shown is whether the pages list a name: not hidden ones (".DS_Store", Drive's own folder), as Finder and Files.
-func shown(name string) bool { return !strings.HasPrefix(name, ".") }
+// shown is whether the pages list a name: not hidden ones (".DS_Store", Drive's own folder), as Finder and Files, nor
+// what programs leave behind (leftBehind). SMB and WebDAV show them.
+func shown(name string) bool { return !strings.HasPrefix(name, ".") && !leftBehind(name) }
+
+// leftBehind is a file a computer keeps for itself in a folder: the Finder's and Windows' own, and the lock file Office
+// makes beside an open document.
+func leftBehind(name string) bool { return litterName(name) || strings.HasPrefix(name, "~$") }
 
 // filesFor is what a person sees, for something that may change it.
 func (d *Drive) filesFor(c *Config, p Person) *davFS {
@@ -550,7 +555,7 @@ func (d *Drive) handleRename(w http.ResponseWriter, r *http.Request) {
 					err := renameNoReplace(t.root, t.rel, to)
 					return err == nil, err
 				}); err == nil {
-					fsys.renamed(t.root, t.rel, t.root, to)
+					fsys.renamed(t.root, t.rel, t.root, to, false)
 				}
 			}
 		}
@@ -683,7 +688,7 @@ func transferOne(fsys *davFS, p string, dest target, move bool) (string, error) 
 			to = path.Join(dest.rel, freeName(dest.root, dest.rel, own))
 		}
 		if err == nil {
-			fsys.renamed(src.root, src.rel, dest.root, to)
+			fsys.renamed(src.root, src.rel, dest.root, to, false)
 		}
 		return target{root: dest.root, rel: to}.display(), err
 	}
@@ -706,9 +711,9 @@ func transferOne(fsys *davFS, p string, dest target, move bool) (string, error) 
 	shown := target{root: dest.root, rel: to}.display()
 	if move && src.root.share != "" {
 		// What leaves another's Home waits in their trash, as if it was deleted there.
-		err = src.root.fault(moveToTrash(src, fsys.person, time.Now()))
+		err = src.root.fault(fsys.toTrash(src, time.Now()))
 	} else if move {
-		err = src.root.root.RemoveAll(src.rel)
+		err = fsys.shares.taking(src.root, src.rel, func() error { return src.root.root.RemoveAll(src.rel) })
 	}
 	if move && err == nil {
 		fsys.carried(src.root, src.rel, dest.root, to)
@@ -851,7 +856,7 @@ func (d *Drive) handleDelete(w http.ResponseWriter, r *http.Request) {
 		d.fail(w, errBadRequest)
 		return
 	}
-	fsys, p := d.openFor(r)
+	fsys, _ := d.openFor(r)
 	defer fsys.Close()
 	results := make([]transferResult, 0, len(body.Paths))
 	for _, name := range body.Paths {
@@ -875,7 +880,7 @@ func (d *Drive) handleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		if err == nil {
 			err = d.goneFrom(t.root.place(t.rel), func() (bool, error) {
-				err := t.root.fault(moveToTrash(t, p, time.Now()))
+				err := t.root.fault(fsys.toTrash(t, time.Now()))
 				return err == nil, err
 			})
 			fsys.touched(t.root, t.rel)

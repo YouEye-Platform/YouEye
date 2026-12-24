@@ -110,6 +110,9 @@ func (d *Drive) appsList(w http.ResponseWriter, r *http.Request, v *appView, rel
 	a, inner, _ := v.split(rel)
 	entries := make([]Entry, 0, len(l.items))
 	for _, it := range l.items {
+		if a.Files.Kind == "webdav" && leftBehind(it.Name) {
+			continue
+		}
 		if inner == "" && a.Files.Kind == "tree" {
 			// A tree's own top folders are fixed: the pages offer no delete on them. (Whether one takes files is said by
 			// its own listing's app.upload.)
@@ -131,6 +134,10 @@ func (d *Drive) appsList(w http.ResponseWriter, r *http.Request, v *appView, rel
 	if l.more {
 		// The app has more here than Drive reads: the page says the rest is in the app.
 		place["more"] = true
+	}
+	if l.unread {
+		// The app could not tell of some of them: the page says so.
+		place["unread"] = true
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"path": appsDisplay(c, rel), "entries": entries, "app": place})
 }
@@ -175,8 +182,8 @@ func (d *Drive) appsDownload(w http.ResponseWriter, r *http.Request, v *appView,
 		if l, err := v.Listing(ctx, rel); err != nil {
 			d.fail(w, err)
 			return
-		} else if l.more {
-			d.fail(w, errAppTooMany)
+		} else if err := l.whole(); err != nil {
+			d.fail(w, err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/zip")
@@ -300,6 +307,20 @@ func safeInlineType(ct string) (string, bool) {
 // errAppTooMany is a folder with more in it than Drive reads (itemsMax): no copy of it would be whole.
 var errAppTooMany = &apiError{http.StatusUnprocessableEntity, "app_too_many"}
 
+// errAppUnread is a folder with something in it that the app could not tell Drive about: no copy of it would be whole.
+var errAppUnread = &apiError{http.StatusUnprocessableEntity, "app_unread"}
+
+// whole is why a listing is not all of its folder (nil: it is).
+func (l appList) whole() error {
+	if l.more {
+		return errAppTooMany
+	}
+	if l.unread {
+		return errAppUnread
+	}
+	return nil
+}
+
 // errAppUnsure is a file sent whole to an app that never said whether it kept it: the person looks there before they
 // send it again.
 var errAppUnsure = &apiError{http.StatusConflict, "app_unsure"}
@@ -314,8 +335,8 @@ func zipApp(ctx context.Context, w io.Writer, v *appView, rel string) error {
 		if err != nil {
 			return err
 		}
-		if l.more {
-			return errAppTooMany
+		if err := l.whole(); err != nil {
+			return err
 		}
 		for _, it := range l.items {
 			p, z := path.Join(dir, it.Name), path.Join(inZip, it.Name)
@@ -328,15 +349,20 @@ func zipApp(ctx context.Context, w io.Writer, v *appView, rel string) error {
 				}
 				continue
 			}
-			body, _, err := v.Open(ctx, p, 0)
+			body, opened, err := v.Open(ctx, p, 0)
 			if err != nil {
+				return err
+			}
+			whole, err := v.whole(p, opened, body)
+			if err != nil {
+				body.Close()
 				return err
 			}
 			h := &zip.FileHeader{Name: z, Method: zip.Store, Modified: it.Modified}
 			h.SetMode(0o644)
 			out, err := zw.CreateHeader(h)
 			if err == nil {
-				_, err = io.Copy(out, body)
+				_, err = io.Copy(out, whole)
 			}
 			body.Close()
 			if err != nil {
@@ -446,7 +472,11 @@ func (d *Drive) appsTransferOne(ctx context.Context, r *http.Request, fsys *davF
 			return "", err
 		}
 		defer body.Close()
-		return saveFromApp(fsys, t, it, body)
+		whole, err := sv.whole(srel, it, body)
+		if err != nil {
+			return "", err
+		}
+		return saveFromApp(fsys, t, it, whole)
 	default:
 		if move {
 			return "", errCrossApp
@@ -490,10 +520,14 @@ func saveFromApp(fsys *davFS, dest target, it appItem, body io.Reader) (string, 
 	if !info.IsDir() {
 		return "", errNotFound
 	}
+	name := it.Name
+	if strings.HasPrefix(name, ".") {
+		name = "_" + name // (the pages show an app's ".config", but hide one in Home)
+	}
 	var out *os.File
 	var to string
 	for range 5 {
-		to = path.Join(dest.rel, freeName(dest.root, dest.rel, it.Name))
+		to = path.Join(dest.rel, freeName(dest.root, dest.rel, name))
 		out, err = dest.root.root.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, dest.root.fileMode)
 		if err == nil || !errors.Is(err, fs.ErrExist) {
 			break

@@ -183,6 +183,40 @@ func TestRecordKeepsNewerFields(t *testing.T) {
 	}
 }
 
+// The plain text screen: absent is off, on and off are saved, and neither the
+// off-after setting nor an unknown key changes with it.
+func TestTextScreenSetting(t *testing.T) {
+	m, _, _ := fixture(t)
+	if err := os.MkdirAll(filepath.Dir(m.RecordPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.RecordPath, []byte(`{"schema":"youeye.console-access.v1","password_ssh":false,"screen_off_after_minutes":30,"passkeys":true,"accounts":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := m.Status(); err != nil || status.TextScreen {
+		t.Fatalf("absent: %v %v", status.TextScreen, err)
+	}
+	for _, on := range []bool{true, false, true} {
+		if err := m.Change(func(r *Record, _ map[string]bool) error { r.TextScreen = on; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		status, err := m.Status()
+		if err != nil || status.TextScreen != on || status.ScreenOffAfterMinutes != 30 {
+			t.Fatalf("text %v: %+v %v", on, status, err)
+		}
+		kept := read(t, m.RecordPath)
+		if strings.Contains(kept, `"text_screen": true`) != on || !strings.Contains(kept, `"passkeys": true`) || !strings.Contains(kept, `"screen_off_after_minutes": 30`) {
+			t.Fatalf("text %v saved: %s", on, kept)
+		}
+	}
+	if err := m.Change(func(r *Record, _ map[string]bool) error { return r.SetScreenOffAfter(5) }); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := m.Status(); !status.TextScreen {
+		t.Fatal("the off-after setting turned the text screen off")
+	}
+}
+
 // The screen setting: absent is 10, 0 is never, a value this Spine doesn't
 // allow is kept as written and read as 10; unknown keys survive beside it.
 func TestScreenOffAfterSetting(t *testing.T) {

@@ -1840,7 +1840,7 @@
     "m6a8bcb8d2639": "Benutzer konnten nicht geladen werden",
     "m802f5286af98": "Wer sich an diesem Server anmelden darf",
     "md7647966904f": "Noch keine Personen. Fügen Sie oben die erste hinzu.",
-    "m78a523a3e0ab": " · deaktiviert",
+    "m78a523a3e0ab": " (deaktiviert)",
     "m4cd374a24e2c": "Erstellen Sie ein Konto und wählen Sie seine Rolle.",
     "m856d470da6f0": "Aktiv (kann sich anmelden)",
     "me0edfeb3a71a": "Passwort zurücksetzen",
@@ -4060,7 +4060,10 @@
     "stageNewImage": "Neue Version wird eingesetzt",
     "stageStarting": "App wird gestartet",
     "stageHealthCheck": "Funktion der App wird geprüft",
-    "stageDone": "Wird abgeschlossen"
+    "stageDone": "Wird abgeschlossen",
+    "stageAnswering": "Warten, bis die App bereit ist",
+    "stillStarting": "{app} ist aktualisiert und startet noch. Die App öffnet sich, sobald sie bereit ist.",
+    "dataKept": "Die Daten der App wurden behalten."
   },
   "hostSpace": {
     "stateWarningTitle": "Der eigene Speicher von YouEye wird voll",
@@ -4320,7 +4323,7 @@
     "starting": "Drive läuft gerade nicht. Versuche es in einer Minute noch einmal.",
     "settingUp": "Drive wird für dich eingerichtet. Versuche es in ein paar Minuten noch einmal.",
     "makeFailed": "Das Passwort konnte nicht erstellt werden. Versuche es gleich noch einmal.",
-    "makeFailedReason": "Das Passwort konnte nicht erstellt werden: {reason}",
+    "makeFailedReason": "Das Passwort konnte nicht erstellt werden. {reason}",
     "addresses": "Adressen",
     "smbHint": "Finder, die Dateien-App und Linux-Dateimanager",
     "windowsHint": "Datei-Explorer unter Windows",
@@ -4330,7 +4333,7 @@
     "revokeTitle": "Passwort für {name} entfernen?",
     "revokeBody": "Das Gerät wird sofort abgemeldet und kann deine Drive-Ordner erst wieder öffnen, wenn du ihm ein neues Passwort erstellst.",
     "revokeFailed": "Das Passwort konnte nicht entfernt werden. Versuche es gleich noch einmal.",
-    "revokeFailedReason": "Das Passwort konnte nicht entfernt werden: {reason}"
+    "revokeFailedReason": "Das Passwort konnte nicht entfernt werden. {reason}"
   },
   "agentAccess": {
     "consentTitle": "{agent} möchte dein YouEye verwenden",
@@ -4530,6 +4533,7 @@
     "backupOff": "Aus",
     "backupOn": "Ein, {limit} pro Person",
     "backupRoom": "Ein Mac füllt den zugeteilten Speicher, bevor er alte Backups löscht. Auf dem Server sind gerade {free} frei. Ein kleineres Limit lässt mehr Platz für Apps und Dateien.",
+    "backupPausesVersions": "Wenn die Backups ihn füllen, bleiben weniger als 10 % frei, und Drive behält keine älteren Versionen, bis wieder mehr Platz ist.",
     "backupHint": "Jede Person bekommt privaten Speicher für Mac-Backups. Beim Ausschalten bleiben sie erhalten. Sie sind von Serversicherungen und älteren Versionen ausgenommen.",
     "backupTitle": "Time Machine",
     "title": "Drive",
@@ -4610,9 +4614,11 @@
     "save": "Speichern",
     "cancel": "Abbrechen",
     "saveFailed": "Das konnte nicht gespeichert werden. Versuchen Sie es noch einmal.",
-    "saveFailedReason": "Das konnte nicht gespeichert werden: {reason}",
+    "saveFailedReason": "Das konnte nicht gespeichert werden. {reason}",
     "deleteFailed": "Der Home-Ordner von {name} konnte nicht gelöscht werden. Versuchen Sie es noch einmal.",
-    "deleteFailedReason": "Der Home-Ordner von {name} konnte nicht gelöscht werden: {reason}",
+    "deleteFailedReason": "Der Home-Ordner von {name} konnte nicht gelöscht werden. {reason}",
+    "backupDeleteFailed": "Die Time Machine-Backups von {name} konnten nicht gelöscht werden. Versuchen Sie es noch einmal.",
+    "backupDeleteFailedReason": "Die Time Machine-Backups von {name} konnten nicht gelöscht werden. {reason}",
     "versions": {
       "heading": "Ältere Versionen",
       "description": "Drive behält jede Stunde eine Kopie jedes Home und jedes geteilten Ordners für 48 Stunden, und eine am Tag für 30 Tage. So holt man eine Datei über ihr Menü in Drive zurück, sieht einen Ordner, wie er war, oder nutzt unter Windows „Vorgängerversionen“.",
@@ -4631,9 +4637,29 @@
       "turnedOn": "Ältere Versionen von {name} werden ab der nächsten Stunde behalten.",
       "turnedOff": "Von {name} werden keine neuen älteren Versionen angelegt. Die schon behaltenen bleiben, bis sie ablaufen.",
       "failed": "Ältere Versionen von {name} konnten nicht geändert werden. Bitte erneut versuchen.",
-      "failedReason": "Ältere Versionen von {name} konnten nicht geändert werden: {reason}",
+      "failedReason": "Ältere Versionen von {name} konnten nicht geändert werden. {reason}",
       "foot": "Ältere Versionen belegen die Festplatte der Box, nicht den Platz einer Person. Sind weniger als 15 % frei, gehen die ältesten zuerst; unter 10 % werden keine angelegt. Wird ein Home oder ein geteilter Ordner aus einer Sicherung wiederhergestellt, gehen seine älteren Versionen von vor der Wiederherstellung."
     }
+  },
+  "driveRefusals": {
+    "password_limit": "Du hast schon so viele Drive-Passwörter, wie eine Person haben kann. Entferne eines, das du nicht mehr brauchst, und erstelle dann das neue.",
+    "no_such_password": "Dieses Passwort gibt es nicht mehr.",
+    "bad_name": "Gib dem Gerät einen Namen mit höchstens 64 Zeichen.",
+    "setting_up": "Drive wird noch eingerichtet. Bitte in ein paar Minuten noch einmal versuchen.",
+    "not_saved": "Das Gerät kann Drive nicht mehr nutzen, aber das konnte nicht gespeichert werden. Falls das Passwort hier später wieder auftaucht, entferne es noch einmal.",
+    "not_running": "Drive läuft gerade nicht. Bitte in einer Minute noch einmal versuchen.",
+    "no_such_person": "Eine der ausgewählten Personen gibt es auf diesem Server nicht mehr. Laden Sie die Seite neu und versuchen Sie es noch einmal.",
+    "no_such_home": "Diesen Home-Ordner gibt es nicht mehr. Laden Sie die Seite neu.",
+    "no_such_folder": "Diesen Ordner gibt es nicht mehr. Laden Sie die Seite neu.",
+    "no_such_app": "Diese App ist nicht mehr installiert. Laden Sie die Seite neu.",
+    "no_such_disk": "Diese Backups gibt es nicht mehr. Laden Sie die Seite neu.",
+    "home_in_use": "Diese Person hat noch ein Konto und nutzt diesen Home-Ordner. Entfernen Sie zuerst die Person.",
+    "still_in_use": "Drive benutzt das gerade noch. Versuchen Sie es in einer Minute noch einmal.",
+    "storage_not_connected": "Der Speicher ist nicht verbunden. Verbinden Sie ihn und versuchen Sie es noch einmal.",
+    "storage_refused": "Der Speicher hat das nicht zugelassen. Versuchen Sie es in einer Minute noch einmal.",
+    "limit_refused": "Der Speicher hat diese Größe nicht angenommen. Ein Home-Ordner kann nicht kleiner werden als das, was schon darin liegt.",
+    "backup_over_limit": "Ein Backup belegt schon mehr, oder seine Größe lässt sich gerade nicht lesen. Wählen Sie eine höhere Grenze.",
+    "time_machine_on": "Schalten Sie zuerst Time Machine aus."
   },
   "householdFolders": {
     "title": "Ordner des Haushalts",

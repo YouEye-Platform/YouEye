@@ -55,7 +55,7 @@ export function Dialog({ title, onClose, children, className = '', footer }: {
 }
 
 /** Tabs, as tabs work: the arrows move between them. The panel they open has the id `<id>-panel`. */
-export function Tabs<T extends string>({ id, label, tabs, tab, onTab }: { id: string; label: string; tabs: Array<[T, string]>; tab: T; onTab: (tab: T) => void }) {
+export function Tabs<T extends string>({ id, label, tabs, tab, onTab }: { id: string; label: string; tabs: Array<[T, ReactNode]>; tab: T; onTab: (tab: T) => void }) {
   return <div className="seg tabs" role="tablist" aria-label={label} onKeyDown={event => {
     const by = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
     if (!by) return;

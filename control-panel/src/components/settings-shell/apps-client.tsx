@@ -31,6 +31,7 @@ import type { InputPrompt } from "@/lib/market/app-format/inputs";
 import { AppPorts } from "@/components/market/app-ports";
 import { AppRemoteAccess } from "@/components/market/app-remote-access";
 import type { UpdateBlocked } from "@/lib/market/types";
+import { UPDATE_COMPLETE_TEXT } from "@/lib/market/update-stages";
 import { uiSettingsApi } from "./api-base";
 import { AppSection, groupClass, selectClass } from "./app-section";
 import { AppConnections } from "./app-connections";
@@ -41,6 +42,7 @@ import { approvableCount, pendingSuggestionsFor, suggestionNames, type Connectio
 import { connectionSuggestions } from "./connection-suggestions-store";
 import { displayRelease } from "@/lib/version";
 import { appOpenUrl } from "./app-open-url";
+import { hasUpdateButton, hasUpdateRow, type UpdateRowFacts } from "./update-rows";
 import { changeAskedFor, notYet, UNREAD, useLostAnswer, useReads, useWhileWaiting } from "./section-reads";
 
 interface DrawerApp {
@@ -118,6 +120,8 @@ interface UpdateStatus {
   error?: string | null;
   /** `status: "queued"`: the update waits its turn in the app queue, here. */
   queued?: AppJobView;
+  /** The update is complete and its app still starting: said on its own line, beside the rest of the message. */
+  stillStarting?: string;
 }
 
 interface AppUpdateOperation {
@@ -378,7 +382,16 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
     allowSetup: boolean; inputs?: InputValues } | null>(null);
   const [maintAck, setMaintAck] = useState(false);
   const [dbAck, setDbAck] = useState(false);
-  const updates = apps.filter((app) => app.updateAvailable || operations.get(app.id)?.pending);
+  const rowFacts = (app: UnifiedApp): UpdateRowFacts => ({
+    updateAvailable: app.updateAvailable, pending: operations.get(app.id)?.pending,
+    ...(app.category === "user" ? {
+      status: statuses.get(updateStatusComponent(app.id)),
+      running: activeJobOf(queue.jobs, app.id, ["update"])?.state === "running",
+    } : {}),
+  });
+  const updates = apps.filter((app) => hasUpdateRow(rowFacts(app)));
+  // The count is of what can be installed or is not finished; a row whose app only still starts is no update to do.
+  const available = updates.filter((app) => app.updateAvailable || operations.get(app.id)?.pending).length;
   // Apps that get no updates, with the reason: a Market app's source is gone or not accepted, or the new version (of a
   // Market app or YouEye AI) needs a newer YouEye.
   const blockedApps = apps.filter((app) => !!app.updateBlocked && !updates.includes(app)
@@ -471,6 +484,8 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
     // check AND the infra (OCI/LXD) digest check in one pass. Component (Spine) status
     // is always fetched fresh by load() -> /api/apps/unified.
     await fetch("/api/market/updates", { method: "POST" }).catch(() => {});
+    // An app that was still starting then may be up by now: its line goes with the new look.
+    setStatuses((prev) => new Map([...prev].filter(([, status]) => !status.stillStarting)));
     await load();
     setChecking(false);
   }
@@ -571,8 +586,11 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
               // A stage the updater names is said in this screen's language.
               message: event.stage === "rebuilding" ? stageText(event, event.message)
                 : event.code === "folders-refused" && Array.isArray(event.householdRefusals)
-                  ? folderRefusals(event.householdRefusals as FolderProblem[]) : event.message,
+                  ? folderRefusals(event.householdRefusals as FolderProblem[])
+                  : event.stage === "completed" && (event.finished ?? event.message) === UPDATE_COMPLETE_TEXT ? queueText("dataKept")
+                    : event.finished ?? event.message,
               progress: event.progress || 0,
+              ...(event.stillStarting ? { stillStarting: queueText("stillStarting", { app: app?.displayName ?? appId }) } : {}),
             };
             if (["pending", "completed", "failed"].includes(event.stage) || event.code === "cancelled") {
               terminal = true;
@@ -782,7 +800,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
       )}
       {part === "updates" && <AppSection
         id="updates"
-        title={updates.length > 0 ? t("updates.available", { count: updates.length }) : t("updates.title")}
+        title={available > 0 ? t("updates.available", { count: available }) : t("updates.title")}
         action={updates.length > 0 ? (
           <Button variant="ghost" size="sm" className="shrink-0" onClick={checkUpdates} disabled={checking}>
             {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
@@ -836,14 +854,14 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                             <Badge variant="secondary" title={autoText("tonightMarkTitle")}>{autoText("tonightMark")}</Badge>
                           )}
                         </p>
-                        <p className="text-[13px] text-muted-foreground tabular-nums [overflow-wrap:anywhere]">{app.updateInfo || translateInterface("mff8b555d818f")}</p>
+                        <p className="text-[13px] text-muted-foreground tabular-nums [overflow-wrap:anywhere]">{app.updateInfo || (app.updateAvailable ? translateInterface("mff8b555d818f") : app.version ? `v${shownVersion(app, app.version)}` : "")}</p>
                         {autoNote && <p className="mt-0.5 text-[13px] text-foreground [overflow-wrap:anywhere]">{autoNote}</p>}
                       </div>
                     </button>
-                    <Button size="sm" className="shrink-0" onClick={() => (app.systemManaged ? openConfirm(app) : updateApp(app.id))} disabled={isUpdating || !!operation?.pending || statusUnavailable}>
+                    {hasUpdateButton(rowFacts(app)) && <Button size="sm" className="shrink-0" onClick={() => (app.systemManaged ? openConfirm(app) : updateApp(app.id))} disabled={isUpdating || !!operation?.pending || statusUnavailable}>
                       {isUpdating && !waitingJob ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
                       {operation?.pending ? translateInterface("m331551b0de41") : waitingJob ? queueText("waiting") : isUpdating ? translateInterface("m0b5260e1b405") : translateInterface("mc1c1009d3f37")}
-                    </Button>
+                    </Button>}
                   </div>
                   {/* The app's job as it is, not only while it waits: a Cancel that came too late keeps its answer. */}
                   <QueuedNote job={queueJob} className="mt-2" />
@@ -877,7 +895,8 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                   {status && status.status !== "idle" && status.status !== "queued" && (
                     <div className="mt-2 space-y-1">
                       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                        <span className="truncate">{status.message}</span>
+                        {/* What a finished update did is read whole; a running one's line changes every moment. */}
+                        <span className={isUpdating ? "truncate" : "min-w-0 [overflow-wrap:anywhere]"}>{status.message}</span>
                         <span className="tabular-nums">{Math.max(0, Math.min(100, status.progress || 0))}%</span>
                       </div>
                       {isUpdating && (
@@ -885,6 +904,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                           <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${Math.max(4, Math.min(100, status.progress || 0))}%` }} />
                         </div>
                       )}
+                      {status.stillStarting && <p className="text-xs text-foreground [overflow-wrap:anywhere]">{status.stillStarting}</p>}
                       {status.status === "failed" && status.error && <p className="text-xs text-destructive">{status.error}</p>}
                       {status.status === "completed" && !operation?.pending && <p className="text-xs text-green-600">{status.version_after ? translateInterface("m3211e08d269c", {version: shownVersion(app, status.version_after)}) : translateInterface("m2ca13025d60c")}</p>}
                     </div>
@@ -1379,10 +1399,10 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
   }, [appId, hasUserContext, pageReads, lostRecovery]);
 
   // (A read that fails, such as while the app restarts, takes nothing away.)
+  // `consent`: whether there is a YouEye ID sign-in to the app, or null when YouEye ID did not say.
   const loadPermissions = useCallback(async () => {
     if (!hasUserContext) return { consent: false };
     const read = permissionReads.begin();
-    let consentRead = false;
     const [ui, identity] = await Promise.all([
       getJSON(true, uiSettingsApi(`permissions/app/${encodeURIComponent(appId)}`)),
       getJSON(true, identityConsentApi(appId)),
@@ -1391,8 +1411,8 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
       setPermissionsMissed(notYet(ui) || notYet(identity));
       setPermissionsFailed(!(ui?.ok && ui.body && identity?.ok && identity.body));
     }
+    const identityRead: Permission[] | null = identity?.ok && identity.body ? identity.body.permissions || [] : null;
     if ((ui?.ok || identity?.ok) && read.counts()) {
-      const identityRead: Permission[] | null = identity?.ok && identity.body ? identity.body.permissions || [] : null;
       const uiRead: Permission[] | null = ui?.ok && ui.body ? ui.body.permissions || [] : null;
       setPermissions((shown) => [
         ...(identityRead ?? shown.filter((item) => item.permission === IDENTITY_CONSENT)),
@@ -1400,9 +1420,8 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
       ]);
       lostRevoke.seen({ identity: identityRead, ui: uiRead });
       setPermissionsRead((before) => ({ identity: before.identity || !!identityRead, ui: before.ui || !!uiRead }));
-      consentRead = !!identityRead?.length;
     }
-    return { consent: consentRead };
+    return { consent: identityRead && identityRead.length > 0 };
   }, [appId, hasUserContext, permissionReads, lostRevoke]);
 
   const loadSignIn = useCallback(async () => {
@@ -1594,9 +1613,9 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
   }, [loading, tabbed, tab, target]);
 
   /** A revoke that failed: its answer may only have been lost, so the box is asked. */
-  function revokeFailed(answer: { ok: boolean; status: number } | null, permission: string | null) {
+  function revokeFailed(answer: { ok: boolean; status: number } | null, permission: string | null, unread = false) {
     const identity = permission === IDENTITY_CONSENT;
-    lostRevoke.failed({ key: permission ?? "all", error: agentAccess("revokeFailed"), answer, made: (now) => {
+    lostRevoke.failed({ key: permission ?? "all", error: agentAccess("revokeFailed"), answer, unread, made: (now) => {
       const has = identity ? now.identity : now.ui;
       return has ? !has.some((item) => permission === null || item.permission === permission) : undefined;
     } });
@@ -1630,7 +1649,7 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
 
   async function revokeAllPermissions() {
     // Both, whatever the list says: one may have been given since it was read. That none could be revoked is only said
-    // when there is one, or may be.
+    // when there is one, or may be: also when YouEye ID does not answer the read after it either.
     const consent = !permissionsRead.identity || permissions.some((item) => item.permission === IDENTITY_CONSENT);
     lostRevoke.begin("all");
     lostRevoke.begin(IDENTITY_CONSENT);
@@ -1643,7 +1662,9 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
     if (!uiRes?.ok) revokeFailed(uiRes, null);
     // (Read again either way: it also takes away what an earlier revoke said.)
     if (!identityRes?.ok && consent) revokeFailed(identityRes, IDENTITY_CONSENT);
-    else void loadPermissions().then((read) => { if (!identityRes?.ok && read.consent) revokeFailed(identityRes, IDENTITY_CONSENT); });
+    else void loadPermissions().then((read) => {
+      if (!identityRes?.ok && read.consent !== false) revokeFailed(identityRes, IDENTITY_CONSENT, read.consent === null);
+    });
   }
 
   async function controlPower(action: "start" | "stop" | "restart") {
@@ -1970,7 +1991,7 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
                   <p role="status" className="text-sm text-muted-foreground">{t("permissions.unread", { app: title })}</p>
                 ) : <div className="flex justify-center py-10"><Loader2 className="size-5 animate-spin text-muted-foreground" /></div>)}
                 {revokeError && <p role="alert" className="text-sm text-destructive">{revokeError}</p>}
-                {permissions.length === 0 ? permissionsRead.identity && permissionsRead.ui && (
+                {permissions.length === 0 ? permissionsRead.identity && permissionsRead.ui && !revokeError && (
                   <p className="text-sm text-muted-foreground">{t("permissions.none", { app: title })}</p>
                 ) : (
                   <>
@@ -2038,7 +2059,7 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
 
           {!removed && <TabSections shown={tabbed && tab === "updates"}>
             <AppUpdateSource appId={appId} updateInfo={unifiedApp?.updateAvailable ? unifiedApp.updateInfo || "" : null} again={again("updates")}
-              blocked={unifiedApp ? unifiedApp.updateBlocked?.code ?? null : undefined} />
+              blocked={unifiedApp ? unifiedApp.updateBlocked?.code ?? null : undefined} onSwitched={() => void loadApps()} />
           </TabSections>}
 
           <TabSections shown={!tabbed || removed || tab === "advanced"}>

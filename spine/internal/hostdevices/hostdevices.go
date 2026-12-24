@@ -61,6 +61,8 @@ type LANParent struct {
 	// Prefix is the prefix length of Address on Interface (24 for a 192.168.1.0/24 home network); absent when unknown.
 	Prefix int    `json:"prefix,omitempty"`
 	Detail string `json:"detail,omitempty"`
+	// WithoutLink names the box's wired network cards that have no link now (no cable, or nothing at its other end).
+	WithoutLink []string `json:"without_link,omitempty"`
 }
 
 // Reader reads the host. Roots are "/" in production and a scratch tree in tests.
@@ -272,5 +274,24 @@ func (reader *Reader) LAN() LANParent {
 		return result
 	}
 	result.Kind = "wired"
+	result.WithoutLink = reader.wiredWithoutLink()
 	return result
+}
+
+// wiredWithoutLink lists the wired network cards whose driver says there is no link. A card that is off says nothing
+// about its cable, so it is not listed.
+func (reader *Reader) wiredWithoutLink() []string {
+	var names []string
+	netDir := filepath.Join(reader.SysRoot, "class", "net")
+	entries, _ := os.ReadDir(netDir)
+	for _, entry := range entries {
+		dir := filepath.Join(netDir, entry.Name())
+		if _, err := os.Stat(filepath.Join(dir, "device")); err != nil || wifi.Wireless(dir) || !interfaceName.MatchString(entry.Name()) {
+			continue
+		}
+		if carrier, err := os.ReadFile(filepath.Join(dir, "carrier")); err == nil && strings.TrimSpace(string(carrier)) == "0" {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
 }

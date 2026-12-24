@@ -17,7 +17,7 @@ import { AppUpdateExecutorLock } from './update-executor-lock';
 import { isAppUpdateReserved } from './update-admission';
 import { listInstalledApps, readInstallMetadata } from './metadata';
 import { fetchCatalog, isMarketAppUnavailable, resolveCatalogApp } from './catalog';
-import { isMarketSourceConsentError } from './source';
+import { isMarketSourceConsentError, OFFICIAL_MARKET_SOURCE_ID } from './source';
 import { youeyeRequirementProblem } from './app-format/requires';
 import { isChannelInstalledNative } from './update-release-metadata';
 import {
@@ -212,6 +212,14 @@ export async function getInstalledApp(appId: string): Promise<InstalledApp | nul
   return s.apps[appId] ?? null;
 }
 
+/** What an update check finds, before one: nothing on offer, and nothing that keeps an update away. */
+const NOT_CHECKED = {
+  catalogVersion: null, updateAvailable: false, switchPending: false, candidateVersion: null, candidateBranch: null,
+  candidateTag: null, updatePath: null, migrationsRequired: 0, migrationGates: [], updateBlocked: null,
+  candidateSeenVersion: null, candidateSeenSequence: null, candidateSeenAt: null,
+} satisfies Partial<InstalledApp>;
+
+/** An app recorded with another source (another id, or another address under it) keeps nothing its old one offered. */
 export async function upsertInstalledApp(data: {
   appId: string;
   type: string;
@@ -235,6 +243,11 @@ export async function upsertInstalledApp(data: {
     const existing = s.apps[data.appId];
 
     if (existing) {
+      // (One that recorded no source is the official Market's; an address recorded for the first time is no change.)
+      if ((data.sourceId && data.sourceId !== (existing.sourceId || OFFICIAL_MARKET_SOURCE_ID))
+        || (data.sourceRepoUrl && existing.sourceRepoUrl && data.sourceRepoUrl !== existing.sourceRepoUrl)) {
+        Object.assign(existing, structuredClone(NOT_CHECKED));
+      }
       existing.type = data.type as InstalledApp['type'];
       existing.installedVersion = data.installedVersion;
       existing.catalogVersion = data.catalogVersion ?? existing.catalogVersion ?? null;
@@ -434,12 +447,21 @@ async function fileAppEntry(sourceId: string, appId: string) {
  * Remote reads use detached snapshots; only preview fields merge into current state.
  */
 export async function checkForUpdates(): Promise<InstalledApp[]> {
+  return checkInstalledApps();
+}
+
+/** The same check of one app only, against the source it has now (its owner just switched it). */
+export async function checkAppForUpdate(appId: string): Promise<void> {
+  await checkInstalledApps(appId);
+}
+
+async function checkInstalledApps(only?: string): Promise<InstalledApp[]> {
   // Native apps take their market's manifest first when it pins the package they run: those installed from the channel
   // before 0.6.20 move to their market, the others take a new manifest of the same package. Metadata
   // only.
   try {
     const { adoptNativeMarketManifests } = await import('./updater');
-    await adoptNativeMarketManifests();
+    await adoptNativeMarketManifests(only);
   } catch (err) {
     console.error('[installed-apps] Taking the market manifests of native apps failed:', err);
   }
@@ -451,7 +473,7 @@ export async function checkForUpdates(): Promise<InstalledApp[]> {
   }
 
   const s = await loadStore();
-  const installed = Object.values(s.apps);
+  const installed = Object.values(s.apps).filter(app => !only || app.appId === only);
   const baselines = new Map(installed.map(app => [app.appId, structuredClone(app)]));
 
   const entryMap = new Map((catalog?.apps ?? []).map((entry) => [entry.id, entry]));

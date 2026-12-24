@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from 'react';
-import { api, DriveError, firstError, idsOf, type Entry, type MeApp } from './api';
+import { api, DriveError, firstError, idsOf, type Entry, type MeApp, type MyShare } from './api';
 import { t } from './i18n';
 import { errorText } from './errors';
 import { NameDialog, OlderVersionsDialog, PickFolderDialog, restoredText } from './dialogs';
+import { showsDotNames } from './appfiles';
 import { keepsVersions, placeName } from './places';
 import { loadShares } from './shares';
 import { ShareDialog } from './sharing';
@@ -18,7 +19,7 @@ export type Ask = 'rename' | 'move' | 'copy' | 'share' | 'older';
  */
 export function useItemActions({ me, go, toast, reload, onChanged }: Pick<ViewProps, 'me' | 'go' | 'toast' | 'onChanged'> & { reload: () => Promise<void> }) {
   /** `start` is the folder the picker opens at; null: the places (the person may not change where the item lies). */
-  const [asked, setAsked] = useState<(Item & { kind: Ask; start: string | null }) | null>(null);
+  const [asked, setAsked] = useState<(Item & { kind: Ask; start: string | null; again?: MyShare }) | null>(null);
   const home = me.places.find(place => place.kind === 'home' && place.mounted);
   const rootOf = (path: string) => path.split('/')[1];
   const placeOf = (path: string) => me.places.find(place => place.root === rootOf(path));
@@ -33,6 +34,8 @@ export function useItemActions({ me, go, toast, reload, onChanged }: Pick<ViewPr
     if (kind === 'older' && entry.dir) go({ view: 'older', path });
     else setAsked({ kind, path, entry, start });
   };
+  /** Shares what has the name of something the person shared, with the same people. */
+  const shareAgain = ({ path, entry }: Item, again: MyShare) => setAsked({ kind: 'share', path, entry, start: null, again });
   const remove = async ({ path, entry }: Item) => {
     try {
       const failed = firstError((await api.remove([path], idsOf(path, entry))).results);
@@ -85,13 +88,13 @@ export function useItemActions({ me, go, toast, reload, onChanged }: Pick<ViewPr
   const close = () => setAsked(null);
   let dialog: ReactNode = null;
   if (asked) {
-    const { kind, path, entry, start } = asked;
-    if (kind === 'share') dialog = <ShareDialog ask={{ path, name: entry.name }} onDone={toast} onClose={close} />;
+    const { kind, path, entry, start, again } = asked;
+    if (kind === 'share') dialog = <ShareDialog ask={{ path, name: entry.name, again }} onDone={toast} onClose={close} />;
     else if (kind === 'older') {
       dialog = <OlderVersionsDialog path={path} change={start !== null} onClose={close}
         onRestored={async back => { await reload(); toast(restoredText(entry.name, back)); onChanged?.(); }} />;
     } else if (kind === 'rename') {
-      dialog = <NameDialog title={t('rename')} label={t('newName')} initial={entry.name} action={t('save')} onClose={close}
+      dialog = <NameDialog title={t('rename')} label={t('newName')} initial={entry.name} dots={showsDotNames(me, path)} action={t('save')} onClose={close}
         onSave={async name => { await api.rename(path, name, entry.id); await changed(path); }} />;
     } else {
       const move = kind === 'move';
@@ -109,5 +112,5 @@ export function useItemActions({ me, go, toast, reload, onChanged }: Pick<ViewPr
     }
   }
   /** Undefined while the person has no Home. */
-  return { ask, remove, saveToHome: home && saveToHome, sendTo, dialog };
+  return { ask, shareAgain, remove, saveToHome: home && saveToHome, sendTo, dialog };
 }

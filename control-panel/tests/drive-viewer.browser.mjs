@@ -38,7 +38,8 @@ const entry = (name, thumb) => ({ name, dir: false, size: 1000, modified, thumb 
 async function withDrive(run) {
   const { chromium } = createRequire(join(root, "package.json"))("@playwright/test");
   const web = mkdtempSync(join(tmpdir(), "drive-web-"));
-  const box = { files: [entry("a.png", "image"), entry("b.png", "image"), entry("c.png", "image"), entry("d.webm")], down: false, busy: 0, held: null, stars: [], slow: 0 };
+  const box = { files: [entry("a.png", "image"), entry("b.png", "image"), entry("c.png", "image"), entry("d.webm")], down: false, busy: 0, held: null, stars: [], slow: 0,
+    shares: { people: [], mine: [], with_me: [] }, texts: {} };
   const me = { person: { id: "p1", username: "anna", name: "Anna", admin: false }, language: "en", csrf: "x", site_name: "Home", dashboard: "http://localhost:1",
     places: [{ root: "home", kind: "home", name: "Home", used_bytes: 1, limit_bytes: null, mounted: true }], apps_root: "apps", apps: [],
     connect: { domain: "x", smb: "", windows: "", webdav: "", login: "anna" }, trash_days: 30, max_piece: 1 << 20 };
@@ -80,7 +81,27 @@ async function withDrive(run) {
       const down = box.down;
       return setTimeout(() => (down ? json({ error: "io" }, 500) : json({ partial: false, more: false, entries: found })), box.slow);
     }
-    if (pathname === "/api/shares") return json({ people: [], mine: [], with_me: [] });
+    if (pathname === "/api/shares" && req.method === "POST") {
+      let body = "";
+      req.on("data", (part) => { body += part; });
+      req.on("end", () => {
+        const { path, everyone, people } = JSON.parse(body);
+        const made = { id: "new", path, name: path.slice("/home/".length), kind: "file", everyone, state: "served", changed: modified,
+          people: Object.entries(people).map(([id, level]) => ({ id, level, name: "Tom" })) };
+        box.shares.mine.push(made);
+        json(made);
+      });
+      return undefined;
+    }
+    if (req.method === "DELETE" && pathname.startsWith("/api/shares")) {
+      box.shares.mine = box.shares.mine.filter((share) => !req.url.includes(share.id));
+      return json({});
+    }
+    if (pathname === "/api/shares") return json(box.shares);
+    if (pathname === "/api/download" && box.texts[searchParams.get("path")]) {
+      res.writeHead(206, { "Content-Type": "text/plain; charset=utf-8" });
+      return res.end(box.texts[searchParams.get("path")]);
+    }
     if (req.method === "POST" && pathname === "/api/uploads") return json({ id: "u1" });
     if (pathname === "/api/uploads/u1/finish") return json({ path: "/home/new.txt" });
     if (pathname === "/api/uploads/u1") return json({ offset: 3 });
@@ -443,6 +464,71 @@ test("Drive's player: with a file open in an app it has its own row, and hides n
       const quiet = await measure();
       assert.ok(Math.abs(quiet.frame.bottom - quiet.height) < 1, JSON.stringify(quiet));
       assert.equal(quiet.scrolls, 0);
+    }
+  });
+});
+
+test("Drive's Home: what took a shared file's name says it isn't shared, and Share again gives it to the same people", { skip, timeout: 60_000 }, async () => {
+  await withDrive(async ({ page, box, show }) => {
+    const share = (id, name, more) => ({ id, path: `/home/${name}`, name, kind: "file", everyone: "none", people: [{ id: "p2", name: "Tom", level: "edit" }], changed: modified, ...more });
+    box.shares = { people: [{ id: "p2", name: "Tom" }], with_me: [],
+      mine: [share("s1", "b.png", { state: "not_found", replaced: true }), share("s2", "gone.txt", { state: "not_found" }), share("s3", "a.png", { state: "served" })] };
+    const shots = process.env.YOUEYE_SHOTS;
+    for (const [width, grid] of [[1200, false], [1200, true], [390, false], [390, true]]) {
+      await page.setViewportSize({ width, height: 800 });
+      await show("/files/home");
+      const want = page.getByRole("button", { name: grid ? "Show grid" : "Show list", exact: true });
+      if (await want.count()) await want.click();
+      assert.equal(await page.locator(".file-grid").count(), grid ? 1 : 0);
+      await page.getByText("No longer shared").waitFor();
+      assert.equal(await page.getByText("No longer shared").count(), 1);
+      const row = page.locator('[data-entry="b.png"]');
+      const again = await row.getByRole("button", { name: "Share again" }).boundingBox();
+      const menu = await row.getByRole("button", { name: "Actions for b.png" }).boundingBox();
+      assert.ok(again.x + again.width <= menu.x || again.y >= menu.y + menu.height || again.y + again.height <= menu.y, `${width} ${grid}: Share again is clear of the menu's button`);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "nothing is wider than the page");
+      if (shots) await page.screenshot({ path: `${shots}/home-${width}-${grid ? "grid" : "list"}.png` });
+    }
+    await show("/shared-with-me/by-me", "gone.txt");
+    assert.equal(await page.getByRole("tab", { name: /By me/ }).innerText().then((text) => text.replace(/\s+/g, " ").trim()), "By me 2 2 no longer shared");
+    if (shots) await page.screenshot({ path: `${shots}/by-me.png` });
+    await show("/files/home");
+    await page.getByRole("button", { name: "Share again" }).click();
+    const dialog = page.getByRole("dialog");
+    assert.equal(await dialog.getByLabel("Tom").inputValue(), "edit");
+    await dialog.getByRole("button", { name: "Share", exact: true }).click();
+    await page.getByText("No longer shared").waitFor({ state: "detached" });
+    assert.deepEqual(box.shares.mine.map((made) => [made.id, made.path, made.state]), [["s2", "/home/gone.txt", "not_found"], ["s3", "/home/a.png", "served"], ["new", "/home/b.png", "served"]]);
+  });
+});
+
+test("Drive's text files: old Windows letters are readable, and another encoding is for this file only", { skip, timeout: 60_000 }, async () => {
+  await withDrive(async ({ page, box, show }) => {
+    box.files = [entry("1.txt"), entry("2.txt"), entry("long.txt")];
+    const old = Buffer.from([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]);
+    box.texts = { "/home/1.txt": old, "/home/2.txt": old, "/home/long.txt": Buffer.from("line\n".repeat(400)) };
+    await show("/files/home", "1.txt");
+    await page.getByRole("button", { name: "1.txt", exact: true }).click();
+    const text = page.locator("dialog[open] pre"), choice = page.getByLabel(/Text encoding/);
+    await page.getByText("Ïðèâåò").waitFor();
+    assert.equal(await choice.inputValue(), "windows-1252");
+    await choice.selectOption("windows-1251");
+    assert.equal(await text.innerText(), "Привет");
+    // The arrow keys on the choice change it, not the file.
+    await choice.focus();
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await page.locator("dialog[open] .viewer-bar .nm").innerText(), "1.txt");
+    await page.getByRole("button", { name: "Next" }).click();
+    await title(page, "2.txt");
+    await page.getByText("Ïðèâåò").waitFor();
+    await page.getByRole("button", { name: "Next" }).click();
+    await title(page, "long.txt");
+    for (const width of [1200, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      const box = await choice.boundingBox();
+      assert.ok(box.y + box.height <= 800 && box.width > 60, "the choice stays in view under a long text");
+      assert.ok(await page.locator("dialog[open] .reading").evaluate((pane) => pane.scrollHeight > pane.clientHeight), "the text scrolls");
+      if (process.env.YOUEYE_SHOTS) await page.screenshot({ path: `${process.env.YOUEYE_SHOTS}/text-${width}.png` });
     }
   });
 });

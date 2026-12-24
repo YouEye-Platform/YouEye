@@ -36,6 +36,17 @@ func main() {
 		}
 		return
 	}
+	if mode == installer.InstallerModeScreen {
+		if err := installer.RunBoxScreen(opts); err != nil {
+			fmt.Fprintln(os.Stderr, "screen error:", err)
+			if errors.Is(err, installer.ErrBoxScreenText) {
+				// The unit starts the text console at once, without retries.
+				os.Exit(3)
+			}
+			os.Exit(1)
+		}
+		return
+	}
 	if mode == installer.InstallerModeServe {
 		if err := installer.RunInstallerServe(opts); err != nil {
 			fmt.Fprintln(os.Stderr, "installer error:", err)

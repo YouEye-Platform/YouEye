@@ -13,8 +13,11 @@ page. The owner then claims the box and runs the setup wizard in a browser.
 
 - x86-64 with UEFI. 2 vCPU and 4 GiB RAM minimum; 4 vCPU and 8 GiB recommended.
 - One installation drive of at least 32 GiB; 128 GiB recommended. The installer erases it.
-- An IPv4 network. Stable and unattended installs require Ethernet, with DHCP or a static address.
-  The development USB installer also supports Wi-Fi with DHCP on WPA2 or WPA3 Personal networks.
+- An IPv4 network with internet **at the first start**, not while installing: the installer writes its own System
+  image, and the box downloads the rest of its release when it starts. (The [offline installer](#the-offline-installer)
+  needs no internet at all.) A network cable with an automatic address (DHCP) needs no setting; a fixed address, or
+  Wi-Fi with DHCP on a WPA2 or WPA3 Personal network, can be chosen in the installer or later on the box's screen.
+  Installs from an answer file and on Proxmox need internet while they install, and use Ethernet.
 - Proxmox mode: root on the Proxmox host, with `python3`, `qm`, `pvesm`, `pvesh` and `sgdisk`
   (`installer/scripts/install.sh` checks these), a storage for VM disks, a storage for ISOs and a network bridge.
 
@@ -161,32 +164,45 @@ the drive. Run the installer instead; it lists the VM first:
      `serve` does not start, or when the page never paints. Both build the same answer (`answerFor` in `appliance_wizard.go`).
    - An answer disk (`YOUEYE_ANSWER`, Proxmox mode) still installs silently with NDJSON progress on the serial
      console.
-4. In the installer: pick the installation drive, set networking, optional SSH public keys and, under console
-   access, an optional root password, and confirm erasure. Each drive card shows the drive's model, path, size and
+4. In the installer: pick the installation drive and the channel, optional SSH public keys and, under console
+   access, an optional root password, and confirm erasure. With a network cable in, nothing is asked about the
+   network. Each drive card shows the drive's model, path, size and
    serial, and what is on it in words: "Empty drive", or "On this drive:" followed by, for example, "a YouEye
    installation", "Windows (NTFS)", "a Linux file system (ext4)", a file system's label, and "3 partitions"
    (`describeDiskContents` in `appliance_discovery.go`; the blank-drive checks use the raw signatures).
-   On the development ISO with a supported wireless adapter, choose **Wi-Fi** (press **W** in text mode). Pick a network by name,
-   security and signal, or enter a hidden name. Type the password, then choose the release. The installer checks
-   the connection and downloads the release information before you confirm erasure. A scan takes up to 15 seconds.
-   Allow up to 90 seconds for a connection check. If it fails, check the password, rescan or choose Ethernet.
-   Both installers support WPA2 and WPA3 Personal with automatic IPv4 (DHCP). The image includes Debian's Wi-Fi
-   and Bluetooth firmware for Intel, Realtek, MediaTek, Qualcomm Atheros (Killer included), Broadcom, Marvell and TI
-   adapters that have a driver in the Linux kernel. Older Broadcom cards that need Broadcom's own driver (`wl`, or
-   `b43` with downloaded firmware) are not supported. Enterprise, open networks, sign-in pages and fixed Wi-Fi
-   addresses are unsupported. Answer drives and unattended virtual machine installs still use Ethernet.
-   The box rejoins Wi-Fi after you remove the USB stick. Open the address on its screen from another device
-   on the same LAN. Avoid guest networks that prevent devices from reaching each other.
 
-   Ethernet supports DHCP or a static IPv4 address. You pick the Ethernet adapter, and the
-   installed system binds its network settings to that adapter's MAC address, so a renamed interface keeps them
+   **Network.** The installer looks at the wired ports and keeps looking while it is open:
+
+   | At the machine | What the installer asks |
+   |---|---|
+   | a cable is in | nothing: the box takes an address from the router on whichever wired port has the cable |
+   | no cable, a Wi-Fi adapter | a **Wi-Fi** page after the drive: a network, or its hidden name, and the password; or **Continue without Wi-Fi**. Plugging a cable in makes it optional |
+   | no cable, no Wi-Fi adapter | nothing: plug the cable in before or after the first start |
+
+   **Advanced network settings** on the review page has the rest: one particular port, a fixed IPv4 address with its
+   gateway and DNS server, or Wi-Fi although a cable is in. The review names the choice: "Network cable", "Wi-Fi
+   (name)", "Fixed address …" or "Set up later on the box's screen".
+
+   Wi-Fi: joining the network and getting an address is enough, the internet is not checked. A scan takes up to 15
+   seconds, joining up to 90. Both installers support WPA2 and WPA3 Personal with automatic IPv4 (DHCP). The image
+   includes Debian's Wi-Fi and Bluetooth firmware for Intel, Realtek, MediaTek, Qualcomm Atheros (Killer included),
+   Broadcom, Marvell and TI adapters that have a driver in the Linux kernel. Older Broadcom cards that need Broadcom's
+   own driver (`wl`, or `b43` with downloaded firmware) are not supported. Enterprise, open networks, sign-in pages and
+   fixed Wi-Fi addresses are unsupported. The box joins the same Wi-Fi at its first start and stays on it when a cable
+   is plugged in later (**N** on its screen or Settings changes that). Open the address on its screen from another
+   device on the same LAN. Avoid guest networks that prevent devices from reaching each other.
+
+   Wired: without a chosen port the installer writes the marker `bootstrap/wired-any-port` on State, and the box
+   follows the cable ([spine.md](spine.md#whichever-port-has-the-cable)). A chosen port is saved by its MAC address
    (`adapter_mac` in the network profile written by `appliance_commands.go`; the boot network script
-   `spine/internal/boot/scripts/network.sh` writes the same `MACAddress=` match). Without an adapter's MAC address
-   the settings match any wired interface (`en*`, `eth*`).
-   The installer reads the chosen channel's index, downloads the current release's `core-release.json` over HTTPS
-   and refuses to continue unless the ISO's image manifest is that document's `appliance` member (by SHA-256). When
-   it is another build, the message names the ISO's build and the channel's release and says to choose the channel
-   the ISO came from ([troubleshooting.md](troubleshooting.md#an-older-installer-iso-stops)); nothing is written.
+   `spine/internal/boot/scripts/network.sh` writes the same `MACAddress=` match), so a renamed interface keeps its
+   settings. A profile with neither (an answer file without a MAC) matches any wired interface (`en*`, `eth*`).
+
+   **Release.** The installer saves the channel and leaves the release open; the first start chooses it. When the
+   machine happens to be online, the Software page looks the channel up in the background, for at most 10 seconds and
+   without holding anything up: it says when the first start will download a newer YouEye, and refuses, before the
+   erasure, an ISO that is newer than its channel or too old to read the channel's release ([Old
+   ISOs](#old-isos)). No answer says nothing.
 5. The installing screen names each step in words, with one line on what it does: "Checking the installation
    files", "Creating partitions", "Preparing the settings area", "Starting the installation record", "Preparing the
    data area", "Writing System A", "Writing System B", "Writing Recovery", "Saving this machine's settings",
@@ -208,14 +224,22 @@ the drive. Run the installer instead; it lists the VM first:
 
 ### Old ISOs
 
-An ISO installs only a channel whose current release has the ISO's own image. Once a channel's head is 0.6.13, ISOs
-up to 0.6.11 also cannot read its release document (reader 1, "release needs a newer reader"), and every ISO with an
-older image stops with a message that names the ISO's build and the channel's release ("This ISO holds YouEye …;
-the Stable channel offers YouEye …, another build"; earlier ISOs say "selected System does not contain this
-appliance media"). Nothing is written in either case.
-Download the ISO of the channel's current release, or install on Proxmox with `install.sh`, which runs the installer
-of the release it installs and so is never too old
-([troubleshooting.md](troubleshooting.md#an-older-installer-iso-stops)).
+An ISO installs any later release of its channel. The first start compares the ISO's image with the image of the
+release it chose:
+
+- **the same:** nothing to do;
+- **the release's is newer:** the first start downloads it (about 1.3 GB) and restarts once. Both System slots,
+  Recovery and the boot files then hold the release's image, as if its own ISO had been used
+  ([First boot](#first-boot-and-first-deployment), step 3);
+- **the release's is older, or another build of the same version** (most often a Dev ISO on the Stable channel):
+  never written over the newer one. The box waits and says "This installer holds YouEye …, but the Stable channel
+  offers …"; it goes on when the channel has caught up, or install again and choose the channel the ISO came from;
+- **the release needs a newer reader** than the ISO has: the box says "Download the current installer".
+
+The installer says the last two before it erases anything when the machine is online. ISOs from before this
+(0.11 and older) still install only the exact release they hold and need internet for it
+([troubleshooting.md](troubleshooting.md#an-older-installer-iso-stops)). On Proxmox, `install.sh` runs the installer
+of the release it installs and so is never too old.
 
 ## The offline installer
 
@@ -315,7 +339,7 @@ chosen follows that one list:
 
 - **Owner and admins:** they sign in on the console (Ctrl+Alt+F2, a normal login on TTY2) with their YouEye ID
   username and password, and get `sudo`. The Control Panel gives each admin a console account; nothing needs to be
-  set up in the installer. TTY1 shows the box's status.
+  set up in the installer. TTY1 is the box's screen, [below](#the-boxs-screen-tty1).
 - **Root password** (the "Console access" page, advanced): off by default, so root is locked. Set one only for
   emergencies (for example when no admin can sign in). Only its yescrypt hash is stored.
 - **Password SSH:** offered only with a root password, off by default. When on, passwords work for SSH only from the
@@ -331,10 +355,10 @@ chosen follows that one list:
   previous setting comes back by itself. A fixed address another device already uses is refused (address conflict
   detection). While a change waits for Keep no System update starts, and no change starts while an update is
   staged or running. See [troubleshooting.md](troubleshooting.md#the-box-went-back-to-its-old-network-setting).
-- **Network repair** on the box: `sudo youeye-installer network` on Ctrl+Alt+F2 (TTY1 offers it directly when a root
-  password is set).
-- **Forgotten owner password:** boot YouEye Recovery from the UEFI boot menu and choose **Reset owner password**.
-  At the next boot TTY1 shows a one-time code; open `https://<box IP address>/settings/reset-owner` (the page answers only on the address, not the name) and enter it (valid 24 hours, once).
+- **Network repair** on the box: `sudo youeye-installer network` on Ctrl+Alt+F2 (**N** on the box's screen offers it directly when a
+  root password is set).
+- **Forgotten owner password:** hold Space while the box starts, choose YouEye Recovery, then **Reset owner
+  password**. At the next start the box's screen shows a one-time code; open `https://<box IP address>/settings/reset-owner` (the page answers only on the address, not the name) and enter it (valid 24 hours, once).
 
 SSH problems: [troubleshooting.md](troubleshooting.md#ssh-permission-denied-publickey).
 
@@ -347,11 +371,16 @@ show. In order:
 1. **Network.** `youeye boot network` applies the saved Wi-Fi or Ethernet profile and checks the network by fetching the
    channel index once (a 403 or 429 answer still proves the network works).
    A box installed from the offline installer only needs a link and an address
-   ([The offline installer](#the-offline-installer)).
-2. **Adopt Spine.** `youeye spine adopt` runs the installed release's Spine on this slot as a trial; first
-   deployment then continues in that Spine ([spine.md](spine.md)).
-3. **Converge the System release.** If the release's image is newer than the ISO's, it is written to the other slot
-   and the box reboots into it, then continues.
+   ([The offline installer](#the-offline-installer)). **The box waits here as long as it takes** and says what is
+   missing; waiting uses up no attempt ([Waiting](#waiting) below).
+2. **Choose the release.** Installed from the ISO's own screens, the box has only a repository and a channel. It now
+   takes the channel's current release and writes its `core-release.json` and digest (`youeye update core select`);
+   after that the choice stands, whatever the channel does. Installs from an answer file, on Proxmox and from the
+   offline installer made this choice in the installer.
+3. **The release's image, then its Spine.** When the release's System image is newer than the ISO's, the box writes it
+   to the other slot and Recovery, restarts into it as a trial, keeps it once it runs, and writes the first slot and
+   the boot files from there ([spine.md](spine.md#the-first-start)). `youeye spine adopt` then runs the installed
+   release's Spine on this slot as a trial; first deployment continues in that Spine.
 4. **Deploy.** `youeye deploy` creates the ZFS-backed Incus storage and the `youeye-control` container and installs
    the Control Panel. The Control Panel then deploys PostgreSQL, Caddy, Pi-hole and the UI.
 5. **Check health.** `youeye appliance health --profile=operational --json` must pass (saved as `health.json`), and
@@ -361,7 +390,28 @@ show. In order:
    check fails, the gate closes again and the Preparing page comes back.
 
 A failed attempt is retried by systemd every 30 s, up to 8 attempts; then the stage is `needs_attention`
-([troubleshooting.md](troubleshooting.md#first-deployment-stopped)). A fresh install takes about 10–15 minutes.
+([troubleshooting.md](troubleshooting.md#first-deployment-stopped)). An attempt has 4 hours, from the moment the network
+is ready. A fresh install takes about 10–15 minutes.
+
+### Waiting
+
+Without a cable, an address, internet or the release server, the box waits: no failure, no attempt, no limit.
+`progress.json` has `"state": "waiting"`, a `reason`, and the `title` and `detail` the screens show:
+
+| `reason` | What the box says |
+|---|---|
+| `no_cable` | Waiting for the network. Plug in a network cable. (With a Wi-Fi adapter: or press N to choose a Wi-Fi. With a chosen port: plug it into that one.) |
+| `no_address` | The cable is in, but the box gets no address. |
+| `wifi` | The box can't join the Wi-Fi. |
+| `no_internet` | The box is connected at its address but can't reach the internet. |
+| `clock` | The clock is wrong: the date it shows. |
+| `release_server` | The release server doesn't answer. |
+| `newer_installer`, `old_installer` | The ISO doesn't fit the channel ([Old ISOs](#old-isos)). |
+
+It looks again as soon as a port gets a link, else every 10 s, and asks the release server every 30 s (every 5 minutes
+after a 403 or 429, or while only another release helps). **N** on the box's screen changes the network meanwhile, and
+setup then goes on by itself. A network that goes away during the deployment is waited for too, and the attempt it cut
+off does not count.
 
 ### The Preparing page
 
@@ -370,8 +420,8 @@ From the first seconds of the first boot, `http://<box IP>`, `https://<box IP>` 
 
 - `youeye-setup-page.service` runs `youeye boot setup-page` (`spine/internal/setuppage`) on ports 47080 (HTTP) and
   47443 (HTTPS). Until first deployment completes, the setup gate redirects ports 80 and 443 to them.
-- The page polls `GET /api/preparing` every 2 s: `state` (`running`, `retrying`, `restarting`, `needs_attention`,
-  `complete`), stage, detail, percent, attempt, network (`online`, `dns`, problem), the box's addresses, and the last
+- The page polls `GET /api/preparing` every 2 s: `state` (`running`, `waiting`, `retrying`, `restarting`,
+  `needs_attention`, `complete`), stage, `title` (what it waits for, or why it stopped), detail, percent, attempt, network (`online`, `dns`, problem), the box's addresses, and the last
   30 lines of `journalctl -u youeye-first-deploy` with anything secret-looking hidden. Its log panel opens by itself
   on errors. After `needs_attention` it offers **Try again** (`POST /api/preparing/retry`, at most once a minute),
   which resets the attempt counter and restarts first deployment.
@@ -381,21 +431,45 @@ From the first seconds of the first boot, `http://<box IP>`, `https://<box IP>` 
   again (unless the box CA is trusted, below).
 - After a reboot during first deployment the page server starts again with the gate.
 
-### The console (tty1)
+### The box's screen (tty1)
 
-At the top, the YouEye logo from the YouEye logo kit, drawn in text (`installer/internal/installer/youeye-wordmark.txt`,
-a copy of the kit's 48-column mono text wordmark; the layout drops it, then spacing, on a screen too small for
-everything).
+A monitor on the box shows, in this order (`youeye-installer screen`, `youeye-screen.service`):
 
-While installing: "Installing YouEye…", the current step, `Watch at http://youeye.local or http://<box IP>` and a QR
-code of `http://<box IP>` (the IP always works on phones). Once ready and not yet claimed: `Set up at …` with the same
-QR code. After the claim it shows `Setup https://<box IP>` as before. The `.local` name is the one the box actually
-publishes (`youeye mdns name`): a second unclaimed box on the same LAN becomes `youeye-2.local`.
+- **While it starts: only the eye**, moving, on black. It stays until the dashboard answers on the box itself, however
+  long that takes; any key ends it. Without a network address it gives way after a minute.
+- **Running: the server's own logo** as designed in Title Studio (or the server's name when there is no design, see
+  [title-studio.md](title-studio.md#the-boxs-screen)) and `https://<domain>` under it. Below that at most one line: no
+  network, or a network change waiting for Keep with the time left.
+- **While installing:** the current step, or what the box waits for in one sentence ([Waiting](#waiting)),
+  `http://youeye.local`, "or `http://<box IP>`" and a QR code of
+  `http://<box IP>` (the IP always works on phones). **Ready to set up:** the same addresses. The `.local` name is the
+  one the box actually publishes (`youeye mdns name`): a second unclaimed box on the same LAN becomes `youeye-2.local`.
+- **Needs attention:** what is wrong and what to do. Also when the dashboard has not answered for 10 minutes, or the
+  system gave up starting. An **owner reset code** has its own page with the address to enter it on.
 
-The System line shows the installed release's version and the booted slot, `YouEye 0.6.13 · slot A`: the committed
-receipt's version, or before first deployment records one the version being installed, `YouEye 0.6.13
-(installing)`. On dev it is the dev name (`0.6.13-dev.5`). It never shows the image's build name (the console is
-the installer's, `installer/internal/installer/appliance_console.go`).
+The bottom line has the keys, how to reach Recovery and the installed release's version (`0.11` for
+0.11.0). **Ctrl+Alt+F2** is the login prompt, **Ctrl+Alt+F1** comes back. **N** sets up the network (free while the
+box is not claimed, with the root password after that; without one the key is not offered).
+
+There is no start menu: once the box has started well for the first time it is hidden (`LoaderConfigTimeout`, set by
+`youeye-appliance-bless.service` unless it is set already). The computer's firmware keeps that, also through a new
+installation. **Hold Space while the box starts** to open it, for example
+for YouEye Recovery. `sudo bootctl set-timeout 3` shows it for 3 seconds at every start again.
+
+**Before the program runs** the same eye stands still: as the boot images' splash, then drawn by `youeye-splash` in the
+initramfs, because the kernel's text console clears the first one. When a start stops there, the screen says why and
+how to reach Recovery. Everything is painted on the kernel's framebuffer over a console in text mode, so
+Ctrl+Alt+F2 works whatever the program does. A box without a monitor may have no framebuffer; the picture
+appears when one is plugged in.
+
+**The text console** (`youeye-console-status.service`) is the fallback: it takes the screen when the framebuffer can't
+be painted on or the program keeps failing, and when you choose it with `sudo youeye console screen --text on` (`off`
+brings the logo back; both at once, without a restart). It shows the same states as text, with the YouEye logo from the
+YouEye logo kit on top (`installer/internal/installer/youeye-wordmark.txt`, a copy of the kit's 48-column mono text
+wordmark; the layout drops it, then spacing, on a screen too small for everything) and a System line with the installed
+release's version and the booted slot, `YouEye 0.6.13 · slot A`: the committed receipt's version, or before first
+deployment records one the version being installed, `YouEye 0.6.13 (installing)`. Neither screen shows the image's
+build name. A serial console always has the text one.
 
 **The screen turns off when nobody looks.** Once the box is set up and claimed, the screen of a box with a monitor
 turns off after 10 minutes without a key (a VESA power-down, so a monitor sleeps), and at once on **S**. Any key turns
@@ -406,8 +480,13 @@ turns it back on. The minutes are a setting: Settings → System → Machine →
 minutes), or `youeye console screen --off-after never|1|5|10|30|60` (`youeye console screen` shows it). `sudo
 youeye-installer console --screen-state` prints `on` or `off`. A serial console never turns anything off.
 
-A network change waiting for Keep adds a line with the time left (`Network change: keep it in Settings or with
-youeye network keep within 4:12`).
+"The network needs attention" stays only while the box has no address: once it is set up and has one again, the everyday
+page is back, whatever the last network check said.
+
+A network change waiting for Keep adds a line with the time left (on the text console `Network change: keep it in
+Settings or with youeye network keep within 4:12`).
+
+`sudo youeye-installer screen --save picture.png` saves what is on the screen as a picture.
 
 The installers do not show the image's build name either (since 0.6.13). Installing always erases the drive (since
 0.6.23): neither the graphical nor the text installer offers to keep an existing YouEye. Both list a drive that holds

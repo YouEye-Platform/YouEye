@@ -28,7 +28,6 @@ func TestApplianceWizardCreatesValidatedAnswerFromKeyboardJourney(t *testing.T) 
 	}
 
 	for _, expected := range []applianceWizardStage{
-		applianceWizardNetwork,
 		applianceWizardRelease,
 		applianceWizardSSH,
 		applianceWizardConsoleAccess,
@@ -128,7 +127,6 @@ func TestApplianceWizardDefaultsToNoForUsedTargets(t *testing.T) {
 	for range 4 {
 		wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	}
-	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if wizard.stage != applianceWizardReview {
 		t.Fatalf("stage = %v, want review", wizard.stage)
 	}
@@ -178,34 +176,111 @@ func TestTopLevelInstallerStartsInstallerMediaWizard(t *testing.T) {
 }
 
 func TestApplianceCompleteViewSaysEnterTurnsOff(t *testing.T) {
-	view := newCompleteModel().View()
-	for _, text := range []string{"YouEye installed", "Remove the USB stick or press Enter:", "the machine turns off.", "Recovery system"} {
-		if !strings.Contains(view, text) {
-			t.Fatalf("complete view missing %q: %s", text, view)
+	for offline, first := range map[bool]string{false: "The first start downloads the rest of YouEye", true: "The first start sets YouEye up and says on its screen when it is ready."} {
+		view := newCompleteModel(offline).View()
+		for _, text := range []string{"YouEye installed", "Remove the USB stick or press Enter:", "the machine turns off.", "Recovery system"} {
+			if !strings.Contains(view, text) {
+				t.Fatalf("complete view missing %q: %s", text, view)
+			}
+		}
+		words := strings.Join(strings.Fields(strings.ReplaceAll(view, "│", " ")), " ")
+		if !strings.Contains(words, first) || strings.Contains(words, "downloads") == offline {
+			t.Fatalf("offline %v shows %q", offline, words)
 		}
 	}
 }
 
-func TestApplianceWizardNetworkSnapshotsAreDeterministicAndAdapterBound(t *testing.T) {
+func TestAdvancedNetworkSettingsAreStableAndPortBound(t *testing.T) {
 	wizard := newApplianceWizardModel(installConfig{}, &applianceExecutionRunner{})
-	wizard.stage = applianceWizardNetwork
+	wizard.stage = applianceWizardReview
 	wizard.disks = []applianceDisk{{Path: "/dev/vda", Serial: "TARGET", SizeBytes: 64 * applianceGiB}}
 	wizard.adapters = []applianceNetworkAdapter{
-		{Name: "enp1s0", MAC: "02:00:00:00:00:01"},
+		{Name: "enp1s0", MAC: "02:00:00:00:00:01", Carrier: true},
 		{Name: "enp2s0", MAC: "02:00:00:00:00:02"},
 	}
-
+	press := func(keys ...string) {
+		for _, key := range keys {
+			msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)}
+			switch key {
+			case "enter":
+				msg = tea.KeyMsg{Type: tea.KeyEnter}
+			case "esc":
+				msg = tea.KeyMsg{Type: tea.KeyEsc}
+			}
+			wizard, _ = wizard.Update(msg)
+		}
+	}
+	press("a")
 	for _, size := range []tea.WindowSizeMsg{{Width: 120, Height: 40}, {Width: 72, Height: 22}, {Width: 48, Height: 14}} {
 		resized, _ := wizard.Update(size)
 		first, second := resized.View(), resized.View()
-		if first != second || !strings.Contains(first, "Wired adapter") || !strings.Contains(first, "enp1s0") {
-			t.Fatalf("direct Installer %dx%d network snapshot is unstable or incomplete", size.Width, size.Height)
+		if first != second || !strings.Contains(first, "Whichever has the cable") || strings.Contains(first, "Wi-Fi") {
+			t.Fatalf("%dx%d is unstable or incomplete:\n%s", size.Width, size.Height, first)
 		}
 	}
+	press("a", "a")
+	if view := wizard.View(); !strings.Contains(view, "enp2s0, no cable") {
+		t.Fatalf("second port:\n%s", view)
+	}
+	// Esc leaves everything as it was, Enter keeps it.
+	press("esc")
+	if wizard.stage != applianceWizardReview || wizard.port != "" {
+		t.Fatalf("Esc saved the port %q", wizard.port)
+	}
+	press("a", "a", "a", "enter")
+	answer, err := wizard.currentAnswer(true, checkTransactionID)
+	if err != nil || wizard.stage != applianceWizardReview || answer.Network.AdapterMAC != "02:00:00:00:00:02" {
+		t.Fatalf("port not in the answer: %+v %v", answer.Network, err)
+	}
+	if view := wizard.View(); !strings.Contains(view, "Network cable, port enp2s0 (not plugged") {
+		t.Fatalf("review:\n%s", view)
+	}
+	// Past the last port it is whichever has the cable again.
+	press("a", "a", "enter")
+	if wizard.port != "" {
+		t.Fatalf("port = %q", wizard.port)
+	}
+}
 
-	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
-	if answer := wizard.networkAnswer(); answer.AdapterMAC != "02:00:00:00:00:02" {
-		t.Fatalf("adapter selection was not bound into the answer: %+v", answer)
+func TestFixedAddressTakesThePortWithTheCable(t *testing.T) {
+	c := applianceChoices{Network: "static", Address: "192.0.2.10/24", Gateway: "192.0.2.1", DNS: "192.0.2.53"}
+	linked := []applianceNetworkAdapter{{Name: "enp2s0", MAC: "02:00:00:00:00:02", Carrier: true}, {Name: "enp1s0", MAC: "02:00:00:00:00:01"}}
+	if got, err := c.fixedAddress(linked); err != nil || got.AdapterMAC != linked[0].MAC {
+		t.Fatalf("%+v %v", got, err)
+	}
+	dark := []applianceNetworkAdapter{{Name: "enp1s0", MAC: "02:00:00:00:00:01"}, {Name: "enp2s0", MAC: "02:00:00:00:00:02"}}
+	if _, err := c.fixedAddress(dark); err == nil || !strings.Contains(err.Error(), "Choose the port") {
+		t.Fatalf("no cable: %v", err)
+	}
+	if got, err := c.fixedAddress(dark[:1]); err != nil || got.AdapterMAC != dark[0].MAC {
+		t.Fatalf("only port: %+v %v", got, err)
+	}
+	for field, bad := range map[string]applianceChoices{
+		"fixed address": {Address: "192.0.2.10", Gateway: c.Gateway, DNS: c.DNS},
+		"gateway":       {Address: c.Address, Gateway: "x", DNS: c.DNS},
+		"DNS":           {Address: c.Address, Gateway: c.Gateway},
+	} {
+		if _, err := bad.fixedAddress(linked); err == nil || !strings.Contains(err.Error(), field) {
+			t.Fatalf("%s: %v", field, err)
+		}
+	}
+}
+
+func TestNetworkSummary(t *testing.T) {
+	on := []applianceNetworkAdapter{{Name: "eno1", MAC: "02:00:00:00:00:01", Carrier: true}, {Name: "eno2", MAC: "02:00:00:00:00:02"}}
+	off := []applianceNetworkAdapter{{Name: "eno1", MAC: "02:00:00:00:00:01"}}
+	for want, got := range map[string]string{
+		"Network cable":                                 networkSummary(applianceChoices{Network: "dhcp"}, on, true),
+		"Set up later on the box's screen":              networkSummary(applianceChoices{Network: "dhcp"}, off, true),
+		"Network cable (not plugged in yet)":            networkSummary(applianceChoices{Network: "dhcp"}, off, false),
+		"Network cable, port eno1":                      networkSummary(applianceChoices{Network: "dhcp", AdapterMAC: on[0].MAC}, on, true),
+		"Network cable, port eno2 (not plugged in yet)": networkSummary(applianceChoices{Network: "dhcp", AdapterMAC: on[1].MAC}, on, true),
+		"Wi-Fi (Home)":                                  networkSummary(applianceChoices{Network: "wifi", WiFiSSID: "Home"}, off, true),
+		"Fixed address 192.0.2.10/24":                   networkSummary(applianceChoices{Network: "static", Address: "192.0.2.10/24"}, on, true),
+	} {
+		if got != want {
+			t.Errorf("summary = %q, want %q", got, want)
+		}
 	}
 }
 
@@ -321,16 +396,16 @@ func TestApplianceWizardErasesADriveWithYouEye(t *testing.T) {
 	loaded.installed = map[string]installedApplianceIdentity{loaded.disks[0].Path: {ImageVersion: "0.6.1", ReleaseVersion: "0.6.13"}}
 	wizard, _ = wizard.Update(loaded)
 	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if wizard.stage != applianceWizardNetwork {
-		t.Fatalf("after the drive: stage = %v, want network: %s", wizard.stage, wizard.inputErr)
+	if wizard.stage != applianceWizardRelease {
+		t.Fatalf("after the drive: stage = %v, want software: %s", wizard.stage, wizard.inputErr)
 	}
-	for range 4 {
+	for range 3 {
 		wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	}
 	if wizard.stage != applianceWizardReview {
 		t.Fatalf("stage = %v, want review: %s", wizard.stage, wizard.inputErr)
 	}
-	if view := wizard.View(); !strings.Contains(view, "Step 6 of 6") || !strings.Contains(view, "This drive has YouEye on it.") || strings.Contains(view, "reserve") {
+	if view := wizard.View(); !strings.Contains(view, "Step 5 of 5") || !strings.Contains(view, "This drive has YouEye on it.") || strings.Contains(view, "reserve") {
 		t.Fatalf("review = %s", view)
 	}
 	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})

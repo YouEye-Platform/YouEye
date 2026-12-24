@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -11,7 +12,7 @@ import (
 
 var bootCmd = &cobra.Command{
 	Use:                "boot <step> [args…]",
-	Short:              "Run an appliance boot step (" + strings.Join(append(boot.Names(), "setup-page"), ", ") + ")",
+	Short:              "Run an appliance boot step (" + strings.Join(bootStepNames(), ", ") + ")",
 	Args:               cobra.MinimumNArgs(1),
 	DisableFlagParsing: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -31,4 +32,13 @@ var bootCmd = &cobra.Command{
 		}
 		return nil
 	},
+}
+
+func bootStepNames() []string {
+	names := boot.Names()
+	for name := range goBootSteps {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
 }

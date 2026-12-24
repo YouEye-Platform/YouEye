@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -302,6 +303,19 @@ func (m *Manager) downloadSource(ctx context.Context, source, partial, destinati
 		if err := verifyFile(destination, expectedSize, expectedSHA); err == nil {
 			return nil
 		}
+		// All of it may be here already: the power went after the last byte
+		// and before the rename. There is nothing left to ask the server for.
+		if info, err := os.Lstat(partial); err == nil && info.Mode().IsRegular() && info.Size() == expectedSize {
+			switch err := verifyFile(partial, expectedSize, expectedSHA); {
+			case err == nil:
+				return keepDownload(partial, destination)
+			case !errors.Is(err, errArtifactDigest):
+				return err
+			}
+			if err := os.Remove(partial); err != nil {
+				return err
+			}
+		}
 	}
 	parsed, err := url.Parse(source)
 	if err != nil {
@@ -323,13 +337,48 @@ func (m *Manager) downloadSource(ctx context.Context, source, partial, destinati
 	}
 	if expectedSize > 0 {
 		if err := verifyFile(partial, expectedSize, expectedSHA); err != nil {
+			// A complete file with other bytes can't be resumed: asking for the
+			// rest of it would be refused every time. The next try starts over.
+			if errors.Is(err, errArtifactDigest) {
+				_ = os.Remove(partial)
+			} else if errors.Is(err, errArtifactSize) && parsed.Scheme != "" {
+				return &serverError{cause: err}
+			}
 			return err
 		}
+	}
+	return keepDownload(partial, destination)
+}
+
+// keepDownload gives a checked download its name, once it is on the drive.
+func keepDownload(partial, destination string) error {
+	file, err := os.Open(partial)
+	if err != nil {
+		return err
+	}
+	syncErr := file.Sync()
+	if err := errors.Join(syncErr, file.Close()); err != nil {
+		return err
 	}
 	if err := os.Rename(partial, destination); err != nil {
 		return err
 	}
 	return syncDirectory(filepath.Dir(destination))
+}
+
+// serverError is a download that failed on the way or by what the server
+// sent, not on this box. The first start waits such a failure out.
+type serverError struct {
+	cause  error
+	status int // the server's answer, when it gave one
+}
+
+func (e *serverError) Error() string { return e.cause.Error() }
+func (e *serverError) Unwrap() error { return e.cause }
+
+// busy says the server asked for fewer requests.
+func (e *serverError) busy() bool {
+	return e.status == http.StatusForbidden || e.status == http.StatusTooManyRequests
 }
 
 func (m *Manager) downloadSourceAtMost(ctx context.Context, source, partial, destination string, maximumSize int64) error {
@@ -396,9 +445,9 @@ func (m *Manager) downloadHTTP(ctx context.Context, source, partial string, expe
 	if err != nil {
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
-			return fmt.Errorf("system update HTTP request failed: %w", urlErr.Err)
+			err = fmt.Errorf("system update HTTP request failed: %w", urlErr.Err)
 		}
-		return err
+		return &serverError{cause: err}
 	}
 	defer response.Body.Close()
 	origin, err := url.Parse(source)
@@ -406,7 +455,15 @@ func (m *Manager) downloadHTTP(ctx context.Context, source, partial string, expe
 		return err
 	}
 	if err := validateSystemUpdateDownloadURL(response.Request.URL, origin); err != nil {
-		return err
+		return &serverError{cause: err}
+	}
+	if offset > 0 && response.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		// The server has nothing after what is here, so what is here isn't
+		// the start of its file, or is all of it: start over.
+		if err := os.Remove(partial); err != nil {
+			return err
+		}
+		return m.downloadHTTP(ctx, source, partial, expectedSize)
 	}
 	flags := os.O_CREATE | os.O_WRONLY
 	if offset > 0 && response.StatusCode == http.StatusPartialContent && strings.HasPrefix(response.Header.Get("Content-Range"), "bytes "+strconv.FormatInt(offset, 10)+"-") {
@@ -416,7 +473,7 @@ func (m *Manager) downloadHTTP(ctx context.Context, source, partial string, expe
 		flags |= os.O_TRUNC
 	}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
-		return fmt.Errorf("download returned HTTP %d", response.StatusCode)
+		return &serverError{cause: fmt.Errorf("download returned HTTP %d", response.StatusCode), status: response.StatusCode}
 	}
 	file, err := os.OpenFile(partial, flags, 0600)
 	if err != nil {
@@ -430,10 +487,14 @@ func (m *Manager) downloadHTTP(ctx context.Context, source, partial string, expe
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	if copyErr != nil {
-		return copyErr
+		var local *fs.PathError // writing the file, not reading the answer
+		if errors.As(copyErr, &local) {
+			return copyErr
+		}
+		return &serverError{cause: copyErr}
 	}
 	if expectedSize > 0 && offset+written > expectedSize {
-		return errors.New("download exceeds the listed artifact size")
+		return &serverError{cause: errors.New("download exceeds the listed artifact size")}
 	}
 	if syncErr != nil {
 		return syncErr
@@ -469,6 +530,11 @@ func resolveArtifactSource(manifestSource, artifactPath string) (string, error) 
 	return filepath.Join(filepath.Dir(manifestSource), artifactPath), nil
 }
 
+var (
+	errArtifactDigest = errors.New("artifact SHA-256 mismatch")
+	errArtifactSize   = errors.New("artifact size mismatch")
+)
+
 func verifyFile(filePath string, expectedSize int64, expectedSHA string) error {
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -480,14 +546,14 @@ func verifyFile(filePath string, expectedSize int64, expectedSHA string) error {
 		return err
 	}
 	if !info.Mode().IsRegular() || info.Size() != expectedSize {
-		return errors.New("artifact size mismatch")
+		return errArtifactSize
 	}
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		return err
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != expectedSHA {
-		return errors.New("artifact SHA-256 mismatch")
+		return errArtifactDigest
 	}
 	return nil
 }

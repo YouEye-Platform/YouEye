@@ -104,7 +104,8 @@ test('a recovery that failed is never reported as "Nothing was changed"', () => 
 });
 
 /** The real update handler over a stubbed updater: `operation` is what the app's update record says once it returned. */
-function updateHandler(result: Record<string, unknown>, operation: Record<string, unknown> | null, events: Record<string, unknown>[] = []) {
+function updateHandler(result: Record<string, unknown>, operation: Record<string, unknown> | null, events: Record<string, unknown>[] = [],
+  before: (config: any) => unknown = () => {}) {
   let returned = false;
   // Updates take their turn in the real app queue, in a fresh folder for each handler.
   queue.resetAppQueueForTests();
@@ -117,9 +118,10 @@ function updateHandler(result: Record<string, unknown>, operation: Record<string
     '@/lib/auth/rbac': { requireAdmin: async () => ({}) },
     '@/lib/auth/session': { verifyCSRFToken: async () => true },
     '@/lib/market/installed-apps': { getInstalledApp: async () => ({ appId: 'immich' }) },
-    '@/lib/market/updater': { updateMarketApp: async (_config: unknown, onEvent: (event: unknown) => void) => {
+    '@/lib/market/updater': { updateMarketApp: async (config: unknown, onEvent: (event: unknown) => void) => {
       for (const event of events) onEvent(event);
       returned = true;
+      await before(config);
       return result;
     } },
     // Nothing is pending before the update; afterwards the record is the update's own.
@@ -134,6 +136,8 @@ function updateHandler(result: Record<string, unknown>, operation: Record<string
   void queue.startAppQueue();
   const request = () => ({ headers: new Headers(), json: async () => ({ appId: 'immich' }) });
   return {
+    run: (context: unknown) => http.runUpdateJob({ id: 'job', appId: 'immich', kind: 'update', request: {} }, context),
+    queued: (origin: 'user' | 'background') => http.runQueuedUpdate({ appId: 'immich' }, origin),
     json: async () => {
       returned = false;
       // A JSON caller gets the job at once (202); the answer it would have had is the job's result.
@@ -235,11 +239,59 @@ test('the updater marks only its fixed texts as shown: the database move\'s stag
   assert.equal(updater.match(/emitShown\(/g)?.length, shown.length + 1, 'plus its definition');
 });
 
+test('an update whose app did not answer in time says it is updated and still starting, in its stream and its JSON answer', async () => {
+  const text = "Update complete; the app's data was kept. Paperless-ngx is still starting; it opens once it is ready.";
+  assert.equal(completedMessage({ appName: 'Paperless-ngx', stillStarting: true }), text);
+  const result = { success: true, previousVersion: '1.0.0', newVersion: '1.1.0', operationId: 'op', appName: 'Paperless-ngx' };
+  const slow = updateHandler({ ...result, stillStarting: true }, null);
+  const last = (await slow.stream()).at(-1);
+  assert.deepEqual([last.stage, last.message, last.stillStarting], ['completed', text, true]);
+  assert.equal(last.finished, "Update complete; the app's data was kept.", 'the rest of it, for a screen that says "still starting" itself');
+  const answer = await slow.json();
+  assert.deepEqual([answer.status, answer.body.status, answer.body.message, answer.body.still_starting], [200, 'success', text, true]);
+  const quick = updateHandler(result, null);
+  assert.equal((await quick.stream()).at(-1).stillStarting, undefined);
+  // What the update did to the app's folders is never lost to that line.
+  const folders = (await updateHandler({ ...result, addedSharedFolders: ['media'], stillStarting: true }, null).stream()).at(-1);
+  assert.equal(folders.finished, "Update complete; the app's data was kept. Paperless-ngx now uses the shared folder media.");
+  assert.equal(folders.message, `${folders.finished} Paperless-ngx is still starting; it opens once it is ready.`);
+});
+
+test('a Control Panel that restarts while a finished update waits for its app leaves the update done', async () => {
+  const result = { success: true, previousVersion: '1.0.0', newVersion: '1.1.0', operationId: 'op' };
+  const ends = async (operation: Record<string, unknown> | null) => {
+    const recorded: unknown[] = [];
+    const handler = updateHandler(result, operation, [], (config) => { config.onFinished(result); });
+    await handler.run({ emit() {}, onCancel() {}, releaseHold: (end: unknown) => { recorded.push(end); } });
+    return recorded;
+  };
+  assert.deepEqual(await ends(null), [{ state: 'done', message: "Update complete; the app's data was kept.", operationId: 'op' }]);
+  // Its operation still has something to finish: the restart is that operation's recovery, not a finished update.
+  assert.deepEqual(await ends({ id: 'op', pending: true, committed: true, rolledBack: false, reopened: true }), []);
+});
+
+test('a background update\'s caller gets the result once the update is finished, before the job waits for the app', async () => {
+  const result = { success: true, previousVersion: '1.0.0', newVersion: '1.1.0', operationId: 'op' };
+  let answers: (value: unknown) => void = () => {};
+  const wait = new Promise((resolve) => { answers = resolve; });
+  const handler = updateHandler(result, null, [], (config) => { config.onFinished(result); return wait; });
+  assert.deepEqual(await handler.queued('background'), result);
+  assert.equal(queue.listAppJobs().find((job) => job.appId === 'immich')?.state, 'running', 'the app still starts');
+  answers(undefined);
+  await queue.appQueueIdle();
+  // A person's caller watches: it gets the result when the app answers.
+  const watched = updateHandler({ ...result, stillStarting: true }, null, [], (config) => { config.onFinished(result); });
+  assert.equal((await watched.queued('user')).stillStarting, true);
+  // An update that ends without that step (refused, rolled back) is returned as it ended.
+  const failed = { success: false, errorCode: 'image-download-failed' };
+  assert.deepEqual(await updateHandler(failed, null).queued('background'), failed);
+});
+
 test('each update stage sends its own name and fixed words, once, and never the provider\'s text', async () => {
-  const stages = ['download', 'stopping', 'restore-point', 'new-image', 'starting', 'health-check', 'done'];
+  const stages = ['download', 'stopping', 'restore-point', 'new-image', 'starting', 'health-check', 'done', 'answering'];
   const texts: Record<string, string> = { download: 'Downloading the new version', stopping: 'Stopping the app',
     'restore-point': 'Making a restore point', 'new-image': 'Putting the new version in place', starting: 'Starting the app',
-    'health-check': 'Checking that the app works', done: 'Finishing' };
+    'health-check': 'Checking that the app works', done: 'Finishing', answering: 'Waiting for the app to be ready' };
   const secret = 'pg_dump: error: password=secret at /var/lib/incus/storage-pools/default';
   const events: Record<string, unknown>[] = [];
   stages.forEach((stage, index) => {
@@ -264,7 +316,7 @@ test('each update stage sends its own name and fixed words, once, and never the 
 
 test('the updater says each of its stages, in order, and the transaction says when it stops the app and makes the restore point', () => {
   const stages = readFileSync(new URL('../src/lib/market/update-stages.ts', import.meta.url), 'utf8');
-  assert.match(stages, /APP_UPDATE_STAGES = \['download', 'stopping', 'restore-point', 'new-image', 'starting', 'health-check', 'done'\] as const/);
+  assert.match(stages, /APP_UPDATE_STAGES = \['download', 'stopping', 'restore-point', 'new-image', 'starting', 'health-check', 'done', 'answering'\] as const/);
   const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
   for (const stage of ['download', 'new-image', 'starting', 'health-check', 'done']) assert.match(updater, new RegExp(`stage\\('${stage}', step, totalSteps\\)`));
   assert.match(updater, /\(phase\) => stage\(phase, step, totalSteps\)\);\n\s+if \(result\.success\) stage\('done', step, totalSteps\);/);

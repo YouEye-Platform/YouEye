@@ -275,6 +275,14 @@ func TestShareFollowsItsItem(t *testing.T) {
 	if mine["Italy 2"]["state"] != "not_found" || mine["Italy 2"]["replaced"] != true || served("Italy 2") || markOf(home+"/Italy 2") != "" {
 		t.Fatalf("a new folder under the old name: %v", mine["Italy 2"])
 	}
+	// Shared with the same people again (the page then stops the old one): it has a mark of its own, and Bob sees it.
+	private := share(t, anna, "/home/Italy 2", "view", nil)
+	if private == trip || markOf(home+"/Italy 2") != private || !served("Italy 2") {
+		t.Fatalf("the new folder shared as %s: %v", private, d.shares.of(annaID))
+	}
+	if rec := anna.do("DELETE", "/api/shares/"+private, nil); rec.Code >= 300 || served("Italy 2") {
+		t.Fatalf("stop: %d", rec.Code)
+	}
 	if err := os.RemoveAll(home + "/Italy 2"); err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +301,7 @@ func TestShareFollowsItsItem(t *testing.T) {
 	if err := unix.Setxattr(home+"/Italy 2 copy", shareMark, []byte(trip), 0); err != nil {
 		t.Fatal(err)
 	}
-	d.shares.follow(annaID, findMarks(home))
+	d.shares.follow(annaID, time.Now(), findMarks(home))
 	if state(t, anna, "Italy 2") != "twice" || served("Italy 2") {
 		t.Fatalf("two with one mark: %v", d.shares.of(annaID))
 	}
@@ -642,12 +650,12 @@ func TestSearchMeetsARename(t *testing.T) {
 	id := share(t, anna, "/home/Trip", "view", nil)
 	found := findMarks(home)
 	anna.json("POST", "/api/rename", map[string]string{"path": "/home/Trip", "name": "Italy"})
-	d.shares.follow(annaID, found)
+	d.shares.follow(annaID, time.Now(), found)
 	if s, _ := d.shares.get(id); s.Path != "Italy" {
 		t.Fatalf("the share went back to %q", s.Path)
 	}
 	// Met at both names by one search, it is still one item.
-	d.shares.follow(annaID, map[string][]string{id: {"Trip", "Italy"}})
+	d.shares.follow(annaID, time.Now(), map[string][]string{id: {"Trip", "Italy"}})
 	if s, _ := d.shares.get(id); s.Path != "Italy" || s.Twice {
 		t.Fatalf("met twice: %v", s)
 	}

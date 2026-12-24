@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../control-panel"
 export CONTROL_PANEL_ROOT=$PWD
 node --import tsx --test tests/app-tabs.spec.ts tests/settings-old-links.spec.ts tests/section-reads.spec.ts tests/app-connections.spec.ts \
-  tests/market-public-access.test.ts tests/remote-access.spec.ts tests/unfinished-removal.spec.ts tests/start-route-repair.spec.ts tests/admission-removed-person.spec.ts \
+  tests/market-public-access.test.ts tests/remote-access.spec.ts tests/unfinished-removal.spec.ts tests/start-route-repair.spec.ts tests/admission-removed-person.spec.ts tests/market-source-consent.spec.ts \
   ../tests/saved/app-settings-tabs/off-app.spec.mjs
 if node -e 'require("../node_modules/.pnpm/playwright@1.59.1/node_modules/playwright").chromium
   .launch({ args: ["--no-sandbox"] }).then((browser) => browser.close(), () => process.exit(1))' 2>/dev/null; then

@@ -6,6 +6,7 @@ import { getLocale, getMessages, getTranslations } from "next-intl/server";
 import { Providers } from "@/components/providers";
 import "./globals.css";
 import { getSiteName } from "@/lib/site-config";
+import { boxName } from "@youeye/branding/page-title";
 import { BrandingLocaleProvider } from "@youeye/branding/locale";
 
 export const viewport: Viewport = {
@@ -15,15 +16,17 @@ export const viewport: Viewport = {
 };
 
 export async function generateMetadata(): Promise<Metadata> {
-  const siteName = await getSiteName();
+  const shell = await getTranslations("shell");
+  // A box nobody named: the page says what it is.
+  const title = boxName(await getSiteName()) || shell("home");
   const translateInterface = await getTranslations("interface");
   return {
-    title: siteName,
+    title,
     description: translateInterface("m0374fb2f3056"),
     appleWebApp: {
       capable: true,
       statusBarStyle: "black-translucent",
-      title: siteName,
+      title,
     },
   };
 }

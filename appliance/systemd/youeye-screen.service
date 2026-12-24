@@ -1,0 +1,36 @@
+[Unit]
+Description=YouEye screen on the box's own monitor
+# From the first second of the start, with nothing waiting for it: it paints
+# the eye, reads what the box is doing and waits for a screen itself.
+DefaultDependencies=no
+Conflicts=shutdown.target getty@tty1.service youeye-console-status.service
+# After: a text console that is being stopped has let go of the terminal first.
+After=getty@tty1.service youeye-console-status.service
+Before=shutdown.target
+ConditionPathExists=/usr/lib/youeye/appliance-release
+# Recovery has its own text console on tty1.
+ConditionKernelCommandLine=!systemd.unit=youeye-recovery.target
+# A start that is given up (emergency.target) must be able to say so.
+IgnoreOnIsolate=yes
+# When it can't run, the text console takes the screen.
+OnFailure=youeye-console-status.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/youeye-installer screen
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+# No TTYReset or TTYVTDisallocate: they would clear the eye that is shown.
+TTYPath=/dev/tty1
+Restart=always
+RestartMode=direct
+RestartSec=1
+# 3: no screen to paint on, or the text console is chosen (youeye console
+# screen --text on). Trying again would change nothing.
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=sysinit.target

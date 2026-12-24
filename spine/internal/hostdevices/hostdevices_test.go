@@ -107,13 +107,33 @@ func TestLANNamesTheWiredInterfaceOfTheDefaultRoute(t *testing.T) {
 	write(t, filepath.Join(sys, "class", "net", "enp1s0", "type"), "1")
 	got := lanReader(sys, `[{"dst":"1.1.1.1","gateway":"192.0.2.1","dev":"enp1s0","prefsrc":"192.0.2.10"}]`).LAN()
 	want := LANParent{Schema: LANSchema, Kind: "wired", Interface: "enp1s0", Address: "192.0.2.10", Gateway: "192.0.2.1", Prefix: 24}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("LAN() = %+v, want %+v", got, want)
 	}
 	// Without prefsrc the interface's own address is used, with its prefix.
 	got = lanReader(sys, `[{"dst":"1.1.1.1","gateway":"192.0.2.1","dev":"enp1s0"}]`).LAN()
 	if got.Address != "192.0.2.10" || got.Kind != "wired" || got.Prefix != 24 {
 		t.Fatalf("LAN() without prefsrc = %+v", got)
+	}
+}
+
+// The Control Panel moves the apps' home network only off a card that has no link.
+func TestLANNamesTheWiredCardsWithoutALink(t *testing.T) {
+	sys, _ := scratch(t)
+	card := func(name, carrier string, files ...string) {
+		write(t, filepath.Join(sys, "class", "net", name, "carrier"), carrier)
+		for _, file := range files {
+			write(t, filepath.Join(sys, "class", "net", name, file), "1")
+		}
+	}
+	card("enp1s0", "1\n", "device/vendor")
+	card("enp2s0", "0\n", "device/vendor")
+	card("wlp3s0", "0\n", "device/vendor", "wireless/status")
+	card("incusbr0", "0\n")
+	write(t, filepath.Join(sys, "class", "net", "enp4s0", "device", "vendor"), "1") // off: its carrier can't be read
+	got := lanReader(sys, `[{"dst":"1.1.1.1","gateway":"192.0.2.1","dev":"enp1s0","prefsrc":"192.0.2.10"}]`).LAN()
+	if got.Interface != "enp1s0" || !reflect.DeepEqual(got.WithoutLink, []string{"enp2s0"}) {
+		t.Fatalf("LAN() = %+v, want enp1s0 with only enp2s0 without a link", got)
 	}
 }
 

@@ -5,6 +5,8 @@ import { driveFolderRule, driveHousehold, householdWhenUnread, mayUseDrive } fro
 import type { AppManifest } from '@/lib/market/types';
 import { addDriveDevice, listDriveDevices, readPrivateFile, revokeDriveDevice, type DriveDevice } from './client';
 import { deleteHome, homeUsage, homeNotConnected, HomeNotFoundError, HomeRefusedError, listHomes, setHomeDeleteWithPerson, setHomeLimit } from './homes';
+import type { BackupRoom } from './backup-room';
+import type { DriveRefusal } from './refusals';
 import { requestDriveReconcile, withDriveLock } from './keeper';
 import { backupUsage, deleteBackupDisk, listBackupDisks, setBackupDiskDeleteWithPerson, type BackupDisk } from './time-machine';
 import { driveFolderMembers, readDriveSettings, writeDriveSettings, type DriveFolderMembers, type DriveFolderSetting, type DriveSettings } from './settings';
@@ -23,7 +25,7 @@ export interface MyDrive {
 }
 
 export class DriveRequestError extends Error {
-  constructor(message: string, readonly status = 409) { super(message); this.name = 'DriveRequestError'; }
+  constructor(message: string, readonly status = 409, readonly code?: DriveRefusal) { super(message); this.name = 'DriveRequestError'; }
 }
 
 async function currentConfig(): Promise<DriveConfig | null> {
@@ -57,9 +59,9 @@ const DEVICE_NAME_MAX = 64;
 
 export async function addMyDevice(person: string, name: unknown) {
   if (typeof name !== 'string' || !name.trim() || [...name.trim()].length > DEVICE_NAME_MAX) {
-    throw new DriveRequestError('Give the device a name (up to 64 characters)', 400);
+    throw new DriveRequestError('Give the device a name (up to 64 characters)', 400, 'bad_name');
   }
-  if (!(await myDrive(person)).available) throw new DriveRequestError('Drive is being set up for you. Try again in a few minutes');
+  if (!(await myDrive(person)).available) throw new DriveRequestError('Drive is being set up for you. Try again in a few minutes', 409, 'setting_up');
   return addDriveDevice(person, name.trim());
 }
 
@@ -77,18 +79,26 @@ export interface DriveLibraryFolder {
   apps: string[];
 }
 
-export interface BackupRoom { people: number; used: number; free: number }
+/** The storage locations where older versions are kept now, of the Homes or of a space. */
+export function versionPools(versions: Pick<DriveVersionsOverview, 'available' | 'homes' | 'spaces'>, homes: ReadonlyArray<{ pool: string }>,
+  shared: ReadonlyArray<{ group: string; pool: string }>, state: Pick<VersionsState, 'pools'>): Set<string> {
+  const on = new Set(versions.spaces.filter(space => space.on).map(space => space.group));
+  return new Set([...(versions.available && versions.homes.on ? homes : []), ...shared.filter(folder => on.has(folder.group))]
+    .map(volume => volume.pool).filter(pool => !state.pools[pool]?.notZfs));
+}
 
-/** Where the Time Machine disks of people who may use Drive are (a new one is made where its person's Home is). */
+/** Where the Time Machine disks of people who may use Drive are (a new one is made where its person's Home is).
+ * `space`: what is free on each storage location and its size; `versions`: those that keep older versions. */
 export function backupRooms(ids: readonly string[], homes: ReadonlyArray<{ person: string; pool: string }>,
-  disks: ReadonlyArray<{ person: string; pool: string; used: number | null }>, free: ReadonlyMap<string, number>): BackupRoom[] {
+  disks: ReadonlyArray<{ person: string; pool: string; used: number | null }>, space: ReadonlyMap<string, { free: number; size: number | null }>,
+  versions: ReadonlySet<string>): BackupRoom[] {
   const rooms = new Map<string, BackupRoom>();
   for (const id of ids) {
     const disk = disks.find(item => item.person === id);
     const pool = (disk ?? homes.find(item => item.person === id))?.pool;
-    const space = pool === undefined ? undefined : free.get(pool);
-    if (pool === undefined || space === undefined) continue;
-    const room = rooms.get(pool) ?? { people: 0, used: 0, free: space };
+    const has = pool === undefined ? undefined : space.get(pool);
+    if (pool === undefined || has === undefined) continue;
+    const room = rooms.get(pool) ?? { people: 0, used: 0, free: has.free, size: has.size, versions: versions.has(pool) };
     rooms.set(pool, { ...room, people: room.people + 1, used: room.used + (disk?.used ?? 0) });
   }
   return [...rooms.values()];
@@ -97,7 +107,8 @@ export function backupRooms(ids: readonly string[], homes: ReadonlyArray<{ perso
 /** What an admin sees: each Home with its limit and use (never its files), each shared folder with who may use it. */
 export interface DriveOverview {
   time_machine: DriveSettings['time_machine'] & {
-    /** Each storage location the disks are on, or would be made on: how many people's, what they use, what is free. */
+    /** Each storage location the disks are on, or would be made on: how many people's, what they use, what is free,
+     * its size, and whether older versions are kept there. */
     rooms: BackupRoom[];
     disks: Array<{ person: string; name: string; used: number | null; mounted: boolean;
       /** false: on storage that isn't connected (its use is not known then). */
@@ -272,10 +283,10 @@ export function openerRow(app: string, manifest: Pick<AppManifest, 'opens'> & { 
 /** Offer an app that opens files under Open with in Drive, or not. Files open in it now stop saving once it is off. */
 export async function setOpenWith(app: string, on: unknown): Promise<void> {
   if (typeof on !== 'boolean') throw new DriveRequestError('on is true or false', 400);
-  if (!GROUP.test(app)) throw new DriveRequestError('No such app', 404);
+  if (!GROUP.test(app)) throw new DriveRequestError('No such app', 404, 'no_such_app');
   await withDriveLock(async () => {
     const settings = await readDriveSettings();
-    if (!(await installedOpeners(settings)).some(row => row.app === app)) throw new DriveRequestError('No such app', 404);
+    if (!(await installedOpeners(settings)).some(row => row.app === app)) throw new DriveRequestError('No such app', 404, 'no_such_app');
     await writeDriveSettings({ ...settings, openWith: { ...settings.openWith, [app]: on } });
   });
   requestDriveReconcile();
@@ -300,14 +311,16 @@ export async function driveOverview(): Promise<DriveOverview> {
   const shared = await listSharedFolderVolumes();
   const apps = await sharedFolderApps().catch(() => null);
   const record = await readHouseholdRecord().catch(() => null);
-  const free = new Map((await listStorageLocations().catch(() => [])).flatMap(location =>
-    typeof location.availableBytes === 'number' ? [[location.id, location.availableBytes] as const] : []));
+  const space = new Map((await listStorageLocations().catch(() => [])).flatMap(location =>
+    typeof location.availableBytes === 'number' ? [[location.id, { free: location.availableBytes, size: location.totalBytes }] as const] : []));
   const backups = await Promise.all(disks.map(async disk => ({ ...disk, used: await backupUsage(disk) })));
   const [bytes, state, homesOnZfs] = await Promise.all([
     snapshotBytes().then(found => found ?? new Map<string, number>()), readVersionsState().catch(() => emptyVersionsState()),
     liveVersionsIO.poolDriver(HOME_POOL).then(driver => driver === 'zfs', () => true)]);
+  const versions = versionsOverview({ settings, homes, shared, bytes, state, homesOnZfs, household: record ?? householdWhenUnread(await currentConfig(), settings), apps: apps ?? 'unknown', now: new Date() });
   return {
-    time_machine: { ...settings.time_machine, rooms: backupRooms(everyone.filter(mayUseDrive).map(person => person.id), homes, backups, free),
+    time_machine: { ...settings.time_machine,
+      rooms: backupRooms(everyone.filter(mayUseDrive).map(person => person.id), homes, backups, space, versionPools(versions, homes, shared, state)),
       disks: backups.map(disk => {
         const owner = byId.get(disk.person);
         return { person: disk.person, name: owner?.name || owner?.username || disk.username || disk.person,
@@ -324,7 +337,7 @@ export async function driveOverview(): Promise<DriveOverview> {
     })),
     shared: sharedFolderRows(shared, settings, apps ?? [], record),
     people: everyone.filter(mayUseDrive).map(person => ({ id: person.id, username: person.username, name: person.name ?? '' })),
-    versions: versionsOverview({ settings, homes, shared, bytes, state, homesOnZfs, household: record ?? householdWhenUnread(await currentConfig(), settings), apps: apps ?? 'unknown', now: new Date() }),
+    versions,
     openWith,
   };
 }
@@ -344,7 +357,7 @@ export async function setVersions(value: unknown): Promise<void> {
     if (!body.spaces || typeof body.spaces !== 'object' || Array.isArray(body.spaces)) throw new DriveRequestError('spaces maps a space to true, false or null', 400);
     spaces = Object.entries(body.spaces as Record<string, unknown>).map(([group, on]) => {
       if (typeof on !== 'boolean' && on !== null) throw new DriveRequestError('spaces maps a space to true, false or null', 400);
-      if (!GROUP.test(group)) throw new DriveRequestError('No such space', 404);
+      if (!GROUP.test(group)) throw new DriveRequestError('No such space', 404, 'no_such_folder');
       return [group, on];
     });
     if (spaces.length > 1000) throw new DriveRequestError('Too many spaces', 400);
@@ -354,7 +367,7 @@ export async function setVersions(value: unknown): Promise<void> {
       const { listSharedFolderVolumes } = await import('@/lib/market/storage');
       const known = new Set((await listSharedFolderVolumes({ sizes: false })).map(folder => folder.group));
       const missing = spaces.find(([group]) => !known.has(group));
-      if (missing) throw new DriveRequestError('No such space', 404);
+      if (missing) throw new DriveRequestError('No such space', 404, 'no_such_folder');
     }
     const settings = await readDriveSettings();
     const versions: NonNullable<DriveSettings['versions']> = { ...settings.versions, spaces: { ...settings.versions?.spaces } };
@@ -386,13 +399,13 @@ const PERSON = /^[a-z0-9][a-z0-9-]{0,54}$/;
 const GROUP = /^[a-z0-9][a-z0-9-]{0,52}$/;
 
 function homeError(error: unknown): never {
-  if (error instanceof HomeNotFoundError) throw new DriveRequestError(error.message, 404);
-  if (error instanceof HomeRefusedError) throw new DriveRequestError(error.message, 409);
+  if (error instanceof HomeNotFoundError) throw new DriveRequestError(error.message, 404, 'no_such_home');
+  if (error instanceof HomeRefusedError) throw new DriveRequestError(error.message, 409, error.code);
   throw error;
 }
 
 export async function setLimit(person: string, value: unknown): Promise<void> {
-  if (!PERSON.test(person)) throw new DriveRequestError('No such person', 404);
+  if (!PERSON.test(person)) throw new DriveRequestError('No such person', 404, 'no_such_person');
   const limit = limitFrom(value);
   await withDriveLock(() => setHomeLimit(person, limit)).catch(homeError);
 }
@@ -407,20 +420,20 @@ export async function setDefaultLimit(value: unknown): Promise<void> {
 
 /** Delete a Home whose person can't use Drive (removed, disabled, or gone): with all its files. */
 export async function deleteKeptHome(person: string): Promise<void> {
-  if (!PERSON.test(person)) throw new DriveRequestError('No such person', 404);
+  if (!PERSON.test(person)) throw new DriveRequestError('No such person', 404, 'no_such_person');
   await withDriveLock(async () => {
     const owner = (await people()).find(entry => entry.id === person);
-    if (owner && mayUseDrive(owner)) throw new DriveRequestError(`${owner.username} uses this Home: remove them first`);
+    if (owner && mayUseDrive(owner)) throw new DriveRequestError(`${owner.username} uses this Home: remove them first`, 409, 'home_in_use');
     const config = await currentConfig();
     if (config?.people?.some(entry => entry.id === person)) {
-      throw new DriveRequestError('Drive still serves this Home. Try again in a minute');
+      throw new DriveRequestError('Drive still serves this Home. Try again in a minute', 409, 'still_in_use');
     }
     await deleteHome(person);
   }).catch(homeError);
 }
 
 export async function setSharedMembers(group: string, value: unknown): Promise<void> {
-  if (!GROUP.test(group)) throw new DriveRequestError('No such shared folder', 404);
+  if (!GROUP.test(group)) throw new DriveRequestError('No such shared folder', 404, 'no_such_folder');
   let members: 'everyone' | string[];
   if (value === 'everyone') members = 'everyone';
   else if (Array.isArray(value) && value.length <= 1000 && value.every(id => typeof id === 'string' && PERSON.test(id))) {
@@ -431,7 +444,7 @@ export async function setSharedMembers(group: string, value: unknown): Promise<v
   await withDriveLock(async () => {
     const { listSharedFolderVolumes } = await import('@/lib/market/storage');
     if (!(await listSharedFolderVolumes({ sizes: false })).some(folder => folder.group === group)) {
-      throw new DriveRequestError('No such shared folder', 404);
+      throw new DriveRequestError('No such shared folder', 404, 'no_such_folder');
     }
     const settings = await readDriveSettings();
     await writeDriveSettings({ ...settings, shared: { ...settings.shared, [group]: { members } } });
@@ -442,7 +455,7 @@ export async function setSharedMembers(group: string, value: unknown): Promise<v
 /** The settings with a Library folder's `members` or `level` changed; a request that can't be meant is refused. */
 export function withLibraryFolder(settings: DriveSettings, id: string, change: { members?: unknown; level?: unknown },
   box: { folders: Record<string, { space: string }>; people: readonly string[] }): DriveSettings {
-  if (!GROUP.test(id) || !Object.hasOwn(box.folders, id)) throw new DriveRequestError('No such folder', 404);
+  if (!GROUP.test(id) || !Object.hasOwn(box.folders, id)) throw new DriveRequestError('No such folder', 404, 'no_such_folder');
   const before = settings.folders[id];
   const setting: DriveFolderSetting = { ...before };
   if (change.members === undefined && change.level === undefined) throw new DriveRequestError('Send members or level', 400);
@@ -454,7 +467,7 @@ export function withLibraryFolder(settings: DriveSettings, id: string, change: {
     const listed = before?.members ?? settings.shared[box.folders[id].space]?.members;
     const known = new Set([...box.people, ...(Array.isArray(listed) ? listed : [])]);
     if (Array.isArray(members) && members.some(member => !known.has(member))) {
-      throw new DriveRequestError('One of them is not a person here', 400);
+      throw new DriveRequestError('One of them is not a person here', 400, 'no_such_person');
     }
     setting.members = members;
   }
@@ -548,7 +561,7 @@ export async function setTimeMachine(value: unknown, io = {
       for (const disk of await io.disks()) {
         if (!using.has(disk.person) || disk.available === false || (disk.limit !== null && limit >= disk.limit)) continue;
         const used = await io.usage(disk);
-        if (used === null || used > limit) throw new DriveRequestError('Check how much each backup uses before lowering the limit.');
+        if (used === null || used > limit) throw new DriveRequestError('Check how much each backup uses before lowering the limit.', 409, 'backup_over_limit');
       }
     }
     await io.save({ ...settings, time_machine: { enabled, limit_bytes: enabled ? limit : settings.time_machine.limit_bytes } });
@@ -563,11 +576,11 @@ export async function deleteTimeMachineBackups(person: string, io: {
   await withDriveLock(async () => {
     const owner = (await io.people()).find(entry => entry.id === person);
     // Someone who can't use Drive gets no new disk while Time Machine is on: theirs can go.
-    if (owner && mayUseDrive(owner) && (await io.settings()).time_machine.enabled) throw new DriveRequestError('Turn off Time Machine first.');
+    if (owner && mayUseDrive(owner) && (await io.settings()).time_machine.enabled) throw new DriveRequestError('Turn off Time Machine first.', 409, 'time_machine_on');
     const disk = (await io.disks()).find(d => d.person === person);
-    if (!disk) throw new DriveRequestError('No such Time Machine disk', 404);
-    if (disk.available === false) throw new DriveRequestError('Its storage isn\'t connected. Connect it, then try again.');
-    if (disk.mounted) throw new DriveRequestError('The disk is still in use. Try again in a minute.');
+    if (!disk) throw new DriveRequestError('No such Time Machine disk', 404, 'no_such_disk');
+    if (disk.available === false) throw new DriveRequestError('Its storage isn\'t connected. Connect it, then try again.', 409, 'storage_not_connected');
+    if (disk.mounted) throw new DriveRequestError('The disk is still in use. Try again in a minute.', 409, 'still_in_use');
     await io.remove(disk);
   });
 }

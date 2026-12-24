@@ -339,4 +339,138 @@ cmp "$temp/expected.network" "$temp/network/20-youeye.network"
 run_network YOUEYE_WIFI_MARKER="$temp/absent"
 jq -e '.kind=="ethernet" and .phase=="ready"' "$temp/state/network-status.json" >/dev/null
 
+# Whichever wired port has the cable. This box has three ports, eno1 to eno3;
+# a port has an address only while the network file names it, its cable is in
+# (its carrier) and a router answers there (dhcp-<port>).
+box="$temp/box"
+mkdir -p "$box/bin" "$box/state" "$box/network" "$box/run"
+for port in eno1 eno2 eno3; do mkdir -p "$box/sys/$port"; printf '0\n' > "$box/sys/$port/carrier"; done
+cat > "$box/bin/ip" <<'EOF'
+#!/bin/sh
+port=${*##* }
+addressed() {
+  grep -Fqx "Name=$port" "$BOX/network/20-youeye.network" && [ "$(cat "$BOX/sys/$port/carrier")" = 1 ] && [ -e "$BOX/dhcp-$port" ]
+}
+case "$*" in
+  "-j link show") printf '[{"ifname":"lo"},{"ifname":"eno1","address":"02:00:00:00:00:01"},{"ifname":"eno2","address":"02:00:00:00:00:02"},{"ifname":"eno3","address":"02:00:00:00:00:03"}]\n' ;;
+  "-4 -j addr show dev "*) if addressed; then printf '[{"addr_info":[{"scope":"global","local":"192.0.2.10"}]}]\n'; else echo '[]'; fi ;;
+  "-4 route show default dev "*) if addressed; then echo "default via 192.0.2.1 dev $port"; fi ;;
+  *) exit 1 ;;
+esac
+EOF
+cat > "$box/bin/networkctl" <<'EOF'
+#!/bin/sh
+case "$1" in
+  --json=short) printf '{"NetworkFile":"%s"}\n' "$BOX/network/20-youeye.network" ;;
+  *) printf '%s\n' "$*" >> "$BOX/networkctl.log" ;;
+esac
+EOF
+chmod +x "$box/bin/"*
+cp "$temp/state/release-policy.json" "$box/state/"
+automatic() { printf '%s\n' '{"schema":"youeye.network-profile.v1","id":"primary","kind":"ethernet","ipv4":{"mode":"dhcp"}}' > "$box/state/network-profile.json"; }
+box_network() {
+    rm -f "$box/networkctl.log"
+    env BOX="$box" \
+        YOUEYE_NETWORK_PROFILE="$box/state/network-profile.json" YOUEYE_RELEASE_POLICY="$box/state/release-policy.json" \
+        YOUEYE_NETWORK_FILE="$box/network/20-youeye.network" YOUEYE_NETWORK_STATUS="$box/state/network-status.json" \
+        YOUEYE_NETWORK_LAST_GOOD="$box/state/network-last-good.network" \
+        YOUEYE_NETWORK_LAST_GOOD_PROFILE="$box/state/network-last-good-profile.json" \
+        YOUEYE_NETWORK_ANY_PORT="$box/state/wired-any-port" YOUEYE_NETWORK_SPARE_FILE="$box/run/30-youeye-spare.network" \
+        YOUEYE_NETWORK_SYSFS="$box/sys" YOUEYE_NETWORK_PORT_SECONDS=1 YOUEYE_NETWORK_RETRY_SECONDS=0 YOUEYE_NETWORK_MAX_ATTEMPTS=1 \
+        YOUEYE_OFFLINE_BUNDLES="$temp/no-offline/bundle.json" \
+        IP_BIN="$box/bin/ip" NETWORKCTL_BIN="$box/bin/networkctl" SYSTEMCTL_BIN=true \
+        GETENT_BIN="$temp/bin/getent" CURL_BIN="$temp/bin/curl" FAKE_CURL_LOG="$temp/curl.log" FAKE_CURL_CALLS="$temp/curl.calls" \
+        "$@" "$script"
+}
+used_port() { sed -n 's/^Name=//p' "$box/network/20-youeye.network"; }
+plug() { printf '1\n' > "$box/sys/$1/carrier"; }
+unplug() { printf '0\n' > "$box/sys/$1/carrier"; }
+fail_box() { echo "$1" >&2; cat "$box/state/network-status.json" "$box/network/20-youeye.network" >&2; exit 1; }
+automatic
+
+# Without the marker the first port is used, wherever the cable is, and no
+# other port is touched.
+plug eno2; touch "$box/dhcp-eno2"
+if box_network YOUEYE_NETWORK_RUN=wait; then fail_box 'a box with a chosen port went to another one'; fi
+test "$(used_port)" = eno1
+test ! -e "$box/run/30-youeye-spare.network"
+jq -e '.error_code == "link_down"' "$box/state/network-status.json" >/dev/null
+test "$(box_network YOUEYE_NETWORK_RUN=port)" = ''
+test "$(used_port)" = eno1
+
+# With it, the port with the cable is used and the others only switched on.
+touch "$box/state/wired-any-port"
+box_network YOUEYE_NETWORK_RUN=wait
+test "$(used_port)" = eno2 || fail_box 'the port with the cable was not chosen'
+jq -e '.phase == "ready" and .interface == "eno2"' "$box/state/network-status.json" >/dev/null
+grep -Fqx 'DHCP=no' "$box/run/30-youeye-spare.network"
+grep -Fqx 'Name=en* eth*' "$box/run/30-youeye-spare.network"
+grep -Fqx 'reconfigure eno1' "$box/networkctl.log"
+# Looking again leaves the applied setting alone.
+box_network YOUEYE_NETWORK_RUN=wait
+test ! -e "$box/networkctl.log" || fail_box 'a second look applied the same setting again'
+# Two cables: the port in use stays, and only it is named.
+plug eno1; touch "$box/dhcp-eno1"
+box_network YOUEYE_NETWORK_RUN=wait
+test "$(used_port)" = eno2 || fail_box 'a second cable moved the box'
+# The cable moves; a port with a link but no router is passed over.
+unplug eno2; rm "$box/dhcp-eno1"; plug eno3; touch "$box/dhcp-eno3"
+box_network YOUEYE_NETWORK_RUN=wait
+test "$(used_port)" = eno3 || fail_box 'a port without a router stopped the search'
+# No port gives an address: said as such, and the box stays where it was.
+rm "$box/dhcp-eno3"
+status=0
+box_network YOUEYE_NETWORK_RUN=wait || status=$?
+test "$status" = 3 || fail_box 'no address did not end as "not yet"'
+test "$(used_port)" = eno3
+jq -e '.error_code == "address_unavailable"' "$box/state/network-status.json" >/dev/null
+
+# An installed box whose cable was moved: only the port changes, nothing is
+# asked of the internet, and without an address there the old port stays set.
+touch "$box/dhcp-eno3"
+box_network YOUEYE_NETWORK_RUN=wait
+unplug eno3; plug eno1
+if box_network YOUEYE_NETWORK_RUN=port > /dev/null; then fail_box 'a port without an address was kept'; fi
+test "$(used_port)" = eno3 || fail_box 'the port in use was lost'
+touch "$box/dhcp-eno1"
+rm -f "$temp/curl.calls"
+test "$(box_network YOUEYE_NETWORK_RUN=port)" = eno1
+test "$(used_port)" = eno1
+test ! -e "$temp/curl.calls"
+jq -e '.phase == "ready" and .interface == "eno1"' "$box/state/network-status.json" >/dev/null
+cmp -s "$box/network/20-youeye.network" "$box/state/network-last-good.network"
+test ! -e "$box/network/20-youeye.network.previous"
+# On Wi-Fi the wired ports are left alone.
+unplug eno1; plug eno2
+printf '{}\n' > "$box/state/wifi.json"
+test "$(box_network YOUEYE_NETWORK_RUN=port)" = ''
+test "$(used_port)" = eno1
+rm "$box/state/wifi.json"
+
+# A chosen port or a fixed address ends it, marker or not.
+printf '%s\n' '{"schema":"youeye.network-profile.v1","id":"primary","kind":"ethernet","adapter_mac":"02:00:00:00:00:01","ipv4":{"mode":"dhcp"}}' > "$box/state/network-profile.json"
+if box_network YOUEYE_NETWORK_RUN=wait; then fail_box 'a chosen port moved'; fi
+grep -Fqx 'MACAddress=02:00:00:00:00:01' "$box/network/20-youeye.network"
+test "$(box_network YOUEYE_NETWORK_RUN=port)" = ''
+# A network change back to an automatic address finds the cable too.
+automatic
+box_network YOUEYE_NETWORK_RUN=change
+test "$(used_port)" = eno2
+
+# The first start's looks: one each, what was found stays readable, and
+# nothing is put back.
+unplug eno2
+if box_network YOUEYE_NETWORK_RUN=wait YOUEYE_NETWORK_MAX_ATTEMPTS=6 YOUEYE_NETWORK_RETRY_SECONDS=30; then exit 1; fi
+jq -e '.phase == "needs_attention" and .error_code == "link_down" and .detail == "The adapter has no link"' "$box/state/network-status.json" >/dev/null
+cp -p "$box/state/network-status.json" "$box/status.before"
+if box_network YOUEYE_NETWORK_RUN=wait; then exit 1; fi
+test "$box/status.before" -ot "$box/state/network-status.json" && fail_box 'the same finding was written again'
+plug eno2
+box_network YOUEYE_NETWORK_RUN=wait
+# With an offline installer's files a cable and an address are enough.
+if box_network YOUEYE_NETWORK_RUN=wait FAKE_DNS_FAIL=1; then exit 1; fi
+jq -e '.error_code == "dns_unavailable"' "$box/state/network-status.json" >/dev/null
+box_network YOUEYE_NETWORK_RUN=wait FAKE_DNS_FAIL=1 YOUEYE_OFFLINE_BUNDLES="$temp/offline/bundle.json"
+jq -e '.phase == "ready" and .internet == false' "$box/state/network-status.json" >/dev/null
+
 echo 'youeye-bootstrap-network tests passed'

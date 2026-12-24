@@ -12,6 +12,12 @@ esac
 
 . /scripts/functions
 
+# The screen shows the reason (scripts/panic/youeye-splash), the console too.
+stop_boot() {
+    printf '%s\n' "$1" > /run/youeye-boot-error || true
+    panic "$1"
+}
+
 state_device=""
 for _ in $(seq 1 100); do
     state_device="$(findfs LABEL=YE-STATE 2>/dev/null || true)"
@@ -20,7 +26,7 @@ for _ in $(seq 1 100); do
 done
 
 if [ -z "$state_device" ]; then
-    panic "YouEye State partition was not found"
+    stop_boot "YouEye State partition was not found"
 fi
 
 state_root=/root/var/lib/youeye-state
@@ -31,7 +37,7 @@ bind_state() {
     source=$1
     target=$2
     if [ ! -e "$source" ]; then
-        panic "YouEye persistent state source $source is missing"
+        stop_boot "YouEye persistent state source $source is missing"
     fi
     mount -o bind "$source" "$target"
 }

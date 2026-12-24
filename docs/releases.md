@@ -220,7 +220,9 @@ Who reads it:
 | Client | Reads |
 |---|---|
 | `install.sh` | the channel's `youeye` entry, then `core-release.json` and the Installer by digest |
-| Installer | the index, or an exact `--release-tag` + `--core-manifest-sha256` handed over by `install.sh` |
+| Installer, answer file or Proxmox | the index, or an exact `--release-tag` + `--core-manifest-sha256` handed over by `install.sh` |
+| Installer, its own screens | nothing it needs: when online, the index, `core-release.json` and the `appliance` manifest in the background, to warn about an ISO that doesn't fit the channel |
+| First start (`youeye update core select`) | the channel's `youeye` entry, then `core-release.json` and the `appliance` manifest, once, when the installer chose no release; the image files when the release's image is newer than the ISO's |
 | First-boot network check | one GET of the index (a 403/429 answer still proves the network works) |
 | Spine (`youeye update core check`) | the `youeye` entry of the box's channel |
 | Control Panel | Pointer through Spine `GET /api/releases/index` (never the Market; native apps come from their market since 0.6.20) |

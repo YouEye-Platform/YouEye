@@ -10,6 +10,7 @@ import { systemSettings } from "@/db/schema";
 import { eq, inArray, sql } from "drizzle-orm";
 import { isNextProductionBuild } from "@/lib/runtime-phase";
 import { designSchema } from "@youeye/branding";
+import { refreshScreenLogo } from "@/lib/screen-logo";
 
 export interface SiteNameStyle {
   /** Editable MyTitle title and sticker; absent on CSS-only styles, which readers use as is. */
@@ -138,6 +139,7 @@ export async function updateBranding(
       });
     }
   });
+  void refreshScreenLogo();
   return getBranding();
 }
 
@@ -155,6 +157,7 @@ export async function setBrandingAsset(
       target: systemSettings.key, set: { value: url, updatedAt: new Date() },
     });
   });
+  void refreshScreenLogo();
 }
 
 export { DEFAULT_STYLE };

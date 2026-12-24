@@ -330,77 +330,61 @@ export function sharedFolderDevice(group: string): string {
   return `shared-${group}`;
 }
 
-/**
- * Mount shared folders in an app container (an update that adds them, before the container's rebuild): one disk device
- * each, `shared-<group>` (pool, volume, path), as an install mounts them. A device of that name that is already the
- * same mount is left; any other is refused. Read back as set.
- */
-export async function attachSharedFolders(containerName: string,
-  folders: Array<{ group: string; pool: string; name: string; containerPath: string }>): Promise<void> {
-  const url = `/1.0/instances/${encode(containerName)}`;
-  type Device = Record<string, string>;
-  const current = await incusRequest<Record<string, unknown> & { devices?: Record<string, Device> }>('GET', url);
-  if (current.type === 'error' || !current.metadata) throw new Error(`${containerName} could not be read`);
-  const devices = { ...(current.metadata.devices ?? {}) };
-  const wanted = (folder: (typeof folders)[number]): Device => ({ type: 'disk', pool: folder.pool, source: folder.name, path: folder.containerPath });
-  const same = (a: Device | undefined, b: Device) => !!a && Object.keys(a).length === Object.keys(b).length
-    && Object.entries(b).every(([key, value]) => a[key] === value);
-  let changed = false;
-  for (const folder of folders) {
-    const device = sharedFolderDevice(folder.group);
-    if (same(devices[device], wanted(folder))) continue;
-    if (devices[device]) throw new Error(`${containerName} has a device named ${device} that is not the shared folder ${folder.group}`);
-    devices[device] = wanted(folder);
-    changed = true;
-  }
-  if (!changed) return;
-  const body: Record<string, unknown> = { ...current.metadata, devices };
-  delete body.expanded_devices;
-  await complete(await incusRequest('PUT', url, body));
-  const readBack = await incusRequest<{ devices?: Record<string, Device> }>('GET', url);
-  if (readBack.type === 'error' || folders.some((folder) => !same(readBack.metadata?.devices?.[sharedFolderDevice(folder.group)], wanted(folder)))) {
-    throw new Error(`The shared folders of ${containerName} did not read back as set`);
-  }
-}
-
 /** The Incus device of a household folder an update mounts (`folder-<volume name>`; an install's are `volume<i>`). */
 export function householdFolderDevice(logicalName: string): string {
   assertName(logicalName, 'Folder');
   return `folder-${logicalName}`;
 }
 
+/** What an update changes of the folders one app container mounts. */
+export interface FolderMountChange {
+  /** Shared folders the release adds, each mounted whole. */
+  shared?: Array<{ group: string; pool: string; name: string; containerPath: string }>;
+  /** Household folders the release mounts (a folder inside a space's volume). */
+  add?: Array<{ logicalName: string; pool: string; name: string; sourcePath: string; containerPath: string; readOnly: boolean }>;
+  /** Mounts the release no longer has: a path folder, or a whole space it replaced with folders inside it. */
+  drop?: Array<{ pool: string; name: string; sourcePath?: string; containerPath: string }>;
+}
+
 /**
- * Change the household mounts of an app container (an update, before the container's rebuild): drop the mounts the
- * release no longer has (a path folder, or a whole space it replaced with folders inside it), found by what they mount
- * (pool, volume, place, path), then add each new one as `folder-<name>` (its space's volume at its place, read-only
- * unless it writes). A device of that name that is already the same mount is left; any other is refused. Read back as
- * set. The update's restore puts the container's old devices back.
+ * Change the folders an app container mounts (an update, before the container's rebuild), in one write: Incus refuses
+ * two disks at one container path, and a release may put a whole space where a folder of it was, or the other way
+ * round. The dropped mounts are found by what they mount (pool, volume, place, path); then each shared folder is added
+ * as `shared-<group>` (as an install mounts it) and each household folder as `folder-<name>` (its space's volume at its
+ * place, read-only unless it writes). A device of that name that is already the same mount is left; any other is
+ * refused. Read back as set. The update's restore puts the container's old devices back.
  */
-export async function changeHouseholdMounts(containerName: string, change: {
-  add: Array<{ logicalName: string; pool: string; name: string; sourcePath: string; containerPath: string; readOnly: boolean }>;
-  drop: Array<{ pool: string; name: string; sourcePath?: string; containerPath: string }>;
-}): Promise<void> {
+export async function changeFolderMounts(containerName: string, change: FolderMountChange): Promise<void> {
   const url = `/1.0/instances/${encode(containerName)}`;
   type Device = Record<string, string>;
   const current = await incusRequest<Record<string, unknown> & { devices?: Record<string, Device> }>('GET', url);
   if (current.type === 'error' || !current.metadata) throw new Error(`${containerName} could not be read`);
   const devices = { ...(current.metadata.devices ?? {}) };
   const source = (name: string, sourcePath?: string) => sourcePath ? `${name}/${sourcePath}` : name;
-  const wanted = (folder: (typeof change.add)[number]): Device => ({ type: 'disk', pool: folder.pool,
-    source: source(folder.name, folder.sourcePath), path: folder.containerPath, ...(folder.readOnly ? { readonly: 'true' } : {}) });
   const same = (a: Device | undefined, b: Device) => !!a && Object.keys(a).length === Object.keys(b).length
     && Object.entries(b).every(([key, value]) => a[key] === value);
-  let changed = false;
-  for (const mount of change.drop) {
-    const found = Object.entries(devices).filter(([, device]) => device.type === 'disk' && device.pool === mount.pool
-      && device.source === source(mount.name, mount.sourcePath) && device.path === mount.containerPath);
-    for (const [name] of found) { delete devices[name]; changed = true; }
+  const wanted = new Map<string, { device: Device; what: string }>();
+  for (const folder of change.shared ?? []) {
+    wanted.set(sharedFolderDevice(folder.group), { what: `the shared folder ${folder.group}`,
+      device: { type: 'disk', pool: folder.pool, source: folder.name, path: folder.containerPath } });
   }
-  for (const folder of change.add) {
-    const device = householdFolderDevice(folder.logicalName);
-    if (same(devices[device], wanted(folder))) continue;
-    if (devices[device]) throw new Error(`${containerName} has a device named ${device} that is not the folder it mounts`);
-    devices[device] = wanted(folder);
+  for (const folder of change.add ?? []) {
+    wanted.set(householdFolderDevice(folder.logicalName), { what: 'the folder it mounts',
+      device: { type: 'disk', pool: folder.pool, source: source(folder.name, folder.sourcePath), path: folder.containerPath,
+        ...(folder.readOnly ? { readonly: 'true' } : {}) } });
+  }
+  const dropped = (device: Device) => device.type === 'disk' && (change.drop ?? []).some((mount) => device.pool === mount.pool
+    && device.source === source(mount.name, mount.sourcePath) && device.path === mount.containerPath);
+  let changed = false;
+  for (const [name, device] of Object.entries(devices)) {
+    if (!dropped(device) || same(device, wanted.get(name)?.device ?? {})) continue;
+    delete devices[name];
+    changed = true;
+  }
+  for (const [name, { device, what }] of wanted) {
+    if (same(devices[name], device)) continue;
+    if (devices[name]) throw new Error(`${containerName} has a device named ${name} that is not ${what}`);
+    devices[name] = device;
     changed = true;
   }
   if (!changed) return;
@@ -410,12 +394,9 @@ export async function changeHouseholdMounts(containerName: string, change: {
   const readBack = await incusRequest<{ devices?: Record<string, Device> }>('GET', url);
   const after = readBack.metadata?.devices ?? {};
   // A folder that only became writable (or read-only) has the dropped mount's place and path: that is the new one.
-  const added = new Set(change.add.map((folder) => householdFolderDevice(folder.logicalName)));
-  if (readBack.type === 'error'
-    || change.add.some((folder) => !same(after[householdFolderDevice(folder.logicalName)], wanted(folder)))
-    || change.drop.some((mount) => Object.entries(after).some(([name, device]) => !added.has(name) && device.type === 'disk' && device.pool === mount.pool
-      && device.source === source(mount.name, mount.sourcePath) && device.path === mount.containerPath))) {
-    throw new Error(`The household folders of ${containerName} did not read back as set`);
+  if (readBack.type === 'error' || [...wanted].some(([name, { device }]) => !same(after[name], device))
+    || Object.entries(after).some(([name, device]) => !wanted.has(name) && dropped(device))) {
+    throw new Error(`The folders of ${containerName} did not read back as set`);
   }
 }
 

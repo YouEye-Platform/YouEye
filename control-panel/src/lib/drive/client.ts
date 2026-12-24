@@ -24,7 +24,7 @@ export class DriveUnavailableError extends Error {
 }
 
 export class DriveRefusedError extends Error {
-  constructor(message: string, readonly status: number) { super(message); this.name = 'DriveRefusedError'; }
+  constructor(message: string, readonly status: number, readonly code?: string) { super(message); this.name = 'DriveRefusedError'; }
 }
 
 /** Write a file atomically with mode 0600 (the folder must exist). */
@@ -98,9 +98,9 @@ async function driveRequest<T>(method: string, path: string, body?: unknown, tim
   let data: unknown = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
   if (!response.ok) {
-    const message = data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string'
-      ? (data as { error: string }).error : `Drive answered ${response.status}`;
-    throw new DriveRefusedError(message, response.status);
+    const { error, code } = (data && typeof data === 'object' ? data : {}) as { error?: unknown; code?: unknown };
+    throw new DriveRefusedError(typeof error === 'string' ? error : `Drive answered ${response.status}`, response.status,
+      typeof code === 'string' ? code : undefined);
   }
   return data as T;
 }
@@ -137,7 +137,7 @@ export function addDriveDevice(person: string, name: string): Promise<{ device: 
 
 /** Revoke one device password, or all of the person's (no device). */
 export async function revokeDriveDevice(person: string, device?: string): Promise<number> {
-  if (device !== undefined && !DEVICE.test(device)) throw new DriveRefusedError('No such device password', 404);
+  if (device !== undefined && !DEVICE.test(device)) throw new DriveRefusedError('No such device password', 404, 'no_such_password');
   const path = device === undefined ? personPath(person) : `${personPath(person)}/${device}`;
   return (await driveRequest<{ removed: number }>('DELETE', path)).removed ?? 0;
 }

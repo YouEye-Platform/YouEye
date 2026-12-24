@@ -26,6 +26,14 @@ type Instance struct {
 	Profiles []string `json:"profiles"`
 	// Address is eth0's IPv4 address while it runs.
 	Address string `json:"address,omitempty"`
+	// Snapshots are the container's snapshots (only in the list with recursion=2, as in the real one).
+	Snapshots []Snapshot `json:"-"`
+}
+
+// Snapshot is an instance snapshot in the fake.
+type Snapshot struct {
+	Name   string            `json:"name"`
+	Config map[string]string `json:"config"`
 }
 
 // Image is an image in the fake.
@@ -43,6 +51,8 @@ type API struct {
 	Calls []string
 	// Fail makes a change fail when "METHOD path" starts with a key (once each, then the key is removed).
 	Fail map[string]error
+	// FailGet makes a read fail while its path starts with a key.
+	FailGet map[string]error
 	// Leases are the bridge's DHCP leases, MAC to address.
 	Leases map[string]string
 	uuid   int
@@ -51,7 +61,7 @@ type API struct {
 
 // New is an empty fake.
 func New() *API {
-	return &API{Instances: map[string]*Instance{}, Images: map[string]*Image{}, Fail: map[string]error{}, Leases: map[string]string{}}
+	return &API{Instances: map[string]*Instance{}, Images: map[string]*Image{}, Fail: map[string]error{}, FailGet: map[string]error{}, Leases: map[string]string{}}
 }
 
 // Parts is corepart.Parts on the fake.
@@ -94,8 +104,23 @@ func (a *API) Names() []string {
 func (a *API) Get(_ context.Context, path string, into any) (bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	for prefix, err := range a.FailGet {
+		if strings.HasPrefix(path, prefix) {
+			return false, err
+		}
+	}
 	var value any
 	switch {
+	case path == "/1.0/instances?recursion=2&all-projects=true":
+		type full struct {
+			*Instance
+			Snapshots []Snapshot `json:"snapshots"`
+		}
+		list := []full{}
+		for _, i := range a.Instances {
+			list = append(list, full{Instance: i, Snapshots: i.Snapshots})
+		}
+		value = list
 	case strings.HasPrefix(path, "/1.0/instances/"):
 		i, ok := a.Instances[strings.TrimPrefix(path, "/1.0/instances/")]
 		if !ok {
@@ -107,13 +132,8 @@ func (a *API) Get(_ context.Context, path string, into any) (bool, error) {
 		if _, ok := a.Images[fingerprint]; !ok {
 			return false, nil
 		}
-		usedBy := []string{}
-		for _, i := range a.Instances {
-			if i.Config["volatile.base_image"] == fingerprint {
-				usedBy = append(usedBy, "/1.0/instances/"+i.Name)
-			}
-		}
-		value = map[string]any{"fingerprint": fingerprint, "used_by": usedBy}
+		// The real one never fills an image's used_by, also while containers made from it run.
+		value = map[string]any{"fingerprint": fingerprint, "used_by": nil}
 	default:
 		return false, fmt.Errorf("fake incus: GET %s", path)
 	}

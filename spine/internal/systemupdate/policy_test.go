@@ -28,7 +28,7 @@ func TestReleasePolicyStrictValidation(t *testing.T) {
 		}
 	}
 	for name, change := range map[string]func(*ReleasePolicy){
-		"no core digest":           func(p *ReleasePolicy) { p.CoreManifestSHA256 = "" },
+		"short digest":             func(p *ReleasePolicy) { p.CoreManifestSHA256 = "c" },
 		"upper-case digest":        func(p *ReleasePolicy) { p.CoreManifestSHA256 = strings.Repeat("C", 64) },
 		"unknown channel":          func(p *ReleasePolicy) { p.Channel = "main" },
 		"empty channel":            func(p *ReleasePolicy) { p.Channel = "" },

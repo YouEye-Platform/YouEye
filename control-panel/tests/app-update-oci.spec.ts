@@ -46,6 +46,35 @@ test('public docker authentication stays in memory and uses pull-only scope', as
   assert.equal(calls[2].authorization, 'Bearer ephemeral-test-token');
   assert.equal(JSON.stringify(result).includes('ephemeral'), false);
 });
+test("LinuxServer's address takes its token from ghcr.io, and the token goes only to the address asked", async () => {
+  const calls: Array<{ url: URL; authorization?: string }> = [];
+  const registry = (realm: string) => (async (url, options) => {
+    const at = new URL(String(url));
+    const authorization = (options?.headers as Record<string, string>)?.Authorization;
+    calls.push({ url: at, authorization });
+    if (at.pathname === '/token') return Response.json({ token: 'ephemeral-test-token' });
+    return authorization ? response() : new Response(null, { status: 401, headers: { 'www-authenticate': `Bearer realm="${realm}",service="ghcr.io"` } });
+  }) as typeof fetch;
+  const result = await freezeUpdateOCIImage('lscr.io/linuxserver/webtop:latest', registry('https://ghcr.io/token'));
+  assert.deepEqual(result, { image: `lscr.io/linuxserver/webtop@sha256:${sha}`, sha256: sha });
+  assert.deepEqual(calls.map(({ url, authorization }) => [url.host, authorization]),
+    [['lscr.io', undefined], ['ghcr.io', undefined], ['lscr.io', 'Bearer ephemeral-test-token']]);
+  assert.equal(calls[1].url.searchParams.get('scope'), 'repository:linuxserver/webtop:pull');
+  // Another token host for it, plain HTTP or another port, and ghcr.io for a registry that is not LinuxServer's.
+  for (const [image, realm] of [
+    ['lscr.io/linuxserver/webtop:latest', 'https://foreign.test/token'],
+    ['lscr.io/linuxserver/webtop:latest', 'https://lscr.io/token'],
+    ['lscr.io/linuxserver/webtop:latest', 'http://ghcr.io/token'],
+    ['lscr.io/linuxserver/webtop:latest', 'https://ghcr.io:8443/token'],
+    ['lscr.io/linuxserver/webtop:latest', 'https://someone@ghcr.io/token'],
+    ['example.test/app:1', 'https://ghcr.io/token'],
+    ['docker.io/library/alpine:3.21', 'https://ghcr.io/token'],
+  ]) {
+    calls.length = 0;
+    await assert.rejects(freezeUpdateOCIImage(image, registry(realm)), /authority/, `${image} ${realm}`);
+    assert.equal(calls.length, 1, 'nothing is asked of the other host');
+  }
+});
 test('oversized and failed artifact reads are rejected without using mutable tags', async () => {
   await assert.rejects(freezeUpdateOCIImage('docker.io/library/alpine:3.21',
     (async () => new Response('x'.repeat(4 * 1024 * 1024 + 1))) as typeof fetch), /too large/);

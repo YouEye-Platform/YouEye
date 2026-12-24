@@ -1840,7 +1840,7 @@
     "m6a8bcb8d2639": "Impossible de charger les utilisateurs",
     "m802f5286af98": "Qui peut se connecter à ce serveur",
     "md7647966904f": "Aucune personne pour le moment. Ajoutez la première ci-dessus.",
-    "m78a523a3e0ab": " · désactivé",
+    "m78a523a3e0ab": " (désactivé)",
     "m4cd374a24e2c": "Créez un compte et choisissez son rôle.",
     "m856d470da6f0": "Actif (peut se connecter)",
     "me0edfeb3a71a": "Réinitialiser le mot de passe",
@@ -4060,7 +4060,10 @@
     "stageNewImage": "Mise en place de la nouvelle version",
     "stageStarting": "Démarrage de l’application",
     "stageHealthCheck": "Vérification du fonctionnement de l’application",
-    "stageDone": "Finalisation"
+    "stageDone": "Finalisation",
+    "stageAnswering": "En attente que l’application soit prête",
+    "stillStarting": "{app} est à jour et démarre encore. L’application s’ouvrira dès qu’elle sera prête.",
+    "dataKept": "Les données de l’application ont été conservées."
   },
   "hostSpace": {
     "stateWarningTitle": "Le stockage propre de YouEye se remplit",
@@ -4320,7 +4323,7 @@
     "starting": "Drive ne tourne pas en ce moment. Réessayez dans une minute.",
     "settingUp": "Drive est en cours de préparation pour vous. Réessayez dans quelques minutes.",
     "makeFailed": "Impossible de créer le mot de passe. Réessayez dans un instant.",
-    "makeFailedReason": "Impossible de créer le mot de passe : {reason}",
+    "makeFailedReason": "Impossible de créer le mot de passe. {reason}",
     "addresses": "Adresses",
     "smbHint": "Finder, l'app Fichiers et les gestionnaires de fichiers Linux",
     "windowsHint": "Explorateur de fichiers sous Windows",
@@ -4330,7 +4333,7 @@
     "revokeTitle": "Retirer le mot de passe de {name} ?",
     "revokeBody": "L'appareil est déconnecté immédiatement et ne pourra plus ouvrir vos dossiers Drive tant que vous ne lui aurez pas créé un nouveau mot de passe.",
     "revokeFailed": "Impossible de retirer le mot de passe. Réessayez dans un instant.",
-    "revokeFailedReason": "Impossible de retirer le mot de passe : {reason}"
+    "revokeFailedReason": "Impossible de retirer le mot de passe. {reason}"
   },
   "agentAccess": {
     "consentTitle": "{agent} veut utiliser votre YouEye",
@@ -4530,6 +4533,7 @@
     "backupOff": "Désactivé",
     "backupOn": "Activé, {limit} par personne",
     "backupRoom": "Un Mac remplit tout l’espace accordé avant de supprimer d’anciennes sauvegardes. Il reste {free} sur le serveur : une limite plus basse laisse plus de place aux apps et aux fichiers.",
+    "backupPausesVersions": "Si les sauvegardes le remplissent, il restera moins de 10 % de libre et Drive ne gardera plus de versions antérieures tant qu’il n’y aura pas plus de place.",
     "backupHint": "Chaque personne dispose d’un espace privé pour ses sauvegardes Mac. La désactivation les conserve. Elles sont exclues des sauvegardes du serveur et des versions antérieures.",
     "backupTitle": "Time Machine",
     "title": "Drive",
@@ -4610,9 +4614,11 @@
     "save": "Enregistrer",
     "cancel": "Annuler",
     "saveFailed": "Impossible d’enregistrer. Réessayez.",
-    "saveFailedReason": "Impossible d’enregistrer : {reason}",
+    "saveFailedReason": "Impossible d’enregistrer. {reason}",
     "deleteFailed": "Le dossier Home de {name} n’a pas pu être supprimé. Réessayez.",
-    "deleteFailedReason": "Le dossier Home de {name} n’a pas pu être supprimé : {reason}",
+    "deleteFailedReason": "Le dossier Home de {name} n’a pas pu être supprimé. {reason}",
+    "backupDeleteFailed": "Les sauvegardes Time Machine de {name} n’ont pas pu être supprimées. Réessayez.",
+    "backupDeleteFailedReason": "Les sauvegardes Time Machine de {name} n’ont pas pu être supprimées. {reason}",
     "versions": {
       "heading": "Versions précédentes",
       "description": "Drive garde une copie de chaque Home et de chaque dossier partagé toutes les heures pendant 48 heures, et une par jour pendant 30 jours. On récupère ainsi un fichier depuis son menu dans Drive, on voit un dossier tel qu'il était, ou on utilise les Versions précédentes de Windows.",
@@ -4631,9 +4637,29 @@
       "turnedOn": "Les versions précédentes de {name} sont gardées à partir de l'heure suivante.",
       "turnedOff": "Aucune nouvelle version précédente de {name} n'est créée. Celles déjà gardées restent jusqu'à leur expiration.",
       "failed": "Les versions précédentes de {name} n'ont pas pu être modifiées. Réessayez.",
-      "failedReason": "Les versions précédentes de {name} n'ont pas pu être modifiées : {reason}",
+      "failedReason": "Les versions précédentes de {name} n'ont pas pu être modifiées. {reason}",
       "foot": "Les versions précédentes occupent le disque de la box, pas l'espace d'une personne. Sous 15 % d'espace libre, les plus anciennes partent d'abord ; sous 10 %, aucune n'est créée. Restaurer un Home ou un dossier partagé depuis une sauvegarde supprime ses versions précédentes d'avant la restauration."
     }
+  },
+  "driveRefusals": {
+    "password_limit": "Vous avez déjà autant de mots de passe Drive qu’une personne peut en avoir. Retirez-en un qui ne sert plus, puis créez le nouveau.",
+    "no_such_password": "Ce mot de passe n’existe plus.",
+    "bad_name": "Donnez à l’appareil un nom de 64 caractères au maximum.",
+    "setting_up": "Drive est encore en préparation. Réessayez dans quelques minutes.",
+    "not_saved": "L’appareil ne peut plus utiliser Drive, mais ce changement n’a pas pu être enregistré. Si le mot de passe réapparaît ici plus tard, retirez-le à nouveau.",
+    "not_running": "Drive ne tourne pas en ce moment. Réessayez dans une minute.",
+    "no_such_person": "Une des personnes choisies n’est plus sur ce serveur. Rechargez la page, puis réessayez.",
+    "no_such_home": "Ce dossier Home n’existe plus. Rechargez la page.",
+    "no_such_folder": "Ce dossier n’existe plus. Rechargez la page.",
+    "no_such_app": "Cette app n’est plus installée. Rechargez la page.",
+    "no_such_disk": "Ces sauvegardes n’existent plus. Rechargez la page.",
+    "home_in_use": "Cette personne a encore un compte et utilise ce dossier Home. Supprimez d’abord la personne.",
+    "still_in_use": "Drive l’utilise encore. Réessayez dans une minute.",
+    "storage_not_connected": "Son stockage n’est pas connecté. Connectez-le, puis réessayez.",
+    "storage_refused": "Le stockage ne l’a pas permis. Réessayez dans une minute.",
+    "limit_refused": "Le stockage n’a pas accepté cette taille. Un dossier Home ne peut pas devenir plus petit que ce qu’il contient déjà.",
+    "backup_over_limit": "La sauvegarde de quelqu’un occupe déjà davantage, ou sa taille est illisible pour le moment. Choisissez une limite plus élevée.",
+    "time_machine_on": "Désactivez d’abord Time Machine."
   },
   "householdFolders": {
     "title": "Dossiers du foyer",

@@ -1,5 +1,6 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { getTranslations } from "next-intl/server";
 import { ControlHeader } from "@/components/control-surface/control-header";
 import { SignInRedirect } from "@/components/market/sign-in-redirect";
 import { MarketPersonProvider } from "@/components/market/market-person";
@@ -12,11 +13,12 @@ export async function MarketShell({ children }: { children: React.ReactNode }) {
   // "Add to YouEye" link survives the round trip. A server redirect here cannot know the page's address.
   if (!session) return <SignInRedirect sso={getAuthModeForRequest(await headers()) === "sso"} />;
   if (!session.isAdmin) redirect("/settings");
+  const market = await getTranslations("sidebar");
   const hasUserContext = session.authMethod !== "pam" && session.authMethod !== "cli";
 
   return (
     <div className="min-h-screen bg-background">
-      <ControlHeader username={session.username} isAdmin={session.isAdmin} hasUserContext={hasUserContext} />
+      <ControlHeader username={session.username} isAdmin={session.isAdmin} hasUserContext={hasUserContext} page={market("market")} />
       {/* The Market takes YouEye's own type and colours (Plex Sans, the quiet neutrals and teal), as Settings does. */}
       <main className="settings-workspace market-workspace mx-auto max-w-6xl px-4 py-6 md:px-6 md:py-10">
         <MarketPersonProvider hasUserContext={hasUserContext}>{children}</MarketPersonProvider>

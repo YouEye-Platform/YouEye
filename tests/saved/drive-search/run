@@ -8,7 +8,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 top=$(git -C "$here" rev-parse --show-toplevel)
 
 (cd "$top/api" && go test ./internal/drive -count=1 \
-  -run 'Search|Index|Recent|TestStar|TestDriveChangesAndStars|TestUnreadableStars|TestDirectorySlotReuse|TestRefreshFullTree|TestHouseholdStarMoves|TestEveryChangeIndexed')
+  -run 'Search|Index|Recent|TestStar|TestDriveChangesAndStars|TestUnreadableStars|TestDirectorySlotReuse|TestRefreshFullTree|TestHouseholdStarMoves|TestEveryChangeIndexed|TestWhatProgramsLeaveBehind')
 
 cd "$top/control-panel"
 export CONTROL_PANEL_ROOT=$PWD

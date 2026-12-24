@@ -147,6 +147,7 @@ func runHostIPCheck(_ *config.Config) {
 	// A network change the box restarted in (or whose unit died) puts the
 	// previous setting back before the address is checked.
 	recoverNetworkChange()
+	go newPortGuard().run()
 
 	for attempt := 1; ; attempt++ {
 		reason := "startup"

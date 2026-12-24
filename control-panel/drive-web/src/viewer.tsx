@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type TouchEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type TouchEvent } from 'react';
 import { ChevronLeft, ChevronRight, Download, Ellipsis, X } from 'lucide-react';
 import { downloadURL } from './api';
 import { extension } from './format';
-import { t } from './i18n';
+import { currentLanguage, t } from './i18n';
 import { neighbour, previewKind, thumbnailURL, type MediaFile } from './media';
 import { Artwork, usePlayback, usePlayerActions } from './player';
 import { useSecondTry } from './second-try';
@@ -10,27 +10,74 @@ import { Menu, type MenuItem } from './ui';
 
 const textMax = 1 << 20;
 
-/** The start of a text answer, and whether it had more: an app's file whose size isn't known comes whole, not as the part asked for. */
+/** The start of an answer, and whether it had more: an app's file whose size isn't known comes whole, not as the part asked for. */
 export async function firstBytes(response: Response, max: number) {
   const reader = response.body!.getReader();
-  const decoder = new TextDecoder();
-  let text = '';
-  let left = max;
-  for (;;) {
+  const parts: Uint8Array[] = [];
+  let length = 0;
+  let more = false;
+  while (!more) {
     const { done, value } = await reader.read();
-    if (done) return { text: text + decoder.decode(), more: false };
-    if (value.length > left) {
-      void reader.cancel().catch(() => { /* The rest isn't wanted. */ });
-      return { text: text + decoder.decode(value.subarray(0, left)), more: true };
-    }
-    left -= value.length;
-    text += decoder.decode(value, { stream: true });
+    if (done) break;
+    more = value.length > max - length;
+    parts.push(value.subarray(0, max - length));
+    length += parts[parts.length - 1].length;
+  }
+  if (more) void reader.cancel().catch(() => { /* The rest isn't wanted. */ });
+  const bytes = new Uint8Array(length);
+  let at = 0;
+  for (const part of parts) {
+    bytes.set(part, at);
+    at += part.length;
+  }
+  return { bytes, more };
+}
+
+type Encoding = 'utf-8' | 'utf-16le' | 'utf-16be' | 'windows-1251' | 'windows-1252';
+
+/** Bytes as text; `cut`: they end where the reading stopped, perhaps inside a letter, which is left out. */
+export function decoded(bytes: Uint8Array, encoding: Encoding, cut = false): string {
+  return new TextDecoder(encoding).decode(bytes, { stream: cut });
+}
+
+/**
+ * How a text file is written: what its mark says, else UTF-8 where it is that, else the old Windows letters of the
+ * page's language (nothing in the file says which).
+ */
+export function encodingOf(bytes: Uint8Array, language: string, cut = false): Encoding {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return 'utf-8';
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: cut });
+    return 'utf-8';
+  } catch {
+    return language === 'ru' ? 'windows-1251' : 'windows-1252';
   }
 }
 
+/** A text and, under it, the choice of how to read it: for what is on screen only, nothing is written. */
+export function TextPage({ bytes, cut }: { bytes: Uint8Array; cut: boolean }) {
+  const found = useMemo(() => encodingOf(bytes, currentLanguage(), cut), [bytes, cut]);
+  const [chosen, setChosen] = useState<Encoding>();
+  const encoding = chosen ?? found;
+  const text = useMemo(() => decoded(bytes, encoding, cut), [bytes, encoding, cut]);
+  const marked = found.startsWith('utf-16') ? [[found, 'UTF-16']] : [];
+  return <>
+    <div className="reading">
+      {cut && <p className="muted">{t('firstPart')}</p>}
+      <pre>{text}</pre>
+    </div>
+    <label className="encoding small muted"><span>{t('encoding')}</span>
+      <select className="input" value={encoding} onChange={event => setChosen(event.target.value as Encoding)}>
+        {[...marked, ['utf-8', 'UTF-8'], ['windows-1252', t('encodingWestern')], ['windows-1251', t('encodingCyrillic')]]
+          .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></label>
+  </>;
+}
+
 function PlainText({ file, fail }: { file: MediaFile; fail: () => void }) {
-  const [text, setText] = useState<string>();
-  const [cut, setCut] = useState(file.entry.size > textMax);
+  const [read, setRead] = useState<{ bytes: Uint8Array; cut: boolean }>();
   const url = downloadURL(file.path, true, file.entry.id);
   useEffect(() => {
     const request = new AbortController();
@@ -39,14 +86,12 @@ function PlainText({ file, fail }: { file: MediaFile; fail: () => void }) {
       .then(async response => {
         if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/plain')) throw Error();
         const start = await firstBytes(response, textMax);
-        setText(start.text);
-        if (start.more) setCut(true);
+        setRead({ bytes: start.bytes, cut: start.more || file.entry.size > textMax });
       }).catch(() => { if (!request.signal.aborted) fail(); });
     return () => request.abort();
   }, [url, fail, file.entry.size]);
-  return <div className="reading">
-    {cut && <p className="muted">{t('firstPart')}</p>}
-    <pre>{file.entry.size ? text ?? t('loading') : ''}</pre>
+  return <div className="text">
+    {read ? <TextPage {...read} /> : <div className="reading"><pre>{file.entry.size ? t('loading') : ''}</pre></div>}
   </div>;
 }
 
@@ -157,7 +202,7 @@ export function Viewer({ files, current, open, follow, close, items, star }: {
   // On the document: a press on the picture, or on an arrow that ends there, leaves the focus outside the dialog.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (menu || (event.target as HTMLElement).matches('input,video')) return;
+      if (menu || (event.target as HTMLElement).matches('input,select,video')) return;
       if (event.key === 'ArrowRight' && next) open(next);
       if (event.key === 'ArrowLeft' && previous) open(previous);
     };
@@ -190,7 +235,7 @@ export function Viewer({ files, current, open, follow, close, items, star }: {
         const target = event.target as HTMLElement;
         // Native video controls retarget touches to the video. Leave their seek area alone.
         const seeking = target instanceof HTMLVideoElement && touch.clientY >= target.getBoundingClientRect().bottom - 88;
-        swipe.current = event.touches.length === 1 && !seeking && !target.closest('input,button,[data-zoomed=true]')
+        swipe.current = event.touches.length === 1 && !seeking && !target.closest('input,button,select,[data-zoomed=true]')
           ? { x: touch.clientX, y: touch.clientY } : null;
       }}
       onTouchCancel={() => { swipe.current = null; }}

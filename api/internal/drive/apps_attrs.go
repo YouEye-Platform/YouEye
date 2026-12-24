@@ -10,6 +10,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"golang.org/x/sys/unix"
+	"golang.org/x/text/unicode/norm"
 )
 
 // What a computer keeps beside a file. The box's share stores Windows' file attributes and the Mac's metadata in
@@ -56,7 +57,8 @@ type attrsOf struct {
 	values map[string][]byte
 }
 
-func attrsKey(person, rel string) string { return person + "\x00" + rel }
+// attrsKey is a file's key, the same however the accents in its name are written.
+func attrsKey(person, rel string) string { return person + "\x00" + norm.NFC.String(rel) }
 
 func (a *fileAttrs) get(key, name string) ([]byte, bool) {
 	a.mu.Lock()

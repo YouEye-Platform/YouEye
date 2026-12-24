@@ -11,6 +11,7 @@ import {
 } from '../src/lib/setup/starter-apps';
 import type { AppManifest } from '../src/lib/market/types';
 import { appFixture } from './fixtures/app-format';
+import { load } from './fixtures/market-world';
 
 const root = process.env.CONTROL_PANEL_ROOT ?? path.resolve(__dirname, '..');
 const LANGUAGES = ['en', 'ru', 'es', 'de', 'fr'];
@@ -25,6 +26,7 @@ function market(ids: readonly string[], manifests: Record<string, AppManifest | 
       if (fixed instanceof Error) throw fixed;
       return fixed ?? appFixture({ id: appId });
     },
+    folders: async () => null,
   };
 }
 
@@ -85,6 +87,30 @@ test('a bundle, or an app this box can\'t use (too new, broken), is never offere
   assert.equal(offered.length, STARTER_APP_IDS.length - 2);
 });
 
+test('an app says which household folders it will see; one whose folders the box would refuse is left out, with why', async () => {
+  const view = { folders: [{ kind: 'photos', access: 'read' as const, space: 'personal', private: true, names: { en: 'Photos', ru: 'Фото', es: 'Fotos', de: 'Fotos', fr: 'Photos' } }], whole: [] };
+  const skipped: Array<{ appId: string; reason: string }> = [];
+  const list = await starterApps(async () => ({
+    ...market(STARTER_APP_IDS),
+    async folders(manifest) {
+      switch (manifest.metadata.id) {
+        case 'immich': return { view, internet: true, problems: [] };
+        case 'jellyfin': return { view: { folders: [], whole: [] }, internet: false, problems: ['Only apps the Market lets change all of Media may use it whole.'] };
+        case 'navidrome': throw new Error('the record is damaged');
+        default: return null;
+      }
+    },
+  }), (skip) => skipped.push(skip));
+  const apps = new Map(list.groups.flatMap((group) => group.apps.map((app) => [app.id, app] as const)));
+  assert.deepEqual(apps.get('immich')?.folders, { view, internet: true });
+  assert.equal('folders' in apps.get('kavita')!, false);
+  assert.equal(apps.size, STARTER_APP_IDS.length - 2);
+  assert.deepEqual(skipped, [
+    { appId: 'jellyfin', reason: 'Only apps the Market lets change all of Media may use it whole.' },
+    { appId: 'navidrome', reason: 'its household folders could not be read: the record is damaged' },
+  ]);
+});
+
 test('the list holds 17 apps in six groups, each once', () => {
   assert.equal(STARTER_GROUPS.length, 6);
   assert.equal(STARTER_APP_IDS.length, 17);
@@ -113,4 +139,22 @@ test('the untranslated baseline admits nothing of the picker', () => {
   for (const file of ['starter-apps', 'app-picks', 'SetupAppPicker', 'SetupProvisioning', 'setup-complete']) {
     assert.equal(baseline.includes(file), false, file);
   }
+});
+
+test('the box\'s own list looks at each app\'s folders as an install of it from the official Market does', async () => {
+  const asked: unknown[] = [];
+  const view = { folders: [{ kind: 'movies' }], whole: [] };
+  const { readStarterMarket } = load('src/lib/setup/starter-apps.ts', {
+    './app-picks-view': { starterAppMessageKey },
+    '@/lib/market/catalog': { readOfficialMarketApps: async () => market(['jellyfin', 'immich']) },
+    '@/lib/market/source': { OFFICIAL_MARKET_SOURCE_ID: 'official' },
+    '@/lib/market/household-folders': { previewBundleFolders: async (members: Array<{ manifest: AppManifest; sourceId: string }>) => {
+      asked.push(members.map((member) => [member.manifest.metadata.id, member.sourceId]));
+      return members[0].manifest.metadata.id === 'jellyfin' ? [{ appId: 'jellyfin', view, internet: true, problems: [] }] : [];
+    } },
+  });
+  const list = await starterApps(readStarterMarket);
+  const apps = list.groups.flatMap((group) => group.apps);
+  assert.deepEqual(asked, [[['immich', 'official']], [['jellyfin', 'official']]]);
+  assert.deepEqual(apps.map((app) => [app.id, app.folders]), [['immich', undefined], ['jellyfin', { view, internet: true }]]);
 });

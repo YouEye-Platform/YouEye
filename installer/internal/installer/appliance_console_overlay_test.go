@@ -221,3 +221,43 @@ func TestApplianceConsoleShowsTheReleaseVersion(t *testing.T) {
 		t.Fatalf("installed 0.7.0: %s", view)
 	}
 }
+
+func TestApplianceConsoleReadsWhatTheFirstStartWaitsFor(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("YOUEYE_CONSOLE_STATE_ROOT", root)
+	write := func(name, body string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("bootstrap/network-status.json", `{"schema":"youeye.appliance-network-status.v1","phase":"needs_attention","code":"no_link","detail":"No port has a link."}`)
+	write("first-deploy/progress.json", `{"schema":"youeye.installer.progress.v1","state":"waiting","stage":"network","reason":"no_cable","title":"Waiting for the network","detail":"Plug in a network cable, or press N to choose a Wi-Fi.","percent":2,"attempt":0}`)
+	snapshot := readApplianceConsoleSnapshot()
+	if !snapshot.Waiting || snapshot.Title != "Waiting for the network" || consoleNeedsAttention(snapshot) {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+	view := (applianceConsoleModel{snapshot: snapshot}).View()
+	for _, want := range []string{"Waiting for the network", "Plug in a network cable, or press N to choose a Wi-Fi."} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("%q is missing: %s", want, view)
+		}
+	}
+	if strings.Contains(view, "Needs attention") {
+		t.Fatalf("waiting is shown as a failure: %s", view)
+	}
+	// The first seconds, before it says that it waits, are no failure either.
+	write("first-deploy/progress.json", `{"schema":"youeye.installer.progress.v1","state":"running","stage":"network","detail":"Checking the network","percent":2,"attempt":0}`)
+	if snapshot = readApplianceConsoleSnapshot(); snapshot.Waiting || consoleNeedsAttention(snapshot) {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+	// An attempt that failed is one.
+	write("first-deploy/progress.json", `{"schema":"youeye.installer.progress.v1","state":"retrying","stage":"retrying","detail":"Attempt 1 failed during network; the appliance will retry","percent":2,"attempt":1}`)
+	if snapshot = readApplianceConsoleSnapshot(); snapshot.Waiting || snapshot.Title != "" || !consoleNeedsAttention(snapshot) {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+}

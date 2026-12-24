@@ -12,8 +12,10 @@
  * on Continue; YouEye ID not answering for that long fails the call and the picks stay unconfirmed. What each pick
  * came to is written as it happens, so a confirm that stopped half-way goes on where it stopped and never queues a
  * pick twice.
+ *
+ * A backup restored instead drops them (`dropSetupAppPicks`): the box then has the backup's apps and no others.
  */
-import { readFile } from 'node:fs/promises';
+import { readFile, rm, stat } from 'node:fs/promises';
 import { writeJsonAtomically } from '@/lib/bridges/atomic-json-store';
 import { isStarterApp, STARTER_APP_IDS } from './starter-apps';
 
@@ -113,6 +115,21 @@ export function saveSetupAppPicks(apps: string[], now = new Date()): Promise<Set
     const record: SetupAppPicks = { schema: SETUP_APP_PICKS_SCHEMA, apps: ordered, updatedAt: now.toISOString() };
     await writeJsonAtomically(picksPath, record);
     return record;
+  });
+}
+
+/**
+ * Forget the picks: the owner restores a backup instead (`/api/setup/restore`). No file is fine. Throws only when the
+ * file is still there afterwards, so a restored box never queues them.
+ */
+export function dropSetupAppPicks(): Promise<void> {
+  return serialized(async () => {
+    try {
+      await rm(picksPath, { force: true });
+    } catch (error) {
+      const gone = await stat(picksPath).then(() => false, (cause: NodeJS.ErrnoException) => cause.code === 'ENOENT');
+      if (!gone) throw error;
+    }
   });
 }
 

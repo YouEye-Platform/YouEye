@@ -3,8 +3,9 @@
  * the claimed owner's setup session; CSRF on PUT.
  *
  * GET  → `{groups, reason?, exists, apps, confirmed, outcomes}`: the starter list from the box's copy of the official
- *        Market (`?list=0` leaves it out), each app with its name and icon address, and the kept picks with what
- *        each came to once confirmed.
+ *        Market (`?list=0` leaves it out), each app with its name, its icon address and the household folders it will
+ *        see (`folders: {view, internet}`, missing when it sees none), and the kept picks with what each came to
+ *        once confirmed.
  * PUT  `{apps: [...]}` → stores the whole list (starter ids, each once); 409 once the picks are confirmed.
  */
 import { NextRequest, NextResponse } from 'next/server';
@@ -49,7 +50,10 @@ export async function GET(request: NextRequest) {
       ...(list ? {
         groups: list.groups.map((group) => ({
           id: group.id,
-          apps: group.apps.map((app) => ({ id: app.id, name: app.name, icon: app.icon ? `/api/setup/app-picks/icon/${app.id}` : null })),
+          apps: group.apps.map((app) => ({
+            id: app.id, name: app.name, icon: app.icon ? `/api/setup/app-picks/icon/${app.id}` : null,
+            ...(app.folders ? { folders: app.folders } : {}),
+          })),
         })),
         ...(list.reason ? { reason: list.reason } : {}),
       } : {}),

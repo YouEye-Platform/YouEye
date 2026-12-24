@@ -14,7 +14,7 @@ import { DRIVE_APP_ICON } from "@/lib/apps/drive-app";
 import { formatDriveBytes, isDriveUsage, type DriveUsage } from "@/lib/drive-address";
 import type { WidgetComponentProps } from "./index";
 
-type State =
+export type DriveState =
   | { kind: "loading" }
   | { kind: "off" }
   | { kind: "signed-out"; url: string }
@@ -25,50 +25,60 @@ const SAMPLE: DriveUsage = { used_bytes: 12_400_000_000, limit_bytes: 50_000_000
 /** The space is asked again this often while the home is open. */
 const REFRESH_MS = 5 * 60 * 1000;
 
+/**
+ * Where Drive is and what it says of the space. The address is asked every time, never kept: when an app takes it (or
+ * Drive's pages stop), the tile loses its link and that app is asked nothing.
+ */
+export async function readDrive(last: DriveState): Promise<DriveState> {
+  let url: string | null;
+  try {
+    const res = await fetch("/api/v1/drive", { cache: "no-store" });
+    if (!res.ok) throw new Error(`the dashboard answered ${res.status}`);
+    const body = await res.json() as { url?: unknown } | null;
+    url = typeof body?.url === "string" && body.url ? body.url : null;
+  } catch {
+    // Signed out or the dashboard restarting: what is shown stays; the next refresh asks again.
+    return last.kind === "loading" ? { kind: "off" } : last;
+  }
+  if (!url) return { kind: "off" };
+  try {
+    const res = await fetch(`${url}/api/usage`, { credentials: "include", cache: "no-store" });
+    // (A 401 is a visit signed out of Drive; Drive restarting, or unable to check the visit now, says nothing of it.)
+    if (res.status >= 500) throw new Error(`Drive answered ${res.status}`);
+    const body: unknown = res.ok ? await res.json() : null;
+    return isDriveUsage(body) ? { kind: "ready", url, usage: body } : { kind: "signed-out", url };
+  } catch {
+    // Drive not answering (restarting): the way in stays, without numbers or with the last ones.
+    return last.kind === "ready" && last.url === url ? last : { kind: "signed-out", url };
+  }
+}
+
 export function DriveWidget({ settings }: WidgetComponentProps) {
-  const t = useTranslations("widgets.drive");
-  const locale = useLocale();
   const sample = settings?.sample === true;
-  const [state, setState] = useState<State>(sample ? { kind: "ready", url: "", usage: SAMPLE } : { kind: "loading" });
+  const [state, setState] = useState<DriveState>(sample ? { kind: "ready", url: "", usage: SAMPLE } : { kind: "loading" });
 
   useEffect(() => {
     if (sample) return;
     let active = true;
-    let url: string | null = null;
+    let shown: DriveState = { kind: "loading" };
     async function refresh() {
-      try {
-        if (url === null) {
-          const res = await fetch("/api/v1/drive", { cache: "no-store" });
-          if (!res.ok) {
-            // Signed out or the dashboard restarting: ask again at the next refresh.
-            if (active) setState({ kind: "off" });
-            return;
-          }
-          const body = await res.json() as { url?: unknown };
-          // No Drive yet: asked again at the next refresh, so a Drive switched on later shows up.
-          if (typeof body?.url === "string" && body.url) url = body.url;
-        }
-        if (!url) {
-          if (active) setState({ kind: "off" });
-          return;
-        }
-        const res = await fetch(`${url}/api/usage`, { credentials: "include", cache: "no-store" });
-        // (A 401 is a visit signed out of Drive; Drive restarting, or unable to check the visit now, says nothing of it.)
-        if (res.status >= 500) throw new Error(`Drive answered ${res.status}`);
-        const body: unknown = res.ok ? await res.json() : null;
-        if (!active) return;
-        setState(isDriveUsage(body) ? { kind: "ready", url, usage: body } : { kind: "signed-out", url });
-      } catch {
-        // Drive not answering (being set up, or another app has its address): the way in stays, without numbers.
-        if (active && url) setState((now) => (now.kind === "ready" ? now : { kind: "signed-out", url: url! }));
-        else if (active) setState({ kind: "off" });
-      }
+      const next = await readDrive(shown);
+      if (!active) return;
+      shown = next;
+      setState(next);
     }
     void refresh();
     const timer = setInterval(() => { void refresh(); }, REFRESH_MS);
     return () => { active = false; clearInterval(timer); };
   }, [sample]);
 
+  return <DriveTile state={state} />;
+}
+
+/** The tile for what is known of Drive; without an address it has no link. */
+export function DriveTile({ state }: { state: DriveState }) {
+  const t = useTranslations("widgets.drive");
+  const locale = useLocale();
   if (state.kind === "off") {
     return (
       <div className="flex h-full items-center gap-3 rounded-xl border border-border/20 bg-card/50 p-3 backdrop-blur-md">
