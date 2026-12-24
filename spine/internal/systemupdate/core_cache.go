@@ -2,6 +2,7 @@ package systemupdate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -59,6 +60,8 @@ func (c CoreArtifactCache) cached(blob releasecache.CoreBlob) (bool, error) {
 	}
 	return true, nil
 }
+
+var errCacheSpace = errors.New("not enough free space on the drive")
 
 func coreMemberBlobs(m releasecache.CoreMember) []releasecache.CoreBlob {
 	return m.Blobs()
@@ -171,7 +174,7 @@ func (c CoreArtifactCache) stage(ctx context.Context, selection CoreHostSelectio
 		return r, "", err
 	}
 	if free < required {
-		return r, "", fmt.Errorf("complete core staging requires %d available bytes; found %d", required, free)
+		return r, "", fmt.Errorf("%w: complete core staging requires %d available bytes; found %d", errCacheSpace, required, free)
 	}
 	artifactClient := c.ArtifactClient
 	if artifactClient == nil {

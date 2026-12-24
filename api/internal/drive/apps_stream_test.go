@@ -71,28 +71,42 @@ func randomBytes(n int) []byte {
 }
 
 // readAll copies a file as an SMB client does: workers threads, each taking the next request of 1 MiB and reading it
-// in pieces of 128 KiB.
+// in pieces of 128 KiB. Like one, it asks for no more than workers requests past the oldest that is not answered yet,
+// however the threads get their turns.
 func readAll(t *testing.T, a *appStreams, size, workers int) []byte {
 	t.Helper()
 	const request, piece = 1 << 20, 128 << 10
 	out := make([]byte, size)
-	var next atomic.Int64
+	read := func(from int) {
+		for at := from; at < min(from+request, size); at += piece {
+			want := min(piece, size-at)
+			n, err := a.readAt(context.Background(), out[at:at+want], int64(at), 10*time.Second)
+			if err != nil || n != want {
+				t.Errorf("read %d+%d: %d %v", at, want, n, err)
+				return
+			}
+		}
+	}
+	var mu sync.Mutex
+	turn := sync.NewCond(&mu)
+	next, oldest, answered := 0, 0, map[int]bool{}
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			for {
-				from := int(next.Add(request)) - request
-				if from >= size {
-					return
+			mu.Lock()
+			defer mu.Unlock()
+			for next*request < size {
+				mine := next
+				next++
+				for mine >= oldest+workers {
+					turn.Wait()
 				}
-				for at := from; at < min(from+request, size); at += piece {
-					want := min(piece, size-at)
-					n, err := a.readAt(context.Background(), out[at:at+want], int64(at), 10*time.Second)
-					if err != nil || n != want {
-						t.Errorf("read %d+%d: %d %v", at, want, n, err)
-						return
-					}
+				mu.Unlock()
+				read(mine * request)
+				mu.Lock()
+				for answered[mine] = true; answered[oldest]; oldest++ {
 				}
+				turn.Broadcast()
 			}
 		})
 	}
@@ -105,11 +119,13 @@ func TestStreamsParallelReads(t *testing.T) {
 	for _, size := range []int64{int64(len(f.data)), 0} {
 		f.opens.Store(0)
 		a := &appStreams{open: f.open, size: size}
-		if got := readAll(t, a, len(f.data), 8); !bytes.Equal(got, f.data) {
+		defer a.close()
+		const workers = 8
+		if got := readAll(t, a, len(f.data), workers); !bytes.Equal(got, f.data) {
 			t.Fatal("not the file")
 		}
-		// Reads that arrive out of order at the start may begin a second download; the rest share one.
-		if n := f.opens.Load(); n > streamsPerFile {
+		// Reads that arrive out of order at the start may each begin a download; the rest share them.
+		if n := f.opens.Load(); n > workers {
 			t.Fatalf("%d downloads for one copy", n)
 		}
 		if held := streamed.Load(); held > streamKeep*streamsPerFile {

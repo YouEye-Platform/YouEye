@@ -267,23 +267,7 @@ async function folderCautions(manifest: AppManifest, sourceId: string, installed
   if (!preview) return { cautions: [], refused: [] };
   if (preview.problems.length) return { cautions: [], refused: preview.problems };
   const internet = manifest.containers.some((container) => container.network === 'internet');
-  const cautions: AgentRequestCaution[] = folderLines(preview.view, { internet }).map((line) => ({ kind: `folders_${line.kind}` as const, names: line.names }));
-  // A shared folder no dictionary names (`shared: {papers: …}`) is of no kind and in no view, and other apps may keep
-  // the household's files in it: said by its own name.
-  const named = new Set(preview.view.whole.map((space) => space.space));
-  const plain = new Map<string, boolean>();
-  for (const volume of manifest.containers.flatMap((container) => container.volumes ?? [])) {
-    if (!volume.storageGroup || volume.householdFolder || named.has(volume.storageGroup)) continue;
-    plain.set(volume.storageGroup, (plain.get(volume.storageGroup) ?? true) && volume.read_only === true);
-  }
-  for (const [group, looks] of plain) {
-    const kind = looks ? 'folders_sees' as const : 'folders_whole' as const;
-    const names = { en: group, ru: group, es: group, de: group, fr: group };
-    const line = cautions.find((caution) => caution.kind === kind);
-    if (line) line.names = [...line.names ?? [], names];
-    else cautions.push({ kind, names: [names] });
-  }
-  return { refused: [], cautions };
+  return { refused: [], cautions: folderLines(preview.view, { internet }).map((line) => ({ kind: `folders_${line.kind}` as const, names: line.names })) };
 }
 
 /** The lines for a request; one whose folders would be refused is not asked about: the agent reads why. */

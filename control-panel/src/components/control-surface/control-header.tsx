@@ -16,6 +16,7 @@ import { BarTab, CORNER_BUTTON_CLASS, FLOATING_BAR_CLASS } from "@/components/co
 import { AppsSheet, type AppsSheetKind } from "@/components/control-surface/apps-sheet";
 import { applyThemeMode, THEME_MODE_EVENT, type ThemeMode } from "@/lib/theme";
 import type { SiteNameStyle } from "@/lib/wordart-presets";
+import { headerTitle } from "@youeye/branding/page-title";
 import { subscribeAppearanceChanges } from "@youeye/branding/appearance-events";
 import { isDrawerSearchShortcut } from "../../../../shared/drawer-shortcut";
 
@@ -23,6 +24,8 @@ interface ControlHeaderProps {
   username: string;
   isAdmin: boolean;
   hasUserContext?: boolean;
+  /** What the page is, shown on a box nobody named; Settings when not given. */
+  page?: string;
 }
 
 interface HeaderConfig {
@@ -165,7 +168,14 @@ function PlatformOverlayFrame({
   );
 }
 
-export function ControlHeader({ username, isAdmin, hasUserContext = true }: ControlHeaderProps) {
+/** The header's title: the box's own name, or what the page is on a box nobody named. */
+export function HeaderTitle({ branding, page }: Pick<HeaderConfig, "branding"> & { page?: string }) {
+  const t = useTranslations("settings");
+  const title = headerTitle(branding?.site_name, branding?.site_name_style ?? null, page ?? t("title"));
+  return <SiteName name={title.name} style={title.style} onPage />;
+}
+
+export function ControlHeader({ username, isAdmin, hasUserContext = true, page }: ControlHeaderProps) {
   const translateInterface = useInterfaceTranslations("interface");
   const shell = useTranslations("shell");
   const locale = useLocale();
@@ -192,7 +202,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
       if (request !== configRequest.current) return;
       setConfig({
         branding: {
-          site_name: data.site_name || "YouEye",
+          site_name: data.site_name || "",
           site_name_style: null,
           logo_url: null,
         },
@@ -386,8 +396,6 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
   const email = config?.user?.email || username;
   const avatarUrl = config?.user?.avatar_url || null;
   const headerIsAdmin = config?.user?.is_admin ?? isAdmin;
-  const siteName = config?.branding?.site_name || "YouEye";
-  const siteNameStyle = config?.branding?.site_name_style ?? null;
   const logoUrl = config?.branding?.logo_url ?? null;
   const unreadCount = config?.notifications?.unread_count ?? 0;
   const themeMode = config?.theme?.mode ?? "system";
@@ -461,7 +469,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true }: Cont
         <div className="flex items-center gap-3">
           <Link href="/" className="flex items-center gap-2 transition-opacity hover:opacity-80">
             {logoUrl && <img src={logoUrl} alt="" className="h-6 w-6 object-contain" />}
-            <SiteName name={siteName} style={siteNameStyle} />
+            <HeaderTitle branding={config?.branding} page={page} />
           </Link>
         </div>
 

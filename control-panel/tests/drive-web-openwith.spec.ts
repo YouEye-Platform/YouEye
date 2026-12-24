@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement as h, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { Me, Opener, Openers, TrashItem } from '../drive-web/src/api';
+import { DriveError, type Me, type Opener, type Openers, type TrashItem } from '../drive-web/src/api';
 import { routeOf, Sidebar, whereOf } from '../drive-web/src/app';
 import { DefaultAppsDialog, openerNote, OpenWithDialog } from '../drive-web/src/opendialogs';
 import { choiceFor, editOf, editURL, openersOf, readOfficeMessage, startingApp, typeRows } from '../drive-web/src/openwith';
+import { Reopening } from '../drive-web/src/reopen';
 import { Menu, type MenuItem } from '../drive-web/src/ui';
 import { openItems, whoDeleted, type FileOpening } from '../drive-web/src/views';
 
@@ -168,4 +169,205 @@ test('an office app\'s messages count only from its own frame and address', () =
   assert.equal(readOfficeMessage({ origin: 'https://other.example.test', data: close }, origin, true), null);
   assert.equal(readOfficeMessage({ origin, data: close }, origin, false), null);
   for (const data of ['not json', 'null', null, 3, { MessageId: 'Doc_ModifiedStatus' }]) assert.equal(readOfficeMessage({ origin, data }, origin, true), null);
+  // Whether it could open the file.
+  const gaveUp = JSON.stringify({ MessageId: 'Action_Load_Resp', Values: { errorType: 'websocketstorageunavailable', success: false } });
+  assert.equal(readOfficeMessage({ origin, data: gaveUp }, origin, true), 'gave_up');
+  assert.equal(readOfficeMessage({ origin, data: { MessageId: 'Action_Load_Resp', Values: { success: true } } }, origin, true), 'loaded');
+  assert.equal(readOfficeMessage({ origin, data: { MessageId: 'Action_Load_Resp', Values: null } }, origin, true), null);
+  assert.equal(readOfficeMessage({ origin: 'https://other.example.test', data: gaveUp }, origin, true), null);
+  assert.equal(readOfficeMessage({ origin, data: gaveUp }, origin, false), null);
+});
+
+/** A Reopening with a Drive that answers what `drive` says (a run, or a status it fails with), and what it did. */
+function reopening(run = 'run-1') {
+  const did: string[] = [];
+  let waits: { run: () => void; ms: number } | undefined;
+  const drive: { says: string | number } = { says: run };
+  const office = new Reopening(run, {
+    alive: async () => {
+      did.push('ask');
+      if (typeof drive.says === 'number') throw new DriveError('other', drive.says);
+      return drive.says;
+    },
+    frame: () => did.push('frame'), fresh: () => did.push('fresh'), note: note => did.push(`note:${note}`),
+    later: (next, ms) => (waits = { run: next, ms }), forget: timer => { if (timer === waits) waits = undefined; },
+  });
+  /** What it did since the last look. */
+  const since = async () => { await new Promise(done => setImmediate(done)); return did.splice(0); };
+  /** Lets the pause pass, and says how long it was (0: it waits for nothing). */
+  const wait = () => { const now = waits; waits = undefined; now?.run(); return now?.ms ?? 0; };
+  return { office, drive, since, wait };
+}
+
+test('an app that gave up is opened again once, when Drive answers', async () => {
+  const { office, drive, since, wait } = reopening();
+  office.take('loaded');
+  drive.says = 502;
+  office.take('gave_up');
+  assert.deepEqual(await since(), ['note:', 'ask', 'note:waiting']);
+  office.take('gave_up'); // (said twice)
+  assert.ok(wait() > 0);
+  assert.deepEqual(await since(), ['ask', 'note:waiting']);
+  drive.says = 'run-2';
+  wait();
+  assert.deepEqual(await since(), ['ask', 'frame']);
+  office.take('loaded');
+  assert.deepEqual(await since(), ['note:']);
+  assert.equal(wait(), 0);
+  // Again: the person is asked, and nothing opens by itself.
+  office.take('gave_up');
+  office.answered('run-3');
+  assert.deepEqual(await since(), ['note:gave_up']);
+  assert.equal(wait(), 0);
+  office.openAgain();
+  assert.deepEqual(await since(), ['note:', 'ask', 'frame']);
+});
+
+test('an app that can\'t reach Drive yet, or isn\'t there yet, is tried again for a few minutes', async () => {
+  const { office, since, wait } = reopening();
+  office.take('loaded');
+  office.take('gave_up');
+  assert.deepEqual(await since(), ['note:', 'ask', 'frame']);
+  let waited = 0;
+  // Its doorway to Drive is not there yet.
+  office.heard();
+  office.take('gave_up');
+  waited += wait();
+  assert.deepEqual(await since(), ['note:waiting', 'ask', 'frame']);
+  // It says nothing at all: it is still starting.
+  let last: string[] = [];
+  for (let i = 0; i < 40; i++) {
+    const ms = wait();
+    if (!ms) break;
+    waited += ms;
+    last = await since();
+  }
+  assert.deepEqual(last, ['note:gave_up']);
+  assert.ok(waited > 120_000 && waited < 360_000, String(waited));
+  office.take('gave_up');
+  assert.deepEqual(await since(), ['note:gave_up']);
+});
+
+test('an app that is there, but never says whether it has the file, is tried again after a minute', async () => {
+  const { office, since, wait } = reopening();
+  office.take('loaded');
+  office.take('gave_up');
+  assert.deepEqual(await since(), ['note:', 'ask', 'frame']);
+  let last: string[] = [];
+  let tries = 0;
+  for (; tries < 20; tries++) {
+    // It starts to open the file and goes away at that moment. What else it says gives it no more time.
+    office.heard();
+    const ms = wait();
+    if (!ms) break;
+    assert.equal(ms, 60_000);
+    last = await since();
+    if (last.includes('note:gave_up')) break;
+    office.heard(); // (what comes late from the old frame)
+    assert.ok(wait() < 60_000);
+    assert.deepEqual(await since(), ['ask', 'frame']);
+  }
+  assert.deepEqual(last, ['note:gave_up']);
+  assert.equal(wait(), 0);
+
+  // One that takes its time and then has the file is left alone.
+  const slow = reopening();
+  slow.office.take('loaded');
+  slow.office.take('gave_up');
+  await slow.since();
+  slow.office.heard();
+  slow.office.take('loaded');
+  assert.deepEqual(await slow.since(), ['note:']);
+  assert.equal(slow.wait(), 0);
+});
+
+test('an app that has the file after all is left alone, whatever was about to happen', async () => {
+  // It could not get the file, then said nothing for a while, and had it during the pause before the next try.
+  const late = reopening();
+  late.office.take('loaded');
+  late.office.take('gave_up');
+  assert.deepEqual(await late.since(), ['note:', 'ask', 'frame']);
+  assert.equal(late.wait(), 15_000);
+  assert.deepEqual(await late.since(), ['note:waiting']);
+  late.office.heard();
+  late.office.take('loaded');
+  assert.deepEqual(await late.since(), ['note:']);
+  assert.equal(late.wait(), 0);
+  assert.deepEqual(await late.since(), []);
+  // Its next time is the person's to decide, as after any opening by itself.
+  late.office.take('gave_up');
+  assert.deepEqual(await late.since(), ['note:gave_up']);
+
+  // The same while Drive is being asked: the answer opens nothing, whatever it is.
+  for (const says of ['run-1', 'run-2', 404, 502]) {
+    const asked = reopening();
+    asked.office.take('loaded');
+    asked.office.take('gave_up');
+    await asked.since();
+    asked.wait();
+    await asked.since();
+    asked.drive.says = says;
+    asked.wait();
+    asked.office.take('loaded');
+    assert.deepEqual(await asked.since(), ['ask', 'note:'], String(says));
+    assert.equal(asked.wait(), 0);
+  }
+
+  // Every try was used up, and it has the file then: the line goes.
+  const spent = reopening();
+  spent.office.take('loaded');
+  spent.office.take('gave_up');
+  await spent.since();
+  let last: string[] = [];
+  for (let i = 0; i < 40 && spent.wait(); i++) last = await spent.since();
+  assert.deepEqual(last, ['note:gave_up']);
+  spent.office.take('loaded');
+  assert.deepEqual(await spent.since(), ['note:']);
+  assert.equal(spent.wait(), 0);
+});
+
+test('an app that still works is never opened again, and one that says nothing gets a line after Drive was away', async () => {
+  const telling = reopening();
+  telling.office.take('loaded');
+  telling.office.unanswered();
+  telling.office.answered('run-2');
+  assert.deepEqual(await telling.since(), []);
+
+  const silent = reopening();
+  silent.office.answered('run-1');
+  silent.office.unanswered(); // (the network, not Drive)
+  silent.office.answered('run-1');
+  assert.deepEqual(await silent.since(), []);
+  silent.office.answered('run-2');
+  silent.office.answered('run-2');
+  assert.deepEqual(await silent.since(), ['note:away']);
+  // Opened again by the person: it may never say whether it could, so it is not tried again.
+  silent.office.openAgain();
+  assert.deepEqual(await silent.since(), ['note:', 'ask', 'frame']);
+  assert.equal(silent.wait(), 0);
+});
+
+test('a file that never opened is the app\'s to explain, unless Drive was away', async () => {
+  const { office, since } = reopening();
+  office.take('gave_up');
+  office.answered('run-1');
+  assert.deepEqual(await since(), []);
+  office.answered('run-2');
+  assert.deepEqual(await since(), ['note:', 'ask', 'frame']);
+});
+
+test('opening again after the file\'s token ended takes a new one, and nothing happens once the page is gone', async () => {
+  const ended = reopening();
+  ended.office.take('loaded');
+  ended.drive.says = 404;
+  ended.office.take('gave_up');
+  assert.deepEqual(await ended.since(), ['note:', 'ask', 'fresh']);
+
+  const gone = reopening();
+  gone.office.take('loaded');
+  gone.office.take('gave_up');
+  gone.office.stop();
+  gone.office.openAgain();
+  assert.deepEqual(await gone.since(), ['note:', 'ask']);
+  assert.equal(gone.wait(), 0);
 });

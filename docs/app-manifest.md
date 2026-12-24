@@ -373,8 +373,8 @@ folders:
   folders needs the whole space.
 - **A read-only folder is read-only for everything**: the app can't leave marker files, artwork or subtitles beside the
   media. Turn such an option off in its setup, or declare `write: true`.
-- An update may add and drop folders, or replace a whole mount by folders of the same space. One that widens what the
-  app may do waits for an admin ([market.md](market.md#updates-and-household-folders)).
+- An update may add and drop folders, replace a whole mount by folders of the same space, or replace a folder by its
+  whole space, also at the same path. One that widens what the app may do waits for an admin ([market.md](market.md#updates-and-household-folders)).
 
 **An app's own database** (`database: { sidecar: db, name, user }`) is a PostgreSQL server in one of the app's
 sidecars. An app update restores it from a snapshot of its volumes taken with the whole app cleanly stopped, never
@@ -452,6 +452,13 @@ names. No registry is read for it (an install, an update, a job that runs the sa
 has (the same digest) is used as it is; the box's image pruning removes it once nothing needs it. An image the
 loader takes is configured as a pulled one: its `Env` (PATH included) and its `VOLUME`s, which the loader writes as
 tmpfs mounts. `image_file` needs `image:` pinned by digest; a GPU variant (`gpu.images`) comes from its registry.
+
+**Which registries an update can read.** Before an update stops anything, the box reads the new image's digest and
+configuration from its registry, without signing in. The registry must be public, use HTTPS and give its access tokens
+itself, from its own address (ghcr.io, quay.io and most others do), or give none. Two addresses whose tokens come from
+another one are known: `docker.io` (`auth.docker.io`) and `lscr.io` (`ghcr.io`, since 0.12.0). An image from any other
+registry that names a foreign token address installs, but its updates are refused; use the address the image is really
+served from.
 
 Surfaces also take `description`, `permissions`, `settings` (fields `{ key, type, label, … }`) and `triggers`.
 `permissions` are what the surface's app needs each person to allow (asked at the person's first sign-in to the app):
@@ -1439,7 +1446,7 @@ address from the household's DHCP server, as if it were another device in the ho
 - **Turning it on or off restarts the app**: the container takes its addresses only at start.
 - The network `yelan` (a macvlan on the box's wired interface, `user.youeye.kind=home-network`) is made the first
   time an app joins; a box where no app ever joins never has it. When the box's wired interface changes (a new
-  network card), `yelan` follows it by itself and the apps on it start again. `lan0` keeps its MAC address in install.json
+  network card, or the network cable in another port), `yelan` follows it by itself and the apps on it start again. `lan0` keeps its MAC address in install.json
   (`lan: { enabled, hwaddr }`), so the household's DHCP server gives the app the same address after a restart, an
   update, a rollback, a reinstall or a restore. Sidecars never join.
 

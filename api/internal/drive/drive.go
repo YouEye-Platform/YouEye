@@ -102,6 +102,7 @@ func (d *Drive) appsService() *appsService {
 				d.apps.log = d.log
 			}
 		}
+		d.apps.writers, d.apps.attrs = &d.writers, &d.attrs
 	})
 	return d.apps
 }
@@ -203,7 +204,7 @@ func Main(ctx context.Context, args []string) error {
 	d.proc = NewProcesses()
 	d.smbd = &Smbd{Path: d.SmbdPath, Conf: d.Samba.Conf, Log: log, Proc: d.proc, Line: d.signedIn}
 	var wg sync.WaitGroup
-	wg.Add(8)
+	wg.Add(9)
 	go func() { defer wg.Done(); d.index.run(ctx) }()
 	go func() { defer wg.Done(); d.smbd.Run(ctx) }()
 	go func() { defer wg.Done(); d.keepFoldersMounted(ctx) }()
@@ -211,6 +212,7 @@ func Main(ctx context.Context, args []string) error {
 	go func() { defer wg.Done(); d.watchSessions(ctx) }()
 	go func() { defer wg.Done(); d.purgeLoop(ctx) }()
 	go func() { defer wg.Done(); d.keepSaves(ctx) }()
+	go func() { defer wg.Done(); d.watchShares(ctx) }()
 	go func() { defer wg.Done(); d.keepAccess(ctx) }()
 
 	servers := []*http.Server{
@@ -393,6 +395,7 @@ func (d *Drive) reload() (sessionEnds, error) {
 	}
 	d.setConfig(c)
 	d.shares.reload(c)
+	d.shares.tell() // (a Home that came or went)
 	d.endShared()
 	d.previews.configure(c)
 	d.auth.clear()

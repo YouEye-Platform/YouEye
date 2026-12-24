@@ -16,9 +16,12 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"golang.org/x/sys/unix"
+	"gopkg.in/yaml.v3"
 
 	"github.com/youeye-platform/YouEye/installer/internal/installer/theme"
 	"github.com/youeye-platform/YouEye/releasecache"
@@ -30,11 +33,16 @@ type consoleCommandFinished struct{ err error }
 type applianceConsoleSnapshot struct {
 	// Release is the installed release's version (the committed receipt's);
 	// Installing says it is the version being installed (no receipt yet).
-	Release             string
-	Installing          bool
-	Slot                string
-	Stage               string
-	Detail              string
+	Release    string
+	Installing bool
+	Slot       string
+	Stage      string
+	Detail     string
+	// Title goes with Detail where the first start has its own words: what it
+	// waits for (Waiting), or why it stopped. Waiting is no failure; it goes on
+	// by itself.
+	Title               string
+	Waiting             bool
 	HasRadio            bool
 	NetworkPhase        string
 	NetworkDetail       string
@@ -60,6 +68,14 @@ type applianceConsoleSnapshot struct {
 	ScreenOffAfter int
 	// NetworkChangeKeepBy is set while a network change waits to be kept.
 	NetworkChangeKeepBy time.Time
+	// SiteName is the box's own name, as the household gave it.
+	SiteName string
+	// AtWork: a System update, a backup or a restore is at work, which may stop
+	// the dashboard.
+	AtWork bool
+	// Attention is what the box's screen itself found wrong (consoleStart…);
+	// this text console leaves it empty.
+	Attention string
 }
 
 // NetworkChangeWaiting says a network change waits for the person to keep it.
@@ -139,37 +155,63 @@ func (model applianceConsoleModel) Update(message tea.Msg) (tea.Model, tea.Cmd) 
 		// here would multiply the polling loops after each console command.
 		return model, nil
 	case tea.KeyMsg:
-		if model.blanked {
-			// The key that wakes the screen does nothing else: a wake on N
-			// never opens network setup.
-			return model.screenOn(), nil
+		model, action, command := model.pressed(value.String())
+		switch action {
+		case consoleNetworkFree:
+			return model, applianceConsoleDirectProcess("network")
+		case consoleNetworkWithPassword:
+			return model, applianceConsoleAuthenticatedProcess("network")
 		}
-		model.idleSince = model.clock()
-		switch value.String() {
-		case "n", "N":
-			var command tea.Cmd
-			switch {
-			case model.snapshot.ConsoleUnclaimed && !model.snapshot.ConsoleRootPassword:
-				// Before an admin exists, whoever is at the box could claim it
-				// anyway; a broken network must not force a reinstall.
-				command = applianceConsoleDirectProcess("network")
-			case model.snapshot.ConsoleRootPassword:
-				command = applianceConsoleAuthenticatedProcess("network")
-			}
-			model.running = command != nil
-			return model, command
-		case "s", "S":
-			if model.kind == "physical" {
-				return model.screenOff()
-			}
-			return model, nil
-		case "ctrl+c":
-			// This console is a supervised appliance surface. Ignore accidental
-			// termination and keep the local recovery path available.
-			return model, nil
-		}
+		return model, command
 	}
 	return model, nil
+}
+
+// consoleAction is what a key asks of the program around the console.
+type consoleAction int
+
+const (
+	consoleNothing consoleAction = iota
+	consoleNetworkFree
+	consoleNetworkWithPassword
+)
+
+// networkSetup is what N does now.
+func (model applianceConsoleModel) networkSetup() consoleAction {
+	switch {
+	case model.snapshot.ConsoleRootPassword:
+		return consoleNetworkWithPassword
+	case model.snapshot.ConsoleUnclaimed:
+		// Before an admin exists, whoever is at the box could claim it
+		// anyway; a broken network must not force a reinstall.
+		return consoleNetworkFree
+	}
+	return consoleNothing
+}
+
+// pressed handles one key, the same on the text console and on the drawn
+// screen. The command only matters to the text console's own loop.
+func (model applianceConsoleModel) pressed(key string) (applianceConsoleModel, consoleAction, tea.Cmd) {
+	if model.blanked {
+		// The key that wakes the screen does nothing else: a wake on N
+		// never opens network setup.
+		return model.screenOn(), consoleNothing, nil
+	}
+	model.idleSince = model.clock()
+	switch key {
+	case "n", "N":
+		action := model.networkSetup()
+		model.running = action != consoleNothing
+		return model, action, nil
+	case "s", "S":
+		if model.kind == "physical" {
+			model, command := model.screenOff()
+			return model, consoleNothing, command
+		}
+	}
+	// Anything else does nothing, Ctrl+C included: this console is a supervised
+	// appliance surface, and the local recovery path stays available.
+	return model, consoleNothing, nil
 }
 
 func applianceConsoleDirectProcess(command string) tea.Cmd {
@@ -275,8 +317,14 @@ func (model applianceConsoleModel) consoleQR() string {
 func (model applianceConsoleModel) render(layout consoleLayout) string {
 	snapshot := model.snapshot
 	status, statusStyle := "Installing YouEye…", theme.Title
+	if !snapshot.Complete && snapshot.Title != "" {
+		status = snapshot.Title
+	}
 	if consoleNeedsAttention(snapshot) {
 		status, statusStyle = "Needs attention", theme.Danger
+		if !snapshot.Complete && snapshot.Stage == "needs_attention" && snapshot.Title != "" {
+			status = snapshot.Title
+		}
 	} else if snapshot.Complete {
 		status, statusStyle = "Ready", theme.Done
 	}
@@ -314,8 +362,8 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 		head = append(head, theme.Key.Render("YouEye"), "")
 	}
 	head = append(head, statusStyle.Render(status))
-	if !snapshot.Complete && snapshot.Detail != "" && snapshot.Stage != "needs_attention" {
-		head = append(head, snapshot.Detail)
+	if !snapshot.Complete && snapshot.Detail != "" && (snapshot.Stage != "needs_attention" || snapshot.Title != "") {
+		head = append(head, wrapText(snapshot.Detail, 72)...)
 	}
 	head = append(head, "", setup)
 
@@ -334,7 +382,7 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 		info = append(info, fmt.Sprintf("Server      https://%s/", snapshot.Domain))
 	}
 	if snapshot.NetworkDetail != "" {
-		info = append(info, "             "+snapshot.NetworkDetail)
+		info = append(info, "             "+safeConsoleText(snapshot.NetworkDetail, 140))
 	}
 	info = append(info, "Console     Admins sign in on Ctrl+Alt+F2")
 	if snapshot.ConsolePasswordSSH {
@@ -372,7 +420,7 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 	if model.kind == "physical" && model.screen != nil {
 		tail = append(tail, theme.Key.Render("S")+"  Screen off (any key turns it back on)")
 	}
-	tail = append(tail, "", theme.Dim.Render("Recovery: choose YouEye Recovery from the UEFI boot menu"))
+	tail = append(tail, "", theme.Dim.Render("Recovery: hold Space while the box starts, then choose YouEye Recovery"))
 	if model.err != "" {
 		tail = append(tail, "", theme.Danger.Render(strings.Join(wrapText(model.err, 72), "\n")))
 	}
@@ -447,8 +495,28 @@ func consoleQRSide(fingerprint, info []string, width int) string {
 	return strings.Join(rows, "\n")
 }
 
+func consoleStateRoot() string {
+	return envOrDefault("YOUEYE_CONSOLE_STATE_ROOT", "/var/lib/youeye-state")
+}
+
+// consoleScreenRecord is the console-access record's part about the box's own
+// screen (youeye console screen).
+type consoleScreenRecord struct {
+	Schema         string `json:"schema"`
+	ScreenOffAfter *int   `json:"screen_off_after_minutes"`
+	// TextScreen: this text console instead of the drawn screen; absent is no.
+	TextScreen bool `json:"text_screen"`
+}
+
+// What the box itself says about its network; the tests answer for it.
+var (
+	consoleAddress = netInterfaces
+	consoleHasWiFi = wifi.Supported
+	consoleRadio   = wifi.Radio
+)
+
 func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
-	root := envOrDefault("YOUEYE_CONSOLE_STATE_ROOT", "/var/lib/youeye-state")
+	root := consoleStateRoot()
 	snapshot := applianceConsoleSnapshot{}
 	// The box shows its release's version, never a build name: the committed
 	// receipt's, else (before the first commit) the version being installed.
@@ -484,24 +552,32 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 	})
 	readConsoleJSON(filepath.Join(root, "first-deploy/progress.json"), func(raw []byte) {
 		var progress struct {
+			State  string `json:"state"`
 			Stage  string `json:"stage"`
+			Title  string `json:"title"`
 			Detail string `json:"detail"`
 		}
 		if json.Unmarshal(raw, &progress) == nil {
 			snapshot.Stage = safeConsoleText(progress.Stage, 48)
 			snapshot.Detail = safeConsoleText(progress.Detail, 100)
+			if progress.Title != "" {
+				snapshot.Title = safeConsoleText(progress.Title, 60)
+				snapshot.Detail = safeConsoleText(progress.Detail, 300)
+			}
+			snapshot.Waiting = progress.State == "waiting" && snapshot.Title != ""
 		}
 	})
 	networkStatus := "bootstrap/network-status.json"
 	var selected *wifi.Profile
-	if wifi.Supported() {
-		snapshot.HasRadio = wifi.Radio("").State != "no-radio"
+	if consoleHasWiFi() {
+		snapshot.HasRadio = consoleRadio("").State != "no-radio"
 		if p, err := wifi.Load(filepath.Join(root, "bootstrap")); err == nil {
 			selected = &p
 			networkStatus = "bootstrap/wifi-status.json"
 			snapshot.NetworkDetail = "Wi-Fi (" + safeConsoleText(p.SSID, 32) + ")"
 		}
 	}
+	network := snapshot.NetworkDetail
 	readConsoleJSON(filepath.Join(root, networkStatus), func(raw []byte) {
 		var status struct {
 			Phase  string `json:"phase"`
@@ -509,15 +585,20 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 		}
 		if json.Unmarshal(raw, &status) == nil {
 			snapshot.NetworkPhase = safeConsoleText(status.Phase, 48)
-			snapshot.NetworkDetail = strings.TrimSpace(snapshot.NetworkDetail + " " + safeConsoleText(status.Detail, 100))
+			snapshot.NetworkDetail = strings.TrimSpace(snapshot.NetworkDetail + " " + safeConsoleText(status.Detail, 200))
 		}
 	})
+	if !snapshot.Complete && snapshot.NetworkPhase == "needs_attention" && (snapshot.Waiting || snapshot.Stage == "network") {
+		// The first start says itself what it waits for, once it has looked for
+		// a while; setup goes on when the network is there.
+		snapshot.NetworkPhase, snapshot.NetworkDetail = "waiting", ""
+	}
 	// Console access: only whether root has a password and password SSH is
 	// on. The record holds password hashes; they are never shown.
 	snapshot.ScreenOffAfter = consoleScreenOffDefault
 	readConsoleJSON(filepath.Join(root, "bootstrap/console-access.json"), func(raw []byte) {
 		var record struct {
-			Schema           string `json:"schema"`
+			consoleScreenRecord
 			RootPasswordHash string `json:"root_password_hash"`
 			PasswordSSH      bool   `json:"password_ssh"`
 			Claimed          bool   `json:"claimed"`
@@ -525,9 +606,8 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 				Admin  bool `json:"admin"`
 				Locked bool `json:"locked"`
 			} `json:"accounts"`
-			ScreenOffAfter *int `json:"screen_off_after_minutes"`
 		}
-		if json.Unmarshal(raw, &record) == nil && record.Schema == "youeye.console-access.v1" {
+		if json.Unmarshal(raw, &record) == nil && record.Schema == consoleAccessSchema {
 			snapshot.ScreenOffAfter = consoleScreenOffAfter(record.ScreenOffAfter)
 			// Spine treats a hash it can't use as no root password (root locked).
 			snapshot.ConsoleRootPassword = validYescryptHash(record.RootPasswordHash)
@@ -570,28 +650,83 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 			snapshot.OverlayCommit = safeConsoleText(overlay.SourceCommit, 40)
 		}
 	})
-	if raw, err := os.ReadFile("/var/lib/youeye/config/youeye.yaml"); err == nil && len(raw) <= 1<<20 {
-		for _, line := range strings.Split(string(raw), "\n") {
-			if key, value, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(key) == "domain" {
-				value = strings.Trim(strings.TrimSpace(value), "\"'")
-				if value != "" && len(value) <= 253 && !strings.ContainsAny(value, "/\\:@ \t\r\n") {
-					snapshot.Domain = safeConsoleText(value, 253)
-				}
-				break
+	snapshot.Domain, snapshot.SiteName = readConsoleSettings(envOrDefault("YOUEYE_CONSOLE_SETTINGS", "/var/lib/youeye/config/youeye.yaml"))
+	readConsoleJSON(filepath.Join(root, "core-update/journal.json"), func(raw []byte) {
+		var journal struct {
+			Phase     string    `json:"phase"`
+			UpdatedAt time.Time `json:"updated_at"`
+		}
+		if json.Unmarshal(raw, &journal) == nil {
+			switch journal.Phase {
+			case "", "committed", "cancelled", "rolled-back", "needs-recovery":
+			default:
+				// One that wrote nothing for so long is not at work any more.
+				snapshot.AtWork = time.Since(journal.UpdatedAt) < 30*time.Minute
 			}
 		}
+	})
+	if !snapshot.AtWork {
+		// The Control Panel's lock for a whole backup or restore.
+		snapshot.AtWork = lockHeld(envOrDefault("YOUEYE_CONSOLE_BACKUP_LOCK", "/var/lib/youeye/backups/.operation.flock"))
 	}
 	if info, err := os.Stat(filepath.Join(root, "first-deploy/complete")); err == nil && info.Mode().IsRegular() {
 		snapshot.Complete = true
 	}
 	if selected != nil {
-		snapshot.liveWiFi(wifi.Radio(selected.MAC), netInterfaces)
+		snapshot.liveWiFi(consoleRadio(selected.MAC), consoleAddress)
 	} else {
-		snapshot.IPv4Address, _ = netInterfaces("")
+		snapshot.IPv4Address, _ = consoleAddress("")
+	}
+	if snapshot.Complete && snapshot.IPv4Address != "" && snapshot.NetworkPhase == "needs_attention" {
+		// The last check may be days old (a change that was undone, a release
+		// source that was away): a box that is set up and has an address works.
+		snapshot.NetworkPhase, snapshot.NetworkDetail = "ready", network
 	}
 	snapshot.LocalName = consoleLocalName(time.Now())
 	snapshot.CAFingerprint = consoleCAFingerprint(filepath.Join(root, "tls/root.crt"))
 	return snapshot
+}
+
+// lockHeld says whether a program holds the lock on a file, without taking it:
+// a backup that starts at that moment would be refused.
+func lockHeld(path string) bool {
+	var info unix.Stat_t
+	if unix.Stat(path, &info) != nil {
+		return false
+	}
+	locks, err := os.ReadFile("/proc/locks")
+	if err != nil {
+		return false
+	}
+	device := uint64(info.Dev)
+	file := fmt.Sprintf("%02x:%02x:%d", unix.Major(device), unix.Minor(device), info.Ino)
+	for _, line := range strings.Split(string(locks), "\n") {
+		// 1: FLOCK  ADVISORY  WRITE 1234 00:2f:5678 0 EOF; "->" waits for one.
+		if fields := strings.Fields(line); len(fields) > 5 && fields[1] == "FLOCK" && fields[5] == file {
+			return true
+		}
+	}
+	return false
+}
+
+// readConsoleSettings returns the box's domain and its own name from the
+// settings file, "" for what is not set yet or not usable.
+func readConsoleSettings(path string) (domain, siteName string) {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) > 1<<20 {
+		return "", ""
+	}
+	var settings struct {
+		Domain   string `yaml:"domain"`
+		SiteName string `yaml:"site_name"`
+	}
+	// An entry of another kind elsewhere in the file leaves these two as read.
+	_ = yaml.Unmarshal(raw, &settings)
+	domain = strings.TrimSpace(settings.Domain)
+	if len(domain) > 253 || strings.ContainsAny(domain, "/\\:@ \t\r\n") {
+		domain = ""
+	}
+	return safeConsoleText(domain, 253), safeConsoleText(settings.SiteName, 200)
 }
 
 var ownerResetCodePattern = regexp.MustCompile(`^[A-Z0-9]{5}-[A-Z0-9]{5}$`)
@@ -701,6 +836,10 @@ func safeConsoleText(value string, limit int) string {
 		return character
 	}, strings.TrimSpace(value))
 	if len(value) > limit {
+		// Never half a letter.
+		for limit > 0 && !utf8.RuneStart(value[limit]) {
+			limit--
+		}
 		return value[:limit]
 	}
 	return value

@@ -1,0 +1,14 @@
+#!/bin/sh
+# The start stopped in the initramfs: the screen says so instead of the eye.
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+/usr/lib/youeye/youeye-splash --failed >/dev/null 2>&1 || true
+exit 0

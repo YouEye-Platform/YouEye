@@ -26,6 +26,7 @@ const (
 	InstallerModeProxmox InstallerMode = "proxmox"
 	InstallerModeNetwork InstallerMode = "network"
 	InstallerModeConsole InstallerMode = "console"
+	InstallerModeScreen  InstallerMode = "screen"
 	InstallerModeServe   InstallerMode = "serve"
 )
 
@@ -73,6 +74,7 @@ type CLIOptions struct {
 	ApplianceRepository       string
 	ConsoleKind               string
 	ConsoleScreenState        bool
+	ScreenSave                string
 	Listen                    string
 }
 
@@ -133,6 +135,7 @@ func ParseOptions(args []string, _ io.Reader, stderr io.Writer) (CLIOptions, err
 	fs.StringVar(&opts.ApplianceRepository, "repository", opts.ApplianceRepository, "HTTPS repository URL (default: the official public repository)")
 	fs.StringVar(&opts.ConsoleKind, "console-kind", "physical", "local status console kind: physical or serial")
 	fs.BoolVar(&opts.ConsoleScreenState, "screen-state", false, "console: print whether the box's screen is on or off, and exit")
+	fs.StringVar(&opts.ScreenSave, "save", "", "screen: write what the box's screen shows now to this PNG file, and exit")
 	fs.StringVar(&opts.Listen, "listen", defaultServeListen, "serve: loopback address of the graphical installer")
 
 	if err := fs.Parse(args); err != nil {
@@ -154,10 +157,12 @@ func ParseOptions(args []string, _ io.Reader, stderr io.Writer) (CLIOptions, err
 			opts.Mode = "network"
 		case "console":
 			opts.Mode = "console"
+		case "screen":
+			opts.Mode = "screen"
 		case "serve":
 			opts.Mode = "serve"
 		default:
-			return opts, fmt.Errorf("unsupported installer command %q (use install, serve, proxmox, network, or console)", commandArg)
+			return opts, fmt.Errorf("unsupported installer command %q (use install, serve, proxmox, network, console, or screen)", commandArg)
 		}
 	}
 	opts.Mode = strings.ToLower(strings.TrimSpace(opts.Mode))
@@ -197,6 +202,8 @@ func SelectedInstallerMode(opts CLIOptions) (InstallerMode, error) {
 			return "", fmt.Errorf("unsupported console kind %q", opts.ConsoleKind)
 		}
 		return InstallerModeConsole, nil
+	case "screen":
+		return InstallerModeScreen, nil
 	case "serve":
 		return InstallerModeServe, nil
 	case "", "auto":

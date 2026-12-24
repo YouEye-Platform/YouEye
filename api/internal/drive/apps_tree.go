@@ -119,7 +119,7 @@ func (t *treeSource) folders(ctx context.Context, e treeDecl) (appList, error) {
 			items = append(items, appItem{Name: r.name, Dir: true, ref: r.id, Modified: pickTime(r.v, e.Each.Changed),
 				Open: fillPath(e.Each.Open, r.id, "")})
 		}
-		t.view.s.nameItems(listKey(t.view.person.ID, t.app.ID, inner), items, idLess, true)
+		t.view.s.nameItems(listKey(t.view.person.ID, t.app.ID, inner), items, idLess, titled)
 		sortItems(items)
 		return appList{items: items, more: more}, nil
 	})
@@ -167,7 +167,7 @@ func (t *treeSource) files(ctx context.Context, e treeDecl, folderID string) (ap
 			}
 			items = append(items, it)
 		}
-		t.view.s.nameItems(listKey(t.view.person.ID, t.app.ID, inner), items, idLess, true)
+		t.view.s.nameItems(listKey(t.view.person.ID, t.app.ID, inner), items, idLess, titled)
 		sortItems(items)
 		out := appList{items: items, more: more, until: until}
 		if l.Stat != nil {

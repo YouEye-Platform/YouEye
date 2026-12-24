@@ -28,7 +28,7 @@ var images = map[string]corepart.Image{
 	"ui.tar":      {Fingerprint: "fp-ui-release", Digest: uiDigest},
 }
 
-var addresses = map[string]string{corepart.Control: "10.9.0.2", corepart.Identity: "10.9.0.3", corepart.UI: "10.9.0.4"}
+var addresses = map[string]string{corepart.Control: "10.9.0.2", corepart.Identity: "10.9.0.3", corepart.UI: "10.9.0.4", corepart.AgentServer: "10.9.0.5"}
 
 type box struct {
 	incus   *coreparttest.API
@@ -606,9 +606,21 @@ func TestUndoAfterATryCutShort(t *testing.T) {
 	if _, err := corepart.WriteFile(corepart.TryImagePath(), []byte("fp-try")); err != nil {
 		t.Fatal(err)
 	}
+	// A container that can't be read keeps the image (and its name, for the next command), not the mend.
+	b.incus.Instances["app-broken"] = &coreparttest.Instance{Name: "app-broken", Status: "Error"}
 	tried, err := b.runner.Undo(ctx, "control")
 	if err != nil || !tried {
-		t.Fatalf("undo = %v, %v", tried, err)
+		t.Fatalf("undo beside an unreadable container = %v, %v", tried, err)
+	}
+	if _, err := os.Stat(corepart.TryImagePath()); err != nil {
+		t.Fatalf("the kept image's name went: %v", err)
+	}
+	if _, ok := b.incus.Images["fp-try"]; !ok {
+		t.Fatal("an image that could not be checked went")
+	}
+	delete(b.incus.Instances, "app-broken")
+	if _, err := b.runner.Undo(ctx, "control"); err != nil {
+		t.Fatal(err)
 	}
 	b.runs(t, corepart.Control, releaseDigest, false)
 	b.runs(t, corepart.Identity, releaseDigest, false)
@@ -637,6 +649,87 @@ func TestUndoAfterATryCutShort(t *testing.T) {
 	if _, err := b.runner.Undo(ctx, "ui"); err == nil || !strings.Contains(err.Error(), "set the box up") {
 		t.Fatalf("undo of a missing dashboard = %v", err)
 	}
+}
+
+// Another part's keeper may commit its own replacement while a try is between loading its image and making a
+// container from it: the image the try named stays. One that went before it was named is loaded again.
+func TestATryKeepsItsImageBesideAnotherPartsCommit(t *testing.T) {
+	ctx := context.Background()
+	b := newBox(t)
+	b.incus.AddImage("fp-try")
+	if err := b.runner.Parts.Create(ctx, spec(corepart.AgentServer, images["try.tar"])); err != nil {
+		t.Fatal(err)
+	}
+	specOf := b.runner.Spec
+	committed := false
+	b.runner.Spec = func(ctx context.Context, name string, image corepart.Image) (corepart.Spec, error) {
+		if !committed {
+			committed = true
+			if err := b.runner.Parts.Replace(ctx, spec(corepart.AgentServer, images["release.tar"])); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.runner.Parts.Commit(ctx, corepart.AgentServer); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := b.incus.Images["fp-try"]; !ok {
+				t.Fatal("another part's commit removed the image a try is about to use")
+			}
+		}
+		return specOf(ctx, name, image)
+	}
+	if err := b.runner.Try(ctx, "control", "/tmp/try.tar", tryDigest, false); err != nil {
+		t.Fatal(err)
+	}
+	b.runs(t, corepart.Control, tryDigest, true)
+
+	b = newBox(t)
+	load, loads := b.runner.Load, 0
+	b.runner.Load = func(ctx context.Context, file, expect string) (corepart.Image, error) {
+		image, err := load(ctx, file, expect)
+		if loads++; loads == 1 {
+			delete(b.incus.Images, image.Fingerprint)
+		}
+		return image, err
+	}
+	if err := b.runner.Try(ctx, "control", "/tmp/try.tar", tryDigest, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.incus.Images["fp-try"]; !ok || loads != 2 {
+		t.Fatalf("loads = %d, the image held = %v", loads, ok)
+	}
+}
+
+// A try that cannot tell whether Incus still holds its image refuses, and leaves no loaded image nothing names.
+func TestATryThatCannotCheckItsImageLeavesNone(t *testing.T) {
+	b := newBox(t)
+	unreadable := errors.New("the image could not be read")
+	b.runner.Parts.API = &failOnce{API: b.runner.Parts.API, path: "/1.0/images/fp-try", err: unreadable}
+	if err := b.runner.Try(context.Background(), "control", "/tmp/try.tar", tryDigest, false); !errors.Is(err, unreadable) {
+		t.Fatalf("try = %v", err)
+	}
+	if _, ok := b.incus.Images["fp-try"]; ok {
+		t.Fatal("the loaded image is left")
+	}
+	if _, err := os.Stat(corepart.TryImagePath()); !os.IsNotExist(err) {
+		t.Fatalf("the image name is left: %v", err)
+	}
+	b.runs(t, corepart.Control, releaseDigest, false)
+}
+
+// failOnce fails the first read of a path.
+type failOnce struct {
+	corepart.API
+	path string
+	err  error
+}
+
+func (f *failOnce) Get(ctx context.Context, path string, out any) (bool, error) {
+	if path == f.path && f.err != nil {
+		err := f.err
+		f.err = nil
+		return false, err
+	}
+	return f.API.Get(ctx, path, out)
 }
 
 // A successful or failed try leaves no marker backup behind.

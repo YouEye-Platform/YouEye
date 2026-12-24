@@ -18,6 +18,7 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/boxca"
 	"github.com/youeye-platform/YouEye/spine/internal/mdns"
 	"github.com/youeye-platform/YouEye/spine/internal/setuppage"
+	"github.com/youeye-platform/YouEye/spine/internal/systemupdate"
 	"github.com/youeye-platform/YouEye/spine/internal/wsd"
 )
 
@@ -25,7 +26,8 @@ const applianceStateRoot = "/var/lib/youeye-state"
 
 // goBootSteps are boot steps written in Go (the others are embedded scripts).
 var goBootSteps = map[string]func(args []string) error{
-	"setup-page": runSetupPage,
+	"setup-page":   runSetupPage,
+	"first-deploy": runFirstDeploy, // waits, then runs the script of that name
 }
 
 // runSetupPage serves the Preparing page (youeye-setup-page.service) until
@@ -64,6 +66,9 @@ func firstDeployJournal(ctx context.Context) []string {
 // needs_attention: a fresh attempt count (first-deploy.sh refuses to run past
 // its last attempt) and a cleared systemd start limit.
 func retryFirstDeploy(ctx context.Context) error {
+	if err := systemupdate.InstalledFirstImage().Retry(); err != nil {
+		return err
+	}
 	path := filepath.Join(applianceStateRoot, "first-deploy/progress.json")
 	record := map[string]any{
 		"schema": firstDeployProgressSchema, "operation": "first-deploy", "state": "retrying",

@@ -83,7 +83,9 @@ test('OpenWebUI declares the exact Pointer, OIDC, persistence, and pinned-image 
   assert.equal(manifest.env_mapping.DEFAULT_MODELS, '${ai.default_model}');
   // Published catalogs use the default model; catalogs that opt into the
   // separate utility model use the same supported Pointer credential contract.
-  assert.ok(['${ai.default_model}', '${ai.utility_model}'].includes(manifest.env_mapping.TASK_MODEL_EXTERNAL));
+  // Open WebUI 0.14 calls it the system model; older catalogs map the task model it was before.
+  const systemModel = manifest.env_mapping.SYSTEM_MODEL_EXTERNAL ?? manifest.env_mapping.TASK_MODEL_EXTERNAL;
+  assert.ok(['${ai.default_model}', '${ai.utility_model}'].includes(systemModel), `the system model is ${systemModel}`);
   assert.equal(manifest.env_mapping.OPENID_PROVIDER_URL, '${sso.discovery_url}');
   assert.equal(manifest.env_mapping.ENABLE_OLLAMA_API, 'false');
 });

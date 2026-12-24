@@ -156,10 +156,6 @@ func Reason(state string) string {
 		return "The router did not give Wi-Fi an IPv4 address."
 	case "route":
 		return "Wi-Fi has no default route."
-	case "dns":
-		return "DNS did not answer over Wi-Fi."
-	case "release":
-		return "Cannot reach the selected release over Wi-Fi."
 	}
 	return "Wi-Fi is unavailable."
 }

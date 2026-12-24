@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 func inFive(name string) map[string]string {
@@ -801,6 +804,45 @@ func TestLockUnderTheOldName(t *testing.T) {
 		}
 		if rec := bob("UNLOCK", names[1], "", "Lock-Token", token); rec.Code != 204 {
 			t.Fatalf("unlock: %d", rec.Code)
+		}
+	}
+}
+
+// Drive's own folders are found however a computer writes the accents in their names: a Mac may send a letter and its
+// mark apart. They are one place, for a lock too.
+func TestLibraryNamesInBothForms(t *testing.T) {
+	d, c, _ := libraryDrive(t)
+	c.Household[0].Names = map[string]string{"en": "Videos", "fr": "Vid\u00e9os"}
+	applyConfig(t, d, c)
+	dav := davAs(t, d, annaID) // (she speaks French)
+	at := func(form norm.Form, rest string) string {
+		return (&url.URL{Path: form.String("/dav/Biblioth\u00e8que/Vid\u00e9os") + rest}).EscapedPath()
+	}
+	for _, form := range []norm.Form{norm.NFC, norm.NFD} {
+		for _, dir := range []string{"/dav/Biblioth\u00e8que", "/dav/Biblioth\u00e8que/Vid\u00e9os"} {
+			if rec := dav("PROPFIND", (&url.URL{Path: form.String(dir)}).EscapedPath(), "", "Depth", "1"); rec.Code != 207 {
+				t.Fatalf("PROPFIND %+q: %d", form.String(dir), rec.Code)
+			}
+		}
+		if rec := dav("PUT", at(form, "/film.txt"), "made"); rec.Code != 201 && rec.Code != 204 {
+			t.Fatalf("PUT in form %d: %d", form, rec.Code)
+		}
+		if rec := dav("GET", at(form, "/film.txt"), ""); rec.Code != 200 || rec.Body.String() != "made" {
+			t.Fatalf("GET in form %d: %d %q", form, rec.Code, rec.Body)
+		}
+	}
+	// Locked by one form, it is locked by the other.
+	if rec := dav("LOCK", at(norm.NFC, "/film.txt"), lockBody); rec.Code != 200 {
+		t.Fatalf("LOCK: %d", rec.Code)
+	}
+	if rec := dav("PUT", at(norm.NFD, "/film.txt"), "over it"); rec.Code != http.StatusLocked {
+		t.Fatalf("PUT on a locked file by its other form: %d", rec.Code)
+	}
+	// Two folders that differ only in that: each is found by its own.
+	n := &node{made: true, items: []*node{{name: "\u00e9"}, {name: "e\u0301"}}}
+	for _, c := range n.items {
+		if got := n.child(c.name); got != c {
+			t.Fatalf("%+q is %+q", c.name, got.name)
 		}
 	}
 }

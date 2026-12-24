@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -71,28 +73,69 @@ type consoleScreenService interface {
 	Change(func(*consoleaccess.Record, map[string]bool) error) error
 }
 
-// youeye console screen [--off-after never|1|5|10|30|60]: the box's own screen
-// turns off after that many minutes without a key, once set up.
+// consoleScreenSystemctl runs systemctl; tests replace it.
+var consoleScreenSystemctl = func(args ...string) error {
+	output, err := exec.Command("systemctl", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// showTextScreen puts the text console or the drawn screen on tty1 now. The
+// units conflict, so starting one stops the other.
+func showTextScreen(text bool) error {
+	if text {
+		return consoleScreenSystemctl("start", "youeye-console-status.service")
+	}
+	// Starts by hand count towards the unit's start limit too: without the
+	// reset, a third switch within a minute is refused.
+	if err := consoleScreenSystemctl("reset-failed", "youeye-screen.service"); err != nil {
+		return err
+	}
+	return consoleScreenSystemctl("start", "youeye-screen.service")
+}
+
+// youeye console screen [--off-after never|1|5|10|30|60] [--text on|off]: when
+// the box's own screen turns off, and whether it is drawn or plain text.
 func consoleScreenCmd() *cobra.Command {
-	var offAfter string
+	var offAfter, text string
 	command := &cobra.Command{
 		Use:   "screen",
-		Short: "Show or set when the box's own screen turns off (--off-after never|1|5|10|30|60 minutes)",
+		Short: "Show or set when the box's own screen turns off (--off-after never|1|5|10|30|60 minutes) and whether it is plain text (--text on|off)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			manager := consoleScreenManager()
-			if cmd.Flags().Changed("off-after") {
-				minutes, err := parseScreenOffAfter(offAfter)
-				if err != nil {
-					return err
+			setOffAfter, setText := cmd.Flags().Changed("off-after"), cmd.Flags().Changed("text")
+			if setOffAfter || setText {
+				minutes := 0
+				if setOffAfter {
+					var err error
+					if minutes, err = parseScreenOffAfter(offAfter); err != nil {
+						return err
+					}
+				}
+				if setText && text != "on" && text != "off" {
+					return fmt.Errorf("--text must be on or off")
 				}
 				if os.Geteuid() != 0 {
-					return fmt.Errorf("console screen --off-after requires root")
+					return fmt.Errorf("changing the box's screen requires root")
 				}
 				if err := manager.Change(func(record *consoleaccess.Record, _ map[string]bool) error {
-					return record.SetScreenOffAfter(minutes)
+					if setText {
+						record.TextScreen = text == "on"
+					}
+					if setOffAfter {
+						return record.SetScreenOffAfter(minutes)
+					}
+					return nil
 				}); err != nil {
 					return err
+				}
+				if setText {
+					if err := showTextScreen(text == "on"); err != nil {
+						return fmt.Errorf("saved, but the screen did not change (it will at the next start): %w", err)
+					}
 				}
 			}
 			status, err := manager.Status()
@@ -100,10 +143,16 @@ func consoleScreenCmd() *cobra.Command {
 				return err
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), screenOffAfterText(status.ScreenOffAfterMinutes))
+			if status.TextScreen {
+				fmt.Fprintln(cmd.OutOrStdout(), "It shows plain text. Back to the logo: youeye console screen --text off")
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), "It shows the logo and address. Plain text instead: youeye console screen --text on")
+			}
 			return nil
 		},
 	}
 	command.Flags().StringVar(&offAfter, "off-after", "", "minutes without a key before the screen turns off: never, 1, 5, 10, 30 or 60")
+	command.Flags().StringVar(&text, "text", "", "on: the screen shows plain text; off: the logo and address")
 	return command
 }
 

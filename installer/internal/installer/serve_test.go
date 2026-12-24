@@ -94,14 +94,15 @@ func newServeHarness(t *testing.T, configure ...func(*installConfig)) *serveHarn
 
 func stubWizardAdapters(t *testing.T) {
 	t.Helper()
-	previous := listNetworkInterfaces
+	previous, carrier := listNetworkInterfaces, readAdapterCarrier
+	readAdapterCarrier = func(name string) bool { return name == "enp1s0" }
 	listNetworkInterfaces = func() ([]net.Interface, error) {
 		return []net.Interface{
 			{Name: "enp1s0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 1}},
 			{Name: "enp2s0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 2}},
 		}, nil
 	}
-	t.Cleanup(func() { listNetworkInterfaces = previous })
+	t.Cleanup(func() { listNetworkInterfaces, readAdapterCarrier = previous, carrier })
 }
 
 func (h *serveHarness) post(path string, body any) (int, map[string]any) {
@@ -165,23 +166,16 @@ func TestServeAndTextWizardWriteIdenticalAnswers(t *testing.T) {
 		{
 			name: "defaults",
 			keys: func(press func(...tea.KeyMsg), _ func(string)) {
-				for range 5 { // disk, network, software, SSH, console access
+				for range 4 { // disk, software, SSH, console access
 					press(tea.KeyMsg{Type: tea.KeyEnter})
 				}
 			},
-			choices: applianceChoices{Disk: "/dev/vda", AdapterMAC: "02:00:00:00:00:01", Network: "dhcp", Channel: "stable"},
+			choices: applianceChoices{Disk: "/dev/vda", Network: "dhcp", Channel: "stable"},
 		},
 		{
 			name: "static network, dev channel, custom repository, SSH key",
 			keys: func(press func(...tea.KeyMsg), typeText func(string)) {
-				press(tea.KeyMsg{Type: tea.KeyEnter})                                                    // disk
-				press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")}, tea.KeyMsg{Type: tea.KeyDown}) // second adapter, static
-				typeText("192.0.2.10/24")
-				press(tea.KeyMsg{Type: tea.KeyTab})
-				typeText("192.0.2.1")
-				press(tea.KeyMsg{Type: tea.KeyTab})
-				typeText("192.0.2.53")
-				press(tea.KeyMsg{Type: tea.KeyEnter})
+				press(tea.KeyMsg{Type: tea.KeyEnter})                                                            // disk
 				press(tea.KeyMsg{Type: tea.KeyRight}, tea.KeyMsg{Type: tea.KeyUp}, tea.KeyMsg{Type: tea.KeyTab}) // custom source, then dev
 				typeText("https://Forge.example.test/owner/YouEye.git")
 				press(tea.KeyMsg{Type: tea.KeyEnter})
@@ -189,6 +183,15 @@ func TestServeAndTextWizardWriteIdenticalAnswers(t *testing.T) {
 				typeText(sshKey)
 				press(tea.KeyMsg{Type: tea.KeyEnter})
 				press(tea.KeyMsg{Type: tea.KeyEnter}) // console access: keep root locked
+				// Advanced: the second port, a fixed address.
+				typeText("aaa")
+				press(tea.KeyMsg{Type: tea.KeyDown})
+				typeText("192.0.2.10/24")
+				press(tea.KeyMsg{Type: tea.KeyTab})
+				typeText("192.0.2.1")
+				press(tea.KeyMsg{Type: tea.KeyTab})
+				typeText("192.0.2.53")
+				press(tea.KeyMsg{Type: tea.KeyEnter})
 			},
 			choices: applianceChoices{
 				Disk: "/dev/vda", AdapterMAC: "02:00:00:00:00:02", Network: "static",
@@ -233,6 +236,9 @@ func TestServeAndTextWizardWriteIdenticalAnswers(t *testing.T) {
 				t.Fatalf("install = %d %v", status, body)
 			}
 			started := <-h.started
+			if !started.ownScreens || !wizard.config.ownScreens {
+				t.Fatal("the engine does not know the choices came from the screens")
+			}
 			if started.ApplianceAnswerPath != h.server.answerPath {
 				t.Fatalf("engine answer path = %q", started.ApplianceAnswerPath)
 			}
@@ -349,13 +355,21 @@ func TestServeStateDescribesDrivesAndAdapters(t *testing.T) {
 	if len(disks) != 1 || len(adapters) != 2 {
 		t.Fatalf("disks %v adapters %v", disks, adapters)
 	}
+	if first := adapters[0].(map[string]any); first["name"] != "enp1s0" || first["cable"] != true {
+		t.Fatalf("first port = %v", first)
+	}
+	// Another cable: the open page sees it, and the server too.
+	readAdapterCarrier = func(name string) bool { return name == "enp2s0" }
+	if status, body := h.get("/api/network"); status != http.StatusOK || body["adapters"].([]any)[0].(map[string]any)["name"] != "enp2s0" || h.server.inventory.adapters[0].Name != "enp2s0" {
+		t.Fatalf("network = %d %v", status, body)
+	}
 	if disk := disks[0].(map[string]any); disk["size"] != "128 GiB" || disk["serial"] != "TARGET" {
 		t.Fatalf("disk = %v", disk)
 	}
 	if status, body := h.post("/api/check", applianceChoices{Disk: "/dev/sdz", Network: "dhcp", Channel: "stable"}); status != http.StatusUnprocessableEntity || body["error"] == nil {
 		t.Fatalf("unknown disk = %d %v", status, body)
 	}
-	if status, body := h.post("/api/check", applianceChoices{Disk: "/dev/vda", Network: "static", Address: "nope", Channel: "stable"}); status != http.StatusUnprocessableEntity || !strings.Contains(body["error"].(string), "static address") {
+	if status, body := h.post("/api/check", applianceChoices{Disk: "/dev/vda", Network: "static", Address: "nope", Channel: "stable"}); status != http.StatusUnprocessableEntity || !strings.Contains(body["error"].(string), "fixed address") {
 		t.Fatalf("bad static address = %d %v", status, body)
 	}
 	// The page offers the channels the official source publishes, and the
@@ -551,6 +565,19 @@ func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buffer.String()
+}
+
+// The two installers say the same about the internet and the network.
+func TestTheScreensShareTheirSentences(t *testing.T) {
+	script, err := installerWebFiles.ReadFile("web/installer.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sentence := range []string{firstStartInternet, wifiIntro(true), wifiIntro(false), "Set up later on the box's screen", " (not plugged in yet)", "Whichever has the cable"} {
+		if !strings.Contains(string(script), sentence) {
+			t.Errorf("installer.js lacks %q", sentence)
+		}
+	}
 }
 
 func TestServeRecordsThatThePagePainted(t *testing.T) {

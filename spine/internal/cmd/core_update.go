@@ -43,7 +43,7 @@ func initializeInstalledCore(ctx context.Context, policyPath string) error {
 		return err
 	}
 	if policy.CoreManifestSHA256 == "" {
-		return fmt.Errorf("fresh core initialization requires an installed new-format selection")
+		return systemupdate.ErrReleaseNotChosen
 	}
 	root := filepath.Dir(policyPath)
 	selection, _, _, err := systemupdate.ReadAcceptedCoreSelection(root)

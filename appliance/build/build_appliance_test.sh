@@ -44,6 +44,9 @@ bash -n \
 	"$root/appliance/scripts/youeye-apply-development-overlay" \
     "$root/appliance/initramfs/youeye-state" \
     "$root/appliance/initramfs/youeye-state-hook" \
+    "$root/appliance/initramfs/youeye-splash" \
+    "$root/appliance/initramfs/youeye-splash-failed" \
+    "$root/appliance/initramfs/youeye-splash-hook" \
     "$root/appliance/live/youeye-live-installer" \
     "$root/appliance/live/youeye-live-installer_test.sh"
 
@@ -285,6 +288,7 @@ for text in \
     '9999-youeye-reproducible-cache.hook.chroot' \
 	'99youeye-no-binary-cache' \
 	'DHCP=ipv4' \
+	'L+! /etc/resolv.conf - - - - ../run/systemd/resolve/stub-resolv.conf' \
 	'IPv6AcceptRA=no' \
 	'LinkLocalAddressing=ipv4' \
 	'60-youeye-appliance-ipv4-only.conf' \
@@ -361,7 +365,7 @@ if grep -Fq 'YouEye Appliance Installer' "$build"; then
     fail 'user-facing ISO and service metadata must use the unified YouEye Installer name'
 fi
 
-require_text "$build" 'systemd-analyze --root="$rootfs" verify multi-user.target'
+require_text "$build" 'systemd-analyze --root="$rootfs" verify multi-user.target youeye-console-status.service'
 require_text "$build" "grep -Eq 'ordering cycle|deleted to break ordering cycle'"
 require_text "$build" 'Refusing appliance image with a systemd ordering cycle.'
 
@@ -418,6 +422,51 @@ require_text "$root/appliance/systemd/youeye-console-access.service" 'ExecStart=
 require_text "$root/appliance/systemd/youeye-console-access.service" 'Before=ssh.service getty@tty2.service'
 require_text "$build" 'youeye-console-serial.service'
 require_text "$root/appliance/systemd/youeye-console-status.service" 'youeye-installer console --console-kind physical'
+# The box's own screen: the eye in the boot image, in the initramfs and from
+# sysinit on; the text console is its fallback, never started beside it.
+screen_unit="$root/appliance/systemd/youeye-screen.service"
+for text in \
+    'ExecStart=/usr/local/bin/youeye-installer screen' \
+    'WantedBy=sysinit.target' \
+    'DefaultDependencies=no' \
+    'Conflicts=shutdown.target getty@tty1.service youeye-console-status.service' \
+    'After=getty@tty1.service youeye-console-status.service' \
+    'ConditionKernelCommandLine=!systemd.unit=youeye-recovery.target' \
+    'IgnoreOnIsolate=yes' \
+    'OnFailure=youeye-console-status.service' \
+    'StartLimitBurst=3' \
+    'RestartMode=direct' \
+    'RestartPreventExitStatus=3'; do
+    require_text "$screen_unit" "$text"
+done
+if grep -Eq '^(TTYReset|TTYVTDisallocate|TTYVHangup)=' "$screen_unit"; then
+    fail 'youeye-screen.service must not clear the eye that is already on the screen'
+fi
+if grep -Fq '[Install]' "$root/appliance/systemd/youeye-console-status.service"; then
+    fail 'the text console starts only in place of the box screen'
+fi
+if [[ -n $(grep -Rl --exclude=youeye-screen.service --exclude=youeye-console-status.service -- 'youeye-screen.service' "$root/appliance/systemd") ]]; then
+    fail 'nothing may wait for the box screen'
+fi
+require_text "$build" 'youeye-appliance-bless.service youeye-screen.service youeye-console-serial.service >/dev/null'
+require_text "$build" 'disable getty@tty1.service'
+require_text "$build" './cmd/youeye-splash'
+require_text "$build" '"$rootfs/usr/lib/youeye/youeye-splash"'
+require_text "$build" '"$rootfs/etc/initramfs-tools/hooks/youeye-splash"'
+require_text "$build" '"$rootfs/etc/initramfs-tools/scripts/init-top/youeye-splash"'
+require_text "$build" '"$rootfs/etc/initramfs-tools/scripts/panic/youeye-splash"'
+require_text "$build" 'for splash_file in usr/lib/youeye/youeye-splash scripts/init-top/youeye-splash scripts/panic/youeye-splash; do'
+require_text "$build" '"$bin_dir/youeye-splash" --bmp "$work_dir/splash.bmp"'
+require_text "$build" '--splash="$work_dir/splash.bmp"'
+require_text "$root/appliance/initramfs/youeye-splash-hook" 'copy_exec /usr/lib/youeye/youeye-splash'
+if grep -Eq '^[[:space:]]*panic ' <(grep -v 'panic "\$1"' "$root/appliance/initramfs/youeye-state"); then
+    fail 'youeye-state must leave its reason for the screen before it stops the start'
+fi
+# A box without a screen, or without the program, still starts.
+for script in youeye-splash youeye-splash-failed; do
+    sh "$root/appliance/initramfs/$script" || fail "$script must never stop the start"
+    [[ -z $(sh "$root/appliance/initramfs/$script" prereqs) ]] || fail "$script must need nothing"
+done
 require_text "$root/appliance/systemd/youeye-console-serial.service" 'youeye-installer console --console-kind serial'
 require_text "$root/appliance/systemd/youeye-appliance-storage.service" 'Before=incus.socket incus-user.socket incus.service youeye.service'
 require_text "$root/appliance/systemd/youeye-appliance-storage.service" 'DefaultDependencies=no'
@@ -447,7 +496,8 @@ require_text "$root/appliance/systemd/youeye.service" 'Requires=youeye-appliance
 require_text "$root/appliance/systemd/youeye-first-deploy.service" 'Requires=youeye-appliance-storage.service youeye-appliance-incus-sockets.service'
 require_text "$root/appliance/systemd/youeye-first-deploy.service" 'Wants=network-online.target youeye.service'
 require_text "$root/appliance/systemd/youeye-first-deploy.service" 'StartLimitBurst=8'
-require_text "$root/appliance/systemd/youeye-console-status.service" 'Conflicts=getty@tty1.service serial-getty@ttyS0.service'
+require_text "$root/appliance/systemd/youeye-first-deploy.service" 'TimeoutStartSec=infinity'
+require_text "$root/appliance/systemd/youeye-console-status.service" 'Conflicts=getty@tty1.service serial-getty@ttyS0.service youeye-screen.service'
 require_text "$root/appliance/build/build-appliance.sh" 'openssh-server,login,sudo,ca-certificates'
 require_text "$root/appliance/build/build-appliance.sh" 'PasswordAuthentication no'
 require_text "$root/appliance/build/build-appliance.sh" 'KbdInteractiveAuthentication no'

@@ -14,6 +14,12 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+// refuse answers a person's request with why it was refused: a code the Control Panel says in their language, and the
+// English reason for logs and older readers.
+func refuse(w http.ResponseWriter, status int, code, reason string) {
+	writeJSON(w, status, map[string]string{"code": code, "error": reason})
+}
+
 // Status is what /internal/v1/status answers.
 type Status struct {
 	Schema      string `json:"schema"`
@@ -71,16 +77,21 @@ func (d *Drive) handleAddDevice(w http.ResponseWriter, r *http.Request) {
 	c := d.currentConfig()
 	person, ok := c.Person(r.PathValue("person"))
 	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "this person has no Drive yet"})
+		refuse(w, http.StatusNotFound, "setting_up", "this person has no Drive yet")
 		return
 	}
 	device, password, err := d.store.Add(person, body.Name)
 	if errors.Is(err, ErrTooManyDevices) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "remove a device password before you make another"})
+		refuse(w, http.StatusConflict, "password_limit", "remove a device password before you make another")
+		return
+	}
+	if errors.Is(err, ErrDeviceName) {
+		refuse(w, http.StatusBadRequest, "bad_name", err.Error())
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		d.log.Error("device password not made", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	if err := d.applyDevices(); err != nil {
@@ -119,7 +130,7 @@ func (d *Drive) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	d.applyMu.Unlock()
 	d.auth.clear()
 	if errors.Is(err, ErrNoDevice) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such device password"})
+		refuse(w, http.StatusNotFound, "no_such_password", "no such device password")
 		return
 	}
 	if person, ok := d.currentConfig().Person(personID); ok && len(removed) > 0 && d.proc != nil {
@@ -131,7 +142,7 @@ func (d *Drive) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		d.log.Error("device password revoke not saved", "error", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		refuse(w, http.StatusInternalServerError, "not_saved", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"removed": len(removed)})

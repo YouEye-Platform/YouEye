@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Switch } from "@/components/ui/switch";
 import { csrfToken } from "@/components/keys-access/agent-access-shared";
+import { tightRoom, type BackupRoom } from "@/lib/drive/backup-room";
+import { driveChangeFailed, refusalReason } from "@/lib/drive/refusals";
 import { PageHeader } from "./page-header";
 import { DriveVersionsSection, type DriveVersionsOverview } from "./drive-versions-section";
 
@@ -24,7 +26,7 @@ interface SharedSpace {
 /** GET /settings/api/drive (lib/drive/service.ts driveOverview): sizes and names, never anyone's files. */
 interface DriveOverview {
   time_machine: {
-    enabled: boolean; limit_bytes: number; rooms: Array<{ people: number; used: number; free: number }>;
+    enabled: boolean; limit_bytes: number; rooms: BackupRoom[];
     disks: Array<{ person: string; name: string; used: number | null; mounted: boolean; available?: boolean }>;
   };
   defaultHomeLimitBytes: number | null;
@@ -46,13 +48,6 @@ const GB = 1000 ** 3;
 /** The limits offered, in GB; "none" is no limit. */
 const LIMITS = [5, 10, 25, 50, 100, 250, 500, 1000, 2000];
 
-/** A change the Control Panel refused: its status and, when the answer said why, the reason. */
-export class DriveChangeFailed extends Error {
-  constructor(readonly status: number, readonly reason: string | null) {
-    super(reason ?? String(status));
-  }
-}
-
 export async function driveChange(path: string, method: "PATCH" | "DELETE", body?: unknown): Promise<void> {
   const csrf = await csrfToken();
   const response = await fetch(`/settings/api/drive${path}`, {
@@ -60,11 +55,7 @@ export async function driveChange(path: string, method: "PATCH" | "DELETE", body
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!response.ok) {
-    const answer = await response.json().catch(() => ({})) as { error?: unknown };
-    const reason = typeof answer.error === "string" && answer.error.trim() ? answer.error.trim() : null;
-    throw new DriveChangeFailed(response.status, reason);
-  }
+  if (!response.ok) throw await driveChangeFailed(response);
 }
 
 /** What a Library folder's dialog sends: what the admin changed, and nothing when that is nothing. */
@@ -79,13 +70,21 @@ export function folderChange(editing: Extract<Editing, { kind: "folder" }>): { m
   return Object.keys(change).length ? change : null;
 }
 
-/** What the page says when a change fails: the server's reason when it gave one, in the words of what was done. */
-export function changeFailedText(editing: Editing, failure: unknown,
-  t: (key: string, values?: Record<string, string>) => string): string {
-  const reason = failure instanceof DriveChangeFailed ? failure.reason : null;
-  if (editing.kind === "deleteHome") {
-    return reason ? t("deleteFailedReason", { name: editing.name, reason }) : t("deleteFailed", { name: editing.name });
+type Translate = (key: string, values?: Record<string, string>) => string;
+
+/** What the page says when a change fails, in the words of what was done, with why when the server said so. */
+export function changeFailedText(editing: Editing, failure: unknown, t: Translate, why: Translate): string {
+  const reason = refusalReason(failure, why);
+  if (editing.kind === "deleteHome" || editing.kind === "deleteBackup") {
+    const { name } = editing;
+    if (editing.kind === "deleteHome") return reason ? t("deleteFailedReason", { name, reason }) : t("deleteFailed", { name });
+    return reason ? t("backupDeleteFailedReason", { name, reason }) : t("backupDeleteFailed", { name });
   }
+  return saveFailedText(failure, t, why);
+}
+
+function saveFailedText(failure: unknown, t: Translate, why: Translate): string {
+  const reason = refusalReason(failure, why);
   return reason ? t("saveFailedReason", { reason }) : t("saveFailed");
 }
 
@@ -166,6 +165,7 @@ type Editing =
  */
 export function DriveAdminClient() {
   const t = useTranslations("driveAdmin");
+  const why = useTranslations("driveRefusals");
   const locale = useLocale();
   const format = useBytes();
   const [data, setData] = useState<DriveOverview | null>(null);
@@ -248,17 +248,16 @@ export function DriveAdminClient() {
       setEditing(null);
       await load();
     } catch (failure) {
-      setError(changeFailedText(editing, failure, t));
+      setError(changeFailedText(editing, failure, t, why));
     } finally {
       setBusy(false);
     }
   }
 
   const backup = data?.time_machine;
-  // The disks a new limit is for, and the free space of the fullest storage location they could fill together.
+  // The disks a new limit is for, and what they could fill together.
   const here = backup?.disks.filter(disk => data?.people.some(person => person.id === disk.person)) ?? [];
-  const tightRoom = (limit: number) => (backup?.rooms ?? []).filter(room => limit * room.people - room.used > room.free)
-    .reduce<number | null>((least, room) => least === null || room.free < least ? room.free : least, null);
+  const tight = editing?.kind === "backup" ? tightRoom(backup?.rooms ?? [], editing.limit) : null;
   // Saving queues the keeper. Follow actual mounts, even on a second change
   // with the same notice or when the page opened while a disk was detaching.
   const waitingForDisks = backup?.enabled
@@ -283,8 +282,7 @@ export function DriveAdminClient() {
       setNotice(t(on ? "openWithOn" : "openWithOff", { app: name }));
     } catch (failure) {
       show(!on);
-      const reason = failure instanceof DriveChangeFailed ? failure.reason : null;
-      setError(reason ? t("saveFailedReason", { reason }) : t("saveFailed"));
+      setError(saveFailedText(failure, t, why));
     } finally {
       setSwitching(null);
     }
@@ -533,7 +531,7 @@ export function DriveAdminClient() {
               <label htmlFor="backup-limit" className="block text-sm font-medium">{t("backupLimit")}</label>
               <LimitPicker id="backup-limit" required value={editing.limit} used={Math.max(0, ...here.map(d => d.used ?? 0))}
                 onChange={value => { if (value) setEditing({ ...editing, limit: value }); }} />
-              {tightRoom(editing.limit) !== null && <p className="text-sm">{t("backupRoom", { free: format(tightRoom(editing.limit)) })}</p>}
+              {tight && <p className="text-sm">{t("backupRoom", { free: format(tight.free) })}{" "}{tight.pausesVersions && t("backupPausesVersions")}</p>}
             </>}
             <p className="text-sm text-muted-foreground">{t("backupHint")}</p>
           </div>

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -516,4 +517,98 @@ func TestAppsSizesStayForTheNextDay(t *testing.T) {
 	m.changed.Store(7)
 	now = now.Add(25 * time.Hour)
 	look("1 lists, 1 sizes")
+}
+
+// Listings leave memory a minute after their time is over, whoever looked at them last, and never take more than their
+// share of it.
+func TestAppsListingsLeaveMemory(t *testing.T) {
+	d, _, _, _ := appsDrive(t)
+	s := d.appsService()
+	now := time.Now()
+	dated := now
+	s.now = func() time.Time { return now }
+	look := func(folder string, files int, size func(context.Context, string) (int64, bool)) {
+		t.Helper()
+		if _, err := s.listed(context.Background(), annaID, "photos", folder, func(context.Context) (appList, error) {
+			items := make([]appItem, files)
+			for i := range items {
+				id := fmt.Sprint(i)
+				items[i] = appItem{Name: "IMG_" + id + ".jpg", ref: "0b2c8f64-6f0e-4f0e-9f59-" + id, Size: 1, Type: "image/jpeg", Modified: dated, dated: true}
+				if size != nil {
+					items[i].Size = -1
+				}
+			}
+			return appList{items: items, size: size}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func() (folders string, bytes int) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var names []string
+		for k, l := range s.lists {
+			if len(l.items) > 0 {
+				names = append(names, k[strings.LastIndex(k, "/")+1:])
+			}
+		}
+		slices.Sort(names)
+		return strings.Join(names, ","), s.listsBytes
+	}
+	look("one", 100000, nil)
+	_, one := held()
+	if one < 20<<20 || one > listsBytesMost {
+		t.Fatalf("100000 photos count as %d bytes", one)
+	}
+	look("two", 100000, nil)
+	if got, bytes := held(); got != "two" || bytes != one {
+		t.Fatalf("over the most there may be: %s in %d bytes", got, bytes)
+	}
+	now = now.Add(listKeep / 2)
+	look("small", 100, nil)
+	look("small too", 100, nil)
+	s.tidyLists()
+	if got, _ := held(); got != "small,small too,two" {
+		t.Fatalf("before their time is over: %s", got)
+	}
+	now = now.Add(listKeep / 2)
+	s.tidyLists()
+	if got, _ := held(); got != "small,small too" {
+		t.Fatalf("after the first's time: %s", got)
+	}
+	if s.listsTimer == nil {
+		t.Fatal("nothing looks again")
+	}
+	now = now.Add(listKeep)
+	s.tidyLists()
+	if got, bytes := held(); got != "" || bytes != 0 || s.listsCount != 0 || s.listsTimer != nil {
+		t.Fatalf("after everyone's time: %q, %d bytes, %d items", got, bytes, s.listsCount)
+	}
+	// The oldest goes first.
+	for _, name := range []string{"a", "b", "c"} {
+		look(name, 55000, nil)
+	}
+	if got, _ := held(); got != "b,c" {
+		t.Fatalf("a third over the most: %s", got)
+	}
+	// Sizes that were asked for one by one stay, in much less.
+	now = now.Add(2 * listKeep)
+	s.tidyLists()
+	look("asked", 20000, func(context.Context, string) (int64, bool) { return 7, true })
+	_, full := held()
+	now = now.Add(2 * listKeep)
+	s.tidyLists()
+	if got, bytes := held(); got != "" || bytes == 0 || bytes > full/2 {
+		t.Fatalf("the sizes: %q, %d of %d bytes", got, bytes, full)
+	}
+	var asked atomic.Int64
+	look("asked", 20000, func(context.Context, string) (int64, bool) { asked.Add(1); return 7, true })
+	if asked.Load() != 0 {
+		t.Fatalf("%d sizes asked for again", asked.Load())
+	}
+	now = now.Add(listsStay + listKeep)
+	s.tidyLists()
+	if len(s.lists) != 0 || s.listsBytes != 0 {
+		t.Fatalf("two days later: %d listings, %d bytes", len(s.lists), s.listsBytes)
+	}
 }

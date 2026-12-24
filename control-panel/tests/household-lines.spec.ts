@@ -4,8 +4,12 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { NextIntlClientProvider } from 'next-intl';
 
-import { englishFolderLine, folderLines, folderView, namesIn } from '../src/lib/market/household-lines';
+import { HouseholdFolderLines } from '../src/components/market/household-folder-lines';
+import { englishFolderLine, folderLines, folderView, hasFolderLines, namesIn, plainNames } from '../src/lib/market/household-lines';
 
 const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..');
 const { createTranslator } = createRequire(import.meta.url)('next-intl');
@@ -37,8 +41,28 @@ test('a private folder and the internet: a warning, only with both', () => {
   assert.deepEqual(english([use('movies', 'read')], [], true), ["App will see Movies (can't change it)"]);
 });
 
-test('a shared folder no dictionary names has no line', () => {
+test('a shared folder no dictionary names has no line on the app\'s page, which names it apart', () => {
   assert.deepEqual(english([], ['comics'], true), []);
+});
+
+test('the install dialog names a shared folder no dictionary names, in every language', () => {
+  const named = folderView([use('movies', 'read')], [], NAMES);
+  const papers = { space: 'papers', names: plainNames('papers') };
+  const shown = (locale: string, view: Parameters<typeof hasFolderLines>[0]) => {
+    const messages = JSON.parse(readFileSync(path.join(root, `messages/${locale}.json`), 'utf8'));
+    const html = renderToStaticMarkup(createElement(NextIntlClientProvider, { locale, messages, timeZone: 'UTC' },
+      createElement(HouseholdFolderLines, { app: 'Paperless', view, internet: true, tense: 'install' })));
+    return [...html.matchAll(/<li[^>]*>(.*?)<\/li>/g)].map((line) => line[1].replace(/<[^>]+>/g, '').replace(/&#x27;/g, "'"));
+  };
+  const alone = { folders: [], whole: [], plain: [{ ...papers, readOnly: false }] };
+  assert.deepEqual(shown('en', alone), ['Paperless can change everything in papers']);
+  assert.deepEqual(shown('en', { ...alone, plain: [{ ...papers, readOnly: true }] }), ["Paperless will see papers (can't change it)"]);
+  assert.deepEqual(shown('en', { ...named, plain: [{ ...papers, readOnly: true }] }), ["Paperless will see Movies and papers (can't change them)"]);
+  for (const locale of ['ru', 'es', 'de', 'fr']) assert.match(shown(locale, alone).join(), /Paperless.*papers/, locale);
+  // The dialog has the section for that folder alone too, and none when there is nothing to say.
+  assert.deepEqual([hasFolderLines(alone), hasFolderLines(named), hasFolderLines({ folders: [], whole: [] })], [true, true, false]);
+  assert.match(readFileSync(path.join(root, 'src/components/market/install-dialog.tsx'), 'utf8'),
+    /\) : hasFolderLines\(connections\.householdFolders\.view\) && \(\s*<section aria-labelledby="install-household"/);
 });
 
 test('every language says each line with its own names', () => {

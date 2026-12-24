@@ -41,6 +41,7 @@ run_overlay() {
 run_overlay activate
 jq -e --arg id "$id" '.state == "active" and .unsigned == true and .artifact_id == $id' "$runtime/installer.json" >/dev/null
 jq -e '.state == "active" and .reason == "verified-and-activated"' "$state/status/installer.json" >/dev/null
+grep -Fqx "ExecStart=$artifact/runtime/bin/youeye-installer screen" "$systemd/youeye-screen.service.d/90-youeye-development-overlay.conf"
 grep -Fq "$artifact/runtime/bin/youeye-installer console --console-kind physical" "$systemd/youeye-console-status.service.d/90-youeye-development-overlay.conf"
 grep -Fq "$artifact/runtime/bin/youeye-installer console --console-kind serial" "$systemd/youeye-console-serial.service.d/90-youeye-development-overlay.conf"
 
@@ -48,6 +49,7 @@ run_overlay deactivate "$id"
 test ! -e "$state/active/installer.json"
 test ! -e "$runtime/installer.json"
 test ! -e "$artifact/runtime"
+test ! -e "$systemd/youeye-screen.service.d"
 test ! -e "$systemd/youeye-console-status.service.d/90-youeye-development-overlay.conf"
 jq -e '.state == "inactive" and .reason == "operator-deactivated"' "$state/status/installer.json" >/dev/null
 

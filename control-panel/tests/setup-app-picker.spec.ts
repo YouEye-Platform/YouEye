@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { NextIntlClientProvider } from 'next-intl';
+import * as nextIntl from 'next-intl';
 import SetupProvisioning from '../src/components/setup/SetupProvisioning';
 import SetupAppPicker from '../src/components/setup/SetupAppPicker';
 import {
@@ -21,6 +21,8 @@ const root = process.env.CONTROL_PANEL_ROOT || process.cwd();
 const LANGUAGES = ['en', 'ru', 'es', 'de', 'fr'];
 const messages = (locale: string) => JSON.parse(readFileSync(path.join(root, 'messages', `${locale}.json`), 'utf8'));
 const source = (file: string) => readFileSync(path.join(root, file), 'utf8');
+
+const { NextIntlClientProvider } = nextIntl;
 
 function html(element: ReturnType<typeof createElement>, locale = 'en'): string {
   return renderToStaticMarkup(createElement(NextIntlClientProvider, { locale, messages: messages(locale), timeZone: 'UTC' }, element))
@@ -152,6 +154,51 @@ test('each app is a labelled checkbox with its icon, its line and its name, by g
   assert.equal((picker.match(/type="checkbox"/g) ?? []).length, 17);
   // Read-only once passed on.
   assert.equal((html(createElement(SetupAppPicker, { list: LIST, picks: [], readOnly: true, onToggle: () => {} })).match(/<fieldset[^>]*disabled=""/g) ?? []).length, 6);
+});
+
+const NAMES = {
+  photos: { en: 'Photos', ru: 'Фотографии', es: 'Fotos', de: 'Fotos', fr: 'Photos' },
+  media: { en: 'Media', ru: 'Медиатека', es: 'Multimedia', de: 'Medien', fr: 'Médias' },
+};
+const WITH_FOLDERS: PickerList = {
+  state: 'ready',
+  groups: [{ id: 'watch', apps: [
+    { id: 'immich', name: 'Immich', icon: null, folders: { internet: true, view: { whole: [], folders: [{ kind: 'photos', access: 'read', space: 'personal', names: NAMES.photos, private: true }] } } },
+    { id: 'jellyfin', name: 'Jellyfin', icon: null, folders: { internet: false, view: { folders: [], whole: [{ space: 'media', names: NAMES.media }] } } },
+    { id: 'kavita', name: 'Kavita', icon: null },
+    { id: 'navidrome', name: 'Navidrome', icon: null, folders: { internet: true, view: { folders: [], whole: [] } } },
+  ] }],
+};
+
+test('a ticked app says which household folders it will see, linked to its checkbox; an unticked one says nothing', () => {
+  const picker = (picks: string[], locale = 'en') => html(createElement(SetupAppPicker, { list: WITH_FOLDERS, picks, onToggle: () => {} }), locale);
+  const none = picker([]);
+  assert.doesNotMatch(none, /setup-app-folders|aria-describedby|will see/);
+
+  const immich = picker(['immich']);
+  assert.match(immich, /<input id="setup-app-immich" type="checkbox" aria-describedby="setup-app-immich-folders" checked=""\/>/);
+  // After the label, so the checkbox's name stays what it does and the app's name.
+  assert.match(immich, /<\/label><div id="setup-app-immich-folders" class="setup-app-folders">/);
+  assert.match(immich, /Immich will see Photos \(can't change it\)/);
+  assert.match(immich, /Immich can see Photos and can reach the internet/);
+  assert.equal((immich.match(/setup-app-folders/g) ?? []).length, 1);
+
+  assert.match(picker(['jellyfin']), /Jellyfin can change everything in Media/);
+  // No folders, or a view with none: nothing, and no link to nothing.
+  assert.doesNotMatch(picker(['kavita', 'navidrome']), /setup-app-folders|aria-describedby/);
+
+  const russian = picker(['immich', 'jellyfin'], 'ru');
+  const { createTranslator } = nextIntl;
+  const t = createTranslator({ locale: 'ru', messages: messages('ru'), namespace: 'householdFolders' }) as unknown as (key: string, values: Record<string, unknown>) => string;
+  assert.ok(russian.includes(t('installSees', { app: 'Immich', folders: 'Фотографии', count: 1 })));
+  assert.ok(russian.includes(t('internet', { app: 'Immich', folders: 'Фотографии' })));
+  assert.ok(russian.includes(t('whole', { app: 'Jellyfin', folders: 'Медиатека' })));
+  assert.doesNotMatch(russian, /Photos|will see|can change/);
+});
+
+test('starting a restore forgets the ticked apps', () => {
+  assert.match(source('src/app/setup/page.tsx'), /<SetupRestore\s+onStart=\{appPicks\.forget\}/);
+  assert.match(source('src/components/setup/SetupRestore.tsx'), /submitted = true;\s*onStart\(\);\s*const res = await fetch\('\/api\/setup\/restore'/);
 });
 
 test('no list: one line, and the screen goes on as usual', () => {

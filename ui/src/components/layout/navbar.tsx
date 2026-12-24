@@ -29,7 +29,7 @@ export function Navbar({
   username,
   email,
   isAdmin,
-  siteName = "YouEye",
+  siteName = "",
   siteNameStyle = null,
   logoUrl = null,
   showLogo = false,

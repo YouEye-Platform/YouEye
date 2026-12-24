@@ -84,8 +84,8 @@ Other commands people use on a box: `youeye status`, `youeye doctor`, `youeye lo
 `youeye updates …` (automatic updates, [below](#automatic-updates)), `youeye network refresh|dns-check` (`dns-check`: does the home network's DNS answer the box's name,
 [youeye-names.md](youeye-names.md#routers-that-block-private-answers)), `youeye network show [--json]|set dhcp|set
 static --address <a.b.c.d/nn> --gateway <ip> --dns <ip> [--keep]|keep|undo` (the box's network setting, [Network
-changes](#network-changes)), `youeye console screen [--off-after never|1|5|10|30|60]` (when the box's own screen
-turns off, [install.md](install.md#the-console-tty1)), `youeye tls status|fallback on|off` (the
+changes](#network-changes)), `youeye console screen [--off-after never|1|5|10|30|60] [--text on|off]` (when the box's own
+screen turns off and whether it shows plain text, [install.md](install.md#the-boxs-screen-tty1)), `youeye tls status|fallback on|off` (the
 certificate, and where a YouEye Names name stands; the box certificate for it,
 [youeye-names.md](youeye-names.md#the-box-certificate)), `youeye channel get|set`, `youeye update core …` (see [core-release-contract.md](core-release-contract.md)),
 `youeye appliance health|ssh-key`, `youeye app …` (for example `app install <id> [--source <id>]`,
@@ -142,7 +142,7 @@ groups are:
 | `/api/core/ui` (POST `{start, restart}`) | make `youeye-ui` from the installed release's dashboard image, or start or restart the one there (its folder changed: the bridge token, the env file the Control Panel or the sign-in settings wrote); `start: false` leaves a new one stopped (a fresh install's dashboard waits for its database) ([Core containers](#core-containers)) |
 | `/api/core/identity/restart` (POST) | restart `youeye-id` and answer once YouEye ID serves its signing keys again (after the box's address changed) |
 | `/api/appliance/lan-announce` (PUT) | Drive sends `{"smb":true,"time_machine":"Time Machine"}` after a keeper pass. Use `null` for no backup disk and `false` for no SMB. Spine saves the last choice in State and follows setup, LAN address and site name changes. Before the first call it advertises no shares. Older releases return 404. |
-| `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on, with the box's address and its `prefix` (the home network's prefix length, from 0.10.0) |
+| `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on, with the box's address and its `prefix` (the home network's prefix length, from 0.10.0) and `without_link` (its wired ports that have no link now, from 0.12.0) |
 | `/api/appliance/disk` (GET) | the pool's and the disks' health ([Disk care](#disk-care-api-service)); 503 `not_read_yet` before the first read, no such route (404) on a Spine older than it |
 | `/api/appliance/space` (GET) | the room left on State, the running System image and Data ([Disk space](#disk-space)); no such route (404) on a Spine older than it |
 | `/api/appliance/free-space?path=` (GET) | `{path, free_bytes}`: the space staging may use at a path under `/var/lib/youeye`, without the system reserve ([The system reserve](#the-system-reserve)); 400 for any other path, 404 on a Spine older than it |
@@ -494,7 +494,8 @@ made from (`user.youeye.core.image`). The System update and `youeye appliance he
   part missing beside its `-previous` gets the kept container back under its name; a release's container left
   stopped or held is released and started; the marker comes back from `core-component.json.before-try` (kept only
   until the tried container holds it, and written back only over a try's own marker); the image the try loaded,
-  named in `try-image` beside the parts' folders while a try runs, goes unless a container uses it. A try holds the platform's
+  named in `try-image` beside the parts' folders while a try runs, goes unless a container uses it. While it is named
+  there, another part's commit (`youeye-api`'s keeper runs beside a try) leaves it alone. A try holds the platform's
   lifecycle lock shared, as ordinary work does, so no System update begins meanwhile; it is refused while a System
   update, a recovery or an independent copy is unfinished. See
   [development.md](development.md#the-quick-loop-on-a-test-box).
@@ -752,6 +753,33 @@ what a newer one wrote. So every record on State and Data follows one rule (`int
   incompatibly, and images declare the range they accept. Add fields instead of bumping when old readers can
   ignore them.
 
+## The first start
+
+`youeye boot first-deploy` (`internal/firstdeploy`) wraps the embedded `first-deploy.sh`: it waits for the network,
+chooses the release, writes its image when that is newer, then runs the script. It holds `first-deploy/lock` for each
+look at the network and from there on through the download, the writing and the script; between two looks the lock is
+free, so **N** on the box's screen can change the network while the box waits, and is refused while it downloads or
+sets up. A change that is not finished is waited for. `youeye-first-deploy.service` has no limit in time
+(`TimeoutStartSec=infinity`); Spine gives one attempt 4 hours from the moment the network is ready. A shutdown or
+restart at any point before the script runs counts as no attempt. What it waits for is in [install.md](install.md#waiting).
+
+- **`youeye update core select`** (hidden; the first start runs the same code, `internal/systemupdate/first_choice.go`):
+  does nothing when `bootstrap/release-policy.json` has a `core_manifest_sha256`. Else it resolves the channel's
+  current release, checks that this image may install it, and writes the download base
+  (`core-update/download-bases.json`), `bootstrap/core-release.json`, and last the digest in the policy, which makes the
+  choice final. A choice cut off before the last write is finished from the document already there. A policy without a
+  digest is valid only while `first-deploy/complete`, `bootstrap/core-release.json` and a receipt are all absent; every
+  other reader then says that no release is chosen yet.
+- **The release's image** (`first_image.go`), when the ISO's is older. From the running slot: the other slot, Recovery
+  and their boot files, each read back; then one restart into the other slot, which only becomes the default once it
+  runs; then, from there, the first slot, State's `installer/boot/*` and `installer/appliance-manifest.json`, and the
+  slots in `appliance-state.json`. A power cut resumes at the step it interrupted, and a slot that starts exists at
+  every moment. Three failed starts: the box is back on the ISO's image and needs attention. It refuses to run once
+  a release is installed.
+- **`first-deploy/image.json`** (`youeye.first-image.v1`) records it: `release`, `appliance_sha256`, `image_version`,
+  `from_image`, `from_slot`, `target_slot`, `phase` (`writing`, `trial`, `confirmed`, `finished`, `failed`) and
+  `trials`. The newer image finishes what the older one began, so fields and phases are only ever added.
+
 ## Network changes
 
 An administrator can choose **Join Wi-Fi** under Settings → System → This machine → Host network.
@@ -809,6 +837,28 @@ install through `PUT /api/appliance/network` (Settings) or `youeye network set` 
    (`undo_requested`) or a restart before Keep (`interrupted`: Spine checks at start and every 5 minutes for a
    change whose unit is gone) puts the four files back, applies them and moves the services back: phase `undone`.
 
+Before the first admin exists, a change from the box's screen (**N**) takes `first-deploy/lock`. When the first start
+is looking at the network it waits for that look to end (up to two minutes on a Wi-Fi); once the box downloads or sets
+itself up it is refused.
+
+### Whichever port has the cable
+
+A box installed from the ISO's own screens without a chosen port has the marker `bootstrap/wired-any-port`. It counts
+only while the saved profile is DHCP without `adapter_mac`; without it nothing in this section happens. No field in the
+profile says it, because an older slot refuses fields it doesn't know.
+
+- `network.sh` keeps the port in use while that has a link, else takes the first wired port with a link that gets an
+  address, trying the next one when a port gives none. `/etc/systemd/network/20-youeye.network` then names that port, so
+  two cables into one network still give one address.
+- The other wired ports are only brought up, without an address, by `/run/systemd/network/30-youeye-spare.network`:
+  a port that is down can't tell whether a cable is in.
+- After setup Spine looks every 5 s (`internal/cmd/port_guard.go`): when the port in use has had no link for 30 s and
+  another one has, the box moves there, and its services follow as after a network change. Never during a network
+  change or a System update, and never on Wi-Fi.
+- A fixed address set without naming a port (Settings, `youeye network set`) goes to the port in use: its hardware
+  address is saved as `adapter_mac`.
+- Keeping a fixed address or one port (`N`, Settings) removes the marker.
+
 The record is `bootstrap/network-change.json` (`youeye.network-change.v1`: `id`, `phase` `applying|checking|moving|
 waiting_keep|kept|undoing|undone|failed`, `requested`, `previous`, `previous_address`, `new_address`, `keep_by`,
 `error_code`, `detail`, `requested_by`, `started_at`, `updated_at`); `GET /api/appliance/network` shows it as
@@ -822,9 +872,10 @@ Admins get host accounts so a dead Control Panel never locks the owner out (`int
 
 - **Record:** `bootstrap/console-access.json` (`youeye.console-access.v1`): one account per YouEye ID admin
   (`user_id`, host `username`, `uid`, own yescrypt `password_hash`, `admin`, `locked`), an optional
-  `root_password_hash` (advanced), `password_ssh` and `screen_off_after_minutes` (after how many minutes without a
-  key the box's own screen turns off: 0 never, 1, 5, 10, 30 or 60; absent means 10, and an older Spine keeps the
-  field when it saves). Spine stores only hashes.
+  `root_password_hash` (advanced), `password_ssh`, `screen_off_after_minutes` (after how many minutes without a
+  key the box's own screen turns off: 0 never, 1, 5, 10, 30 or 60; absent means 10) and `text_screen` (the box's own
+  screen shows the text console; absent means no). An older Spine keeps both fields when it saves. Spine stores only
+  hashes.
 - **Host files:** `youeye console apply` (boot unit `youeye-console-access.service`, and after every change) builds
   `passwd`, `shadow`, `group` and `gshadow` from the image's pristine copies in `/usr/lib/youeye/etc-base` plus the
   admins, writes them to `/run/youeye/console/` and binds them over `/etc`. A newer image's system users therefore
@@ -837,10 +888,13 @@ Admins get host accounts so a dead Control Panel never locks the owner out (`int
   after every identity change and at start (a new admin gets a locked account; an admin missing from the set is
   locked at once and its sessions end), `PUT /api/console/accounts/password` when an admin sets a password (sent
   once), `PUT /api/console/settings` (root password, password SSH, `screen_off_after_minutes`; any other number is
-  400), `GET /api/console` (with `screen_off_after_minutes`, the value in force). On the box: `youeye console screen
-  --off-after never|1|5|10|30|60`.
+  400), `GET /api/console` (with `screen_off_after_minutes`, the value in force, and `text_screen`). On the box:
+  `youeye console screen --off-after never|1|5|10|30|60` and `--text on|off`, which also starts the right unit.
 - **Owner reset:** Recovery's "Reset owner password" queues a request; at the next boot `youeye console owner-reset`
   shows a one-time code on the console (valid 24 hours, once; after every 10 wrong tries it pauses 15 minutes; State keeps only its
   digest). The Control Panel's `/settings/reset-owner` page consumes it with `POST /api/console/owner-reset` and sets a new
   owner password.
-- **tty2** always runs a login prompt (Ctrl+Alt+F2); tty1 is the status screen.
+- **tty2** always runs a login prompt (Ctrl+Alt+F2); **tty1** is the box's screen: `youeye-screen.service`, wanted by
+  `sysinit.target` with nothing waiting for it, and `youeye-console-status.service`, the text console, which systemd
+  starts in its place (`OnFailure=`) when it can't draw, fails three times in a minute, or ends with exit status 3
+  (a framebuffer it can't paint on, or `text_screen`; without any framebuffer it waits for a monitor). The two units conflict, so starting one stops the other.

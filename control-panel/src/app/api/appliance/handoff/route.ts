@@ -3,7 +3,7 @@ import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { isLocalSetupHost } from '@/lib/auth/mode';
 import { getIdentityConfig } from '@/lib/identity/config';
 import { answerSetupHandoff } from '@/lib/identity/setup-handoff';
-import { createSetupHandoff, reconcileApplianceSetupComplete } from '@/lib/identity/store';
+import { createSetupHandoff, reconcileApplianceSetupComplete, setupOwnerIsCurrent } from '@/lib/identity/store';
 import { settingsService } from '@/lib/settings';
 import { confirmPicksAsOwner } from '@/lib/setup/app-picks-queue';
 
@@ -19,6 +19,8 @@ export async function POST(request: NextRequest) {
     async setupOwnerId() {
       const session = await getSession();
       if (session?.authMethod !== 'setup' || !session.setupOwnerId) return null;
+      // A restored backup brings its own people: a setup session from before it is nobody's here.
+      if (!(await setupOwnerIsCurrent(session.setupOwnerId))) return null;
       ownerName = session.username;
       return session.setupOwnerId;
     },

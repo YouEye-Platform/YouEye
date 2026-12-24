@@ -70,6 +70,8 @@ export interface FailedChange<T, E> {
   answer: { ok: boolean; status: number } | null;
   /** The box has what was asked for (undefined: this answer doesn't tell). Left out: it can't be seen in any. */
   made?: (now: T) => boolean | undefined;
+  /** Whether there was anything to change is not known either: refused or not, the first answer that tells says it. */
+  unread?: boolean;
   /** It was found made (true), or taken back after that (false). */
   turned?: (made: boolean) => void;
 }
@@ -88,10 +90,11 @@ export function changeAskedFor() {
  * error until the next change, and one answer is enough to show what the box has; unless an earlier try of the same
  * change is still unknown (pressed again, "busy"). A change found made is looked at some times more. No longer so, it
  * was taken back by the box, and its error is said again; unless something else was asked for on the page since, which
- * may well have undone it: then the section only shows what the box has.
+ * may well have undone it: then the section only shows what the box has. One that can't be made any more (`tooLate`) is
+ * no longer looked for.
  */
 export function createLostAnswers<T, E = string>(show: (errors: Record<string, E>, unsure: boolean) => void) {
-  type Entry = { error?: E; made?: (now: T) => boolean | undefined; turned?: (made: boolean) => void; sought: boolean; found: boolean; takenBack: boolean; looks: number; at: number };
+  type Entry = { error?: E; made?: (now: T) => boolean | undefined; turned?: (made: boolean) => void; sought: boolean; found: boolean; takenBack: boolean; looks: number; at: number; passing?: boolean; once?: boolean };
   const entries = new Map<string, Entry>();
   // Changes on their way whose earlier try is still unknown.
   const unknown = new Set<string>();
@@ -108,16 +111,17 @@ export function createLostAnswers<T, E = string>(show: (errors: Record<string, E
       changeAskedFor();
       begun.set(key, askedFor);
       const before = entries.get(key);
-      if (before?.sought && !before.found && !before.takenBack) unknown.add(key);
+      if (before?.sought && !before.once && !before.found && !before.takenBack) unknown.add(key);
       else unknown.delete(key);
       entries.delete(key);
       dropRefusals();
       tell();
     },
-    failed({ key = "", error, answer, made, turned }: FailedChange<T, E>) {
-      const sought = !!made && (answerLost(answer) || unknown.has(key));
+    failed({ key = "", error, answer, made, turned, unread }: FailedChange<T, E>) {
+      const lost = answerLost(answer) || unknown.has(key);
+      const sought = !!made && (lost || !!unread);
       entries.delete(key); // (the last one that failed is the last in line)
-      entries.set(key, { error, made, turned, sought, found: false, takenBack: false, looks: sought ? Infinity : 1, at: begun.get(key) ?? askedFor });
+      entries.set(key, { error, made, turned, sought, found: false, takenBack: false, looks: sought ? Infinity : 1, at: begun.get(key) ?? askedFor, once: !lost });
       tell();
     },
     /** A later answer, just shown. */
@@ -125,9 +129,18 @@ export function createLostAnswers<T, E = string>(show: (errors: Record<string, E
       const turned: Array<() => void> = [];
       entries.forEach((entry, key) => {
         if (entry.looks <= 0) return;
-        if (!entry.sought || !entry.made) { entry.looks -= 1; return; }
+        if (!entry.sought || !entry.made) {
+          entry.looks -= 1;
+          if (entry.passing) entries.delete(key);
+          return;
+        }
         const made = entry.made(now);
         if (made === undefined) return;
+        if (entry.once) {
+          if (made) entries.delete(key);
+          else Object.assign(entry, { sought: false, looks: 0 });
+          return;
+        }
         if (made !== entry.found) {
           entry.found = made;
           entry.takenBack = !made;
@@ -141,6 +154,17 @@ export function createLostAnswers<T, E = string>(show: (errors: Record<string, E
       });
       tell();
       turned.forEach((call) => call());
+    },
+    /**
+     * Not made, as the answer just shown says, and it can't be any more (somebody else's change came before it): as one
+     * refused, looked at once more. `passing`: what is shown now is somebody else's, not what this person chose, so its
+     * error goes with that look.
+     */
+    tooLate(key: string, passing: boolean) {
+      const entry = entries.get(key);
+      if (!entry?.sought || entry.found || entry.takenBack) return;
+      Object.assign(entry, { sought: false, looks: 1, passing });
+      tell();
     },
     /** What was refused is said no more (another change of the page was asked for). */
     dropRefusals() {

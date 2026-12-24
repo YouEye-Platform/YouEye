@@ -5,6 +5,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages, getTranslations as getInterfaceTranslations } from "next-intl/server";
 import "./globals.css";
 import { getSiteConfig } from "@/lib/site-config";
+import { pageTitle } from "@/lib/page-title";
 import { BrandingLocaleProvider } from "@youeye/branding/locale";
 
 // Phone: draw to the screen edges (pages pad with env(safe-area-inset-*)), let the keyboard resize the page rather
@@ -23,8 +24,9 @@ export const viewport: Viewport = {
 export async function generateMetadata(): Promise<Metadata> {
   const config = await getSiteConfig();
   const translateInterface = await getInterfaceTranslations("interface");
+  const settings = await getInterfaceTranslations("settings");
   return {
-    title: config.site_name,
+    ...await pageTitle(settings("title")),
     description: translateInterface("me650b9f859f9", {site: config.site_name}),
     icons: {
       icon: [
@@ -34,11 +36,6 @@ export async function generateMetadata(): Promise<Metadata> {
       apple: [
         { url: '/api/branding/favicon?size=180', sizes: '180x180', type: 'image/png' },
       ],
-    },
-    appleWebApp: {
-      capable: true,
-      statusBarStyle: "default",
-      title: config.site_name,
     },
   };
 }

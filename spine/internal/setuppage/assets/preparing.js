@@ -15,7 +15,7 @@
   var $ = function (id) { return document.getElementById(id); };
 
   var stageNames = {
-    starting: "Starting", network: "Checking the network", core_selection: "Checking the System selection",
+    starting: "Starting", network: "Checking the network", system_image: "Downloading the updated system", core_selection: "Checking the System selection",
     adopting_spine: "Starting the system service", core_convergence: "Checking the System release",
     release_convergence: "Checking the System release", system_restart: "Restarting to continue",
     preparing: "Preparing the installation", storage: "Preparing storage", incus: "Starting the container runtime",
@@ -58,16 +58,23 @@
   }
 
   function render(s) {
-    var waiting = s.state === "restarting";
+    var missing = s.state === "waiting"; // no failure: it goes on by itself
+    var waiting = s.state === "restarting" || missing;
+    if (missing && s.title) { text("title", s.title); text("lead", s.detail); }
     $("bar").classList.toggle("waiting", waiting);
     $("bar").classList.toggle("error", s.state === "needs_attention");
-    eye(waiting ? "thinking" : s.state === "needs_attention" || (s.network && !s.network.online) ? "worried" : "watching", s.percent / 100);
+    eye(missing ? "worried" : waiting ? "thinking" : s.state === "needs_attention" || (s.network && !s.network.online) ? "worried" : "watching", s.percent / 100);
     $("fill").style.width = waiting ? "" : Math.max(2, s.percent) + "%";
     $("bar").setAttribute("aria-valuenow", String(s.percent));
-    text("stage", stageNames[s.stage] || s.detail || "Working");
+    text("stage", missing ? "Waiting" : stageNames[s.stage] || s.detail || "Working");
     text("percent", waiting ? "" : s.percent + "%");
     var message = "", isError = false;
-    if (s.state === "needs_attention") {
+    if (missing) {
+      // The title and the sentence under it say it all.
+    } else if (s.state === "needs_attention" && s.title) {
+      message = s.title + ". " + (s.detail || "");
+      isError = true;
+    } else if (s.state === "needs_attention") {
       message = "Setup stopped after " + s.attempt + " attempts. " + (s.detail || "") +
         " Check the network cable and internet connection, then try again.";
       isError = true;

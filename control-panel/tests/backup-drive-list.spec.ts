@@ -82,7 +82,7 @@ function fixture() {
   const auth = { getSession: async () => state.session, verifyCSRFToken: async () => true };
   const setupRestore = load('src/app/api/setup/restore/route.ts', {
     'next/server': nextServer, '@/lib/auth': auth, '@/lib/spine/client': spine,
-    '@/lib/setup/lifecycle': {}, '@/lib/backup/full-restore': {}, '@/lib/backup/shared-restore': {},
+    '@/lib/setup/lifecycle': {}, '@/lib/setup/app-picks': {}, '@/lib/backup/full-restore': {}, '@/lib/backup/shared-restore': {},
     '@/lib/backup/home-restore': {},
     '@/lib/backup/platform-backup': platform,
     '@/lib/setup/restore-recovery': { SetupRestoreStore: class {} },

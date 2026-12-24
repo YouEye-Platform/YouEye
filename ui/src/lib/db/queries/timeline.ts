@@ -259,13 +259,14 @@ export async function updateTimelineEntry(
     data: { ...existing.entry.data, ...(entryData.data ?? {}) },
   };
 
-  // Re-encrypt
+  // Re-encrypt with the PIN's key, whichever way the entry was encrypted before (an app's entry is "hybrid"): the row
+  // says how to open it, so it changes with the text.
   const plaintext = JSON.stringify(merged);
   const { ciphertext, nonce } = await encrypt(plaintext, encryptionKey);
 
   const result = await tx
     .update(timelineEntries)
-    .set({ encryptedBlob: ciphertext, nonce })
+    .set({ encryptedBlob: ciphertext, nonce, encryptionType: "pin", wrappedKey: null })
     .where(
       and(eq(timelineEntries.id, entryId), eq(timelineEntries.userId, userId))
     )

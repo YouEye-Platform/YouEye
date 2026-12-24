@@ -34,6 +34,8 @@ export interface SetupAppPicksState {
   confirm(): Promise<void>;
   /** Reads the list again when it could not be read (the Control Panel answers again after its restart). */
   retryList(): void;
+  /** A backup is restored instead: nothing is ticked any more, and the list is read again when it is next shown. */
+  forget(): void;
 }
 
 async function csrfToken(): Promise<string> {
@@ -60,6 +62,8 @@ export function useSetupAppPicks(active: boolean): SetupAppPicksState {
   /** A save answered 401: the setup session is gone, nothing more lands. */
   const signedOut = useRef(false);
   const loading = useRef(false);
+  /** Counts the forgets: an answer asked for before one no longer counts. */
+  const round = useRef(0);
   const unmounted = useRef(false);
   // The latest save and list read, for the timers that run them again.
   const saveAgain = useRef<() => Promise<boolean>>(async () => true);
@@ -93,9 +97,11 @@ export function useSetupAppPicks(active: boolean): SetupAppPicksState {
     if (saving.current) await saving.current;
     if (!dirty.current) return true;
     const sending = picksRef.current;
+    const asked = round.current;
     const run = (async () => {
       try {
         const response = await send('PUT', '/api/setup/app-picks', { apps: sending });
+        if (round.current !== asked) return true;
         if (response.status === 409) {
           // Passed on already, from another tab or the hand-off: nothing more to save here.
           dirty.current = false;
@@ -131,6 +137,7 @@ export function useSetupAppPicks(active: boolean): SetupAppPicksState {
   const loadList = useCallback(async (tries: number) => {
     if (loading.current || unmounted.current) return;
     loading.current = true;
+    const asked = round.current;
     let answer: PicksAnswer | null = null;
     try {
       const response = await fetch('/api/setup/app-picks', { cache: 'no-store' });
@@ -138,6 +145,7 @@ export function useSetupAppPicks(active: boolean): SetupAppPicksState {
     } catch {
       // The Control Panel is restarting: tried again below.
     }
+    if (round.current !== asked) return;
     loading.current = false;
     if (unmounted.current) return;
     if (!answer) {
@@ -180,6 +188,24 @@ export function useSetupAppPicks(active: boolean): SetupAppPicksState {
     saveTimer.current = setTimeout(() => { saveTimer.current = null; void save(); }, SAVE_AFTER_MS);
   }, [save]);
 
+  const forget = useCallback(() => {
+    round.current += 1;
+    for (const timer of [saveTimer, listTimer]) {
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = null;
+    }
+    loading.current = false;
+    dirty.current = false;
+    stored.current = false;
+    touched.current = false;
+    picksRef.current = [];
+    listRef.current = { state: 'loading' };
+    setPicks([]);
+    setList(listRef.current);
+    setConfirmed(false);
+    setAttempted(false);
+  }, []);
+
   const confirm = useCallback(async () => {
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
     if (!(await save())) throw new ConfirmPicksError(signedOut.current ? 'signedOut' : 'unanswered');
@@ -199,5 +225,5 @@ export function useSetupAppPicks(active: boolean): SetupAppPicksState {
     if (!unmounted.current) setConfirmed(true);
   }, [save, send]);
 
-  return { list, picks, confirmed, attempted, toggle, confirm, retryList };
+  return { list, picks, confirmed, attempted, toggle, confirm, retryList, forget };
 }

@@ -404,6 +404,8 @@ export interface SpineLanParent {
    */
   prefix?: number;
   detail?: string;
+  /** The wired network cards that have no link now, from 0.12.0; absent when there is none or from an older Spine. */
+  without_link?: string[];
 }
 
 /** One file of a diagnostics report, as its preview shows it (Spine `supportreport.PreviewFile`). */

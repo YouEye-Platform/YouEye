@@ -15,6 +15,14 @@ import { TimelineFeed } from "@/components/timeline/timeline-feed";
 import { hasPIN, hasActivePINSession } from "@/lib/crypto/pin-session";
 import { getTranslations } from "next-intl/server";
 import { resolveTitle } from "@youeye/branding/appearance";
+import type { Metadata } from "next";
+import { boxName } from "@youeye/branding/page-title";
+import { getSiteName } from "@/lib/site-config";
+
+/** The box's own name; on a box nobody named, what the page is. */
+export async function generateMetadata(): Promise<Metadata> {
+  return { title: boxName(await getSiteName()) || (await getTranslations("timeline"))("title") };
+}
 
 export default async function TimelinePage() {
   const session = await getSession();

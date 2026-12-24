@@ -362,6 +362,14 @@ func TestReadProxmoxGuestProgressAcceptsOnlyBoundedRecords(t *testing.T) {
 	if !ok || record.Stage != "server_interface" || record.Percent != 55 {
 		t.Fatalf("safe guest progress was rejected: ok=%v record=%+v", ok, record)
 	}
+	waiting := `{"schema":"youeye.installer.progress.v1","operation":"first-deploy","state":"waiting","stage":"network","reason":"no_internet","title":"No internet","detail":"It goes on by itself.","percent":0,"attempt":0,"updated_at":"2026-08-16T00:00:00Z"}`
+	for command := range runner.outputs {
+		runner.outputs[command] = `{"exited":1,"exitcode":0,"out-data":` + fmt.Sprintf("%q", waiting) + `}`
+	}
+	record, ok = readProxmoxGuestProgress(9002, runner)
+	if !ok || record.Title != "No internet" || terminalProxmoxGuestProgressError(9002, record) != nil {
+		t.Fatalf("a waiting box was rejected or ended the wait: ok=%v record=%+v", ok, record)
+	}
 	runner.outputs["qm guest exec 9002 --timeout 10 -- /bin/sh -c test -s /var/lib/youeye-state/first-deploy/progress.json && test $(stat -c %s /var/lib/youeye-state/first-deploy/progress.json) -le 4096 && cat /var/lib/youeye-state/first-deploy/progress.json"] =
 		`{"exited":1,"exitcode":0,"out-data":"{\"schema\":\"youeye.installer.progress.v1\",\"operation\":\"first-deploy\",\"stage\":\"unsafe stage\",\"percent\":101,\"attempt\":1}"}`
 	if _, ok := readProxmoxGuestProgress(9002, runner); ok {

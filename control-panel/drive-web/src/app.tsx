@@ -7,6 +7,7 @@ import { AppHeader, usePhoneShell } from './header';
 import { PhoneBar, type PhonePlace } from './phone';
 import { dashboardBase } from './shell-links';
 import { applyTheme } from './theme';
+import { showsDotNames } from './appfiles';
 import { ConnectDialog } from './dialogs';
 import { inLibrary, libraryFolders, placeName } from './places';
 import { Meter } from './ui';
@@ -403,7 +404,7 @@ export function App() {
     <>
       {!(editing && phone) && <AppHeader {...you} homeHref={urlOf(homeRoute)} onUnread={setUnread} onHome={() => go(homeRoute)} />}
       <input ref={setUploadPicker} type="file" multiple hidden
-        onChange={event => { if (uploadTarget) uploadFiles(event.target.files, uploadTarget.dir, uploadTarget.name, toast); event.target.value = ''; }} />
+        onChange={event => { if (uploadTarget) uploadFiles(event.target.files, uploadTarget.dir, uploadTarget.name, toast, { dots: showsDotNames(me, uploadTarget.dir) }); event.target.value = ''; }} />
       {editing ? view : <div className="drive">
         {!phone && <Sidebar me={me} route={route} go={go} onConnect={() => setConnect(true)} onDefaults={files.onDefaults} />}
         <div className="dcol">{view}</div>

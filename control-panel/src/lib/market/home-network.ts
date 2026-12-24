@@ -125,6 +125,8 @@ export interface LanParent {
   address?: string;
   gateway?: string;
   detail?: string;
+  /** The wired network cards without a link; absent when there is none (or an older Spine, which doesn't say). */
+  withoutLink?: string[];
 }
 
 const IFNAME = /^[A-Za-z0-9_.:-]{1,15}$/;
@@ -153,6 +155,8 @@ export async function readLanParent(read?: () => Promise<unknown>): Promise<LanP
     interface: iface,
     address: typeof value.address === 'string' && IPV4.test(value.address) ? value.address : undefined,
     gateway: typeof value.gateway === 'string' && IPV4.test(value.gateway) ? value.gateway : undefined,
+    ...(Array.isArray(value.without_link) && value.without_link.length > 0
+      ? { withoutLink: value.without_link.filter((name): name is string => typeof name === 'string' && IFNAME.test(name)) } : {}),
   };
 }
 
@@ -216,20 +220,27 @@ export interface HomeNetworkRepairDeps {
   log(message: string): void;
   /** Ask the app reconciler to start the app: its container on `yelan` could not start while the parent was gone. */
   startApp(appId: string): void;
+  /** Ask it to restart the app: a running container keeps its `lan0` on the old interface. */
+  restartApp(appId: string): void;
 }
 
 export type HomeNetworkRepairOutcome = 'none' | 'ok' | 'moved' | 'unavailable';
 
 /**
- * `yelan` keeps the interface it was made on (`parent`). When that interface is gone from the box (a new network
- * card, the disk moved to another machine: `enp1s0` is now `enp2s0`), Incus can start no app on the home network, so
- * this moves `yelan` to the box's wired interface (Spine), says so, and asks for a start of every app whose container
- * on `yelan` is not running (Incus's own start at boot failed). Run before each default-route sweep: at Control Panel
- * start (after a reboot), and every minute after. Changes nothing while the parent is there, or on a box where no app
- * ever joined (no `yelan`); a box with no wired interface is said once and checked again.
+ * `yelan` keeps the interface it was made on (`parent`). It moves to the box's wired interface (Spine) when
+ * - that interface is gone from the box (a new network card, the disk moved to another machine: `enp1s0` is now
+ *   `enp2s0`), where Incus can start no app on the home network; or
+ * - the box uses another wired interface and that one has no link in two checks in a row (the network cable is in
+ *   another port now). An interface that still has a link stays, and so does one that lost it for a moment.
+ * It says so, asks for a start of every app whose container on `yelan` is not running (Incus's own start at boot
+ * failed) and for a restart of the running ones. Run before each default-route sweep: at Control Panel start (after a
+ * reboot), and every minute after. Changes nothing on a box where no app ever joined (no `yelan`); a box with no wired
+ * interface is said once and checked again.
  */
 export function createHomeNetworkRepair(deps: HomeNetworkRepairDeps) {
   let unavailableSaid: string | undefined;
+  /** The interface the last check found without a link while the box used another one. */
+  let unlinked: string | undefined;
 
   async function check(): Promise<HomeNetworkRepairOutcome> {
     const path = `/1.0/networks/${LAN_NETWORK}`;
@@ -240,19 +251,23 @@ export function createHomeNetworkRepair(deps: HomeNetworkRepairDeps) {
     }
     if (current.metadata?.type !== 'macvlan' || current.metadata.config?.['user.youeye.kind'] !== LAN_NETWORK_KIND) return 'none';
     const was = current.metadata.config?.parent ?? '';
+    let present = false;
     if (IFNAME.test(was)) {
       // Incus lists the host's own interfaces as unmanaged networks: a 404 is an interface the box no longer has.
       const host = await deps.incus('GET', `/1.0/networks/${encodeURIComponent(was)}`);
-      if (host.type !== 'error') {
-        unavailableSaid = undefined;
-        return 'ok';
-      }
-      if (host.status_code !== 404 && host.error_code !== 404) {
+      if (host.type !== 'error') present = true;
+      else if (host.status_code !== 404 && host.error_code !== 404) {
         throw new Error(`the interface ${was} could not be read: ${host.error || 'Incus refused'}`);
       }
     }
     const parent = await deps.lanParent();
-    if (parent.kind !== 'wired' || !parent.interface || parent.interface === was) {
+    const elsewhere = parent.kind === 'wired' && Boolean(parent.interface) && parent.interface !== was;
+    if (present) {
+      unavailableSaid = undefined;
+      const before = unlinked;
+      unlinked = elsewhere && parent.withoutLink?.includes(was) ? was : undefined;
+      if (!unlinked || before !== was) return 'ok';
+    } else if (!elsewhere) {
       const said = `${was}\0${parent.kind}`;
       if (unavailableSaid !== said) {
         unavailableSaid = said;
@@ -263,19 +278,22 @@ export function createHomeNetworkRepair(deps: HomeNetworkRepairDeps) {
     }
     await ensureHomeNetwork(parent, deps.incus);
     unavailableSaid = undefined;
-    deps.log(`the home network moved from ${was || '(none)'}, which is gone, to the box's wired interface ${parent.interface}`);
+    unlinked = undefined;
+    deps.log(`the home network moved from ${was || '(none)'}, which ${present ? 'has no cable' : 'is gone'}, `
+      + `to the box's wired interface ${parent.interface}`);
     const list = await deps.incus<Array<{
       name: string; status?: string; config?: Record<string, string>; expanded_devices?: Record<string, Record<string, string>>;
     }>>('GET', '/1.0/instances?recursion=1');
-    const apps = new Set<string>();
+    const apps = new Map<string, boolean>();
     for (const instance of list.type === 'error' || !Array.isArray(list.metadata) ? [] : list.metadata) {
       const appId = instance.config?.['user.youeye.app_id'];
-      if (!appId || instance.status === 'Running' || !isLanNic(LAN_DEVICE, instance.expanded_devices?.[LAN_DEVICE])) continue;
-      apps.add(appId);
+      if (!appId || !isLanNic(LAN_DEVICE, instance.expanded_devices?.[LAN_DEVICE])) continue;
+      apps.set(appId, instance.status === 'Running');
     }
-    for (const appId of apps) {
-      deps.log(`${appId}: asked to start again on the home network`);
-      deps.startApp(appId);
+    for (const [appId, running] of apps) {
+      deps.log(`${appId}: asked to ${running ? 'restart' : 'start again'} on the home network`);
+      if (running) deps.restartApp(appId);
+      else deps.startApp(appId);
     }
     return 'moved';
   }

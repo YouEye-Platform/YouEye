@@ -12,7 +12,7 @@ const has = (p: string) => existsSync(join(repoRoot, p));
 test('browser tab title no longer surfaces "Control Panel"', () => {
   const l = read('src/app/layout.tsx');
   assert.doesNotMatch(l, /Control Panel`/);          // the templated title is gone
-  assert.match(l, /title: config\.site_name/);        // brand-only title
+  assert.match(l, /pageTitle\(settings\("title"\)\)/); // the box's name, or "Settings"
 });
 
 test('the three dead embeds are deleted (verified unreferenced in CP + UI)', () => {

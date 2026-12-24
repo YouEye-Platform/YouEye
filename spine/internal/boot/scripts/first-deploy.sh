@@ -24,7 +24,10 @@ install -d -m 0700 "$state_dir"
 # A re-run from the adopted Spine (see below) is the child of the run that
 # exec'd into that Spine and still holds the lock on fd 9, so it must not
 # take the lock again (flock -n would fail and end first deployment silently).
-if [ -z "${YOUEYE_FIRST_DEPLOY_ADOPTED:-}" ]; then
+# So does the run Spine starts once it has waited for the network: Spine holds
+# the lock itself (YOUEYE_FIRST_DEPLOY_LOCKED) and has checked the network
+# (YOUEYE_FIRST_DEPLOY_NETWORK_READY).
+if [ -z "${YOUEYE_FIRST_DEPLOY_ADOPTED:-}" ] && [ -z "${YOUEYE_FIRST_DEPLOY_LOCKED:-}" ]; then
     exec 9>"$lock"
     flock -n 9 || exit 0
 fi
@@ -98,7 +101,7 @@ trap on_exit EXIT
 
 write_progress network "Checking the saved network connection" 5
 current_stage=network
-$bootstrap_network
+if [ -z "${YOUEYE_FIRST_DEPLOY_NETWORK_READY:-}" ]; then $bootstrap_network; fi
 
 core_initialized=false
 if ! jq -e '.core_manifest_sha256 | type == "string" and length == 64' "$release_policy" >/dev/null 2>&1; then

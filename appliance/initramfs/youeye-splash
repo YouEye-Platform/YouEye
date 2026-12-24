@@ -1,0 +1,16 @@
+#!/bin/sh
+# Shows the still eye while the box starts: the kernel's text console has
+# cleared the boot image's picture. Without a screen there is nothing to show,
+# and nothing here may stop the start.
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+/usr/lib/youeye/youeye-splash >/dev/null 2>&1 || true
+exit 0

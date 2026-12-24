@@ -89,6 +89,11 @@ export function appOfPath(me: Me, path: string): MeApp | undefined {
   return me.apps.find(app => app.files?.folder === parts[1]);
 }
 
+/** Whether what starts with a dot is shown, and may be made, where `path` is: in an app whose files go by their names. */
+export function showsDotNames(me: Me, path: string): boolean {
+  return appOfPath(me, path)?.files?.kind === 'webdav';
+}
+
 /** The apps a person can send a file from Home to: those that take new files (an app may take deletes alone). */
 export function sendTargets(me: Me): MeApp[] {
   return me.apps_root ? me.apps.filter(app => app.files?.write && app.files.upload) : [];

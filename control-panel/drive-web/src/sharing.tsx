@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { api, type MyShare, type SharePerson, type ShareLevel, type Shares } from './api';
 import { t } from './i18n';
-import { UserRound } from './icons';
+import { TriangleAlert, UserRound } from './icons';
 import { ConfirmDialog } from './dialogs';
 import { higher, loadShares, rank, reach, shareAt } from './shares';
 import { Dialog, Initial } from './ui';
@@ -15,6 +15,14 @@ export function SharedBadge({ share, people }: { share: MyShare; people: SharePe
   const text = t('sharedToLine', { people: who.names });
   return <span className="badge small muted" title={text}><UserRound size={14} aria-hidden="true" />
     <span className="num" aria-hidden="true">{who.count}</span><span className="sr">{text}</span></span>;
+}
+
+/** On what has the name of something that was shared: it isn't, and the way to share it with the same people. */
+export function SharingEnded({ name, onAgain }: { name: string; onAgain: () => void }) {
+  const id = useId();
+  return <span className="links small ended"><span className="state"><TriangleAlert size={14} aria-hidden="true" />{t('noLongerShared')}</span>
+    <button type="button" id={id} aria-labelledby={`${id} ${id}-name`} className="lnkb lnk" onClick={onAgain}>{t('shareAgain')}</button>
+    <span id={`${id}-name`} hidden>{name}</span></span>;
 }
 
 const levels: ShareLevel[] = ['none', 'view', 'edit'];
@@ -66,7 +74,7 @@ export function StopSharingDialog({ share, people, onStopped, onClose }: { share
   );
 }
 
-/** What the dialog starts from: the item's share, or an earlier one whose item was replaced (Share it again). */
+/** What the dialog starts from: the item's share, or an earlier one whose item was replaced (Share again). */
 export interface ShareAsk { path: string; name: string; again?: MyShare }
 
 /** Share…: who at home sees an item of the person's Home, and what they may do. */

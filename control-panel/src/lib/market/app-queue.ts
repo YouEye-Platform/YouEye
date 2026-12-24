@@ -77,6 +77,8 @@ export interface AppJobInterruptedEnd {
   state: 'done' | 'failed';
   /** Plain words for the screens, as an outcome's reason or message. */
   message: string;
+  /** An update's journal operation: a client that follows the update knows the result as its own by it. */
+  operationId?: string;
 }
 
 /** How a job's run ended. `value` is for a caller in this process that awaits it (never written to disk). */
@@ -370,15 +372,17 @@ function validRecord(value: unknown): AppJobRecord | null {
 function validInterruptedEnd(value: unknown): value is AppJobInterruptedEnd {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const end = value as Partial<AppJobInterruptedEnd>;
-  return (end.state === 'done' || end.state === 'failed') && typeof end.message === 'string' && end.message.length > 0;
+  return (end.state === 'done' || end.state === 'failed') && typeof end.message === 'string' && end.message.length > 0
+    && (end.operationId === undefined || typeof end.operationId === 'string');
 }
 
 /** How a job that a stopped Control Panel left running ends: its own `ifInterrupted`, else its executor's reason. */
 function interruptedOutcome(job: AppJobRecord, executorReason: string | undefined): AppJobOutcome {
   const end = job.ifInterrupted;
-  if (end?.state === 'done') return { state: 'done', result: { success: true, message: end.message } };
+  const operation = end?.operationId ? { operationId: end.operationId } : {};
+  if (end?.state === 'done') return { state: 'done', result: { success: true, message: end.message, ...operation } };
   if (end?.state === 'failed') {
-    return { state: 'failed', reason: end.message, result: { success: false, errorCode: 'interrupted', message: end.message } };
+    return { state: 'failed', reason: end.message, result: { success: false, errorCode: 'interrupted', message: end.message, ...operation } };
   }
   const message = executorReason ?? 'The Control Panel restarted while it ran.';
   return { state: 'failed', reason: message, result: { success: false, errorCode: 'interrupted', message } };
@@ -634,11 +638,14 @@ export function enqueueAppJob(input: EnqueueAppJob): { job: AppJobView; joined: 
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(input.appId)) throw new Error('Invalid app id');
   // The box's own jobs (the night's updates, the GPU watch) never wait: with anything ahead of them, or the queue
   // paused, they are busy and their caller asks again later (in the night's window, at the watch's next look).
-  // A box that is still starting ('starting', a bounded wait for Pi-hole) does not refuse them by itself.
+  // A box that is still starting ('starting', a bounded wait for Pi-hole) does not refuse them by itself. Nor does a
+  // running job that is finished and only waits (`ifInterrupted` is 'done': an update until its app answers, at most
+  // two minutes): its caller already has its result and may ask for the next app, which goes right after it.
   const paused = current.blockedBy !== null && current.blockedBy !== 'starting';
+  const working = current.running !== null && current.jobs.get(current.running)?.ifInterrupted?.state !== 'done';
   if (input.origin === 'background'
-    && (current.running || waitingJobs().length || paused || deps().backupRunning() || deps().addressChanging())) {
-    throw backgroundBusy(current.running ? 'another install or update runs' : waitingJobs().length
+    && (working || waitingJobs().length || paused || deps().backupRunning() || deps().addressChanging())) {
+    throw backgroundBusy(working ? 'another install or update runs' : waitingJobs().length
       ? 'installs or updates wait their turn'
       : 'the queue waits for a backup, a restore, the System update or the box\'s address change');
   }

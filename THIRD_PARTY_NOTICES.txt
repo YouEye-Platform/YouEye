@@ -18857,11 +18857,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 onboarding-ibm-plex
 Kind: webfonts
-Paths: control-panel/public/onboarding-fonts, ui/public/onboarding-fonts, ui/public/fonts/plex, installer/internal/installer/web/fonts
+Paths: control-panel/public/onboarding-fonts, ui/public/onboarding-fonts, ui/public/fonts/plex, installer/internal/installer/web/fonts, installer/internal/boxscreen/fonts
 Upstream: https://github.com/IBM/plex
 Version: 71f558992315a12ca1f06a2215d57962a1992162
 License: OFL-1.1
-Review status: unmodified complete WOFF2 distributions and SHA-256 inventory retained beside assets
+Review status: unmodified complete WOFF2 and TTF distributions and SHA-256 inventory retained beside assets
 
 Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
 

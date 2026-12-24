@@ -6,21 +6,21 @@
  */
 
 import type { MetadataRoute } from "next";
+import { getTranslations } from "next-intl/server";
+import { boxName } from "@youeye/branding/page-title";
 import { getSiteConfig } from "@/lib/site-config";
 
-export default async function manifest(): Promise<MetadataRoute.Manifest> {
-  let siteName = "YouEye";
+// Read at every request: the household names its box long after the image is built.
+export const dynamic = "force-dynamic";
 
-  try {
-    const config = await getSiteConfig();
-    siteName = config.site_name || "YouEye";
-  } catch {
-    // Spine may not be ready — use defaults
-  }
+export default async function manifest(): Promise<MetadataRoute.Manifest> {
+  // A box nobody named: the app says what it is.
+  const box = boxName((await getSiteConfig()).site_name);
+  const settings = (await getTranslations("settings"))("title");
 
   return {
-    name: `${siteName} Control Panel`,
-    short_name: `${siteName} Control`,
+    name: box ? `${box} Control Panel` : settings,
+    short_name: box ? `${box} Control` : settings,
     description: "Manage your self-hosted infrastructure",
     start_url: "/",
     display: "standalone",

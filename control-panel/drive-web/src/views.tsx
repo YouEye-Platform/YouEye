@@ -6,7 +6,7 @@ import {
   AppIcon, AppWindow, ChevronDown, ChevronRight, ChevronUp, Copy, Download, Ellipsis, FolderInput, FolderOpen, FolderPlus,
   KindIcon, Laptop, Pencil, RotateCcw, Search, Settings, Store, Trash2, Upload, Camera, Users, ExternalLink, Eye, History, House, PlaceIcon, Send, TriangleAlert, UserRoundPlus,
 } from './icons';
-import { appAbilities, appKindText, appOfPath, appsRoot, sendTargets, stateNote, stateOf } from './appfiles';
+import { appAbilities, appKindText, appOfPath, appsRoot, sendTargets, showsDotNames, stateNote, stateOf } from './appfiles';
 import { LayoutGrid, List, Star } from 'lucide-react';
 import { useItemActions, type Ask } from './actions';
 import { SearchResults } from './results';
@@ -19,12 +19,12 @@ import { TilePicture } from './tiles';
 import { Initial, Menu, type MenuItem } from './ui';
 import { ConfirmDialog, NameDialog, OlderVersionsDialog, PickFolderDialog, restoredText } from './dialogs';
 import { folderRules, keepsVersions, libraryPlaces, OLDER_DAYS, placeName } from './places';
-import { loadShares, shareAt, useShares } from './shares';
-import { ShareDialog, SharedBadge } from './sharing';
+import { endedAt, loadShares, shareAt, useShares } from './shares';
+import { ShareDialog, SharedBadge, SharingEnded } from './sharing';
 import { errorText } from './errors';
 import { openersOf, startingApp } from './openwith';
 import { openerNote } from './opendialogs';
-import { droppedFiles, droppedFlat, enqueue } from './upload';
+import { droppedFiles, droppedFlat, enqueue, hiddenName } from './upload';
 
 /** A place in Drive. `select` (from Recent's "Show in folder") is a file to show selected in its folder. */
 export type Route =
@@ -109,17 +109,18 @@ export function itemCount(entry: Entry) {
   return count >= 10000 ? t('itemsMany', { count: 10000 }) : t('items', { count });
 }
 
-/** Upload files into a folder (`dir`, called `dirName` in the progress): names that start with a dot are refused.
- * `folders` are the names of folders left out of it, where only files can go. */
-export function uploadFiles(files: FileList | File[] | null, dir: string, dirName: string, toast: ViewProps['toast'], folders: string[] = []) {
+/** Upload files into a folder (`dir`, called `dirName` in the progress), without those Drive's lists hide.
+ * `folders` are the names of folders left out of it, where only files can go. `dots`: the folder shows such names. */
+export function uploadFiles(files: FileList | File[] | null, dir: string, dirName: string, toast: ViewProps['toast'],
+  { folders = [], dots = false }: { folders?: string[]; dots?: boolean } = {}) {
   const all = [...files ?? []];
-  const left = [hiddenText(all.filter(file => file.name.startsWith('.')).map(file => file.name)),
+  const left = [hiddenText(all.filter(file => hiddenName(file.name, dots)).map(file => file.name)),
     folders.length === 1 ? t('folderLeftOne', { name: folders[0] }) : folders.length ? t('folderLeftMany', { count: folders.length }) : ''];
   if (left.some(Boolean)) toast(left.filter(Boolean).join(' '));
-  enqueue(all.filter(file => !file.name.startsWith('.')).map(file => ({ file, dir, dirName })));
+  enqueue(all.filter(file => !hiddenName(file.name, dots)).map(file => ({ file, dir, dirName })));
 }
 
-// A name that starts with a dot is hidden in Drive's lists, so it is not uploaded: people would never see it.
+// What Drive's lists hide (a name that starts with a dot, a computer's own file) is not uploaded: people would never see it.
 function hiddenText(names: string[]) {
   if (!names.length) return '';
   return names.length === 1 ? t('hiddenOne', { name: names[0] }) : t('hiddenMany', { count: names.length });
@@ -295,6 +296,8 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
   const app = inApps ? appOfPath(me, path) : undefined;
   // An app's folder that can't be read yet (no key, a key to add, a refused key, not answering): its state, no search.
   const appStuck = !!(error && app && stateOf(errorCode));
+  // In an app whose files go by their names, one that starts with a dot is shown like any other.
+  const dots = showsDotNames(me, path);
   const can = appAbilities(appPlace);
   const rules = folderRules(place, path, write);
   const canUpload = inApps ? can.upload : rules.change;
@@ -350,7 +353,7 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
   const shown = useMemo(() => matching(sorted(listing ?? [], sort), query), [listing, sort, query]);
 
   const upload = (files: FileList | File[] | null) => {
-    if (canUpload) uploadFiles(files, path, folderName, toast);
+    if (canUpload) uploadFiles(files, path, folderName, toast, { dots });
   };
   const mkdirQuiet = async (folder: string) => {
     try { await api.mkdir(folder); } catch (err) { if (!(err instanceof DriveError && err.code === 'exists')) throw err; }
@@ -363,10 +366,10 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
     // A folder made from an app's lists takes files, not folders: those are left out, and said so.
     if (!canMkdir) {
       const { files, folders } = droppedFlat(event.dataTransfer.items);
-      return uploadFiles(files, path, folderName, toast, folders);
+      return uploadFiles(files, path, folderName, toast, { folders, dots });
     }
     try {
-      const { files: found, hidden } = await droppedFiles(event.dataTransfer.items, path, mkdirQuiet);
+      const { files: found, hidden } = await droppedFiles(event.dataTransfer.items, path, mkdirQuiet, dots);
       if (hidden.length) toast(hiddenText(hidden));
       enqueue(found.map(({ file, dir }) => ({ file, dir, dirName: dir === path ? folderName : baseName(dir) || folderName })));
       if (!found.length) void load();
@@ -457,6 +460,11 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
     const share = inHome ? shareAt(shares, joinPath(path, entry.name)) : undefined;
     return <>{share && shares && <SharedBadge share={share} people={shares.people} />}{starred(entry) && !(grid && !everywhere) && <StarMark />}</>;
   };
+  // Not in the row's button: it holds one of its own.
+  const ended = (entry: Entry) => {
+    const share = inHome ? endedAt(shares, joinPath(path, entry.name)) : undefined;
+    return share && <SharingEnded name={entry.name} onAgain={() => actions.shareAgain(itemOf(entry), share)} />;
+  };
   const placeNote = withMe ? <SharedNote owner={sharedItem?.owner.name} viewOnly={rules.refusal === 'view_only'} /> : place && !inApps && place.kind !== 'home' ? <PlaceNote place={place} viewOnly={rules.refusal === 'view_only'} /> : null;
 
   // The phone's More: what the folder takes; Upload is the phone bar's. Connect your computer: from Home, the folder it
@@ -492,6 +500,7 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
                   {about(entry) && <span className="small muted">{about(entry)}</span>}
                 </span>
               </button>
+              {ended(entry)}
               {canStar && stars.button(joinPath(path, entry.name))}
               <button type="button" className="ib" aria-label={t('actions', { name: entry.name })} aria-haspopup="menu"
                 onClick={event => { files.look(); setMenu({ anchor: event.currentTarget, entry }); }}><Ellipsis size={18} /></button>
@@ -501,13 +510,16 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
           <ul className="prows">
             {shown.map(entry => (
               <li key={entry.name} data-entry={entry.name} className={selected === entry.name ? 'sel' : ''}>
-                <button type="button" className="prow-main" onClick={event => openOnce(event, entry)}>
-                  <KindIcon kind={kindOf(entry.name, entry.dir)} size={22} />
-                  <span className="grow"><span className="nmr"><span className="nm">{entry.name}</span>{badge(entry)}</span>
-                    {about(entry) && <span className="small muted">{about(entry)}</span>}
-                    <span className="small muted">{entry.dir ? (inApps ? '' : itemCount(entry)) : [when(entry.taken ?? entry.modified), entry.size >= 0 ? bytes(entry.size) : ''].filter(Boolean).join(', ')}</span></span>
-                  {entry.dir && <ChevronRight size={18} className="muted" aria-hidden="true" />}
-                </button>
+                <div className="grow prow-stack">
+                  <button type="button" className="prow-main" onClick={event => openOnce(event, entry)}>
+                    <KindIcon kind={kindOf(entry.name, entry.dir)} size={22} />
+                    <span className="grow"><span className="nmr"><span className="nm">{entry.name}</span>{badge(entry)}</span>
+                      {about(entry) && <span className="small muted">{about(entry)}</span>}
+                      <span className="small muted">{entry.dir ? (inApps ? '' : itemCount(entry)) : [when(entry.taken ?? entry.modified), entry.size >= 0 ? bytes(entry.size) : ''].filter(Boolean).join(', ')}</span></span>
+                    {entry.dir && <ChevronRight size={18} className="muted" aria-hidden="true" />}
+                  </button>
+                  {ended(entry)}
+                </div>
                 <button type="button" className="ib" aria-label={t('actions', { name: entry.name })} aria-haspopup="menu"
                   onClick={event => { files.look(); setMenu({ anchor: event.currentTarget, entry }); }}><Ellipsis size={18} /></button>
               </li>
@@ -522,9 +534,9 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
             <tbody>
               {shown.map(entry => (
                 <tr key={entry.name} data-entry={entry.name} className={menu?.entry === entry || selected === entry.name ? 'sel' : ''}>
-                  <td><button type="button" className="fn" onClick={event => openOnce(event, entry)}>
+                  <td><span className="nmw"><button type="button" className="fn" onClick={event => openOnce(event, entry)}>
                     <KindIcon kind={kindOf(entry.name, entry.dir)} /><span className="nmw"><span className="nmr"><span className="nm">{entry.name}</span>{badge(entry)}</span>
-                      {about(entry) && <span className="small muted">{about(entry)}</span>}</span></button></td>
+                      {about(entry) && <span className="small muted">{about(entry)}</span>}</span></button>{ended(entry)}</span></td>
                   <td className="muted c-when">{inApps && entry.dir ? '' : when(entry.taken ?? entry.modified)}</td>
                   <td className="r muted num c-size">{entry.dir ? (inApps ? '' : itemCount(entry)) : entry.size >= 0 ? bytes(entry.size) : ''}</td>
                   <td className="act"><button type="button" className={`ib${menu?.entry === entry ? ' on' : ''}`}
@@ -592,6 +604,7 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
       {app && appPlace?.more && !error && (
         <p className="small muted foot">{t('appMore', { app: app.name })}{app.url && <> <a className="lnk" href={app.url}>{t('openIn', { app: app.name })}</a></>}</p>
       )}
+      {app && appPlace?.unread && !error && <p className="small muted foot">{t('appUnread', { app: app.name })}</p>}
       {!everywhere && viewer.viewer}
       {phone && !everywhere && parts.length === 1 && place?.kind === 'home' && (
         <a className="trash-link small" href="/trash" onClick={event => { event.preventDefault(); go({ view: 'trash' }); }}>
@@ -613,7 +626,7 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
         </div>
       )}
       {dialog?.kind === 'mkdir' && (
-        <NameDialog title={t('newFolder')} label={t('folderName')} action={t('create')} onClose={() => setDialog(null)}
+        <NameDialog title={t('newFolder')} label={t('folderName')} dots={dots} action={t('create')} onClose={() => setDialog(null)}
           onSave={async name => { await api.mkdir(joinPath(path, name)); await load(); }} />
       )}
       {actions.dialog}

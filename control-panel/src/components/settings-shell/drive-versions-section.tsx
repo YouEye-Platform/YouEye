@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Switch } from "@/components/ui/switch";
+import { refusalReason } from "@/lib/drive/refusals";
 
 /** GET /settings/api/drive's `versions` (lib/drive/service.ts DriveVersionsOverview). */
 export interface DriveVersionsOverview {
@@ -35,6 +36,7 @@ export function DriveVersionsSection({ versions, nameOf, format, change, onChang
   onChanged: (notice: string) => Promise<void>;
 }) {
   const t = useTranslations("driveAdmin.versions");
+  const why = useTranslations("driveRefusals");
   const locale = useLocale();
   const [saving, setSaving] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -46,7 +48,7 @@ export function DriveVersionsSection({ versions, nameOf, format, change, onChang
       await change(body);
       await onChanged(on ? t("turnedOn", { name }) : t("turnedOff", { name }));
     } catch (failure) {
-      const reason = failure instanceof Error && failure.message && !/^\d+$/.test(failure.message) ? failure.message : "";
+      const reason = refusalReason(failure, why);
       setError(reason ? t("failedReason", { name, reason }) : t("failed", { name }));
     } finally {
       setSaving(null);

@@ -153,6 +153,8 @@ type Status struct {
 	ResetPending bool `json:"owner_reset_pending"`
 	// ScreenOffAfterMinutes is the box's screen setting in force (0 = never).
 	ScreenOffAfterMinutes int `json:"screen_off_after_minutes"`
+	// TextScreen: the screen shows the plain text console.
+	TextScreen bool `json:"text_screen"`
 }
 
 type AccountStatus struct {
@@ -172,7 +174,7 @@ func (m *Manager) Status() (Status, error) {
 		return Status{}, err
 	}
 	status := Status{Accounts: []AccountStatus{}, RootPasswordSet: ValidHash(record.RootPasswordHash), PasswordSSH: record.PasswordSSH, Claimed: record.Claimed,
-		ScreenOffAfterMinutes: record.ScreenOffAfter()}
+		ScreenOffAfterMinutes: record.ScreenOffAfter(), TextScreen: record.TextScreen}
 	if record.PasswordSSH {
 		status.SSHScope = m.Subnet()
 	}

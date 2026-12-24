@@ -12,8 +12,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { DriveError, type Entry, type Me, type MyShare, type Place, type SharedItem, type Shares, type TrashItem } from '../drive-web/src/api';
 import { codeText, errorText } from '../drive-web/src/errors';
 import { catalogs } from '../drive-web/src/i18n';
-import { higher, keepShares, shareAt } from '../drive-web/src/shares';
-import { ShareForm, SharedBadge, StopSharingDialog } from '../drive-web/src/sharing';
+import { endedAt, endedCount, higher, keepShares, shareAt } from '../drive-web/src/shares';
+import { ShareForm, SharedBadge, SharingEnded, StopSharingDialog } from '../drive-web/src/sharing';
 import { folderMenu, FolderView, SharedNote, whoDeleted, type ViewProps } from '../drive-web/src/views';
 import { SharedView, sharedMenu, type SharedTab } from '../drive-web/src/with-me';
 
@@ -85,7 +85,7 @@ test('a shared item starts from what it is; nobody is shown with less than every
   assert.deepEqual(levels(html).slice(1), [['T Tom', 'Can edit', ['No access']], ['M Mia', 'View', ['No access']], ['L Leo', 'View', ['No access']]]);
   assert.match(html, /Stop sharing<\/button>.*Cancel<\/button>.*<button type="button" class="btn primary">Save<\/button>/);
   assert.deepEqual([higher('view', 'edit'), higher('edit', 'view'), higher(undefined, 'none'), higher('none', 'view')], ['edit', 'edit', 'none', 'view']);
-  // Share it again: a new share, with who had the old one.
+  // Share again: a new share, with who had the old one.
   const again = form('/home/Recipes.txt', shares, shares.mine[3]);
   assert.deepEqual(levels(again).map(entry => entry[1]), ['No access', 'View', 'No access', 'No access']);
   assert.doesNotMatch(again, /Stop sharing/);
@@ -128,16 +128,33 @@ test('By me: with whom, and what is wrong when nobody can open it, with the way 
     const html = view('by-me', phone);
     assert.match(words(row(html, 'Trip')), /Tom: can edit Mia: view/);
     assert.match(words(row(html, 'Budget.ods')), /Everyone at home: view Tom: can edit/);
-    assert.doesNotMatch(row(html, 'Trip'), /Stop sharing|Share it again/);
+    assert.doesNotMatch(row(html, 'Trip'), /Stop sharing|Share again/);
     const found = (name: string) => words(row(html, name));
     assert.match(found('Letter.docx'), /Moved out of your Home or deleted/);
     assert.match(found('Recipes.txt'), /Something else has this name now/);
     assert.match(found('Plans'), /There is a copy of it/);
     assert.match(found('Scans'), /Unavailable/);
     for (const name of ['Letter.docx', 'Recipes.txt', 'Plans', 'Scans']) assert.match(found(name), /Stop sharing/, name);
-    for (const name of ['Recipes.txt', 'Plans']) assert.match(found(name), /Share it again/, name);
-    for (const name of ['Letter.docx', 'Scans']) assert.doesNotMatch(found(name), /Share it again/, name);
+    for (const name of ['Recipes.txt', 'Plans']) assert.match(found(name), /Share again/, name);
+    for (const name of ['Letter.docx', 'Scans']) assert.doesNotMatch(found(name), /Share again/, name);
   }
+});
+
+test('something else has a shared thing\'s name: it is no longer shared, until it is shared again or stopped', () => {
+  // Replaced; only gone; served; and replaced but shared again since (its old share not stopped yet).
+  assert.equal(endedAt(shares, '/home/Recipes.txt')?.id, 'a4');
+  for (const name of ['Letter.docx', 'Trip', 'Plans', 'Scans', 'New.txt']) assert.equal(endedAt(shares, `/home/${name}`), undefined, name);
+  assert.equal(endedAt({ ...shares, mine: [...shares.mine, mine('a9', 'Recipes.txt')] }, '/home/Recipes.txt'), undefined);
+  assert.equal(endedAt(null, '/home/Recipes.txt'), undefined);
+  const line = renderToStaticMarkup(h(SharingEnded, { name: 'Recipes.txt', onAgain: () => {} }));
+  // Several such lines in one list: each button is called by its file.
+  assert.match(line, /<button[^>]* id="([^"]+)" aria-labelledby="\1 \1-name"[^>]*>Share again<\/button><span id="\1-name" hidden="">Recipes\.txt</);
+  // By me counts those whose item isn't found, replaced or not; with none, no count.
+  assert.deepEqual([endedCount(shares), endedCount(null)], [2, 0]);
+  for (const tab of ['with-me', 'by-me'] as const) assert.match(words(view(tab)), /With me By me 2 2 no longer shared/);
+  keepShares({ ...shares, mine: shares.mine.filter(share => share.state !== 'not_found') });
+  assert.match(view('by-me'), />By me<\/button>/);
+  assert.doesNotMatch(view('by-me'), /no longer shared/);
 });
 
 test('nothing shared: said plainly, with how to share from Home', () => {
@@ -208,7 +225,7 @@ test('sharing\'s words are there in every language', () => {
   const same = new Set(['peopleView', 'peopleEdit']);
   for (const [language, catalog] of Object.entries(catalogs)) {
     for (const key of ['withMe', 'withMeTab', 'byMeTab', 'withMeNone', 'byMeNone', 'shareHow', 'shareWith', 'everyone', 'noAccess', 'canEdit',
-      'stopSharing', 'stopSharingConfirm', 'shareNotFound', 'shareReplaced', 'shareTwice', 'shareAgain', 'replaceFile', 'replaceConfirm', 'deletedBy', 'peopleView', 'peopleEdit']) {
+      'stopSharing', 'stopSharingConfirm', 'shareNotFound', 'shareReplaced', 'shareTwice', 'shareAgain', 'noLongerShared', 'replaceFile', 'replaceConfirm', 'deletedBy', 'peopleView', 'peopleEdit']) {
       const text = catalog[key];
       assert.ok(typeof text === 'string' && text, `${language}: ${key}`);
       if (language !== 'en') assert.notEqual(text, catalogs.en[key], `${language}: ${key}`);

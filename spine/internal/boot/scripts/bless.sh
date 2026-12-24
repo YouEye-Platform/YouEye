@@ -5,6 +5,7 @@ efivars=${YOUEYE_EFIVARS_DIR:-/sys/firmware/efi/efivars}
 state_dir=${YOUEYE_STATE_DIR:-/var/lib/youeye-state/boot}
 youeye_bin=${YOUEYE_BIN:-/usr/local/bin/youeye}
 bless_boot_bin=${YOUEYE_BLESS_BOOT_BIN:-/usr/lib/systemd/systemd-bless-boot}
+bootctl_bin=${YOUEYE_BOOTCTL_BIN:-bootctl}
 boot_id_file=${YOUEYE_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
 first_deploy_complete=${YOUEYE_FIRST_DEPLOY_COMPLETE:-/var/lib/youeye-state/first-deploy/complete}
 reboot_bin=${YOUEYE_REBOOT_BIN:-systemctl}
@@ -108,6 +109,18 @@ write_boot_record() {
     sync -f "$state_dir"
 }
 
+# A box that has started well once no longer shows the start menu: holding Space
+# while it starts opens it. Until then the menu of loader.conf shows, unless an
+# earlier installation on this machine has hidden it: the firmware keeps that.
+# A timeout somebody set (bootctl set-timeout) stays theirs.
+# Nothing here may fail the bless.
+hide_boot_menu() {
+	[ -z "$(find "$efivars" -maxdepth 1 -name 'LoaderConfigTimeout-*' -print -quit 2>/dev/null || true)" ] || return 0
+	"$bootctl_bin" set-timeout menu-hidden ||
+		printf 'The start menu could not be hidden; it still shows for a few seconds.\n' >&2
+	return 0
+}
+
 finish_blessing() {
 	"$youeye_bin" appliance commit-healthy-slot
 	"$youeye_bin" update system mark-healthy --json > "$update_reconcile.tmp"
@@ -117,6 +130,7 @@ finish_blessing() {
     write_boot_record "$record" healthy
 	rm -f "$pending" "$update_health_wait"
     sync -f "$state_dir"
+	hide_boot_menu
 }
 
 install -d -m 0700 "$state_dir"

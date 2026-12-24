@@ -129,14 +129,14 @@ Intel CPU (`amd64-microcode`, `intel-microcode`; the initrd starts with it, and 
 both), device firmware under `/usr/lib/firmware` (`firmware-amd-graphics`, `firmware-intel-graphics`,
 `firmware-misc-nonfree`, `firmware-realtek`, `firmware-bnx2`, `firmware-bnx2x`, `wireless-regdb`) and
 `/etc/locale.conf` with `LANG=C.UTF-8` (`/etc/default/locale`, which pam_env reads at login, links to it). The installed image omits NVIDIA GPU firmware.
-The development ISO and System include the Wi-Fi and Bluetooth firmware for radios with in-kernel drivers:
+The ISO and System include the Wi-Fi and Bluetooth firmware for radios with in-kernel drivers:
 `firmware-iwlwifi` (Intel), `firmware-realtek`, `firmware-mediatek`, `firmware-atheros` (Qualcomm Atheros and
 Killer), `firmware-ath9k-htc` and `firmware-carl9170` (Atheros USB sticks), `firmware-brcm80211` (Broadcom),
 `firmware-libertas` (Marvell) and `firmware-ti-connectivity` (TI). Any adapter the kernel shows as wireless is
 offered; the build refuses a System without one of each package's driver files. Firmware for chips found only on
 routers and ARM boards is left out of both, and the installer's live system also leaves out Bluetooth firmware,
 which keeps the ISO under the 2 GiB a release file may have. The interactive ISO and System use wpa_supplicant for association and systemd-networkd for
-IPv4 DHCP. Stable and unattended installations require Ethernet. GPU drivers load from the System root. Apps whose manifest asks (`gpu:`) get the render node of the box's AMD or Intel GPU, never more
+IPv4 DHCP. Unattended installations require Ethernet. GPU drivers load from the System root. Apps whose manifest asks (`gpu:`) get the render node of the box's AMD or Intel GPU, never more
 of `/dev/dri` ([app-manifest.md](app-manifest.md#the-gpu-gpu)).
 
 **State.** The initramfs mounts it and bind-mounts these into the read-only root
@@ -148,10 +148,10 @@ do). `/etc/shadow` is not kept: at every boot Spine builds it (with `passwd`, `g
 
 | Path under `/var/lib/youeye-state/` | What |
 |---|---|
-| `bootstrap/release-policy.json`, `bootstrap/core-release.json` | the box's repository and channel, and the release it was installed from |
-| `bootstrap/network-profile.json`, `bootstrap/console-access.json` | install-time network; admins' console accounts, root password, password SSH |
+| `bootstrap/release-policy.json`, `bootstrap/core-release.json` | the box's repository and channel, and the release it was installed from (chosen by the installer, or by the first start when the ISO's own screens were used) |
+| `bootstrap/network-profile.json`, `bootstrap/wired-any-port`, `bootstrap/console-access.json` | install-time network; whether the box follows the cable from port to port; admins' console accounts, root password, password SSH |
 | `spine/` | the selected Spine per slot (`selection.json` and the binaries) |
-| `first-deploy/` | first-deployment progress, health and the `complete` marker |
+| `first-deploy/` | first-deployment progress, health, the `complete` marker, and `image.json` when the first start wrote a newer image than the ISO's |
 | `core-update/` | the System update journal, receipt, frozen targets and version floor |
 | `boot/` | the last boot blessing |
 | `recovery/` | a queued Recovery reset |
@@ -284,9 +284,10 @@ health check. While Spine can't tell the box's address, the guard's repair of a 
 the sweep replaces the route. The egress ACL is not on `lan0`; on the home network the app reaches what any device in
 the house reaches (its settings show "On your home network" instead of the reach switch). The app update check accepts exactly this NIC (on a `home-network` network, on the primary
 container, with the recorded MAC) and refuses any other `lan0`. `yelan` keeps the interface it was made on; when
-that interface is gone (a new network card, the disk in another machine), the route watch moves `yelan` to Spine's
-wired interface before its next sweep (at Control Panel start, then every minute), logs it, and asks the app
-reconciler to start the apps whose start failed meanwhile. See
+that interface is gone (a new network card, the disk in another machine), or the box uses another wired port and the
+old one has had no link for two checks (the cable was moved; `without_link` in Spine's answer), the route watch moves
+`yelan` to Spine's wired interface before its next sweep (at Control Panel start, then every minute), logs it, and asks
+the app reconciler to start the apps whose start failed meanwhile and to restart the running ones. See
 [app-manifest.md](app-manifest.md#the-home-network-and-usb-devices).
 
 **USB devices (0.6.21).** Spine lists the host's USB devices with their serial ports

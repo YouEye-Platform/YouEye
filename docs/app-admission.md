@@ -19,6 +19,9 @@ owner-only. The creation is audited as `install_baseline` with its mode
 verified installer becomes the application owner; unattended installs resolve
 the explicit appliance owner. An administrator may change it to all active
 household users, selected users or selected groups. The active application owner is included in every mode.
+An owner whose account is turned off or removed is let in nowhere, and stays the owner until an administrator chooses
+another: everything else about who may enter can still be changed, the app closed included. Settings lists them as
+deactivated. A new owner must be an active user.
 An empty selection admits only that owner. Administrative status alone does
 not admit a user to an application.
 

@@ -70,8 +70,17 @@ that keeps the name is its own as before.
 - `resolveTitle` is used by the dashboard, Timeline, Notifications and the header APIs, including the Settings
   bridge. Personal changes never change the shared branding or another account.
 
+### The box's screen
+
+The monitor on the box shows the server's logo too, also while the dashboard is down. It can't draw the SVG itself, so
+the dashboard makes a picture (`ui/src/lib/screen-logo.ts`): `branding/screen-logo.png` in its data folder, transparent,
+at most 2400×1000, in the dark colours, with the sticker above it only when "Show sticker beside the title" is on. It is written
+after every save that changes the branding and once at the dashboard's start. An old CSS-only style or a failed render
+removes it, and the screen then shows the server's name in plain letters. Neither fails the save.
+
 ## Where titles appear
 
+- The box's own screen shows the server's logo above its address ([install.md](install.md#the-boxs-screen-tty1)).
 - The dashboard and Settings previews render the saved vector design.
 - YouEye ID's sign-in page uses the same renderer and local fonts, with escaped plain text if the artwork is
   missing.
@@ -84,6 +93,23 @@ that keeps the name is its own as before.
 After a confirmed save or reset, open title views in the same document and in other tabs of the same origin
 re-read their title (the notice carries no data; each view reads through its own authenticated API, no-store).
 Focus, visibility and history navigation also refresh it. Failed saves announce nothing. No reload is needed.
+
+### The box's name in titles
+
+Setup stores `YouEye` as the server's name when nobody picks one. A title never presents that as the box's own name:
+`boxName` (`@youeye/branding/page-title`) answers `""` for it, in any case, and `headerTitle` puts what the page is
+("Home", "Settings", "Market", in the person's language) in the header instead. Tab titles, the web app
+manifests, the sign-in card and the address page of phone apps follow the same rule. New titles use these two, never
+`site_name || "YouEye"`. The product's name stays where the product is meant: setup, About, YouEye
+ID and YouEye AI. The home page's title widget is a picture of the stored name rather than a page title, so it shows
+`YouEye` until the household picks a name.
+
+### Readable on the page
+
+A title that is not a Studio design has one colour or gradient for light and dark. Where it sits straight on the page
+(`SiteName`'s `onPage`: the headers of the dashboard and Settings), `pageTitleInk` (`@youeye/branding/title-ink`) checks it
+against the page's background in both. Where the contrast is under 3:1, it takes the header's text colour on that side
+and keeps its own on the other; an outline changes with the letters. Title Studio designs bring a light and a dark artwork and are left alone.
 
 ## Editor behaviour
 

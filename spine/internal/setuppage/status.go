@@ -11,9 +11,12 @@ import (
 
 // Status is GET /api/preparing.
 type Status struct {
-	State       string   `json:"state"` // running | retrying | restarting | needs_attention | complete
-	Stage       string   `json:"stage"`
-	Detail      string   `json:"detail"`
+	State  string `json:"state"` // running | waiting | retrying | restarting | needs_attention | complete
+	Stage  string `json:"stage"`
+	Detail string `json:"detail"`
+	// Title goes with Detail where the first start has its own words: what it
+	// waits for, or why it stopped.
+	Title       string   `json:"title,omitempty"`
 	Percent     int      `json:"percent"`
 	Attempt     int      `json:"attempt"`
 	MaxAttempts int      `json:"max_attempts"`
@@ -51,6 +54,7 @@ func ReadStatus(stateRoot string, journal []string) Status {
 	var progress struct {
 		State     string `json:"state"`
 		Stage     string `json:"stage"`
+		Title     string `json:"title"`
 		Detail    string `json:"detail"`
 		Percent   int    `json:"percent"`
 		Attempt   int    `json:"attempt"`
@@ -58,14 +62,15 @@ func ReadStatus(stateRoot string, journal []string) Status {
 	}
 	if readJSON(filepath.Join(stateRoot, "first-deploy/progress.json"), &progress) {
 		status.Stage = cleanText(progress.Stage, 48)
-		status.Detail = cleanText(progress.Detail, 200)
+		status.Title = cleanText(progress.Title, 60)
+		status.Detail = cleanText(progress.Detail, 300)
 		status.Attempt = progress.Attempt
 		status.UpdatedAt = cleanText(progress.UpdatedAt, 40)
 		if progress.Percent >= 0 && progress.Percent <= 100 {
 			status.Percent = progress.Percent
 		}
 		switch progress.State {
-		case "retrying", "needs_attention", "complete":
+		case "waiting", "retrying", "needs_attention", "complete":
 			status.State = progress.State
 		}
 		switch status.Stage {

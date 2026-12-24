@@ -145,6 +145,13 @@ func installCoreCommands(parent *cobra.Command) {
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
 	}}
+	parent.AddCommand(&cobra.Command{Use: "select", Hidden: true, Args: cobra.NoArgs, Short: "Choose the release of a box installed without one", RunE: func(cmd *cobra.Command, _ []string) error {
+		result, err := systemupdate.InstalledFirstChoice().Select(cmd.Context())
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+	}})
 	child.Flags().StringVar(&request, "request", "", "exact core request")
 	child.Flags().StringVar(&action, "action", "", "exact retained action")
 	child.Flags().StringVar(&digest, "manifest-sha256", "", "exact retained manifest digest")

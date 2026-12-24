@@ -5,7 +5,7 @@ const known = new Set([
   'not_found', 'exists', 'bad_name', 'top', 'full', 'forbidden', 'into_itself', 'csrf', 'busy', 'network', 'identity_down', 'star_limit',
   // An app's own files (the apps folder).
   'read_only', 'cross_app', 'app_folder', 'app_refused_file', 'app_failed', 'app_no_key', 'app_add_key', 'app_refused',
-  'app_busy', 'app_unreachable', 'app_gone', 'app_unsure', 'app_too_many', 'no_home',
+  'app_busy', 'app_unreachable', 'app_gone', 'app_unsure', 'app_too_many', 'app_no_size', 'app_unread', 'in_use', 'no_home',
   'storage_missing',
   // The Library: a folder to look in, and one whose files go in the folders it holds.
   'view_only', 'pick_folder',

@@ -49,15 +49,26 @@ write_status() {
 remove_runtime() {
 	rm -rf "$runtime_root"
 	rm -f \
+		"$systemd_root/youeye-screen.service.d/90-youeye-development-overlay.conf" \
 		"$systemd_root/youeye-console-status.service.d/90-youeye-development-overlay.conf" \
 		"$systemd_root/youeye-console-serial.service.d/90-youeye-development-overlay.conf"
 	for directory in \
+		"$systemd_root/youeye-screen.service.d" \
 		"$systemd_root/youeye-console-status.service.d" \
 		"$systemd_root/youeye-console-serial.service.d"; do
 		rmdir "$directory" 2>/dev/null || true
 	done
 	if [ "$no_systemctl" != true ]; then
 		systemctl daemon-reload
+	fi
+}
+
+# The box's screen starts before this script has written its drop-in, so it runs
+# the image's program by now (or the overlay's, when that goes). A screen that is
+# off stays off.
+restart_screen() {
+	if [ "$no_systemctl" != true ]; then
+		systemctl try-restart --no-block youeye-screen.service || true
 	fi
 }
 
@@ -96,6 +107,7 @@ deactivate() {
 		rm -rf "$state_root/artifacts/$expected/runtime" "$state_root/artifacts/$expected/.runtime-next"
 	fi
 	write_status inactive operator-deactivated "$expected"
+	restart_screen
 }
 
 activate() {
@@ -185,12 +197,15 @@ activate() {
 	rm -rf "$execution_root"
 	mv "$next" "$execution_root"
 
-	for unit in youeye-console-status youeye-console-serial; do
+	for unit in youeye-screen youeye-console-status youeye-console-serial; do
 		install -d -m 0755 "$systemd_root/$unit.service.d"
 		tmp=$(mktemp "$systemd_root/$unit.service.d/.overlay.XXXXXX")
-		kind=physical
-		[ "$unit" = youeye-console-serial ] && kind=serial
-		printf '[Service]\nExecStart=\nExecStart=%s/bin/youeye-installer console --console-kind %s\n' "$execution_root" "$kind" > "$tmp"
+		case "$unit" in
+			youeye-screen) arguments='screen' ;;
+			youeye-console-serial) arguments='console --console-kind serial' ;;
+			*) arguments='console --console-kind physical' ;;
+		esac
+		printf '[Service]\nExecStart=\nExecStart=%s/bin/youeye-installer %s\n' "$execution_root" "$arguments" > "$tmp"
 		chmod 0644 "$tmp"
 		mv -f "$tmp" "$systemd_root/$unit.service.d/90-youeye-development-overlay.conf"
 	done
@@ -205,6 +220,7 @@ activate() {
 	if [ "$no_systemctl" != true ]; then
 		systemctl daemon-reload
 	fi
+	restart_screen
 	rm -f "$listing" "$verbose"
 	trap - EXIT INT TERM
 }

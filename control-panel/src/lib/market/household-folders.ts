@@ -23,7 +23,9 @@ import {
   FOLDER_ID, folderProblemText, householdFolderUse, placeProblem, placesOverlap,
   type DictionaryFolder, type FolderAccess, type FolderNames, type FolderProblem, type HouseholdDictionary,
 } from './household-dictionary';
-import { addedFolders, folderView, type HouseholdFolderView, type RefusedPlaceView } from './household-lines';
+import {
+  addedFolders, folderView, hasFolderLines, plainNames, type HouseholdFolderView, type PlainFolderView, type RefusedPlaceView, type SpaceView,
+} from './household-lines';
 import type { AppManifest, StorageVolumeMeta, VolumeSpec } from './types';
 
 export const HOUSEHOLD_FOLDERS_SCHEMA = 'youeye.household-folders.v1';
@@ -601,10 +603,13 @@ function usesFolders(manifest: AppManifest): boolean {
 /**
  * Writes the spaces and folders of `plan` the box's record lacks, and returns the way back for an operation that fails
  * after it: what it added goes again, unless an installed app uses it by then (`installing`, the app of a failed
- * install, is none; an updated app is, with its record from before).
+ * install, is none; an updated app is, with its record from before). What Drive lets people do with a folder goes with
+ * it, but only what was set since: a limit that was there before (the box's record had lost the folder) stays, or the
+ * folder would be open to everyone.
  */
 async function recordPlan(plan: HouseholdPlan, installing?: string): Promise<() => Promise<void>> {
   const added = { spaces: [] as string[], folders: [] as string[] };
+  const limited = await limitedFolders();
   await updateHouseholdRecord((now) => {
     added.spaces = Object.keys(plan.record.spaces).filter((id) => !now.spaces[id]);
     added.folders = Object.keys(plan.record.folders).filter((kind) => !now.folders[kind]);
@@ -618,7 +623,7 @@ async function recordPlan(plan: HouseholdPlan, installing?: string): Promise<() 
     const usedSpaces = new Set(others.flatMap((app) => [...(app.householdFolders ?? []).map((folder) => folder.space), ...wholeSpacesOf(app.storageVolumes)]));
     const unused = added.folders.filter((kind) => !usedKinds.has(kind));
     const { forgetLibraryFolders } = await import('../drive/service');
-    await forgetLibraryFolders(unused);
+    await forgetLibraryFolders(limited ? unused.filter((kind) => !limited.has(kind)) : []);
     await updateHouseholdRecord((now) => {
       const next = structuredClone(now);
       for (const kind of unused) delete next.folders[kind];
@@ -628,6 +633,17 @@ async function recordPlan(plan: HouseholdPlan, installing?: string): Promise<() 
       return next;
     });
   };
+}
+
+/** The folders Drive's settings say something of; null when they can't be read. */
+async function limitedFolders(): Promise<Set<string> | null> {
+  try {
+    const { readDriveSettings } = await import('../drive/settings');
+    return new Set(Object.keys((await readDriveSettings()).folders));
+  } catch (error) {
+    console.warn('[household-folders] Drive settings could not be read; what they say of a folder is left as it is:', error);
+    return null;
+  }
 }
 
 function pointAtPlaces(manifest: AppManifest, record: HouseholdRecord): void {
@@ -700,6 +716,27 @@ export function plannedFolderView(plan: Pick<HouseholdPlan, 'installed' | 'whole
   return folderView(plan.installed, plan.whole, viewNames(plan.record, dictionary));
 }
 
+/**
+ * The shared folders of an app no dictionary names (`shared: {papers: …}`): of no kind and in no space of the
+ * household's, but other apps may keep its files in them. `whole`: the spaces the app's view names already.
+ */
+function plainFolders(manifest: AppManifest, whole: SpaceView[]): PlainFolderView[] {
+  const named = new Set(whole.map((space) => space.space));
+  const plain = new Map<string, boolean>();
+  for (const volume of manifest.containers.flatMap((container) => container.volumes ?? [])) {
+    if (!volume.storageGroup || volume.householdFolder || named.has(volume.storageGroup)) continue;
+    plain.set(volume.storageGroup, (plain.get(volume.storageGroup) ?? true) && volume.read_only === true);
+  }
+  return [...plain].map(([space, readOnly]) => ({ space, readOnly, names: plainNames(space) }));
+}
+
+/** The view an admin reads before an install: the plan's, with the shared folders no dictionary names. */
+function askedFolderView(manifest: AppManifest, plan: HouseholdPlan, dictionary: HouseholdDictionary): HouseholdFolderView {
+  const view = plannedFolderView(plan, dictionary);
+  const plain = plan.problems.length ? [] : plainFolders(manifest, view.whole);
+  return plain.length ? { ...view, plain } : view;
+}
+
 export interface UpdateHouseholdFolders {
   /** The refusals (a kind no dictionary knows, a whole space not granted, a clash on the box), and with codes. */
   problems: string[];
@@ -748,7 +785,7 @@ export async function previewHouseholdFolders(manifest: AppManifest, sourceId: s
   const kept = installed
     ?? await import('./metadata').then((metadata) => metadata.readRetainedInstallMetadata(manifest.metadata.id)).catch(() => null);
   const { dictionary, plan } = await planAgainstBox(manifest, sourceId, keptFoldersOf(kept));
-  return { view: plannedFolderView(plan, dictionary), problems: plan.problems, refusals: plan.refusals };
+  return { view: askedFolderView(manifest, plan, dictionary), problems: plan.problems, refusals: plan.refusals };
 }
 
 /** What a bundle's member would get of the household folders, or why it can't have them. */
@@ -765,7 +802,7 @@ export interface BundleMemberFolders {
 
 /**
  * `previewHouseholdFolders` for the members a bundle installs, in their order: each is looked at with the folders the
- * ones before it add. Only the members with household folders, or a refusal, are in the answer. Nothing is written.
+ * ones before it add. Only the members with household or shared folders, or a refusal, are in the answer. Nothing is written.
  */
 export async function previewBundleFolders(members: Array<{ manifest: AppManifest; sourceId: string | null }>): Promise<BundleMemberFolders[]> {
   const answer: BundleMemberFolders[] = [];
@@ -777,8 +814,8 @@ export async function previewBundleFolders(members: Array<{ manifest: AppManifes
     const kept = await readRetainedInstallMetadata(manifest.metadata.id).catch(() => null);
     const { dictionary, plan } = await planAgainstBox(manifest, sourceId, keptFoldersOf(kept), record);
     if (!plan.problems.length) record = plan.record;
-    const view = plannedFolderView(plan, dictionary);
-    if (!plan.problems.length && !view.folders.length && !view.whole.length) continue;
+    const view = askedFolderView(manifest, plan, dictionary);
+    if (!plan.problems.length && !hasFolderLines(view)) continue;
     answer.push({ appId: manifest.metadata.id, name: manifest.metadata.name || manifest.metadata.id, view,
       internet: manifest.containers.some((container) => container.network === 'internet'),
       problems: plan.problems, refusals: plan.refusals });

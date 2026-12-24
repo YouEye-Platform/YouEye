@@ -223,6 +223,10 @@ fi
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C "$source_dir/installer" build \
     -trimpath -buildvcs=false -ldflags='-buildid=' \
     -o "$bin_dir/youeye-installer" .
+# The box's screen in the initramfs: in every boot image, so without symbols.
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C "$source_dir/installer" build \
+    -trimpath -buildvcs=false -ldflags='-s -w -buildid=' \
+    -o "$bin_dir/youeye-splash" ./cmd/youeye-splash
 spine_sha256="$(sha256sum "$bin_dir/youeye" | awk '{print $1}')"
 if [[ $spine_sha256 != "$spine_expected_sha256" ]]; then
     printf 'Embedded Spine binary does not match the exact released Spine asset.\n' >&2
@@ -331,13 +335,17 @@ install -D -m 0755 "$source_dir/appliance/scripts/youeye-incus-wait" "$rootfs/us
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-apply-development-overlay" "$rootfs/usr/local/libexec/youeye-apply-development-overlay"
 install -D -m 0755 "$source_dir/appliance/initramfs/youeye-state-hook" "$rootfs/etc/initramfs-tools/hooks/youeye-state"
 install -D -m 0755 "$source_dir/appliance/initramfs/youeye-state" "$rootfs/etc/initramfs-tools/scripts/local-bottom/youeye-state"
+install -D -m 0755 "$bin_dir/youeye-splash" "$rootfs/usr/lib/youeye/youeye-splash"
+install -D -m 0755 "$source_dir/appliance/initramfs/youeye-splash-hook" "$rootfs/etc/initramfs-tools/hooks/youeye-splash"
+install -D -m 0755 "$source_dir/appliance/initramfs/youeye-splash" "$rootfs/etc/initramfs-tools/scripts/init-top/youeye-splash"
+install -D -m 0755 "$source_dir/appliance/initramfs/youeye-splash-failed" "$rootfs/etc/initramfs-tools/scripts/panic/youeye-splash"
 
 for unit in \
     youeye.service youeye-appliance-state.service youeye-appliance-storage.service \
     youeye-appliance-ssh-keys.service youeye-wifi.service youeye-wifi-prepare.service \
     youeye-appliance-incus-sockets.service \
     youeye-setup-gate.service youeye-setup-page.service youeye-mdns.service youeye-first-deploy.service youeye-core-update.service youeye-appliance-bless.service \
-    youeye-console-status.service youeye-console-serial.service youeye-console-access.service youeye-development-overlay.service youeye-recovery-apply.service youeye-recovery.service youeye-recovery.target; do
+    youeye-screen.service youeye-console-status.service youeye-console-serial.service youeye-console-access.service youeye-development-overlay.service youeye-recovery-apply.service youeye-recovery.service youeye-recovery.target; do
     install -D -m 0644 "$source_dir/appliance/systemd/$unit" "$rootfs/usr/lib/systemd/system/$unit"
 done
 install -D -m 0644 "$source_dir/appliance/systemd/incus-startup.service.d/youeye-dependency.conf" "$rootfs/usr/lib/systemd/system/incus-startup.service.d/youeye-dependency.conf"
@@ -486,7 +494,9 @@ printf '%s\n' '# YouEye admins (console access) may use sudo with their own pass
     > "$rootfs/etc/sudoers.d/youeye-admins"
 chmod 0440 "$rootfs/etc/sudoers.d/youeye-admins"
 systemctl --root="$rootfs" enable youeye-wifi-prepare.service youeye-wifi.service systemd-networkd.service systemd-networkd-wait-online.service ssh.service qemu-guest-agent.service >/dev/null
-systemctl --root="$rootfs" enable youeye-appliance-state.service youeye-appliance-storage.service youeye-appliance-ssh-keys.service youeye-development-overlay.service youeye-console-access.service getty@tty2.service youeye-recovery-apply.service youeye-appliance-incus-sockets.service youeye-setup-gate.service youeye-setup-page.service youeye-mdns.service youeye.service youeye-first-deploy.service youeye-core-update.service youeye-appliance-bless.service youeye-console-status.service youeye-console-serial.service >/dev/null
+systemctl --root="$rootfs" enable youeye-appliance-state.service youeye-appliance-storage.service youeye-appliance-ssh-keys.service youeye-development-overlay.service youeye-console-access.service getty@tty2.service youeye-recovery-apply.service youeye-appliance-incus-sockets.service youeye-setup-gate.service youeye-setup-page.service youeye-mdns.service youeye.service youeye-first-deploy.service youeye-core-update.service youeye-appliance-bless.service youeye-screen.service youeye-console-serial.service >/dev/null
+# tty1 is the box's screen; the text console takes it when that cannot run.
+systemctl --root="$rootfs" disable getty@tty1.service >/dev/null
 systemctl --root="$rootfs" disable wpa_supplicant.service >/dev/null
 systemctl --root="$rootfs" disable incus.socket incus-user.socket >/dev/null 2>&1 || true
 systemctl --root="$rootfs" mask \
@@ -499,7 +509,7 @@ systemctl --root="$rootfs" mask \
 rmdir "$rootfs/etc/avahi/services"
 ln -s /run/youeye/avahi-services "$rootfs/etc/avahi/services"
 unit_graph_log="$work_dir/systemd-unit-graph.log"
-if ! systemd-analyze --root="$rootfs" verify multi-user.target >"$unit_graph_log" 2>&1; then
+if ! systemd-analyze --root="$rootfs" verify multi-user.target youeye-console-status.service >"$unit_graph_log" 2>&1; then
     cat "$unit_graph_log" >&2
     printf '%s\n' 'Refusing appliance image with an invalid systemd unit graph.' >&2
     exit 1
@@ -519,6 +529,12 @@ for initrd_image in "$rootfs"/boot/initrd.img-*; do
     for microcode in kernel/x86/microcode/AuthenticAMD.bin kernel/x86/microcode/GenuineIntel.bin; do
         if ! grep -Eqx -- "(\./)?$microcode" "$initrd_contents"; then
             printf 'Refusing appliance image: %s lacks early microcode %s.\n' "${initrd_image##*/}" "$microcode" >&2
+            exit 1
+        fi
+    done
+    for splash_file in usr/lib/youeye/youeye-splash scripts/init-top/youeye-splash scripts/panic/youeye-splash; do
+        if ! grep -Eqx -- "(\./)?$splash_file" "$initrd_contents"; then
+            printf 'Refusing appliance image: %s lacks %s.\n' "${initrd_image##*/}" "$splash_file" >&2
             exit 1
         fi
     done
@@ -647,8 +663,11 @@ EOF
 cat > "$work_dir/cmdline-recovery" <<'EOF'
 root=PARTLABEL=YE-RECOVERY rootfstype=ext4 ro rootwait console=ttyS0,115200n8 quiet loglevel=3 systemd.unit=youeye-recovery.target systemd.show_status=false udev.log_level=3
 EOF
+# The boot stub shows it before the kernel runs.
+"$bin_dir/youeye-splash" --bmp "$work_dir/splash.bmp"
 for slot in a b recovery; do
     ukify build \
+        --splash="$work_dir/splash.bmp" \
         --linux="$kernel" \
         --initrd="$initrd" \
         --uname="$kernel_version" \
@@ -946,6 +965,10 @@ install -m 0444 "$rootfs/usr/share/youeye/core-selection-required" config/includ
 sha256sum "$artifacts/appliance-manifest.json" | cut -d' ' -f1 > config/includes.chroot/usr/share/youeye/wifi-manifest
 install -m 0644 "$source_dir/appliance/systemd/youeye-wifi.service" config/includes.chroot/usr/lib/systemd/system/
 install -D -m 0644 "$rootfs/etc/systemd/network/20-youeye.network" config/includes.chroot/etc/systemd/network/20-youeye.network
+# live-build leaves an empty /etc/resolv.conf in the live system once systemd-resolved is in it, so no name resolves
+# there (the installer asks the chosen channel for its release). The link is made at every start of the live system.
+install -d -m 0755 config/includes.chroot/usr/lib/tmpfiles.d
+printf 'L+! /etc/resolv.conf - - - - ../run/systemd/resolve/stub-resolv.conf\n' > config/includes.chroot/usr/lib/tmpfiles.d/youeye-live-resolv.conf
 # The launcher picks the silent (answer disk), graphical (serve + cog kiosk) or text installer.
 install -m 0755 "$source_dir/appliance/live/youeye-live-installer" config/includes.chroot/usr/local/libexec/youeye-live-installer
 cat > config/includes.chroot/usr/lib/systemd/system/youeye-installer.service <<'EOF'

@@ -35,7 +35,7 @@ import { stopContainer, rebuildContainer, fetchImage, findLocalImage, type Local
 import { withImageStoreUse } from '@/lib/incus/image-store-use';
 import { clearCatalogCache, isMarketAppUnavailable, resolveCatalogApp } from './catalog';
 import { readInstallMetadata, saveInstallMetadata } from './metadata';
-import { attachSharedFolders, changeHouseholdMounts, ensureSharedFolderVolumes, sharedFolderPoolFor } from './storage';
+import { changeFolderMounts, ensureSharedFolderVolumes, sharedFolderPoolFor } from './storage';
 import {
   getInstalledApp,
   recordCatalogAppUpdate,
@@ -90,6 +90,7 @@ import type {
   JobSpec,
   StorageVolumeMeta,
 } from './types';
+import { waitUntilAppAnswers, type ReopenedContainer } from './app-answers';
 import { APP_UPDATE_STAGES, APP_UPDATE_STAGE_TEXT, type AppUpdateStage } from './update-stages';
 import type { FolderProblem } from './household-dictionary';
 import { englishFolderLine, folderLines, type HouseholdFolderView } from './household-lines';
@@ -129,6 +130,11 @@ export interface UpdateConfig {
   allowFolders?: boolean;
   /** Called once the update holds the app (its turn in the queue came and the app's lock is taken). */
   onLocked?: () => void;
+  /**
+   * Called once a successful update is finished and lets go of the app, before the wait until the app answers
+   * (app-answers.ts): from here on a restart of the Control Panel changes nothing about it.
+   */
+  onFinished?: (result: UpdateResult) => void;
 }
 
 export interface UpdateResult {
@@ -148,6 +154,8 @@ export interface UpdateResult {
   addedSharedFolders?: string[];
   /** The app's name, for the final message ("Audiobookshelf now uses the shared folder media"). */
   appName?: string;
+  /** Updated, but the app did not answer within the wait after its reopening (app-answers.ts): it is still starting. */
+  stillStarting?: true;
   /** A native app, numbered like YouEye: the final message shows its version as "0.7". */
   releaseNumbering?: true;
   error?: string;
@@ -473,14 +481,17 @@ async function resolveUpdateCandidate(
  */
 async function updateMarketAppUnderLifecycle(
   config: UpdateConfig,
-  onEvent: InstallEventCallback
+  onEvent: InstallEventCallback,
+  reopened: ReopenedContainer[],
 ): Promise<UpdateResult> {
-  return withAppNetworkOperationLock(config.appId, 'update', () => updateMarketAppLocked(config, onEvent));
+  return withAppNetworkOperationLock(config.appId, 'update', () => updateMarketAppLocked(config, onEvent, reopened));
 }
 
+/** `reopened` gets the containers a finished update started again, for the wait until the app answers. */
 async function updateMarketAppLocked(
   config: UpdateConfig,
-  onEvent: InstallEventCallback
+  onEvent: InstallEventCallback,
+  reopened: ReopenedContainer[],
 ): Promise<UpdateResult> {
   const { appId } = config;
   config.onLocked?.();
@@ -695,6 +706,8 @@ async function updateMarketAppLocked(
   const stagedNativeArtifacts = await stageMarketNativeArtifacts(manifest, { appId });
 
   let attemptedOperation: string | undefined;
+  /** The app's containers in start order, only those that ran before the update: what its reopening starts again. */
+  let ranBefore: string[] = [];
   // A release that no longer uses the GPU: the installed release's setup file, told `none`, before the update.
   let gpuDroppedFrom: AppManifest | null = null;
   // Takes the household folders this update recorded out of the box's record again, when it is rolled back.
@@ -924,22 +937,22 @@ async function updateMarketAppLocked(
     } else if (household) {
       forgetHouseholdFolders = await household.record();
     }
+    // One write per container: the release may mount a whole space where a folder of it was, and Incus refuses two
+    // disks at one path.
     const mountAddedFolders = async (i: number) => {
       const folders = addedFolders.filter(folder => folder.container === containerSpecs[i].name);
+      const change = householdMounts.find(entry => entry.container === containerSpecs[i].name);
+      if (!folders.length && !change) return;
+      await transaction.mutate(`change-folder-mounts-${i}`, () => changeFolderMounts(containerNames[i], {
+        shared: folders.map(folder => ({ group: folder.group, containerPath: folder.containerPath, ...sharedVolumes.get(folder.group)! })),
+        add: change?.add.map(mount => ({ ...mount, ...householdVolumes.get(mount.group)! })),
+        drop: change?.drop.map(mount => ({ ...mount, ...householdVolumes.get(mount.group)! })),
+      }));
       if (folders.length) {
-        await transaction.mutate(`attach-shared-folders-${i}`, () => attachSharedFolders(containerNames[i], folders.map(folder => ({
-          group: folder.group, containerPath: folder.containerPath, ...sharedVolumes.get(folder.group)!,
-        }))));
         emit(onEvent, step, totalSteps, 'success', `${containerNames[i]} mounts the shared folder${folders.length > 1 ? 's' : ''} `
           + folders.map(folder => `${folder.group} at ${folder.containerPath}`).join(', '));
       }
-      const change = householdMounts.find(entry => entry.container === containerSpecs[i].name);
-      if (!change) return;
-      await transaction.mutate(`household-mounts-${i}`, () => changeHouseholdMounts(containerNames[i], {
-        add: change.add.map(mount => ({ ...mount, ...householdVolumes.get(mount.group)! })),
-        drop: change.drop.map(mount => ({ ...mount, ...householdVolumes.get(mount.group)! })),
-      }));
-      emit(onEvent, step, totalSteps, 'success', `${containerNames[i]} mounts its household folders as the new version declares them`);
+      if (change) emit(onEvent, step, totalSteps, 'success', `${containerNames[i]} mounts its household folders as the new version declares them`);
     };
 
     // ── Step 5: Update containers by type ────────────────
@@ -1162,7 +1175,9 @@ async function updateMarketAppLocked(
         emit(onEvent, step, totalSteps, 'success', `The job ${job.name} finished`, result.output || undefined);
       };
     }
-    await startAroundJobs({ order: preflight.provider.startOrder(transaction.record()), main, jobs: updateJobs,
+    const startOrder = preflight.provider.startOrder(transaction.record());
+    ranBefore = startOrder.filter((name) => transaction.record().originalRunning[name]);
+    await startAroundJobs({ order: startOrder, main, jobs: updateJobs,
       start: startRuntime, waitHealthy, runJob });
     // Connections to other apps survive the rebuild (Incus keeps devices): re-point their ACLs and prove each NIC is
     // still in place before the app is reopened.
@@ -1427,6 +1442,13 @@ async function updateMarketAppLocked(
       })
         .catch((error) => logOperationFailure(`Recording the updated Added app ${appId}`, error));
     }
+    if (result.success) {
+      // A stopped app stays stopped, and is not waited for.
+      for (const name of ranBefore) {
+        const spec = containerSpecs[containerNames.indexOf(name)];
+        if (spec?.healthCheck) reopened.push({ name, check: spec.healthCheck, port: spec.port });
+      }
+    }
     return { ...result, operationId: attemptedOperation };
   } catch (error) {
     logOperationFailure(`Update of ${appId} (operation ${attemptedOperation ?? 'not admitted'})`, error);
@@ -1555,13 +1577,13 @@ async function oneUpdateAtATime<T>(work: () => Promise<T>, waitMs?: number): Pro
  * takes its market's new manifest. The update check runs it first (so also once right after the Control Panel
  * starts). The digests are compared without any lock, and only an app whose market manifest changed is re-recorded,
  * under the same exclusion as its update (`native-adoption.ts`). A failure only leaves that app on its record
- * (another runtime configuration stays offered as an ordinary update).
+ * (another runtime configuration stays offered as an ordinary update). `only`: that app alone (its source was switched).
  */
-export async function adoptNativeMarketManifests(): Promise<string[]> {
+export async function adoptNativeMarketManifests(only?: string): Promise<string[]> {
   const { getAllInstalledApps } = await import('./installed-apps');
   const { adoptChangedNativeManifests } = await import('./native-adoption');
   return adoptChangedNativeManifests({
-    appIds: async () => (await getAllInstalledApps()).map(app => app.appId),
+    appIds: async () => (await getAllInstalledApps()).map(app => app.appId).filter(appId => !only || appId === only),
     updateRunning: () => Boolean(updateQueue.__youeyeAppUpdateRunning),
     eligible: async (appId) => {
       const meta = await readInstallMetadata(appId);
@@ -1624,6 +1646,23 @@ function moveAttempts(): Map<string, string> {
 }
 
 export async function updateMarketApp(config: UpdateConfig, onEvent: InstallEventCallback): Promise<UpdateResult> {
-  return oneUpdateAtATime(() => withAppLifecycle(config.appId, () => updateMarketAppUnderLifecycle(config, onEvent),
-    { update: true }), UPDATE_EXCLUSION_WAIT_MS);
+  const reopened: ReopenedContainer[] = [];
+  let last = { step: 1, totalSteps: 1 };
+  const result = await oneUpdateAtATime(() => withAppLifecycle(config.appId, () => updateMarketAppUnderLifecycle(config, (event) => {
+    last = { step: event.step, totalSteps: event.totalSteps };
+    onEvent(event);
+  }, reopened), { update: true }), UPDATE_EXCLUSION_WAIT_MS);
+  if (!result.success || !reopened.length) return result;
+  // The update is over and holds nothing any more: the app can be stopped or removed while this waits for it.
+  config.onFinished?.(result);
+  onEvent({ ...last, status: 'running', message: APP_UPDATE_STAGE_TEXT.answering, updateStage: 'answering' });
+  const answer = await waitUntilAppAnswers(reopened, {
+    healthCheck: waitForHealthCheck,
+    closed: async () => {
+      const meta = await readInstallMetadata(config.appId);
+      return !meta || meta.desiredState === 'stopped';
+    },
+    waiting: (name) => emit(onEvent, last.step, last.totalSteps, 'running', `Waiting for ${name} to be healthy...`),
+  });
+  return answer === 'starting' ? { ...result, stillStarting: true } : result;
 }

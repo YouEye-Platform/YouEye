@@ -36,11 +36,13 @@ type Lines = Record<string, [nonce: string, timestamp: string, app: string, type
 
 /** An entry's content; null when these keys do not open it (damaged, or added while the person was away and no private key). */
 export async function openTimelineRow(row: TimelineRow, { key, privateKey }: TimelineKeys): Promise<TimelineEntryData | null> {
-  try {
-    if (row.encryptionType === "hybrid" && row.wrappedKey) {
-      if (!privateKey) return null;
+  if (row.encryptionType === "hybrid" && row.wrappedKey && privateKey) {
+    try {
       return JSON.parse(await hybridDecrypt(row.encryptedBlob, row.nonce, row.wrappedKey, privateKey)) as TimelineEntryData;
-    }
+    } catch { /* The PIN's key, below. */ }
+  }
+  // Also an app's entry: edited by an older dashboard, its text is under the PIN's key and the row still says "hybrid".
+  try {
     return JSON.parse(await decrypt(row.encryptedBlob, row.nonce, key)) as TimelineEntryData;
   } catch {
     return null;

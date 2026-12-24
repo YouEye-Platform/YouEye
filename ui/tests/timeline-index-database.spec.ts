@@ -244,6 +244,56 @@ test("a long timeline is read by its index", { skip: !databaseUrl }, async (t) =
       await db.delete(users).where(eq(users.id, eve.id));
       assert.equal(await indexed(eve.id), undefined);
     });
+    await t.test("a future entry that is edited reads back, whoever added it", async () => {
+      const ida = await person("ida", "correct horse");
+      const entry = (title: string) => ({ app_id: "calendar", entry_type: "event", title, timestamp: new Date(Date.now() + 86_400_000).toISOString(), tags: { place: "home" }, data: { seats: 2 } });
+      // An app's entry is encrypted with the person's public key; one written with their PIN, with its key.
+      const ids = {
+        app: await timeline.createHybridTimelineEntry(ida.id, "future", entry("Dinner"), ida.publicKey, ida.revision),
+        pin: await timeline.createTimelineEntry(ida.id, "future", entry("Lunch"), ida.key, ida.revision),
+      };
+      const list = (privateKey?: CryptoKey) => timeline.getTimelineEntries(ida.id, ida.key, { collection: "future", privateKey });
+      assert.equal((await list(ida.privateKey)).total, 2);
+      for (const [by, id] of Object.entries(ids)) {
+        assert.equal(await timeline.updateTimelineEntry(id, ida.id, { title: `Changed ${by}`, tags: { mood: "good" } }, ida.key, ida.privateKey, ida.revision), true, by);
+        const alone = await timeline.getTimelineEntry(id, ida.id, ida.key, ida.privateKey);
+        assert.deepEqual([alone?.entry.title, alone?.entry.tags, alone?.entry.data], [`Changed ${by}`, { place: "home", mood: "good" }, { seats: 2 }], by);
+        const [row] = await db.select().from(timelineEntries).where(eq(timelineEntries.id, id));
+        assert.deepEqual([row.encryptionType, row.wrappedKey, row.collection], ["pin", null, "future"], by);
+      }
+      // In the list, with the index made before the edit, and a second time.
+      for (let read = 0; read < 2; read++) {
+        const all = await list(ida.privateKey);
+        assert.deepEqual(all.entries.map((e: DecryptedTimelineEntry) => e.entry.title).sort(), ["Changed app", "Changed pin"]);
+        assert.equal(all.total, 2);
+      }
+      assert.equal((await timeline.getTimelineEntries(ida.id, ida.key, { tag: "mood:good", privateKey: ida.privateKey })).total, 2);
+      // Edited once more, and after a new PIN.
+      assert.equal(await timeline.updateTimelineEntry(ids.app, ida.id, { title: "Again" }, ida.key, ida.privateKey, ida.revision), true);
+      assert.equal(await pins.changePIN(ida.id, "correct horse", "battery staple"), true);
+      const unlocked = await pins.timelineKeyForPIN(ida.id, "battery staple");
+      assert.equal(unlocked.status, "ok");
+      if (unlocked.status === "ok") assert.equal((await timeline.getTimelineEntry(ids.app, ida.id, unlocked.key))?.entry.title, "Again");
+    });
+    await t.test("an app's entry an older dashboard edited reads back, and goes along with a new PIN", async () => {
+      const ola = await person("ola", "correct horse");
+      const entry = (title: string) => ({ app_id: "calendar", entry_type: "event", title, timestamp: new Date(Date.now() + 86_400_000).toISOString(), tags: {}, data: {} });
+      const add = (title: string) => timeline.createHybridTimelineEntry(ola.id, "future", entry(title), ola.publicKey, ola.revision);
+      const [edited, plain] = [await add("Dinner"), await add("Lunch")];
+      // As that dashboard left it: the text under the PIN's key, the row unchanged otherwise.
+      const { ciphertext, nonce } = await cryptography.encrypt(JSON.stringify(entry("Dinner at eight")), ola.key);
+      await db.update(timelineEntries).set({ encryptedBlob: ciphertext, nonce }).where(eq(timelineEntries.id, edited));
+      const titles = async (key: CryptoKey, privateKey: CryptoKey) => (await timeline.getTimelineEntries(ola.id, key, { collection: "future", privateKey }))
+        .entries.map((e: DecryptedTimelineEntry) => e.entry.title).sort();
+      assert.deepEqual(await titles(ola.key, ola.privateKey), ["Dinner at eight", "Lunch"]);
+      assert.equal(await pins.changePIN(ola.id, "correct horse", "battery staple"), true);
+      const unlocked = await pins.timelineKeyForPIN(ola.id, "battery staple");
+      assert.equal(unlocked.status, "ok");
+      if (unlocked.status !== "ok") return;
+      assert.deepEqual(await titles(unlocked.key, ola.privateKey), ["Dinner at eight", "Lunch"]);
+      const types = await db.select({ id: timelineEntries.id, type: timelineEntries.encryptionType }).from(timelineEntries).where(eq(timelineEntries.userId, ola.id));
+      assert.deepEqual(Object.fromEntries(types.map((row) => [row.id, row.type])), { [edited]: "pin", [plain]: "hybrid" });
+    });
   } finally {
     subtle.decrypt = plain.decrypt;
     subtle.unwrapKey = plain.unwrapKey;

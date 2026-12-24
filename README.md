@@ -79,8 +79,10 @@ it has one): it installs and sets up YouEye on your home network with no interne
 is online ([how](docs/install.md#the-offline-installer)).
 
 You need an x86-64 PC or VM with UEFI, at least 4 GiB of memory, a drive of 32 GiB or more and an IPv4 network.
-Use Ethernet for the stable release and unattended installs. The development ISO also offers Wi-Fi during
-interactive setup on supported Intel, Realtek, MediaTek, Qualcomm Atheros (Killer), Broadcom, Marvell and TI adapters. When the box is ready, open the address it shows and claim it in your browser straight away: until then, anyone on your
+Installing from the ISO needs no internet; the box downloads the rest at its first start. With a network cable in,
+nothing is asked about the network. Without one you can choose a Wi-Fi in the installer or later on the box's screen
+(Intel, Realtek, MediaTek, Qualcomm Atheros (Killer), Broadcom, Marvell and TI adapters). Unattended installs use
+Ethernet. When the box is ready, open the address it shows and claim it in your browser straight away: until then, anyone on your
 network can claim it first. Everything else is in the [install guide](docs/install.md).
 
 ## Good to know

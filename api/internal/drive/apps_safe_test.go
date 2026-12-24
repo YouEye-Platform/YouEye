@@ -762,17 +762,17 @@ func TestAppsRmdir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(inApp, "phone.jpg"), []byte("just now"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if errno := fuseErrno(v.Rmdir(ctx, "Cloud/Documents/New")); errno != syscall.ENOTEMPTY {
+	if errno := fuseErrno(v.rmdir(ctx, "Cloud/Documents/New")); errno != syscall.ENOTEMPTY {
 		t.Fatalf("a folder with a file just put in it: %v", errno)
 	}
 	if _, err := os.Stat(filepath.Join(inApp, "phone.jpg")); err != nil {
 		t.Fatalf("the file: %v", err)
 	}
-	if errno := fuseErrno(v.Rmdir(ctx, "Cloud/Documents/anna.txt")); errno != syscall.ENOTDIR {
+	if errno := fuseErrno(v.rmdir(ctx, "Cloud/Documents/anna.txt")); errno != syscall.ENOTDIR {
 		t.Fatalf("a file: %v", errno)
 	}
 	_ = os.Remove(filepath.Join(inApp, "phone.jpg"))
-	if err := v.Rmdir(ctx, "Cloud/Documents/New"); err != nil {
+	if err := v.rmdir(ctx, "Cloud/Documents/New"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(inApp); !os.IsNotExist(err) {

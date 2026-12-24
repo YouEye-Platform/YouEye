@@ -1,0 +1,15 @@
+/* A title whose own colour can't be read on the page's background (title-ink.ts). */
+.ye-title-ink {
+  --ye-title-outline: var(--ye-title-light-outline);
+  color: var(--ye-title-light);
+  -webkit-text-fill-color: var(--ye-title-light);
+  background-image: var(--ye-title-light-image);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+.dark .ye-title-ink {
+  --ye-title-outline: var(--ye-title-dark-outline);
+  color: var(--ye-title-dark);
+  -webkit-text-fill-color: var(--ye-title-dark);
+  background-image: var(--ye-title-dark-image);
+}

@@ -17,7 +17,7 @@ import {
   type AppJobContext, type AppJobOutcome, type AppJobProgress, type AppJobRecord, type AppJobView,
 } from '@/lib/market/app-queue';
 import type { InstallEvent } from '@/lib/market/types';
-import { APP_UPDATE_STAGE_TEXT, type AppUpdateStage } from '@/lib/market/update-stages';
+import { APP_UPDATE_STAGE_TEXT, UPDATE_COMPLETE_TEXT, type AppUpdateStage } from '@/lib/market/update-stages';
 import { logOperationFailure } from '@/lib/market/install-tracker';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import { readInputValues } from '@/lib/market/app-format/inputs';
@@ -49,7 +49,7 @@ const SETUP_CHANGED = 'Setup steps changed: the new version of this app, added b
  * an app already up to date shows it so when the updater marks it as numbered like YouEye (`releaseNumbering`).
  */
 export function completedMessage(result: { sharedFolders?: string[]; addedSharedFolders?: string[]; appName?: string; unchanged?: boolean;
-  moved?: boolean; manifestUpdated?: boolean; newVersion?: string; releaseNumbering?: true; householdFolders?: HouseholdFolderView }): string {
+  moved?: boolean; manifestUpdated?: boolean; newVersion?: string; releaseNumbering?: true; householdFolders?: HouseholdFolderView; stillStarting?: true }): string {
   if (result.moved) {
     return `Already up to date${result.newVersion ? ` (version ${displayRelease(result.newVersion)})` : ''}: it now takes its updates from its Market; nothing was downloaded or restarted.`;
   }
@@ -70,9 +70,11 @@ export function completedMessage(result: { sharedFolders?: string[]; addedShared
     ...(added ? [added] : []),
     ...folders,
     ...(sharedFolders?.length ? [`Shared folders (${sharedFolders.join(', ')}) are used in place and never rolled back.`] : []),
+    // Last: the update waited for the app to answer and it did not in time (app-answers.ts); updated all the same.
+    ...(result.stillStarting ? [`${result.appName || 'The app'} is still starting; it opens once it is ready.`] : []),
   ];
   // Said plainly: the update kept the app's data (a failed one is rolled back to its restore point).
-  return parts.length ? `Update complete; the app's data was kept. ${parts.join(' ')}` : "Update complete; the app's data was kept.";
+  return [UPDATE_COMPLETE_TEXT, ...parts].join(' ');
 }
 
 /** "Audiobookshelf now uses the shared folder media." (several: "the shared folders books and media"); null for none. */
@@ -315,10 +317,13 @@ function settleResult(appId: string, result: Awaited<ReturnType<typeof updateMar
       { success: false, errorCode: result.errorCode, message, operationId });
   }
   const message = result.success ? completedMessage(result) : resultFailureMessage(result, operation);
+  // Settings says "still starting" in its own language, beside the rest of the message.
+  const still = result.stillStarting
+    ? { extra: { stillStarting: true, finished: forApp(completedMessage({ ...result, stillStarting: undefined }), appId) } } : {};
   return settled(appId,
-    { stage: result.success ? 'completed' : 'failed', message, progress: 100 },
+    { stage: result.success ? 'completed' : 'failed', message, progress: 100, ...still },
     { body: { status: result.success ? 'success' : 'error', message: forApp(message, appId),
-      previous_version: result.previousVersion, new_version: result.newVersion },
+      previous_version: result.previousVersion, new_version: result.newVersion, ...(result.stillStarting ? { still_starting: true } : {}) },
     status: result.success ? 200 : result.errorCode === 'operation_in_progress' || result.errorCode === 'not-in-market'
       || result.errorCode === 'draft-needs-request' || result.errorCode === 'app_changed' ? 409 : 500 },
     { success: result.success, errorCode: result.errorCode ?? null, message, operationId });
@@ -349,10 +354,15 @@ function percent(event: InstallEvent): number {
   return event.totalSteps > 0 ? Math.max(0, Math.min(99, Math.round(event.step / event.totalSteps * 100))) : 0;
 }
 
-/** Hooks a caller in this process gives its own job (`onLocked`): functions are never written to the job file. */
+/** Hooks a caller in this process gives its own job: functions are never written to the job file. */
+interface UpdateJobHooks {
+  onLocked?: () => void;
+  /** The update is finished and recorded; the job may still wait until the app answers. */
+  onFinished?: (result: Awaited<ReturnType<typeof updateMarketApp>>) => void;
+}
 const HOOKS = Symbol.for('youeye.market.update-job-hooks');
-function jobHooks(): Map<string, { onLocked?: () => void }> {
-  const holder = globalThis as typeof globalThis & { [HOOKS]?: Map<string, { onLocked?: () => void }> };
+function jobHooks(): Map<string, UpdateJobHooks> {
+  const holder = globalThis as typeof globalThis & { [HOOKS]?: Map<string, UpdateJobHooks> };
   return holder[HOOKS] ??= new Map();
 }
 
@@ -393,6 +403,19 @@ export async function runUpdateJob(job: AppJobRecord, context: AppJobContext): P
         value.locked = true;
         try { value.before = getAppUpdateOperation(appId)?.id ?? null; } catch { value.before = null; }
         hooks?.onLocked?.();
+      },
+      // Finished, and only waiting until the app answers: the platform is free again (a System update need not wait for
+      // it), and a Control Panel that restarts now finds the update done, not interrupted.
+      onFinished: (result: Awaited<ReturnType<typeof updateMarketApp>>) => {
+        try {
+          const finished = settleResult(appId, result, getAppUpdateOperation(appId));
+          if (finished.success) {
+            context.releaseHold?.({ state: 'done', message: finished.message, ...(finished.operationId ? { operationId: finished.operationId } : {}) });
+          }
+        } catch (error) {
+          logOperationFailure(`Reading the update status of ${appId}`, error);
+        }
+        hooks?.onFinished?.(result);
       },
     };
     try {
@@ -452,7 +475,7 @@ async function installedName(appId: string): Promise<string> {
 
 /** Queue an update; a caller that needs no stream (the night's updates, the GPU switch) then awaits `waitForAppJob`. */
 export async function queueMarketUpdate(request: UpdateJobRequest, origin: 'user' | 'background',
-  hooks?: { onLocked?: () => void }): Promise<{ job: AppJobView; joined: boolean }> {
+  hooks?: UpdateJobHooks): Promise<{ job: AppJobView; joined: boolean }> {
   const queued = enqueueAppJob({
     kind: 'update', appId: request.appId, name: await installedName(request.appId), origin,
     request: { ...request } as unknown as Record<string, unknown>,
@@ -465,11 +488,18 @@ export async function queueMarketUpdate(request: UpdateJobRequest, origin: 'user
 /**
  * Queue an update and wait for it, as a caller without a stream does: the update's own result and what it threw, as
  * calling `updateMarketApp` gave them. A job cancelled before it ran (a restart, a removal of the app) throws busy.
+ * Nobody watches a background update: its caller gets the result as soon as the update is finished, before the job
+ * waits until the app answers, so what the caller records (the night's history) does not hang on that wait.
  */
 export async function runQueuedUpdate(request: UpdateJobRequest, origin: 'user' | 'background',
   hooks?: { onLocked?: () => void }): Promise<Awaited<ReturnType<typeof updateMarketApp>>> {
-  const { job } = await queueMarketUpdate(request, origin, hooks);
-  const outcome = await waitForAppJob(job.id);
+  let finish: (result: Awaited<ReturnType<typeof updateMarketApp>>) => void = () => {};
+  const finished = new Promise<Awaited<ReturnType<typeof updateMarketApp>>>((resolve) => { finish = resolve; });
+  const { job } = await queueMarketUpdate(request, origin, origin === 'background' ? { ...hooks, onFinished: finish } : hooks);
+  const ended = waitForAppJob(job.id);
+  const first = await Promise.race([finished.then((result) => ({ result })), ended.then((outcome) => ({ outcome }))]);
+  if ('result' in first) return first.result;
+  const outcome = first.outcome;
   const value = outcome.value as UpdateJobValue | undefined;
   if (value?.threw) throw value.thrown;
   if (value?.result) return value.result;

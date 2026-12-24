@@ -117,13 +117,15 @@ for(const resume of [false,true])test(`HTTP imported restore ${resume?'retains i
     return Response.json({recoveryPoints:[{mediaId:'drive',backupId,apps:['notes'],createdAt:new Date().toISOString()}]});
   };
   const client=b.component('src/components/setup/SetupRestore.tsx',{'./restore-status':restoreStatus});
+  // What was sent when the page was told that a restore starts: nothing yet.
+  const started:number[]=[];const props={onStart(){started.push(submitted.length);},onComplete(){},onBack(){}};
   try {
-    client.render({onComplete(){},onBack(){}});await flush();
-    let tree=client.render({onComplete(){},onBack(){}});
+    client.render(props);await flush();
+    let tree=client.render(props);
     find(tree,node=>node.props.id==='passphrase').props.onChange({target:{value:'fixture-recovery-passphrase'}});
-    tree=client.render({onComplete(){},onBack(){}});
+    tree=client.render(props);
     const start=find(tree,node=>node.type==='button'&&node.props.variant!=='ghost');assert.equal(start.props.disabled,false);await start.props.onClick();
-    assert.equal(submitted.length,1);assert.match(submitted[0].operationId,uuid);
+    assert.equal(submitted.length,1);assert.deepEqual(started,[0]);assert.match(submitted[0].operationId,uuid);
     assert.deepEqual({...submitted[0],operationId:'checked'},{operationId:'checked',action:resume?'resume':'start',mediaId:'drive',backupId,appIds:['notes'],passphrase:'fixture-recovery-passphrase'});
     assert.equal(b.randomCalls(),resume?0:1);if(resume)assert.equal(submitted[0].operationId,retained);
     assert.equal(b.stored.has('youeye-setup-restore-operation'),false);

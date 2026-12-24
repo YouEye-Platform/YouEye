@@ -94,7 +94,7 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 		}
 	}
 	ctx, cancelSelection := context.WithTimeout(context.Background(), 2*time.Minute)
-	input, err = prepareCoreInstallInput(ctx, input, bundle, applianceHTTPClient(), markerErr == nil)
+	input, err = prepareCoreInstallInput(ctx, input, bundle, applianceHTTPClient(), markerErr == nil && !cfg.ownScreens)
 	cancelSelection()
 	if err != nil {
 		var mismatch *coreMediaMismatchError
@@ -165,6 +165,10 @@ func installApplianceWithRunner(cfg installConfig, ch chan<- engineMsg, runner a
 	}
 	if cfg.wifiInterface != "" {
 		assets.WiFiPath = liveWiFi
+	}
+	if cfg.ownScreens && input.Network.Mode == "dhcp" && input.Network.AdapterMAC == "" {
+		assets.AnyWiredPort = true
+		assets.WiredPort = linkedWiredPort()
 	}
 	if preserving {
 		assets.Operation = "preserve-reinstall"

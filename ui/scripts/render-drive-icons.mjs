@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Drive's icon in every size its pages and the dashboard use, from packages/branding/icons/drive.svg:
-// - control-panel/public/icons/drive/icon-192.png, icon-512.png: the icon as drawn (rounded, transparent corners);
-// - maskable-512.png: for Android's shaped icons, the mint frame to the edges and the window inside the middle 80%
-//   (the safe zone every mask keeps);
-// - apple-180.png: the same, opaque (iOS rounds it itself and shows transparency black);
+// - control-panel/public/icons/drive/icon-192.png, icon-512.png: the folder as drawn, on nothing (transparent);
+// - maskable-512.png: for Android's shaped icons, the folder on white inside the middle 80% (the safe zone every
+//   mask keeps);
+// - apple-180.png: the same (iOS rounds it itself and shows transparency black);
 // - ui/public/icons/drive.svg: the dashboard's copy (the app drawer, search and the widget).
 // `--check` renders them again and fails when a committed file differs (a changed SVG not rendered again).
 // Usage: node scripts/render-drive-icons.mjs [--check]
@@ -19,29 +19,24 @@ const uiCopy = join(repo, 'ui/public/icons/drive.svg');
 const check = process.argv.includes('--check');
 
 const svg = readFileSync(source, 'utf8');
-const MINT = /<rect x="28" y="28" width="200" height="200" rx="52" fill="(#[0-9A-Fa-f]{6})"\/>/;
-const frame = MINT.exec(svg);
-if (!frame) throw new Error(`${source}: the mint frame (the first rect, 28..228) is not where the renders expect it`);
+const inner = /^<svg [^>]*viewBox="0 0 256 256">\s*<title>[^<]*<\/title>([\s\S]*)<\/svg>\s*$/.exec(svg)?.[1];
+if (!inner) throw new Error(`${source}: not the 256 by 256 drawing with a title the renders expect`);
 
-/** The full-bleed version: the frame filled to the edges, the window scaled to stay inside the 80% safe circle. */
-function fullBleed(text) {
-  const inner = text.replace(MINT, '').replace(/<title>[^<]*<\/title>/, '').replace(/^[\s\S]*?<svg[^>]*>/, '').replace(/<\/svg>\s*$/, '');
-  // The window (136 of 256) at 0.56 of the side: its far corner stays within 0.4 of the side from the centre.
-  const scale = (0.56 * 256) / 136;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256" fill="${frame[1]}"/>`
-    + `<g transform="translate(128 128) scale(${scale.toFixed(4)}) translate(-128 -128)">${inner}</g></svg>`;
-}
+/** The folder on white, small enough that its corners (100 across, 78 down from the middle) stay in the safe circle. */
+const scale = (0.4 * 256) / Math.hypot(100, 78);
+const onWhite = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256" fill="#FFFFFF"/>'
+  + `<g transform="translate(128 128) scale(${scale.toFixed(4)}) translate(-128 -130)">${inner}</g></svg>`;
 
 const renders = [
   ['icon-192.png', svg, 192, false],
   ['icon-512.png', svg, 512, false],
-  ['maskable-512.png', fullBleed(svg), 512, false],
-  ['apple-180.png', fullBleed(svg), 180, true],
+  ['maskable-512.png', onWhite, 512, false],
+  ['apple-180.png', onWhite, 180, true],
 ];
 
 async function render(text, size, opaque) {
   let image = sharp(Buffer.from(text), { density: Math.ceil((72 * size) / 256) * 2 }).resize(size, size);
-  if (opaque) image = image.flatten({ background: frame[1] });
+  if (opaque) image = image.flatten({ background: '#FFFFFF' });
   return image.png({ compressionLevel: 9, palette: false }).toBuffer();
 }
 

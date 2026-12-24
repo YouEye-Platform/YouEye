@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import ts from 'typescript';
 import { AppUpdateExecutorLock } from '../src/lib/market/update-executor-lock';
 import { withSetupMutation } from '../src/lib/setup/lifecycle';
 import * as recovery from '../src/lib/setup/restore-recovery';
+import * as appPicks from '../src/lib/setup/app-picks';
 import type { FullRestoreConfig } from '../src/lib/backup/types';
 
 const require = createRequire(import.meta.url);
@@ -68,6 +69,8 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }) {
     constructor() { super(path.join(f.directory, 'records')); }
   }
   const store = new BoundStore();
+  const picksFile = path.join(f.directory, 'setup', 'app-picks.json');
+  appPicks.setSetupAppPicksPathForTests(picksFile);
   const route = load('src/app/api/setup/restore/route.ts', {
     'next/server': { NextResponse: { json: (value: unknown, init?: ResponseInit) => Response.json(value, init) } },
     'node:fs/promises': { readFile: async () => state.machine },
@@ -87,6 +90,7 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }) {
           directory: path.join(f.directory, 'admission'), readiness: async () => {},
         }),
     },
+    '@/lib/setup/app-picks': appPicks,
     '@/lib/backup/full-restore': {
       fullRestore: async (config: FullRestoreConfig) => {
         state.restores++;
@@ -128,7 +132,7 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }) {
   const get = (id = operationId) => route.GET({
     nextUrl: new URL(`http://setup.test/api/setup/restore?operationId=${id}`),
   }) as Promise<Response>;
-  return { ...f, state, store, route, post, get, SpineAPIError };
+  return { ...f, state, store, route, post, get, SpineAPIError, picksFile };
 }
 
 test('route status keeps owner, session and VM binding and returns only safe public fields', async t => {
@@ -185,6 +189,48 @@ test('route retains unknown app effects, rejects resume deterministically and ca
   assert.equal(f.state.restores, 1);
   assert.equal(f.state.setupCompleted, false);
   assert.equal((await f.get()).status, 200);
+});
+
+test('a restore drops the apps picked for a new setup, before it changes anything and again before setup is done', async t => {
+  const f = await fixture(t);
+  await appPicks.saveSetupAppPicks(['immich', 'vaultwarden']);
+  const there: boolean[] = [];
+  f.state.importBackup = async () => { there.push(existsSync(f.picksFile)); return '/protected/input'; };
+  // Another tab of the setup saves its picks while the backup is put back.
+  f.state.restore = async () => { await appPicks.saveSetupAppPicks(['jellyfin']); };
+  f.state.patch = async () => { there.push(existsSync(f.picksFile)); };
+  assert.match(await (await f.post()).text(), /"complete":true/);
+  assert.deepEqual(there, [false, false]);
+  assert.equal(await appPicks.readSetupAppPicks(), null);
+});
+
+test('a resumed restore drops them too; one refused before it starts keeps them', async t => {
+  const f = await fixture(t);
+  await appPicks.saveSetupAppPicks(['immich']);
+  f.state.setupCompleted = true;
+  assert.equal((await f.post()).status, 403);
+  f.state.setupCompleted = false;
+  assert.equal((await f.post({ passphrase: 'short' })).status, 400);
+  assert.equal((await f.post({ action: 'resume' })).status, 409);
+  assert.deepEqual((await appPicks.readSetupAppPicks())?.apps, ['immich']);
+  f.state.importBackup = async () => { throw new f.SpineAPIError('wrong password'); };
+  await (await f.post()).text();
+  assert.equal(await appPicks.readSetupAppPicks(), null);
+  await appPicks.saveSetupAppPicks(['immich']);
+  f.state.importBackup = async () => { assert.equal(existsSync(f.picksFile), false); return '/protected/input'; };
+  assert.match(await (await f.post({ action: 'resume' })).text(), /"complete":true/);
+  assert.equal(await appPicks.readSetupAppPicks(), null);
+});
+
+test('picks that can\'t be removed stop the restore before it changes anything, and it can be resumed', async t => {
+  const f = await fixture(t);
+  await mkdir(f.picksFile, { recursive: true });
+  assert.match(await (await f.post()).text(), /"code":"import-failed"/);
+  assert.deepEqual([f.state.imports, f.state.restores], [0, 0]);
+  assert.equal((await (await f.get()).json()).recovery, 'resume');
+  await rm(f.picksFile, { recursive: true });
+  assert.match(await (await f.post({ action: 'resume' })).text(), /"complete":true/);
+  assert.deepEqual([f.state.imports, f.state.restores], [1, 1]);
 });
 
 test('acknowledged recovery-key rejection offers exact-operation resume', async t => {

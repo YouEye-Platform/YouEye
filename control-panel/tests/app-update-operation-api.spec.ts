@@ -14,6 +14,8 @@ import * as queue from '../src/lib/market/app-queue';
 import * as updateStages from '../src/lib/market/update-stages';
 import * as householdLines from '../src/lib/market/household-lines';
 import { appOpenUrl } from '../src/components/settings-shell/app-open-url';
+import * as updateRows from '../src/components/settings-shell/update-rows';
+import * as updateStages from '../src/lib/market/update-stages';
 import { freeLifecycle } from './fixtures/free-lifecycle';
 
 const root = process.env.CONTROL_PANEL_ROOT || join(import.meta.dirname, '..');
@@ -591,6 +593,8 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     },
     './api-base': {},
     './app-open-url': { appOpenUrl },
+    './update-rows': updateRows,
+    '@/lib/market/update-stages': updateStages,
     './section-reads': {},
     './page-header': { PageHeader: stub },
     './update-channels': {},

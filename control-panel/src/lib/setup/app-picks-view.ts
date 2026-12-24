@@ -4,13 +4,20 @@
  * without a browser (tests/setup-app-picker.spec.ts).
  */
 // No import of starter-apps.ts: it reads the Market on the server, and this file runs in the browser.
+import type { HouseholdFolderView } from '@/lib/market/household-lines';
 
 /** The messages' key of an app's line (`starterApps.apps.<key>`): paperless-ngx → paperlessNgx. */
 export function starterAppMessageKey(appId: string): string {
   return appId.replace(/-([a-z0-9])/g, (_, next: string) => next.toUpperCase());
 }
 
-export interface PickerApp { id: string; name: string; icon: string | null }
+export interface PickerApp {
+  id: string;
+  name: string;
+  icon: string | null;
+  /** What it will see of the household folders, and whether it reaches the internet; missing when it sees none. */
+  folders?: { view: HouseholdFolderView; internet: boolean };
+}
 export interface PickerGroup { id: string; apps: PickerApp[] }
 
 /** The list as the screen shows it: still loading, the groups, or the one line that it can't be loaded. */

@@ -7,3 +7,5 @@
 | Range review round 1 | Every filter, order and page must answer what opening every entry does (own times out of order, damaged entries, odd values from apps) | ui timeline-index-database.spec.ts "every filter, order and page…" |
 | Range review round 1 (own) | The index must not open with an old PIN, nor keep deleted entries | ui timeline-index-database.spec.ts "the index says nothing without the PIN's key…" |
 | Range review round 1 | An admin ticked Manage the box and mistyped the timeline PIN: the page came back without the tick, and the agent was connected without it | control-panel agent-consent-timeline.spec.ts "after a wrong PIN an admin keeps…" |
+| Range review | An app's future entry, edited in the dashboard, could not be read any more: its new text was encrypted with the PIN's key and the row still said it was the app's way | ui timeline-index-database.spec.ts "a future entry that is edited reads back…" |
+| Own review | An app's entry an older dashboard had edited stayed unreadable, and a new PIN would have lost it for good | ui timeline-index-database.spec.ts "an app's entry an older dashboard edited reads back…" |

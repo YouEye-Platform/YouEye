@@ -306,10 +306,16 @@ export async function changePIN(userId: string, currentPin: string, newPin: stri
     const entries = await tx.select().from(timelineEntries).where(eq(timelineEntries.userId, userId));
     // Any damaged entry aborts the entire transition; the old key remains active.
     for (const entry of entries) {
-      if (entry.encryptionType === "hybrid") continue;
-      const plaintext = await decrypt(entry.encryptedBlob, entry.nonce, currentKey);
+      // An app's entry is under the key pair and stays as it is, unless an older dashboard edited it: that put its text
+      // under the PIN's key, and the row still says "hybrid".
+      const hybrid = entry.encryptionType === "hybrid";
+      const plaintext = await decrypt(entry.encryptedBlob, entry.nonce, currentKey).catch((error) => {
+        if (hybrid) return null;
+        throw error;
+      });
+      if (plaintext === null) continue;
       const { ciphertext, nonce } = await encrypt(plaintext, newKey);
-      await tx.update(timelineEntries).set({ encryptedBlob: ciphertext, nonce }).where(eq(timelineEntries.id, entry.id));
+      await tx.update(timelineEntries).set({ encryptedBlob: ciphertext, nonce, encryptionType: "pin", wrappedKey: null }).where(eq(timelineEntries.id, entry.id));
     }
     await rekeyTimelineIndex(userId, currentKey, newKey, tx);
     const updateSet: Partial<typeof userEncryptionKeys.$inferInsert> = {

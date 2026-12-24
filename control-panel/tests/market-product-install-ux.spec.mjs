@@ -116,12 +116,16 @@ test('a running update says its stage in the screen\'s language, by the stage\'s
   const settings = read('src/components/settings-shell/apps-client.tsx');
   const embed = read('src/app/embed/apps/client.tsx');
   const catalogues = ['en', 'ru', 'es', 'de', 'fr'].map((lang) => JSON.parse(read(`messages/${lang}.json`)).appQueue);
-  const keys = ['stageDownload', 'stageStopping', 'stageRestorePoint', 'stageNewImage', 'stageStarting', 'stageHealthCheck', 'stageDone'];
+  const keys = ['stageDownload', 'stageStopping', 'stageRestorePoint', 'stageNewImage', 'stageStarting', 'stageHealthCheck', 'stageDone', 'stageAnswering', 'stillStarting', 'dataKept'];
   for (const catalogue of catalogues) for (const key of keys) assert.ok(catalogue[key], `appQueue.${key} in every language`);
-  assert.match(queue, /download: 'stageDownload', stopping: 'stageStopping', 'restore-point': 'stageRestorePoint', 'new-image': 'stageNewImage',\n\s+starting: 'stageStarting', 'health-check': 'stageHealthCheck', done: 'stageDone',/);
+  assert.match(queue, /download: 'stageDownload', stopping: 'stageStopping', 'restore-point': 'stageRestorePoint', 'new-image': 'stageNewImage',\n\s+starting: 'stageStarting', 'health-check': 'stageHealthCheck', done: 'stageDone',\n\s+answering: 'stageAnswering',/);
   assert.match(queue, /const key = progress\.shown \? undefined : STAGE_KEYS\[progress\.updateStage as keyof typeof STAGE_KEYS\];/);
   // Settings: the stream it started and an update it only sees in the queue; the dashboard's card; the Market's note.
-  assert.match(settings, /message: event\.stage === "rebuilding" \? stageText\(event, event\.message\)\s*: event\.code === "folders-refused" && Array\.isArray\(event\.householdRefusals\)\s*\? folderRefusals\(event\.householdRefusals as FolderProblem\[\]\) : event\.message,/);
+  assert.match(settings, /message: event\.stage === "rebuilding" \? stageText\(event, event\.message\)\s*: event\.code === "folders-refused" && Array\.isArray\(event\.householdRefusals\)\s*\? folderRefusals\(event\.householdRefusals as FolderProblem\[\]\)\s*: event\.stage === "completed" && \(event\.finished \?\? event\.message\) === UPDATE_COMPLETE_TEXT \? [^\n]*data was kept[^\n]*\s*: event\.finished \?\? event\.message,/);
+  // An app still starting is said on a line of its own, whole, beside what the update did.
+  assert.match(settings, /\.\.\.\(event\.stillStarting \? \{ stillStarting: [^\n]*still starting/);
+  assert.match(settings, /\{status\.stillStarting && <p className="[^"]*overflow-wrap:anywhere[^"]*">\{status\.stillStarting\}<\/p>\}/);
+  for (const catalogue of catalogues) assert.match(catalogue.stillStarting, /\{app\}/);
   assert.match(settings, /message: stageText\(queueJob\.progress\)/);
   assert.match(embed, /\{stageText\(job\.progress, /);
   // Said in words ("Updating Immich: Stopping the app"), in every language.

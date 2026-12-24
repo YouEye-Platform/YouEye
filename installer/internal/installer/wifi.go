@@ -4,16 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
-	"github.com/youeye-platform/YouEye/releasecache"
 )
 
 const liveWiFi = "/run/youeye-wifi/candidate.json"
@@ -26,21 +23,21 @@ func wifiMedia(bundle verifiedApplianceBundle) bool {
 type wifiAction struct {
 	Action      string           `json:"action"`
 	Credentials wifi.Credentials `json:"credentials,omitempty"`
-	Choices     applianceChoices `json:"choices,omitempty"`
 }
 type wifiReply struct {
 	wifi.Result
 	Error      string `json:"error,omitempty"`
 	generation int
 }
-type checkedLink struct {
+
+// joinedLink is the Wi-Fi the installer is on. An address from the router is
+// enough: the box asks for the internet at its first start, not the installer.
+type joinedLink struct {
 	ssid, security string
 	name           string
-	policy         applianceReleasePolicy
-	selection      applianceInstallInput
 }
 
-func (v checkedLink) matches(c applianceChoices) bool {
+func (v joinedLink) matches(c applianceChoices) bool {
 	return v.name != "" && c.Network == "wifi" && v.ssid != "" && v.ssid == c.WiFiSSID && v.security == c.WiFiSecurity
 }
 
@@ -52,23 +49,17 @@ type liveLink struct {
 	cancel     context.CancelFunc
 	needsReset bool
 	phase      string
-	selected   checkedLink
+	selected   joinedLink
 	scan       func(context.Context) wifi.Result
 	join       func(context.Context, wifi.Credentials, func(string)) (string, error)
-	check      func(context.Context, string, applianceReleasePolicy) (applianceInstallInput, error)
 	reset      func() error
 }
 
-func newLiveLink(bundle verifiedApplianceBundle, offline *offlineRelease) *liveLink {
+func newLiveLink(bundle verifiedApplianceBundle) *liveLink {
 	if !wifiMedia(bundle) || wifi.Radio("").State == "no-radio" {
 		return nil
 	}
-	return &liveLink{scan: wifi.Scan, join: joinLive, reset: resetLive, check: func(ctx context.Context, name string, policy applianceReleasePolicy) (applianceInstallInput, error) {
-		if offline != nil {
-			return checkOfflineLink(ctx, name, policy, bundle, offline)
-		}
-		return checkRelease(ctx, name, policy, bundle)
-	}}
+	return &liveLink{scan: wifi.Scan, join: joinLive, reset: resetLive}
 }
 
 func joinLive(ctx context.Context, c wifi.Credentials, phase func(string)) (string, error) {
@@ -90,64 +81,6 @@ func resetLive() error {
 	defer cancel()
 	return wifi.Ethernet(ctx)
 }
-func verifyLink(ctx context.Context, name string, policy applianceReleasePolicy) error {
-	target, err := url.Parse(releasecache.ChannelIndexURLs(policy.Repository, policy.Channel)[0])
-	if err != nil || target.Scheme != "https" || target.Hostname() == "" {
-		return errors.New("Choose an HTTPS release source.")
-	}
-	return wifi.Check(ctx, name, target.Hostname())
-}
-
-// checkOfflineLink: the offline installer needs no release host, only a
-// joined Wi-Fi with an address; the box may well have no internet.
-func checkOfflineLink(ctx context.Context, name string, policy applianceReleasePolicy, bundle verifiedApplianceBundle, offline *offlineRelease) (applianceInstallInput, error) {
-	input := applianceInstallInput{ReleasePolicy: policy, Operation: "erase-install", Offline: offline}
-	if err := wifi.Ready(ctx, name); err != nil {
-		return input, err
-	}
-	return prepareCoreInstallInput(ctx, input, bundle, nil, true)
-}
-
-func checkRelease(ctx context.Context, name string, policy applianceReleasePolicy, bundle verifiedApplianceBundle) (applianceInstallInput, error) {
-	var input applianceInstallInput
-	if err := validateApplianceReleasePolicy(policy); err != nil {
-		return input, err
-	}
-	if err := verifyLink(ctx, name, policy); err != nil {
-		return input, err
-	}
-	client := applianceHTTPClient()
-	// A fresh transport cannot reuse a connection, proxy or cached answer
-	// from Ethernet. Use only the address of the selected interface.
-	dev, err := net.InterfaceByName(name)
-	if err != nil {
-		return input, errors.New(wifi.Reason("no-radio"))
-	}
-	addrs, _ := dev.Addrs()
-	for _, addr := range addrs {
-		ip, _, _ := net.ParseCIDR(addr.String())
-		if ip.To4() == nil || !ip.IsGlobalUnicast() {
-			continue
-		}
-		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: ip.To4()}}
-		client.Transport = &http.Transport{DialContext: func(ctx context.Context, _, target string) (net.Conn, error) {
-			return d.DialContext(ctx, "tcp4", target)
-		}, DisableKeepAlives: true}
-		input.ReleasePolicy = policy
-		input.Operation = "erase-install"
-		input, err = prepareCoreInstallInput(ctx, input, bundle, client, true)
-		if err != nil {
-			var mismatch *coreMediaMismatchError
-			if errors.As(err, &mismatch) {
-				return input, mismatch
-			}
-			return input, errors.New(wifi.Reason("release"))
-		}
-		return input, verifyLink(ctx, name, policy)
-	}
-	return input, errors.New(wifi.Reason("dhcp"))
-}
-
 func (l *liveLink) status() string { l.mu.Lock(); defer l.mu.Unlock(); return l.phase }
 func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifiReply) {
 	l.mu.Lock()
@@ -157,11 +90,13 @@ func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifi
 	}
 	l.generation++
 	g := l.generation
-	joined := l.selected
 	if a.Action == "join" {
 		l.needsReset = true
 	}
-	l.selected = checkedLink{}
+	// Looking for networks leaves a joined one alone.
+	if a.Action != "scan" {
+		l.selected = joinedLink{}
+	}
 	limit := wifi.JoinLimit
 	switch a.Action {
 	case "scan":
@@ -169,8 +104,6 @@ func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifi
 		l.phase = "scanning"
 	case "join":
 		l.phase = "joining"
-	case "check":
-		l.phase = "checking"
 	default:
 		l.phase = "resetting"
 	}
@@ -197,7 +130,7 @@ func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifi
 				l.phase = s
 			}
 		}
-		var selected checkedLink
+		var selected joinedLink
 		var err error
 		switch a.Action {
 		case "scan":
@@ -205,14 +138,6 @@ func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifi
 		case "join":
 			selected.name, err = l.join(ctx, a.Credentials, phase)
 			selected.ssid, selected.security = a.Credentials.SSID, a.Credentials.Security
-		case "check":
-			if !joined.matches(a.Choices) {
-				err = errors.New("Join the selected Wi-Fi network first.")
-				break
-			}
-			selected = joined
-			selected.policy = a.Choices.releasePolicy()
-			selected.selection, err = l.check(ctx, selected.name, selected.policy)
 		case "ethernet":
 			err = l.reset()
 		default:
@@ -230,44 +155,49 @@ func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifi
 				if a.Action == "ethernet" {
 					l.needsReset = false
 				}
-				l.selected = selected
+				if a.Action != "scan" {
+					l.selected = selected
+				}
 			}
 		}
 		l.mu.Unlock()
 		if err != nil {
 			reply.Error = err.Error()
-			if a.Action == "join" || a.Action == "check" {
-				_ = l.reset()
+			if a.Action == "join" && l.reset() == nil {
+				l.mu.Lock()
+				if g == l.generation {
+					l.needsReset = false
+				}
+				l.mu.Unlock()
 			}
 		}
 		return reply
 	}
 }
 
-func (l *liveLink) bind(c applianceChoices, cfg *installConfig, answer *applianceAnswer) error {
-	if l == nil && c.Network != "wifi" {
+func (l *liveLink) bind(c applianceChoices, cfg *installConfig) error {
+	if l == nil {
+		if c.Network == "wifi" {
+			return errors.New("This machine has no Wi-Fi.")
+		}
 		return nil
 	}
-	if l != nil {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		if l.phase != "" {
-			return errors.New("Wait for the network check to finish.")
-		}
-		if c.Network != "wifi" {
-			if l.needsReset || l.selected.name != "" {
-				return errors.New("Switch to Ethernet first.")
-			}
-			return nil
-		}
-		v := l.selected
-		if v.matches(c) && v.policy == c.releasePolicy() && v.selection.CoreRelease != nil {
-			cfg.wifiInterface = v.name
-			answer.CoreRelease, answer.ReleasePolicy = v.selection.CoreRelease, v.selection.ReleasePolicy
-			return nil
-		}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.phase != "" {
+		return errors.New("Wait for the Wi-Fi to finish.")
 	}
-	return errors.New("Join Wi-Fi and check the selected release before installing.")
+	if c.Network != "wifi" {
+		if l.needsReset || l.selected.name != "" {
+			return errors.New("Leave the Wi-Fi first: choose the network again.")
+		}
+		return nil
+	}
+	if !l.selected.matches(c) {
+		return errors.New("Join the Wi-Fi before installing.")
+	}
+	cfg.wifiInterface = l.selected.name
+	return nil
 }
 
 func (s *installerServer) handleWiFi(w http.ResponseWriter, r *http.Request) {
@@ -301,7 +231,7 @@ func (s *installerServer) handleWiFi(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateLiveCandidate(cfg installConfig, input applianceInstallInput, bundle verifiedApplianceBundle) error {
-	if !input.EraseConfirmed || input.Operation != "erase-install" || !wifiMedia(bundle) || input.CoreRelease == nil {
+	if !input.EraseConfirmed || input.Operation != "erase-install" || !wifiMedia(bundle) {
 		return errors.New("Use a Wi-Fi capable System image and confirm the installation.")
 	}
 	info, err := os.Lstat(liveWiFi)
@@ -315,5 +245,5 @@ func validateLiveCandidate(cfg installConfig, input applianceInstallInput, bundl
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return verifyLink(ctx, cfg.wifiInterface, input.ReleasePolicy)
+	return wifi.Ready(ctx, cfg.wifiInterface)
 }

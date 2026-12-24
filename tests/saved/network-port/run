@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The wired port a box uses, and a fixed address on it: their saved tests (cases.md). The changes of network with the
+# box's own network step over three ports, then the network step by itself. From the repository root:
+#   tests/saved/network-port/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/spine" && go test ./internal/networkchange -count=1 -run 'TestFixedAddress|TestUndoneFixedAddress|TestAnyPort|TestOnlyAKept|TestSparePorts')
+sh "$top/spine/internal/boot/scripts/network_test.sh"

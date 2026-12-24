@@ -2,6 +2,8 @@ package corepart_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -207,5 +209,117 @@ func TestReplaceResumedHoldsAnEarlierHeldPreviousAgain(t *testing.T) {
 	}
 	if back := incus.Instance(corepart.Control); back.Address != "10.9.0.12" || back.Config[corepart.KeyImage] != "sha256:one" {
 		t.Fatalf("restored %+v", back)
+	}
+}
+
+// Several core containers run from one image: committing or undoing one of them leaves the image the others need, and
+// it goes once the last container and snapshot made from it is gone.
+func TestAnImageOtherContainersUseStays(t *testing.T) {
+	ctx := context.Background()
+	incus := coreparttest.New()
+	incus.AddImage("fp-1")
+	incus.AddImage("fp-2")
+	parts := incus.Parts()
+	names := []string{corepart.Control, "youeye-id", "youeye-api", "youeye-drive"}
+	of := func(name, fingerprint, digest string) corepart.Spec {
+		s := spec(fingerprint, digest)
+		s.Name = name
+		for i, other := range names {
+			if other == name {
+				s.IP = fmt.Sprintf("10.9.0.%d", 12+i)
+			}
+		}
+		return s
+	}
+	kept := func(when string, want bool) {
+		t.Helper()
+		if _, ok := incus.Images["fp-1"]; ok != want {
+			t.Fatalf("%s: the shared image is there: %v, want %v", when, ok, want)
+		}
+	}
+	for _, name := range names {
+		if err := parts.Create(ctx, of(name, "fp-1", "sha256:one")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, name := range names {
+		if err := parts.Replace(ctx, of(name, "fp-2", "sha256:two")); err != nil {
+			t.Fatal(err)
+		}
+		// A prune while the last container that needs the image is a stopped -previous one.
+		if err := parts.PruneImage(ctx, "fp-1"); err != nil {
+			t.Fatal(err)
+		}
+		kept(name+" replaced", true)
+		if i == len(names)-1 {
+			incus.Instances[name].Snapshots = []coreparttest.Snapshot{{Name: "before", Config: map[string]string{"volatile.base_image": "fp-1"}}}
+		}
+		if err := parts.Commit(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+		kept(name+" committed", true)
+	}
+	incus.Instances["youeye-drive"].Snapshots = nil
+	if err := parts.PruneImage(ctx, "fp-1"); err != nil {
+		t.Fatal(err)
+	}
+	kept("nothing names it", false)
+}
+
+// A replacement whose old container is gone is finished: an image that can't be checked stays and fails nothing.
+func TestACommitDoesNotFailOnAnImageThatStays(t *testing.T) {
+	ctx := context.Background()
+	incus := coreparttest.New()
+	incus.AddImage("fp-1")
+	incus.AddImage("fp-2")
+	parts := incus.Parts()
+	if err := parts.Create(ctx, spec("fp-1", "sha256:one")); err != nil {
+		t.Fatal(err)
+	}
+	name := spec("fp-1", "sha256:one").Name
+	if err := parts.Replace(ctx, spec("fp-2", "sha256:two")); err != nil {
+		t.Fatal(err)
+	}
+	incus.Instances["app-broken"] = &coreparttest.Instance{Name: "app-broken", Status: "Error"}
+	if err := parts.Commit(ctx, name); err != nil {
+		t.Fatalf("commit = %v", err)
+	}
+	if _, ok := incus.Instances[name+corepart.PreviousSuffix]; ok {
+		t.Fatal("-previous is left")
+	}
+	if _, ok := incus.Images["fp-1"]; !ok {
+		t.Fatal("an image that could not be checked went")
+	}
+}
+
+// A list of containers that cannot be read, whole or in part, deletes no image and says so.
+func TestAnUnreadableListDeletesNoImage(t *testing.T) {
+	ctx := context.Background()
+	incus := coreparttest.New()
+	incus.AddImage("fp-1")
+	incus.AddImage("fp-2")
+	parts := incus.Parts()
+	if err := parts.Create(ctx, spec("fp-2", "sha256:two")); err != nil {
+		t.Fatal(err)
+	}
+	incus.FailGet["/1.0/instances?"] = errors.New("incus is busy")
+	if err := parts.PruneImage(ctx, "fp-1"); err == nil || !strings.Contains(err.Error(), "incus is busy") {
+		t.Fatalf("an unreadable list = %v", err)
+	}
+	delete(incus.FailGet, "/1.0/instances?")
+	// Incus lists a container it cannot read with its name only.
+	incus.Instances["app-broken"] = &coreparttest.Instance{Name: "app-broken", Status: "Error"}
+	if err := parts.PruneImage(ctx, "fp-1"); err == nil || !strings.Contains(err.Error(), "app-broken") {
+		t.Fatalf("an unreadable container = %v", err)
+	}
+	if _, ok := incus.Images["fp-1"]; !ok {
+		t.Fatal("the image went")
+	}
+	delete(incus.Instances, "app-broken")
+	if err := parts.PruneImage(ctx, "fp-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := incus.Images["fp-1"]; ok {
+		t.Fatal("the image stayed")
 	}
 }

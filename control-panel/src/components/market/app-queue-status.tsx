@@ -128,6 +128,7 @@ export function useWaitingText() {
 const STAGE_KEYS = {
   download: 'stageDownload', stopping: 'stageStopping', 'restore-point': 'stageRestorePoint', 'new-image': 'stageNewImage',
   starting: 'stageStarting', 'health-check': 'stageHealthCheck', done: 'stageDone',
+  answering: 'stageAnswering',
 } as const;
 
 /**

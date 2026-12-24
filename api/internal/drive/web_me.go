@@ -332,8 +332,13 @@ func (d *Drive) handleMyNewDevice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "too_many"})
 		return
 	}
-	if err != nil {
+	if errors.Is(err, ErrDeviceName) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_name"})
+		return
+	}
+	if err != nil {
+		d.log.Error("device password not made", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed"})
 		return
 	}
 	if err := d.applyDevices(); err != nil {

@@ -1,9 +1,11 @@
 [Unit]
 Description=YouEye local appliance status console
+# The text console on the box's screen. youeye-screen.service starts it when it
+# can't draw, `youeye console screen --text on` when the owner wants text.
 After=systemd-networkd.service youeye-appliance-state.service youeye-development-overlay.service
 Wants=systemd-networkd.service
 ConditionPathExists=/usr/lib/youeye/appliance-release
-Conflicts=getty@tty1.service serial-getty@ttyS0.service
+Conflicts=getty@tty1.service serial-getty@ttyS0.service youeye-screen.service
 
 [Service]
 Type=simple
@@ -17,6 +19,3 @@ TTYVHangup=yes
 TTYVTDisallocate=yes
 Restart=always
 RestartSec=2
-
-[Install]
-WantedBy=multi-user.target

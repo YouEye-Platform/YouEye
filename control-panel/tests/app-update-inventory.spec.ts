@@ -495,6 +495,14 @@ test('a whole mount replaced by folders of that space inside its path: the whole
   ] }]);
 });
 
+test('a folder that becomes its whole space at the same path: the space added, the folder dropped, in the same container', () => {
+  const f = household();
+  f.at(f.old).push(f.folder('movies', '/films'));
+  f.at(f.target).push({ ...f.whole, container: '/films' });
+  assert.deepEqual(addedSharedFolders(f.old, f.target), [{ container: 'main', group: 'media', containerPath: '/films' }]);
+  assert.deepEqual(mounts(f), [{ container: 'main', add: [], drop: [{ group: 'media', sourcePath: 'media/movies', containerPath: '/films' }] }]);
+});
+
 test('a whole mount dropped for folders outside its path, or for another space, is still a storage change that is refused', () => {
   for (const replacement of [['movies', '/films', 'media'], ['photos', '/data/photos', 'personal']] as const) {
     const f = household();

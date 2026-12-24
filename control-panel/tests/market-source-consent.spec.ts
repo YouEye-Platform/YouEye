@@ -390,7 +390,7 @@ test('switching an installed app to another source needs the same consent as ins
     '@/lib/market/catalog': catalogModule(sources),
     '@/lib/market/direct-apps': { getDirectMarketApp: async () => ({ sourceId: 'direct:abc', manifestUrl: 'https://apps.example.test/y.yaml', manifest }) },
     '@/lib/market/metadata': { readInstallMetadata: async () => structuredClone(metadata), saveInstallMetadata: async (value: any) => { saved.push(value); metadata = value; } },
-    '@/lib/market/installed-apps': { upsertInstalledApp: async () => {}, updateInstalledAppSource: async (...args: unknown[]) => { sourceUpdates.push(args); } },
+    '@/lib/market/installed-apps': { upsertInstalledApp: async () => {}, checkAppForUpdate: async () => {}, updateInstalledAppSource: async (...args: unknown[]) => { sourceUpdates.push(args); } },
     ...switchLocks(),
   });
   const patch = (body: unknown) => route.PATCH(new Request('https://cp.example.test/api', { method: 'PATCH', body: JSON.stringify(body) }),
@@ -424,7 +424,7 @@ test('the source switch saves inside the app lock over the record it reads there
       '@/lib/market/catalog': catalogModule(sources),
       '@/lib/market/direct-apps': {},
       '@/lib/market/metadata': { readInstallMetadata: async () => structuredClone(metadata), saveInstallMetadata: async (value: any) => { metadata = value; } },
-      '@/lib/market/installed-apps': { upsertInstalledApp: async () => {}, updateInstalledAppSource: async () => {} },
+      '@/lib/market/installed-apps': { upsertInstalledApp: async () => {}, updateInstalledAppSource: async () => {}, checkAppForUpdate: async () => {} },
       ...switchLocks(async (_appId, work) => {
         if (busy) throw Object.assign(new Error('busy'), { name: 'AppLifecycleBusyError' });
         // An update commits while the target was being resolved: the switch must keep what it wrote.
@@ -473,6 +473,8 @@ function addressScenario(directory: string, installedFrom: { sourceId: string; s
   let clock = Date.now() - 3_600_000;
   const world = worldOf(sources, () => clock, boxVersion);
   const catalog = world.catalog;
+  // What an update check reads instead of the app's source, when a test says so (one that is slow, or fails).
+  const checks: { answer?: () => Promise<never> } = {};
   apps = load('src/lib/market/installed-apps.ts', {
     '@/lib/storage/json-store': {
       statePath: (name: string) => path.join(directory, 'state', name),
@@ -482,7 +484,8 @@ function addressScenario(directory: string, installedFrom: { sourceId: string; s
     './update-executor-lock': nodeRequire(path.join(root, 'src/lib/market/update-executor-lock.ts')),
     './update-admission': { isAppUpdateReserved: () => false },
     './metadata': metadataModule,
-    './catalog': { fetchCatalog: async () => ({ apps: [], bundles: [] }), resolveCatalogApp: catalog.resolveCatalogApp, isMarketAppUnavailable: catalog.isMarketAppUnavailable },
+    './catalog': { fetchCatalog: async () => ({ apps: [], bundles: [] }), isMarketAppUnavailable: catalog.isMarketAppUnavailable,
+      resolveCatalogApp: (...args: unknown[]) => checks.answer?.() ?? catalog.resolveCatalogApp(...args) },
     './source': sources,
     './app-format/requires': nodeRequire(path.join(root, 'src/lib/market/app-format/requires.ts')),
     './update-routing': routing,
@@ -512,7 +515,7 @@ function addressScenario(directory: string, installedFrom: { sourceId: string; s
   });
   const routes = sourceRoutes(sources, world);
   return {
-    sources, world, routes,
+    sources, world, routes, checks,
     metadata: () => metadata,
     install: (state: Record<string, unknown> = {}) => apps.upsertInstalledApp({ appId: 'demo', type: 'market', installedVersion: '1.0.0', subdomain: 'demo',
       catalogKey: `${installedFrom.sourceId}:app:demo`, sourceId: installedFrom.sourceId, sourceName: installedFrom.sourceName, sourceRepoUrl: installedFrom.address, ...state }),
@@ -613,6 +616,85 @@ test('re-pointing a source and accepting it again does not move its installed ap
     assert.equal(offered.updateAvailable, true);
     assert.equal(offered.catalogVersion, '2.0.0');
     assert.equal(offered.updateBlocked, null);
+  }));
+
+/** What the last check said of the app, as Settings and `youeye app info` show it. */
+const offer = (app: Record<string, any>) => [app.sourceId, app.updateBlocked?.code ?? null, app.updateAvailable, app.catalogVersion, app.candidateVersion ?? null];
+
+test('an app whose source was removed is offered the new source\'s version as soon as it is switched there',
+  withDirectory(async (directory) => {
+    seedFriend(directory);
+    const scenario = addressScenario(directory, { sourceId: 'gone', sourceName: 'Gone', address: LEGACY });
+    await scenario.install();
+    assert.deepEqual(offer(await scenario.check()), ['gone', 'source-unavailable', false, null, null]);
+    assert.equal((await scenario.switchTo('custom-1')).status, 200);
+    const switched = await scenario.stored();
+    assert.deepEqual(offer(switched), ['custom-1', null, true, '2.0.0', '2.0.0']);
+    assert.equal(switched.sourceRepoUrl, TRUSTED);
+  }));
+
+test('switched to a source with the version it has, an app shows no old block and no update',
+  withDirectory(async (directory) => {
+    seedFriend(directory);
+    const scenario = addressScenario(directory, { sourceId: 'gone', sourceName: 'Gone', address: LEGACY });
+    await scenario.install();
+    await scenario.check();
+    assert.equal((await scenario.switchTo('official')).status, 200);
+    const [source, blocked, available, version] = offer(await scenario.stored());
+    assert.deepEqual([source, blocked, available, version], ['official', null, false, '1.0.0']);
+  }));
+
+test('what the old source offered goes with the switch; what keeps the new source\'s version away is said',
+  withDirectory(async (directory) => {
+    seedFriend(directory);
+    const scenario = addressScenario(directory);
+    await scenario.install();
+    assert.deepEqual(offer(await scenario.check()), ['custom-1', null, true, '2.0.0', '2.0.0']);
+    // (The new source may keep an update away for its own reason: here its next version asks for a newer YouEye.)
+    scenario.checks.answer = async () => { throw Object.assign(new Error('Needs YouEye 100'), { name: 'MarketAppUnavailableError', version: '9.0.0' }); };
+    assert.equal((await scenario.switchTo('official')).status, 200);
+    const switched = await scenario.stored();
+    assert.deepEqual([switched.sourceId, switched.updateBlocked.code, switched.updateAvailable], ['official', 'requires-newer-youeye', false]);
+
+    // A switch the box refuses leaves what is known of the source the app has.
+    scenario.world.sites[TRUSTED] = buildFixtureMarket({ sequence: 1795000900, apps: [{ id: 'demo', version: '9.0.0',
+      entry: { requires: { youeye: '>=100.0.0' } }, bundle: { layout: 2 } }] }).files;
+    await scenario.world.store.refreshMarket((await scenario.sources.getConfiguredMarketSources()).find((source: any) => source.id === 'custom-1'));
+    assert.equal((await scenario.switchTo('custom-1')).status, 409);
+    assert.deepEqual(await scenario.stored(), switched);
+  }));
+
+test('a new source that does not answer in a few seconds, or fails, is switched to all the same',
+  withDirectory(async (directory) => {
+    seedFriend(directory);
+    const scenario = addressScenario(directory, { sourceId: 'gone', sourceName: 'Gone', address: LEGACY });
+    await scenario.install({ catalogVersion: '3.0.0', updateAvailable: true });
+    await scenario.check();
+    let asked = 0;
+    scenario.checks.answer = () => { asked += 1; return new Promise<never>(() => {}); };
+    mock.timers.enable({ apis: ['setTimeout'] });
+    let answer: Response | undefined;
+    try {
+      void scenario.switchTo('custom-1').then((response: Response) => { answer = response; });
+      for (const end = Date.now() + 10_000; !asked && Date.now() < end;) await new Promise((done) => setImmediate(done));
+      assert.equal(asked, 1, 'the new source is asked before the answer');
+      assert.equal(answer, undefined);
+      mock.timers.tick(5000);
+      for (const end = Date.now() + 10_000; !answer && Date.now() < end;) await new Promise((done) => setImmediate(done));
+    } finally {
+      mock.timers.reset();
+    }
+    assert.equal(answer?.status, 200);
+    const said = await answer?.json() as Record<string, unknown>;
+    assert.deepEqual([said.status, said.sourceId, said.checking], ['ok', 'custom-1', true], 'and says the check goes on');
+    assert.deepEqual(offer(await scenario.stored()), ['custom-1', null, false, null, null]);
+
+    scenario.checks.answer = async () => { throw new Error('connection reset'); };
+    const failed = await scenario.switchTo('official');
+    assert.deepEqual([failed.status, (await failed.json()).checking], [200, undefined]);
+    const switched = await scenario.stored();
+    assert.deepEqual([switched.sourceId, switched.updateAvailable, switched.catalogVersion], ['official', false, null]);
+    assert.notEqual(switched.updateBlocked?.code, 'source-unavailable');
   }));
 
 // ─── Boxes that had git sources (before 0.6.11) ──────────────────────────────
@@ -966,8 +1048,8 @@ test('the update API passes allowSetup and answers setup-changed with the setup 
   assert.equal(body.code, 'setup-changed');
   assert.match(body.error, /Setup steps changed/);
   assert.deepEqual(body.setups, [{ name: 'setup/install.yaml', for: 'install' }]);
-  // What the updater is asked (its turn's lock callback aside).
-  const asked = (config: Record<string, unknown>) => Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'onLocked'));
+  // What the updater is asked (its callbacks aside).
+  const asked = (config: Record<string, unknown>) => Object.fromEntries(Object.entries(config).filter(([, value]) => typeof value !== 'function'));
   assert.deepEqual(asked(configs[0]), { appId: 'demo', allowSetup: true });
 
   const stream = await (await http.handleMarketUpdate(request({ appId: 'demo' }))).text();

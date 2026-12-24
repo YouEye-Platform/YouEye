@@ -580,3 +580,66 @@ func TestIndexRelink(t *testing.T) {
 		t.Fatal("count", n)
 	}
 }
+
+// What a computer keeps for itself in a folder, and the lock file Office puts beside an open document, are for the
+// computers: the pages, search and Recent leave them out.
+func TestWhatProgramsLeaveBehind(t *testing.T) {
+	d, c, sub := webDrive(t)
+	anna := c.People[0]
+	a := signIn(t, d, sub, anna.ID)
+	home := HomePath(anna.ID)
+	now := time.Now()
+	left := []string{"~$plan.docx", "Thumbs.db", "desktop.ini"}
+	for _, name := range append([]string{"plan.docx", "~plan.txt"}, left...) {
+		putTestFile(t, filepath.Join(home, "Plans", name), now)
+	}
+	putTestFile(t, filepath.Join(home, "Only", "~$plan.docx"), now)
+	d.setConfig(c)
+	walkAll(d)
+	shows := func(folder string, want ...string) {
+		t.Helper()
+		if got := namesIn(t, a, folder); !slices.Equal(got, want) {
+			t.Fatalf("%s shows %q, want %q", folder, got, want)
+		}
+	}
+	shows("/home/Plans", "plan.docx", "~plan.txt")
+	shows("/home/Only")
+	quiet := func() {
+		t.Helper()
+		for _, q := range []string{"thumbs", "desktop.ini", "~$"} {
+			paths(t, a, "search?q="+url.QueryEscape(q))
+		}
+		for _, item := range found(t, a, "recent").Entries {
+			if leftBehind(item.Name) {
+				t.Fatalf("Recent has %s", item.Path)
+			}
+		}
+	}
+	quiet()
+	paths(t, a, "search?q="+url.QueryEscape("plan docx"), "/home/Plans/plan.docx")
+	paths(t, a, "search?q="+url.QueryEscape("~plan"), "/home/Plans/~plan.txt")
+	// A computer sees and makes them, and what it makes is not taken into the index either.
+	f := d.filesFor(c, anna)
+	defer f.Close()
+	for _, name := range left {
+		if _, err := f.Stat(t.Context(), "/home/Plans/"+name); err != nil {
+			t.Fatalf("over WebDAV, %s: %v", name, err)
+		}
+	}
+	w, err := f.OpenFile(t.Context(), "/home/Plans/~$other.docx", os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	quiet()
+	paths(t, a, "search?q=other")
+	// A folder with nothing else in it goes as any empty one.
+	postOK(t, a, "delete", map[string]any{"paths": []string{"/home/Only", "/home/Plans"}})
+	for _, name := range []string{"Only", "Plans"} {
+		if _, err := os.Stat(filepath.Join(home, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s is still there: %v", name, err)
+		}
+	}
+}

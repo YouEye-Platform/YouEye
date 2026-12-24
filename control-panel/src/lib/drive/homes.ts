@@ -4,6 +4,7 @@ import {
   awayPlaces, chosenPlace, forgetHome, noteFoundPlaces, readStoragePlaces, rememberHome, storagePlacesChanges, type HomePlace,
 } from '@/lib/storage-places';
 import { HOME_POOL, HOME_VOLUME_PREFIX, PERSON_UID_MAX, PERSON_UID_MIN } from './constants';
+import type { DriveRefusal } from './refusals';
 export { nextHomeUid, restoredHomeUid } from './home-uid';
 
 /**
@@ -174,7 +175,7 @@ async function reachableHome(person: string): Promise<HomeVolume> {
   homeVolumeName(person);
   const home = (await listHomes()).find(entry => entry.person === person);
   if (!home) throw new HomeNotFoundError();
-  if (home.available === false) throw new HomeRefusedError(homeNotConnected(home));
+  if (home.available === false) throw new HomeRefusedError(homeNotConnected(home), 'storage_not_connected');
   return home;
 }
 
@@ -223,12 +224,12 @@ export async function createHome(person: { id: string; username: string }, uid: 
   return home;
 }
 
-async function patchHome(person: string, config: Record<string, string>, what: string): Promise<HomeVolume> {
+async function patchHome(person: string, config: Record<string, string>, what: string, refusal: DriveRefusal): Promise<HomeVolume> {
   const { name, pool, username } = await reachableHome(person);
   // Incus clears a description a PATCH leaves out.
   const patched = await incusRequest('PATCH', `/1.0/storage-pools/${encodeURIComponent(pool)}/volumes/custom/${encodeURIComponent(name)}`,
     { description: homeDescription(username), config });
-  if (patched.type === 'error') throw new HomeRefusedError(`${what}: ${patched.error || 'Incus refused'}`);
+  if (patched.type === 'error') throw new HomeRefusedError(`${what}: ${patched.error || 'Incus refused'}`, refusal);
   await waitForIncusOperation(patched, 60, what);
   const after = await volume(pool, name);
   const home = after ? homeFromVolume(pool, after) : null;
@@ -241,19 +242,19 @@ export class HomeNotFoundError extends Error {
 }
 
 export class HomeRefusedError extends Error {
-  constructor(message: string) { super(message); this.name = 'HomeRefusedError'; }
+  constructor(message: string, readonly code: DriveRefusal) { super(message); this.name = 'HomeRefusedError'; }
 }
 
 /** Set (or take off, null) a Home's limit. A limit below what the Home holds now is refused by the storage. */
 export async function setHomeLimit(person: string, limitBytes: number | null): Promise<HomeVolume> {
-  const home = await patchHome(person, { size: limitSize(limitBytes) }, 'The Home limit could not be set');
+  const home = await patchHome(person, { size: limitSize(limitBytes) }, 'The Home limit could not be set', 'limit_refused');
   if (home.limitBytes !== limitBytes) throw new Error('The Home limit did not read back');
   return home;
 }
 
 /** Mark (or unmark) a Home to be deleted when its person's removal is final. */
 export async function setHomeDeleteWithPerson(person: string, on: boolean): Promise<void> {
-  const home = await patchHome(person, { [HOME_KEYS.deleteWithPerson]: on ? 'true' : '' }, 'The Home could not be marked');
+  const home = await patchHome(person, { [HOME_KEYS.deleteWithPerson]: on ? 'true' : '' }, 'The Home could not be marked', 'storage_refused');
   if (home.deleteWithPerson !== on) throw new Error('The Home mark did not read back');
 }
 
@@ -261,11 +262,11 @@ export async function setHomeDeleteWithPerson(person: string, on: boolean): Prom
 export async function deleteHome(person: string): Promise<void> {
   const home = await reachableHome(person);
   const { name, pool } = home;
-  if (home.usedBy.length) throw new HomeRefusedError(`The Home is still mounted by ${home.usedBy.join(', ')}`);
+  if (home.usedBy.length) throw new HomeRefusedError(`The Home is still mounted by ${home.usedBy.join(', ')}`, 'still_in_use');
   // Its older versions mounted for Drive keep it from being deleted (a mounted snapshot is busy): Spine lets go first.
   await (await import('./versions')).releaseDriveVersions(pool, name);
   const deleted = await incusRequest('DELETE', `/1.0/storage-pools/${encodeURIComponent(pool)}/volumes/custom/${encodeURIComponent(name)}`);
-  if (deleted.type === 'error') throw new HomeRefusedError(`The Home could not be deleted: ${deleted.error || 'Incus refused'}`);
+  if (deleted.type === 'error') throw new HomeRefusedError(`The Home could not be deleted: ${deleted.error || 'Incus refused'}`, 'storage_refused');
   await waitForIncusOperation(deleted, 120, 'Deleting the Home');
   if (await volume(pool, name)) throw new Error('The Home remained after deletion');
   await forgetHome(person, pool);

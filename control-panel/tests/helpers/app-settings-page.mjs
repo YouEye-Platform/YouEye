@@ -73,6 +73,8 @@ export async function withAppSettings(run) {
       app("gone", { serviceCredentialState: "pending", removalUnfinished: true, status: "stopped", enabled: false, desiredState: "stopped" }),
       app("blocked", { updateBlocked: { code: "source-unavailable", message: "x" } }),
     ],
+    /** The people an app's owner and the ones who may enter are chosen from. */
+    users: [{ id: "u1", label: "Anna", username: "anna", active: true }, { id: "u2", label: "Ben", username: "ben", active: true }],
     /** The answers the test holds back: the removal and the save. */
     uninstall: null, save: null,
     /** A test's own answers: `(method, path, body) => [body, status]`, or nothing for the box's usual one. */
@@ -133,8 +135,7 @@ export async function withAppSettings(run) {
         if (body.expectedRevision !== box.policy.revision) return json({ error: "changed elsewhere" }, 409);
         Object.assign(box.policy, body.policy, { revision: box.policy.revision + 1 });
       }
-      return json({ policy: box.policy, reconciliation: "applied", groups: [], resources: [], siteName: "Home",
-        users: [{ id: "u1", label: "Anna", username: "anna", active: true }, { id: "u2", label: "Ben", username: "ben", active: true }] });
+      return json({ policy: box.policy, reconciliation: "applied", groups: [], resources: [], siteName: "Home", users: box.users });
     }
     if (path.endsWith("/jellyfin/ai") && box.ai) return box.readsFail ? json({ error: "no" }, 503) : json(box.ai);
     if (path.endsWith("/jellyfin/devices") && box.lan) return box.readsFail ? json({ error: "no" }, 503) : json({

@@ -230,3 +230,48 @@ func containsCall(calls []string, want string) bool {
 	}
 	return false
 }
+
+// Choices from the installer's own screens name no release and no port: the
+// installation needs no internet, and the answer stays as it was written.
+func TestOwnScreensInstallNeedsNoInternet(t *testing.T) {
+	stubWizardAdapters(t)
+	bundle := writeTestApplianceBundle(t)
+	cfg := installConfig{}
+	bundle.apply(&cfg)
+	wizard := newApplianceWizardModel(cfg, &applianceExecutionRunner{})
+	wizard.answerPath = filepath.Join(t.TempDir(), "answer.json")
+	wizard, _ = wizard.Update(wizard.Init()())
+	wizard.stage = applianceWizardErase
+	wizard, _ = wizard.finish()
+	if !wizard.done {
+		t.Fatal(wizard.inputErr)
+	}
+	// This media asks an answer file for its release before the erase.
+	marker := coreSelectionRequiredPath
+	coreSelectionRequiredPath = wizard.answerPath
+	t.Cleanup(func() { coreSelectionRequiredPath = marker })
+	runner := &applianceExecutionRunner{}
+	ch := make(chan engineMsg, 256)
+	installApplianceWithRunner(wizard.config, ch, runner)
+	close(ch)
+	var final engineMsg
+	for msg := range ch {
+		final = msg
+	}
+	if final.Err != nil || !final.Done {
+		t.Fatalf("final message: %+v", final)
+	}
+	found := false
+	for _, call := range runner.calls {
+		if strings.Contains(call, "youeye-state-init") {
+			found = strings.Contains(call, " 1 enp1s0")
+		}
+	}
+	if !found {
+		t.Fatalf("the State was not told that any port will do")
+	}
+	raw, err := os.ReadFile(wizard.answerPath)
+	if err != nil || strings.Contains(string(raw), "core_release") || strings.Contains(string(raw), "core_manifest_sha256") {
+		t.Fatalf("the answer names a release: %v\n%s", err, raw)
+	}
+}

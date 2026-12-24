@@ -125,8 +125,8 @@ func TestAppsOverwrites(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(docs, "draft.txt")); !os.IsNotExist(err) {
 		t.Fatalf("the old name stays: %v", err)
 	}
-	// ".hidden" is shown as "_.hidden": a write to that name is a write to the app's ".hidden".
-	if _, err := anna.Put(ctx, "Cloud", "_.hidden", strings.NewReader("changed"), 7, time.Time{}, false); err != nil {
+	// A file whose name starts with a dot has that name here, and no other.
+	if _, err := anna.Put(ctx, "Cloud", ".hidden", strings.NewReader("changed"), 7, time.Time{}, false); err != nil {
 		t.Fatal(err)
 	}
 	if raw, _ := os.ReadFile(filepath.Join(f.root, "anna", ".hidden")); string(raw) != "changed" {

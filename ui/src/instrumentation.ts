@@ -37,6 +37,10 @@ export async function register() {
         console.error("[startup] the database did not answer in time; exiting so the service starts again:", error);
         process.exit(1);
       }
+      // In the background: the box's own screen gets the server's logo also after an update or a restored backup,
+      // without a new save.
+      const { refreshScreenLogoAtStart } = await import("@/lib/screen-logo");
+      void refreshScreenLogoAtStart();
     }
   }
 }

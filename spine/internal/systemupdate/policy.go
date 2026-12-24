@@ -23,7 +23,9 @@ const ReleasePolicySchema = "youeye.release-policy.v1"
 // and Channel change only through SetReleaseSource (`youeye channel set`, or
 // the admin-only Spine API), which checks a new repository first and refuses
 // before the first deploy. CoreManifestSHA256 is the digest of the
-// core-release.json the installer installed: the root of trust.
+// core-release.json the installer installed: the root of trust. An installer
+// that asked nothing about the network leaves it empty; the first start then
+// chooses the release once (FirstChoice) and writes it here.
 type ReleasePolicy struct {
 	Schema             string `json:"schema"`
 	Repository         string `json:"repository"`
@@ -70,10 +72,40 @@ func LoadReleasePolicy(path string) (ReleasePolicy, error) {
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		return ReleasePolicy{}, errors.New("release policy contains trailing JSON")
 	}
-	if err := policy.Validate(); err != nil {
+	if err := policy.validateAt(path); err != nil {
 		return ReleasePolicy{}, err
 	}
 	return policy, nil
+}
+
+// ErrReleaseNotChosen: the box was installed without a release. Its first
+// start chooses one as soon as it reaches the release server.
+var ErrReleaseNotChosen = errors.New("this box has not chosen its YouEye release yet; its first start chooses one once it is online")
+
+// Chosen reports whether the policy names the exact release of this box.
+func (policy ReleasePolicy) Chosen() bool { return policy.CoreManifestSHA256 != "" }
+
+// validateAt is Validate for the policy stored at path. A policy without a
+// release is valid only while nothing beside it says that one was installed:
+// no finished first deployment, no installed receipt, no recorded release.
+func (policy ReleasePolicy) validateAt(path string) error {
+	if err := policy.Validate(); err != nil {
+		return err
+	}
+	if policy.Chosen() {
+		return nil
+	}
+	root := filepath.Dir(path)
+	for _, record := range []string{
+		filepath.Join(root, "core-release.json"),
+		filepath.Join(root, "..", "core-update", "committed.json"),
+		filepath.Join(root, "..", "first-deploy", "complete"),
+	} {
+		if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("release policy requires the exact lowercase core-release.json SHA-256")
+		}
+	}
+	return nil
 }
 
 func (policy ReleasePolicy) Validate() error {
@@ -86,7 +118,7 @@ func (policy ReleasePolicy) Validate() error {
 	if !releasecache.ValidChannel(policy.Channel) {
 		return fmt.Errorf("release policy channel must be dev, alpha, beta or stable")
 	}
-	if !validSHA256(policy.CoreManifestSHA256) {
+	if policy.Chosen() && !validSHA256(policy.CoreManifestSHA256) {
 		return errors.New("release policy requires the exact lowercase core-release.json SHA-256")
 	}
 	if policy.ServiceSelection != "" && policy.ServiceSelection != "sealed" && policy.ServiceSelection != "current" {
@@ -97,7 +129,7 @@ func (policy ReleasePolicy) Validate() error {
 
 // SaveReleasePolicy replaces the protected policy atomically.
 func SaveReleasePolicy(path string, policy ReleasePolicy) error {
-	if err := policy.Validate(); err != nil {
+	if err := policy.validateAt(path); err != nil {
 		return err
 	}
 	previous, _ := os.ReadFile(path)

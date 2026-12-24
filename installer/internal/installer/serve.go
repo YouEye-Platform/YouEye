@@ -84,6 +84,8 @@ type serveDisk struct {
 type serveAdapter struct {
 	Name string `json:"name"`
 	MAC  string `json:"mac"`
+	// Cable: this port has a cable with something switched on at its end.
+	Cable bool `json:"cable"`
 }
 
 type serveState struct {
@@ -216,7 +218,9 @@ func (s *installerServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(static))
 	mux.HandleFunc("GET /api/state", s.handleState)
+	mux.HandleFunc("GET /api/network", s.handleNetwork)
 	mux.HandleFunc("POST /api/wifi", s.handleWiFi)
+	mux.HandleFunc("POST /api/release", s.handleRelease)
 	mux.HandleFunc("POST /api/check", s.handleCheck)
 	mux.HandleFunc("POST /api/console", s.handleConsole)
 	mux.HandleFunc("POST /api/install", s.handleInstall)
@@ -324,9 +328,7 @@ func (s *installerServer) handleState(w http.ResponseWriter, _ *http.Request) {
 		if first := inv.firstValidDisk(); first >= 0 {
 			state.DefaultDisk = inv.disks[first].Path
 		}
-		for _, adapter := range inv.adapters {
-			state.Adapters = append(state.Adapters, serveAdapter{Name: adapter.Name, MAC: adapter.MAC})
-		}
+		state.Adapters = servePorts(inv.adapters)
 	}
 	if s.install != nil {
 		state.Phase = "installing"
@@ -357,11 +359,55 @@ func (s *installerServer) handleCheck(w http.ResponseWriter, r *http.Request) {
 		writeServeError(w, http.StatusConflict, err)
 		return
 	}
-	if _, err := s.inventory.answerFor(choices, s.console, true, "00000000000000000000000000000000"); err != nil {
+	if _, err := s.inventory.answerFor(choices, s.console, true, checkTransactionID); err != nil {
 		writeServeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
 	writeServeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func servePorts(adapters []applianceNetworkAdapter) []serveAdapter {
+	ports := make([]serveAdapter, 0, len(adapters))
+	for _, adapter := range adapters {
+		ports = append(ports, serveAdapter{Name: adapter.Name, MAC: adapter.MAC, Cable: adapter.Carrier})
+	}
+	return ports
+}
+
+// handleNetwork reads the wired ports again; the open page asks every second,
+// so a cable plugged in or pulled meanwhile shows.
+func (s *installerServer) handleNetwork(w http.ResponseWriter, _ *http.Request) {
+	adapters, err := discoverApplianceNetworkAdapters()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.readyForChoices(); err != nil {
+		writeServeError(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeServeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.inventory.adapters = adapters
+	writeServeJSON(w, http.StatusOK, map[string]any{"adapters": servePorts(adapters)})
+}
+
+// handleRelease asks the chosen channel what its release means for this
+// installer (release_lookup.go). It answers within ten seconds, also without
+// a network, and the page goes on without waiting for it.
+func (s *installerServer) handleRelease(w http.ResponseWriter, r *http.Request) {
+	var choices applianceChoices
+	if !decodeServeJSON(w, r, &choices) {
+		return
+	}
+	s.mu.Lock()
+	err, lookup := s.readyForChoices(), s.inventory.lookup
+	s.mu.Unlock()
+	if err != nil {
+		writeServeError(w, http.StatusConflict, err)
+		return
+	}
+	writeServeJSON(w, http.StatusOK, lookup.look(r.Context(), choices.releasePolicy()))
 }
 
 func (s *installerServer) handleConsole(w http.ResponseWriter, r *http.Request) {
@@ -409,9 +455,14 @@ func (s *installerServer) handleInstall(w http.ResponseWriter, r *http.Request) 
 		writeServeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
+	if err := s.inventory.lookup.verdict(request.Choices.releasePolicy()).refusal(); err != nil {
+		writeServeError(w, http.StatusUnprocessableEntity, err)
+		return
+	}
 	config := s.config
-	if err := s.inventory.link.bind(request.Choices, &config, &answer); err != nil {
-		writeServeError(w, 422, err)
+	config.ownScreens = true
+	if err := s.inventory.link.bind(request.Choices, &config); err != nil {
+		writeServeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
 	if err := writeApplianceAnswerFile(s.answerPath, answer); err != nil {

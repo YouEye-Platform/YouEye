@@ -65,33 +65,65 @@ Setup opens only after `first-deploy/complete` exists.
 Choose **Install YouEye (text mode)** in the GRUB menu (or add `youeye.text=1` to the kernel line). The graphical
 installer also falls back to the text installer by itself when its browser fails within 20 s.
 
+## The box's screen is black or garbled
+
+- Black is normal once the box is set up: the screen turns off after 10 minutes. Press a key.
+- Press **Ctrl+Alt+F2**, sign in, and run `sudo youeye console screen --text on`: the screen shows plain text from now
+  on, also after a restart (`--text off` goes back). `systemctl --failed` and the support report then list
+  `youeye-screen.service` and the system reads `degraded`: that is expected, it is how the text console takes over.
+- `journalctl -b -u youeye-screen` says when the eye, the dashboard's first answer and the main page came, and why the
+  text console took over. `sudo youeye-installer screen --save picture.png` saves what is on it.
+- The eye stays and nothing else comes: the dashboard does not answer. Press any key for the main page; after 10
+  minutes the screen says so itself. See [The Control Panel does not answer](#the-control-panel-does-not-answer).
+
 ## An older installer ISO stops
 
-The ISO installer installs its channel's current release and only when that release's image is the ISO's own
-(`bindCoreInstallBundle`), so an ISO from an earlier release, or from another channel, stops before it writes
-anything:
+An ISO that is **older** than its channel installs normally: the first start downloads the release's System image
+(about 1.3 GB more) and restarts once ([install.md](install.md#old-isos)). Two kinds of ISO can't go on. Online, the
+installer says so before it erases anything; offline, the box says so at its first start and waits:
 
-- an ISO up to 0.6.11 (reader 1) stops on a channel whose head is 0.6.13 or later with "release needs a newer
-  reader: core release needs reader 2";
-- a later ISO whose image is not the channel head's stops with, for example, "This ISO holds YouEye 0.6.19-dev.3;
-  the Stable channel offers YouEye 0.6.18, another build. Nothing on the drive was changed. Turn off, start the
-  installer again and choose the channel this ISO came from (for a build named like this one, usually Dev), or
-  download the Stable ISO." (`coreMediaMismatchError` in `installer/internal/installer/core_install_input.go`).
-  Earlier ISOs said "selected System does not contain this appliance media" instead.
+- **newer than its channel**, most often a Dev ISO with the default Stable channel: "This installer holds YouEye
+  0.12.0-dev.3, but the Stable channel offers 0.11.2 …". Install again and choose the channel the ISO came from,
+  or download the channel's own ISO. Or leave the box on: it goes on by itself when the channel has caught up. YouEye
+  never writes an older image over a newer one;
+- **too old to read the channel's release**: "This installer is too old for YouEye …. Download the current
+  installer and install again."
 
-The most common case is a Dev ISO with the default Stable channel: start again and choose **Dev** on the Software
-page. Otherwise download the ISO of the channel's current release ([install.md](install.md#install-from-the-iso)),
-or install on Proxmox with `install.sh`, which always runs the installer of the release it installs.
+Installs from an answer file, on Proxmox and by ISOs of 0.11 and older take only the exact release the ISO holds
+(`bindCoreInstallBundle`) and stop before anything is written with "This ISO holds YouEye 0.6.19-dev.3; the Stable
+channel offers YouEye 0.6.18, another build. Nothing on the drive was changed. …" (`coreMediaMismatchError` in
+`installer/internal/installer/core_install_input.go`), "release needs a newer reader: core release needs reader 2", or,
+up to 0.6.18, "selected System does not contain this appliance media". Download the ISO of the channel's current
+release ([install.md](install.md#install-from-the-iso)), or install on Proxmox with `install.sh`, which always runs the
+installer of the release it installs.
+
+## The first start waits
+
+The box's screen and the Preparing page name what is missing, for example "Waiting for the network. Plug in a network
+cable." This is no failure: nothing needs a restart or **Try again**, and it goes on by itself within seconds.
+
+- **No cable, no address, no Wi-Fi:** check the cable and the router, or press **N** on the box's screen to choose a
+  Wi-Fi or a fixed address. Any wired port will do, unless one was chosen in the installer.
+- **No internet:** the box has an address but can't reach the release server. Check the router's internet connection
+  and its filters (DNS, firewall).
+- **The clock is wrong:** set the date in the computer's firmware settings; an empty clock battery is the usual reason.
+- `/var/lib/youeye-state/first-deploy/progress.json` has the `reason` ([install.md](install.md#waiting)), and
+  `/var/lib/youeye-state/bootstrap/network-status.json` the network's code: `link_down`, `no_adapter`,
+  `address_unavailable`, `route_unavailable`, `dns_unavailable`, `clock_unusable` or `source_unavailable`
+  (`spine/internal/boot/scripts/network.sh`).
 
 ## First deployment stopped
 
-The console shows "Needs attention" and `progress.json` has `"stage": "needs_attention"`.
+The console shows "Needs attention" and `progress.json` has `"stage": "needs_attention"`. (A box that
+[waits](#the-first-start-waits) has not stopped.)
 
 - systemd retries `youeye boot first-deploy` every 30 s; after 8 failed attempts the script stops
   (`spine/internal/boot/scripts/first-deploy.sh`). `detail` names the stage that failed.
-- Network stage: `/var/lib/youeye-state/bootstrap/network-status.json` has a code such as `link_down`,
-  `address_unavailable`, `route_unavailable`, `dns_unavailable`, `clock_unusable`, `source_unavailable` or
-  `no_adapter` (`spine/internal/boot/scripts/network.sh`). The network check fetches the channel index once.
+- Only failures on the box itself count as attempts; a missing network or release server is waited for. The network
+  stage stops only for a saved network or source it can't read (`invalid_profile`, `invalid_source` in
+  `/var/lib/youeye-state/bootstrap/network-status.json`).
+- "The new version did not start": the release's image was written but did not come up three times, and the box runs the
+  ISO's own again. `first-deploy/image.json` has the slots; **Try again** writes it anew.
 - Other stages: read `journalctl -u youeye-first-deploy` and `youeye appliance health --profile=operational`.
 - To retry after fixing the cause: press **Try again** on the Preparing page, or remove `progress.json` and run
   `systemctl restart youeye-first-deploy`; both start again at attempt 1. Each attempt resumes an interrupted deployment
@@ -172,7 +204,7 @@ Keys added this way are kept on State and survive reboots and image updates. Do 
 - **Control Panel down:** every admin can sign in on the box's screen (Ctrl+Alt+F2) with their YouEye ID password
   and use `sudo`. An admin who signs in with a passkey only sets a separate console password in Settings → Console
   access. A demoted or deleted admin is locked at once.
-- **Owner password lost:** boot Recovery, choose "Reset owner password", reboot. The status screen (tty1) shows a
+- **Owner password lost:** boot [Recovery](#recovery), choose "Reset owner password", reboot. The box's screen shows a
   one-time code (valid 24 hours). Open `https://<box IP address>/settings/reset-owner` (it answers only on the address, not on the name), enter the code and a new password.
 
 ## YouEye ID is not answering
@@ -544,8 +576,9 @@ returns to the known-good slot. The journal is `system-update/journal.json` on S
 
 ## Recovery
 
-Recovery is a separate system on its own partition. Pick its entry in the systemd-boot menu, which shows for 3
-seconds at power-on (`applianceLoaderConfigScript` in `installer/internal/installer/appliance_commands.go`). Its menu
+Recovery is a separate system on its own partition. **Hold Space while the box starts**, until the start menu
+shows, and choose YouEye Recovery. The menu is hidden once the box has started well for the first time (before that it
+shows for 3 seconds, unless an earlier installation on this machine has hidden it); `sudo bootctl set-timeout 3` brings it back for every start. Recovery's own menu
 (`appliance/scripts/youeye-recovery`):
 
 1. Offline diagnostics (`youeye appliance health --profile=recovery`)

@@ -13,6 +13,9 @@
  * newer file of it that the owner adds (Market → Install from a file, `youeye app install-file`), with that file's
  * own consent. Nothing of a file is needed for the move, and none is offered until one is added.
  *
+ * What the old source offered, or why it offered nothing, goes with the switch, and the app is checked against its new
+ * source before the answer. That waits a few seconds at most: `checking: true` then says the check still goes on.
+ *
  * The whole switch holds the platform lifecycle (so a Control Panel restart waits for it). The target is resolved
  * first (network); the install record is then read, changed and saved inside the app's lifecycle lock, so an update
  * that commits meanwhile is never overwritten with stale metadata.
@@ -22,13 +25,25 @@ import { requireAdminCsrf } from '@/lib/auth/rbac';
 import { isMarketAppUnavailable, resolveCatalogApp } from '@/lib/market/catalog';
 import { getDirectMarketApp } from '@/lib/market/direct-apps';
 import { readInstallMetadata, saveInstallMetadata } from '@/lib/market/metadata';
-import { updateInstalledAppSource, upsertInstalledApp } from '@/lib/market/installed-apps';
+import { checkAppForUpdate, updateInstalledAppSource, upsertInstalledApp } from '@/lib/market/installed-apps';
 import { directAppRefusal, isMarketSourceConsentError } from '@/lib/market/source';
 import { withAppLifecycle, withPlatformLifecycle, withUserOperationLockWait } from '@/lib/market/update-admission';
 import { lifecycleBusyResponse } from '@/lib/http/lifecycle-busy';
 import { logOperationFailure } from '@/lib/market/install-tracker';
 
 export const dynamic = 'force-dynamic';
+
+/** How long the answer waits for the check of the new source; the switch is made by then. */
+const CHECK_WAIT_MS = 5000;
+
+/** Whether the check has ended. */
+async function checkNewSource(appId: string): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const check = checkAppForUpdate(appId).catch((error) => logOperationFailure(`Checking the new source of ${appId}`, error)).then(() => true);
+  const ended = await Promise.race([check, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), CHECK_WAIT_MS); })]);
+  clearTimeout(timer);
+  return ended;
+}
 
 function refused(error: { message: string; code: string; setups?: unknown }) {
   return NextResponse.json({ error: error.message, code: error.code, ...(error.setups ? { setups: error.setups } : {}) },
@@ -57,7 +72,7 @@ export async function PATCH(
   // The platform lifecycle is held from the market read to the save, so Spine's Control Panel restart waits for the
   // whole switch (it waits for that lock) instead of stopping the Control Panel while the target is being read.
   try {
-    return await withUserOperationLockWait(() => withPlatformLifecycle(async () => {
+    const answer = await withUserOperationLockWait(() => withPlatformLifecycle(async () => {
       let target: { sourceId: string; sourceName: string; sourceRepoUrl: string; url?: string; file?: true };
       if (sourceId === 'file' || sourceId.startsWith('file:')) {
         // An app's file source is its own: `file:<appId>`.
@@ -126,6 +141,9 @@ export async function PATCH(
         });
       });
     }));
+    // (After the locks: a slow source keeps nothing else waiting.)
+    if (!answer.ok || await checkNewSource(appId)) return answer;
+    return NextResponse.json({ ...await answer.json(), checking: true });
   } catch (error) {
     logOperationFailure(`Switching the source of ${appId}`, error);
     const busy = lifecycleBusyResponse(error);

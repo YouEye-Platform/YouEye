@@ -10,7 +10,7 @@ import { Initial, Menu, Tabs, type MenuItem } from './ui';
 import { StarMark, useStars } from './stars';
 import { PickFolderDialog, ConfirmDialog } from './dialogs';
 import { placeName } from './places';
-import { loadShares, useShares } from './shares';
+import { endedCount, loadShares, useShares } from './shares';
 import { ShareDialog, StopSharingDialog, type ShareAsk } from './sharing';
 import { errorText } from './errors';
 import { enqueue } from './upload';
@@ -226,7 +226,7 @@ export function SharedView({ me, phone, go, toast, tick, files, tab }: ViewProps
   return (
     <main className="dmain">
       <Title>{t('withMe')}</Title>
-      <SharedTabs tab={tab} onTab={next => go({ view: 'with-me', tab: next })} />
+      <SharedTabs tab={tab} ended={endedCount(shares)} onTab={next => go({ view: 'with-me', tab: next })} />
       <div role="tabpanel" id="shared-panel" aria-labelledby={`shared-tab-${tab}`}>
         {error ? <p className="err pad" role="alert">{error}</p>
           : !shares ? <p className="muted pad">{t('loading')}</p>
@@ -258,6 +258,10 @@ export function SharedView({ me, phone, go, toast, tick, files, tab }: ViewProps
   );
 }
 
-export function SharedTabs({ tab, onTab }: { tab: SharedTab; onTab: (tab: SharedTab) => void }) {
-  return <Tabs id="shared" label={t('withMe')} tabs={[['with-me', t('withMeTab')], ['by-me', t('byMeTab')]]} tab={tab} onTab={onTab} />;
+/** `ended`: how many of the person's shares nobody can open any more, until each is shared again or stopped. */
+export function SharedTabs({ tab, ended = 0, onTab }: { tab: SharedTab; ended?: number; onTab: (tab: SharedTab) => void }) {
+  const said = t('sharesEnded', { count: ended });
+  const byMe = <>{t('byMeTab')}{ended > 0 && <span className="tab-count" title={said}><span className="num" aria-hidden="true">{ended}</span>
+    <span className="sr">{said}</span></span>}</>;
+  return <Tabs id="shared" label={t('withMe')} tabs={[['with-me', t('withMeTab')], ['by-me', byMe]]} tab={tab} onTab={onTab} />;
 }

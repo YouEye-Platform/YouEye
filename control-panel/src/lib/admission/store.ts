@@ -270,7 +270,8 @@ async function updateAdmissionPolicyUnderLifecycleHere(input: {
       SELECT * FROM admission_policies WHERE app_id = ${sql(p.appId)}
         AND installation_id = ${sql(p.installationId)}::uuid
         AND revision = ${sql(input.expectedRevision)} AND state IN ('ready','quarantined')
-        AND EXISTS (SELECT 1 FROM actor) AND EXISTS (SELECT 1 FROM valid_owner)
+        -- (The owner it has stays too: an app whose owner was deactivated can still be closed, or given to somebody else.)
+        AND EXISTS (SELECT 1 FROM actor) AND (owner_id = ${sql(p.ownerId)}::uuid OR EXISTS (SELECT 1 FROM valid_owner))
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${json(p.userIds)}) ids(id)
           WHERE NOT admission_policies.user_ids ? ids.id AND NOT EXISTS (SELECT 1 FROM identity_users u WHERE u.id::text = ids.id AND u.is_active))
         AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(${json(p.groupIds)}) ids(id)

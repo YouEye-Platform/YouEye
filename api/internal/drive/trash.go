@@ -113,6 +113,11 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+// toTrash is the person's delete on Drive's pages: what they shared goes with it, and no later file has the share.
+func (f *davFS) toTrash(t target, now time.Time) error {
+	return f.shares.taking(t.root, t.rel, func() error { return moveToTrash(t, f.person, now) })
+}
+
 // moveToTrash moves an item to its folder's trash.
 func moveToTrash(t target, p Person, now time.Time) error {
 	info, err := t.root.root.Lstat(t.rel)

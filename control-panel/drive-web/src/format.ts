@@ -72,9 +72,16 @@ export function kindOf(name: string, dir: boolean): FileKind {
   return 'file';
 }
 
-/** A name someone typed, as Drive takes it (no "/", not hidden, not empty). */
-export function validName(name: string): boolean {
+/** What a computer leaves beside a person's files, which Drive's lists never show: the Finder's and Windows' own files,
+ * and the lock file Office makes beside an open document (as leftBehind in Drive's server). */
+export function leftBehind(name: string): boolean {
+  return ['.ds_store', 'thumbs.db', 'desktop.ini'].includes(name.toLowerCase()) || name.startsWith('._') || name.startsWith('~$');
+}
+
+/** A name someone typed, as Drive takes it (no "/", not hidden, not empty). `dots`: it may start with a dot (in an app
+ * whose files keep their names, where Drive shows them). */
+export function validName(name: string, dots = false): boolean {
   const trimmed = name.trim();
-  return !!trimmed && trimmed !== '.' && trimmed !== '..' && !trimmed.includes('/') && !trimmed.startsWith('.')
+  return !!trimmed && trimmed !== '.' && trimmed !== '..' && !trimmed.includes('/') && (dots || !trimmed.startsWith('.')) && !leftBehind(trimmed)
     && !/[\u0000-\u001f\u007f]/.test(trimmed) && new TextEncoder().encode(trimmed).length <= 255;
 }

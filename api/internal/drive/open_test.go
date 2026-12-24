@@ -550,6 +550,70 @@ func TestWopiLocks(t *testing.T) {
 	}
 }
 
+// A System update takes Drive and the office app away together: the app comes back to the same page with a lock of its
+// own, and gets the document when it is open nowhere else and nobody has named the old lock since.
+func TestWopiLockOfARestartedApp(t *testing.T) {
+	const alone, twoPages, stillThere, saved, ended = "alone", "open in two pages", "the lock renewed", "a save under the lock", "a page closed just now"
+	for name, code := range map[string]int{alone: 200, twoPages: 409, stillThere: 409, saved: 409, ended: 409} {
+		t.Run(name, func(t *testing.T) {
+			d, c, sub, _ := openDrive(t)
+			anna := c.People[0]
+			placeFile(t, filepath.Join(HomePath(anna.ID), "a.docx"), "a")
+			b := signIn(t, d, sub, anna.ID)
+			o := openIn(t, b, "/home/a.docx", "office")
+			src, app := wopiSrc(t, o).String(), wopiClient{t: t, d: d, from: officeAddr}
+			do := func(o Opened, override, lock string) int {
+				return app.call("POST", src, o.Token, "", "X-WOPI-Override", override, "X-WOPI-Lock", lock).Code
+			}
+			var other Opened
+			if name == twoPages || name == ended {
+				other = openIn(t, b, "/home/a.docx", "office")
+			}
+			alive := func() string {
+				rec := b.do("POST", "/api/open/"+o.ID+"/alive", nil)
+				if rec.Code != 204 {
+					t.Fatalf("alive: %d", rec.Code)
+				}
+				return rec.Header().Get("X-Drive-Run")
+			}
+			if run := alive(); run == "" || run != o.Run {
+				t.Fatalf("the run is %q, and was %q", run, o.Run)
+			}
+			if got := do(o, "LOCK", "one"); got != 200 {
+				t.Fatal(got)
+			}
+			if got := do(o, "LOCK", "two"); got != 409 {
+				t.Fatalf("another lock in the same run: %d", got)
+			}
+			if name == ended {
+				b.do("POST", "/api/open/"+other.ID+"/end", nil)
+			}
+			// Drive starts again.
+			d.opens.mu.Lock()
+			d.opens.loaded, d.opens.Sessions, d.opens.Locks = false, nil, nil
+			d.opens.mu.Unlock()
+			if run := alive(); run == "" || run == o.Run {
+				t.Fatalf("the run after a restart is %q, and was %q", run, o.Run)
+			}
+			switch name {
+			case stillThere:
+				do(o, "REFRESH_LOCK", "one")
+			case saved:
+				app.call("POST", src+"/contents", o.Token, "b", "X-WOPI-Override", "PUT", "X-WOPI-Lock", "one")
+			}
+			if got := do(o, "REFRESH_LOCK", "two"); got != 409 {
+				t.Fatalf("a renewal of a lock it never had: %d", got)
+			}
+			if got := do(o, "LOCK", "two"); got != code {
+				t.Fatalf("the app's new lock: %d, want %d", got, code)
+			}
+			if code == 200 && (do(o, "LOCK", "three") != 409 || do(o, "REFRESH_LOCK", "two") != 200) {
+				t.Fatal("the new lock does not hold")
+			}
+		})
+	}
+}
+
 func TestWopiProof(t *testing.T) {
 	d, c, sub, office := openDrive(t)
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
@@ -994,5 +1058,79 @@ func TestConfigOfAnotherRelease(t *testing.T) {
 	delete(all, "handlers")
 	if got := read(); len(got.Handlers) != 0 || len(got.People) != len(c.People) {
 		t.Fatalf("a config without handlers: %d handlers, %d people", len(got.Handlers), len(got.People))
+	}
+}
+
+// Another program that puts a new version of a document in its place takes the old one away for a moment: the office
+// app's lock stays. A folder that is gone, or a link in the file's place, is another matter.
+func TestWopiLockWhileReplaced(t *testing.T) {
+	d, c, sub, _ := openDrive(t)
+	anna := c.People[0]
+	dir := filepath.Join(HomePath(anna.ID), "Papers")
+	doc := filepath.Join(dir, "a.docx")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	placeFile(t, doc, "a")
+	b := signIn(t, d, sub, anna.ID)
+	o := openIn(t, b, "/home/Papers/a.docx", "office")
+	src := wopiSrc(t, o).String()
+	app := wopiClient{t: t, d: d, from: officeAddr}
+	do := func(override, lock string) (int, string) {
+		rec := app.call("POST", src, o.Token, "", "X-WOPI-Override", override, "X-WOPI-Lock", lock)
+		return rec.Code, rec.Header().Get("X-WOPI-Lock")
+	}
+	save := func(text string) int {
+		return app.call("POST", src+"/contents", o.Token, text, "X-WOPI-Override", "PUT", "X-WOPI-Lock", "one").Code
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, _ := do("LOCK", "one"); code != 200 {
+		t.Fatalf("locked: %d", code)
+	}
+	must(os.Rename(doc, doc+".bak"))
+	if code := save("too early"); code != 404 {
+		t.Fatalf("a save while it is away: %d", code)
+	}
+	must(os.Rename(doc+".bak", doc))
+	if code, held := do("REFRESH_LOCK", "one"); code != 200 || held != "" {
+		t.Fatalf("the lock once it is back: %d %q", code, held)
+	}
+	if code := save("b"); code != 200 || readFile(t, doc) != "b" {
+		t.Fatalf("a save once it is back: %d", code)
+	}
+	// Its folder gone, and back: nobody holds it.
+	must(os.Rename(dir, dir+" old"))
+	save("too early")
+	must(os.Rename(dir+" old", dir))
+	if code, held := do("REFRESH_LOCK", "one"); code != 409 || held != "" {
+		t.Fatalf("the lock after its folder was gone: %d %q", code, held)
+	}
+	// Gone for good: the lock ends at its time.
+	if code, _ := do("LOCK", "one"); code != 200 {
+		t.Fatalf("locked again: %d", code)
+	}
+	must(os.Remove(doc))
+	save("gone")
+	var file string
+	age(d, o.Token, func(s *openSession) { file = s.File })
+	if held, _ := d.lockOf(file); held != "one" {
+		t.Fatalf("the lock of a deleted file: %q", held)
+	}
+	d.opens.mu.Lock()
+	lock := d.opens.Locks[file]
+	left := time.Until(lock.Expires)
+	lock.Expires = time.Now()
+	d.opens.Locks[file] = lock
+	d.opens.mu.Unlock()
+	if left > lockFor {
+		t.Fatalf("it lasts %v more", left)
+	}
+	if held, _ := d.lockOf(file); held != "" {
+		t.Fatalf("the lock after its time: %q", held)
 	}
 }

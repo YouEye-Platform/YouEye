@@ -650,6 +650,13 @@ export const apps = {
     sub: 'webtop',
     skip: 'The shared desktop uses the YouEye admission gate, with no app-level OIDC or user roles.',
   },
+  drawio: {
+    skip: 'The editor uses the YouEye admission gate, with no app-level sign-in or user roles.',
+  },
+  // Static editors that run in the browser.
+  ...Object.fromEntries(['pdfcraft', 'vectorcraft', 'wordcraft', 'gridcraft', 'deckcraft'].map((id) => [id, {
+    skip: 'The editor uses the YouEye admission gate, with no app-level sign-in or user roles.',
+  }])),
   // Native apps (YouEye-Canvas): opening the app without a session redirects to /api/auth/sso and YouEye ID.
   // The app's own session is a signed JWT cookie `ye-<id>-session` carrying username and isAdmin
   // (isAdmin = any YouEye group containing "admin"), which the app trusts on every request.

@@ -1340,7 +1340,180 @@ test("who may enter: somebody else's choice that equals a save never made is sho
   await later(1000);
   assert.equal(await who.inputValue(), "owner");
   elsewhere("users");
+  await lookAgain(page, "access"); // (none can be made any more: the page asks no more by itself)
   await shows("users");
+}));
+
+test("who may enter: the owner it has is shown, also with their account turned off, and somebody else can be chosen", options, () => withAppSettings(async ({ box, open }) => {
+  box.users = [{ id: "u1", label: "Anna", username: "anna", active: true }, { id: "u2", label: "Ben", username: "ben", active: false },
+    { id: "u3", label: "Dan", username: "dan", active: false }];
+  Object.assign(box.policy, { ownerId: "u2", publicAccess: true });
+  const page = await open("jellyfin?tab=access");
+  const part = section(page, "access");
+  const owner = part.locator("select").nth(1);
+  await owner.waitFor();
+  const listed = () => owner.locator("option").allInnerTexts();
+  assert.deepEqual([await owner.inputValue(), await listed()], ["u2", ["Anna (anna)", "Ben (ben) (deactivated)"]]);
+  // Closed with the owner as they are.
+  await part.locator("[role=switch]").first().click();
+  await page.waitForFunction(() => document.querySelector("#access [role=switch]")?.getAttribute("aria-checked") === "true");
+  assert.deepEqual([box.accessSaves.at(-1).policy.publicAccess, box.accessSaves.at(-1).policy.ownerId], [false, "u2"]);
+  // Another one chosen and not saved yet: the one it has stays in the list.
+  await owner.selectOption("u1");
+  assert.deepEqual(await listed(), ["Anna (anna)", "Ben (ben) (deactivated)"]);
+  await part.getByRole("button", { name: "Save app access" }).click();
+  await page.waitForFunction(() => document.querySelectorAll("#access select")[1]?.options.length === 1);
+  assert.equal(box.policy.ownerId, "u1");
+}));
+
+test("who may enter: a save somebody else's change came before is asked about no more", options, () => withAppSettings(async ({ box, open }) => {
+  box.policy.mode = "owner";
+  box.hook = (method, path) => method === "PUT" && path.endsWith("/jellyfin/access") ? gone : null;
+  const page = await openFast(open, "jellyfin?tab=access");
+  const part = section(page, "access");
+  const reads = () => box.calls.filter((call) => call === "GET /api/market/apps/jellyfin/access" || /^GET .*\/jellyfin\/access$/.test(call)).length;
+  const settled = async () => {
+    await later(1000);
+    const before = reads();
+    await later(1500); // (a minute and more at this pace)
+    assert.equal(reads(), before);
+  };
+  await part.locator("select").first().selectOption("all_users");
+  await part.getByRole("button", { name: "Save app access" }).click();
+  await part.locator("[role=alert]").first().waitFor();
+  const before = reads();
+  await later(1500);
+  assert.ok(reads() > before, "the box may still make it: it is looked for");
+  Object.assign(box.policy, { mode: "groups", revision: box.policy.revision + 1 });
+  await page.waitForFunction(() => document.querySelector("#access select")?.value === "groups");
+  await settled();
+  assert.deepEqual(await part.locator("[role=alert]").allInnerTexts(), [], "what is shown is theirs");
+  // The switch, the same: that it was not closed stays said.
+  await part.locator("[role=switch]").first().click();
+  const sure = page.locator("[role=dialog] button");
+  if (await sure.count()) await sure.last().click();
+  await part.locator("[role=alert]").first().waitFor();
+  Object.assign(box.policy, { mode: "all_users", revision: box.policy.revision + 1 });
+  await page.waitForFunction(() => document.querySelector("#access select")?.value === "all_users");
+  await settled();
+  assert.equal(await part.locator("[role=alert]").count(), 1);
+}));
+
+test("who may enter: a save never made stays said while the form shows it, also when something else of the app changed", options, () => withAppSettings(async ({ box, open }) => {
+  box.policy.mode = "owner";
+  box.hook = (method, path) => method === "PUT" && path.endsWith("/jellyfin/access") ? gone : null;
+  const page = await openFast(open, "jellyfin?tab=access");
+  const part = section(page, "access");
+  await part.locator("select").first().selectOption("all_users");
+  await part.getByRole("button", { name: "Save app access" }).click();
+  await part.locator("[role=alert]").first().waitFor();
+  // Stopped and started, or opened to everyone: the policy is a newer one, and who may enter is as it was.
+  Object.assign(box.policy, { publicAccess: !box.policy.publicAccess, revision: box.policy.revision + 1 });
+  await later(1500);
+  await lookAgain(page, "access");
+  await later(500);
+  assert.equal(await part.locator("select").first().inputValue(), "all_users");
+  assert.equal(await part.locator("[role=alert]").count(), 1);
+}));
+
+test("Revoke all says so when YouEye ID neither takes it nor tells whether there is a sign-in, also with an empty list", options, () => withAppSettings(async ({ box, open }) => {
+  const both = () => [{ id: "p", permission: "drive.read", grantType: "always" }, { id: "q", permission: "drive.write", grantType: "always" }];
+  let permissions = both();
+  let consents = [];
+  let away = false;
+  box.hook = (method, path) => {
+    if (path.endsWith("/consents/app/jellyfin")) return away ? no : [{ permissions: consents }];
+    if (!path.endsWith("/permissions/app/jellyfin")) return null;
+    if (method === "DELETE") permissions = [];
+    return [{ permissions }];
+  };
+  const page = await openFast(open, "jellyfin?tab=access");
+  const part = section(page, "permissions");
+  const rows = part.getByRole("button", { name: /^Revoke: / });
+  const failed = part.locator("[role=alert]").getByText("Couldn't revoke it");
+  const all = async () => {
+    await rows.nth(1).waitFor();
+    away = true;
+    await part.getByRole("button", { name: /revoke all/i }).click();
+    await later(300);
+    const sure = page.locator("[role=dialog] button");
+    if (await sure.count()) await sure.last().click();
+    await rows.first().waitFor({ state: "detached" });
+    await failed.waitFor();
+  };
+  await all();
+  await later(500);
+  assert.equal(await failed.count(), 1);
+  assert.equal(await part.getByText("No permissions").count(), 0, "not said to have none");
+  // It answers again, and there is none: nothing failed.
+  away = false;
+  await failed.waitFor({ state: "detached" });
+  await quiet(part);
+
+  // There is one: it was not revoked, and is shown.
+  permissions = both();
+  await lookAgain(page, "access");
+  await all();
+  consents = [{ id: "s", permission: "identity:youeye-id:sign-in", grantType: "always" }];
+  away = false;
+  await rows.first().waitFor();
+  await later(500);
+  assert.equal(await failed.count(), 1);
+}));
+
+test("another update source: what the old one offered, or why it offered nothing, goes from the page at once", options, () => withAppSettings(async ({ box, open }) => {
+  const app = appOf(box, "blocked");
+  let source = "a";
+  const names = { a: "Market A", b: "Market B", c: "Market C" };
+  box.hook = (method, path, body) => {
+    if (path.endsWith("/market/app/blocked/source")) {
+      source = body.sourceId;
+      Object.assign(app, { updateBlocked: null, updateAvailable: source === "b", updateInfo: source === "b" ? "1.0 → 2.0" : undefined });
+      return [{ status: "ok" }];
+    }
+    return path.endsWith("/market/app/blocked") ? [{ app: { id: "blocked", name: "Blocked", sourceId: source, sourceName: names[source], version: "1.0" },
+      variants: Object.keys(names).filter((id) => id !== source).map((id) => ({ sourceId: id, sourceName: names[id], version: "1.0" })),
+      installed: { sourceId: source, sourceName: names[source], updateBlocked: app.updateBlocked } }] : null;
+  };
+  const page = await open("blocked?tab=updates");
+  const part = section(page, "updates");
+  const switchTo = async (name) => {
+    await part.locator("button[aria-expanded]").click();
+    await part.locator("div", { hasText: name }).last().locator("xpath=..").getByRole("button").last().click();
+  };
+  const blocked = part.getByText("No update source: the market this app came from is no longer on this box.");
+  await blocked.waitFor();
+  await switchTo("Market B");
+  await blocked.waitFor({ state: "detached" });
+  await part.getByText("1.0 → 2.0").waitFor();
+  await switchTo("Market C");
+  await part.getByText("1.0 → 2.0").waitFor({ state: "detached" });
+}));
+
+test("another update source that answers slowly: what it offers comes by itself, and the page then asks no more", options, () => withAppSettings(async ({ box, open }) => {
+  const app = appOf(box, "blocked");
+  let source = "a";
+  const names = { a: "Market A", b: "Market B" };
+  box.hook = (method, path, body) => {
+    if (path.endsWith("/market/app/blocked/source")) {
+      source = body.sourceId;
+      Object.assign(app, { updateBlocked: null, updateAvailable: false });
+      setTimeout(() => Object.assign(app, { updateAvailable: true, updateInfo: "1.0 → 2.0" }), 300);
+      return [{ status: "ok", checking: true }];
+    }
+    return path.endsWith("/market/app/blocked") ? [{ app: { id: "blocked", name: "Blocked", sourceId: source, sourceName: names[source], version: "1.0" },
+      variants: Object.keys(names).filter((id) => id !== source).map((id) => ({ sourceId: id, sourceName: names[id], version: "1.0" })),
+      installed: { sourceId: source, sourceName: names[source], updateBlocked: app.updateBlocked } }] : null;
+  };
+  const page = await openFast(open, "blocked?tab=updates");
+  const part = section(page, "updates");
+  await part.locator("button[aria-expanded]").click();
+  await part.locator("div", { hasText: "Market B" }).last().locator("xpath=..").getByRole("button").last().click();
+  await part.getByText("1.0 → 2.0").waitFor();
+  await later(1500);
+  const before = box.calls.length;
+  await later(1500);
+  assert.equal(box.calls.length, before);
 }));
 
 test("the manifest read again says so, also while a change of the update source is still unknown", options, () => withAppSettings(async ({ box, open }) => {

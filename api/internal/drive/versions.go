@@ -313,7 +313,7 @@ func restoreVersion(fsys *davFS, from target, p Person, now time.Time) (to strin
 	}
 	put := func() error {
 		if replaced {
-			if err := moveToTrash(live, p, now); err != nil {
+			if err := fsys.toTrash(live, now); err != nil {
 				share, replaced = "", false
 				return err
 			}

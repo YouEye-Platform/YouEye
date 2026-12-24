@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"golang.org/x/text/unicode/norm"
 )
 
 // davRoot is one folder a person sees as a whole (their Home, a Library folder or one of its parts, a shared folder),
@@ -138,6 +139,8 @@ func (n *node) there() bool {
 	return !n.sharing || slices.ContainsFunc(n.items, func(c *node) bool { return c.there() || c.held })
 }
 
+// child is what a folder of Drive's own has by a name, however the accents in it are written (a Mac may send a letter and
+// its mark apart).
 func (n *node) child(name string) *node {
 	if n.closed && n.name != WithMeRoot {
 		return n.items[0]
@@ -147,12 +150,32 @@ func (n *node) child(name string) *node {
 			return c
 		}
 	}
+	name = norm.NFC.String(name)
 	for _, c := range n.items {
-		if c.hidden && strings.EqualFold(c.name, name) {
+		if !c.hidden && norm.NFC.String(c.name) == name {
+			return c
+		}
+	}
+	for _, c := range n.items {
+		if c.hidden && strings.EqualFold(norm.NFC.String(c.name), name) {
 			return c
 		}
 	}
 	return nil
+}
+
+// spelled is a path with the names of Drive's own folders in it written as they are listed.
+func (n *node) spelled(name string) string {
+	out, rest := "/", strings.TrimPrefix(name, "/")
+	for n != nil && n.made && rest != "" {
+		first, below, _ := strings.Cut(rest, "/")
+		if n = n.child(first); n == nil || norm.NFC.String(n.name) != norm.NFC.String(first) {
+			break
+		}
+		out, rest = path.Join(out, n.name), below
+		n = n.ready()
+	}
+	return path.Join(out, rest)
 }
 
 func (n *node) add(c *node) {
@@ -245,9 +268,13 @@ type davFS struct {
 }
 
 // renamed is told of every rename Drive makes in what a person sees: what is shared there stays shared, and starred.
-func (f *davFS) renamed(from davRoot, fromRel string, to davRoot, toRel string) {
+// step: a computer asked for it, maybe as a step of a program's save.
+func (f *davFS) renamed(from davRoot, fromRel string, to davRoot, toRel string, step bool) {
 	if from.owner != "" && from.owner == to.owner {
-		f.shares.moved(from.owner, from.stored(fromRel), to.stored(toRel))
+		if step {
+			f.shares.renamedBy(from.owner, from.stored(fromRel), to.stored(toRel))
+		}
+		f.shares.moved(from.owner, from.stored(fromRel), to.stored(toRel), step)
 	}
 	f.carried(from, fromRel, to, toRel)
 }

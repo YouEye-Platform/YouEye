@@ -3,6 +3,7 @@ package systemupdate
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -74,6 +75,11 @@ func ReadCoreBootstrapSelection(root string) (CoreHostSelection, error) {
 func ReadAcceptedCoreSelection(root string) (CoreHostSelection, releasecache.CoreRelease, string, error) {
 	selection, err := ReadCoreBootstrapSelection(root)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if policy, policyErr := LoadReleasePolicy(filepath.Join(root, "release-policy.json")); policyErr == nil && !policy.Chosen() {
+				return selection, releasecache.CoreRelease{}, "", ErrReleaseNotChosen
+			}
+		}
 		return selection, releasecache.CoreRelease{}, "", err
 	}
 	r, digest, err := releasecache.ParseCoreRelease(selection.Raw)
@@ -105,6 +111,9 @@ func PolicyCoreSelection(root string) (CoreReleaseSelection, error) {
 func ValidateCorePolicy(policy ReleasePolicy, r releasecache.CoreRelease, digest string) error {
 	if err := policy.Validate(); err != nil {
 		return err
+	}
+	if !policy.Chosen() {
+		return ErrReleaseNotChosen
 	}
 	if policy.CoreManifestSHA256 != digest {
 		return fmt.Errorf("core selection differs from frozen release policy")

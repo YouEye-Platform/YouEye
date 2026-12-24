@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -97,7 +98,14 @@ type openStore struct {
 	saving sync.Mutex
 	// moving are the places being moved away from now (goneFrom), under saving.
 	moving map[string]int
+	// run names this run of Drive: a page that hears another name knows that Drive was away. heard are the locks an app
+	// named in it, by file (wopiOverride).
+	run   string
+	heard map[string]string
 }
+
+// runHeader tells a page Drive's run when it says that a file is still open.
+const runHeader = "X-Drive-Run"
 
 func (d *Drive) opensFile() string    { return filepath.Join(d.StateDir, "open-files.json") }
 func (d *Drive) defaultsFile() string { return filepath.Join(d.StateDir, "open-defaults.json") }
@@ -122,6 +130,7 @@ func (d *Drive) withOpens(do func(s *openStore, now time.Time) bool) {
 			changed = true
 		}
 	}
+	maps.DeleteFunc(s.heard, func(file, _ string) bool { return s.Locks[file].Lock == "" })
 	if !changed {
 		return
 	}
@@ -141,7 +150,7 @@ func (d *Drive) loadOpens() {
 	if s.loaded {
 		return
 	}
-	s.loaded = true
+	s.loaded, s.run, s.heard = true, newID(), map[string]string{}
 	if raw, err := os.ReadFile(d.opensFile()); err == nil {
 		if err := json.Unmarshal(raw, s); err != nil {
 			d.log.Warn("the files open in apps are not readable; they are closed", "error", err)
@@ -452,6 +461,8 @@ type Opened struct {
 	Message json.RawMessage `json:"message,omitempty"`
 	// Write is whether changes are saved.
 	Write bool `json:"write"`
+	// Run is this run of Drive (runHeader).
+	Run string `json:"run"`
 }
 
 var (
@@ -524,6 +535,7 @@ func (d *Drive) handleOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Kind, out.Write = s.Kind, s.Write
 	d.withOpens(func(store *openStore, _ time.Time) bool {
+		out.Run = store.run
 		var oldest string
 		mine := 0
 		for hash, open := range store.Sessions {
@@ -585,6 +597,7 @@ func fillHandlerURL(template, link, name, kind string, s *openSession) string {
 // handleOpenAlive is the page saying that a file is still open. It also brings back a token that was not heard of for
 // a while (a computer that slept, a Drive that was updated), until openMax.
 func (d *Drive) handleOpenAlive(w http.ResponseWriter, r *http.Request) {
+	d.withOpens(func(s *openStore, _ time.Time) bool { w.Header().Set(runHeader, s.run); return false })
 	d.touchOpen(w, r, func(s *openSession, now time.Time) { s.Alive = now })
 }
 

@@ -11,8 +11,11 @@ import { ArrowLeft } from './icons';
 import { errorText } from './errors';
 import { Exchange, type SaveState } from './exchange';
 import { readOfficeMessage } from './openwith';
+import { Reopening, type OfficeNote } from './reopen';
 
 const ALIVE_MS = 60_000;
+/** How often the page asks for Drive while it doesn't answer. */
+const AWAY_MS = 5_000;
 /** How long going back waits for the last changes before it asks. */
 const LEAVE_WAIT_MS = 10_000;
 
@@ -61,6 +64,9 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
   // Bumped to open the file again (another token, a fresh frame).
   const [round, setRound] = useState(0);
   const [closed, setClosed] = useState(false);
+  // Bumped to give the same open file to the office app again.
+  const [sent, setSent] = useState(0);
+  const [note, setNote] = useState<OfficeNote>('');
   const [save, setSave] = useState<{ state: SaveState; error: string }>({ state: 'clean', error: '' });
   // Saving has been tried again for a while (the app may be switched off or gone).
   const [late, setLate] = useState(false);
@@ -68,6 +74,7 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
   const frame = useRef<HTMLIFrameElement>(null);
   const form = useRef<HTMLFormElement>(null);
   const exchange = useRef<Exchange | null>(null);
+  const office = useRef<Reopening | null>(null);
   const back = useRef<HTMLButtonElement>(null);
   // Going back happens once: a click and the app's own "closed" may come together, or after the view is gone.
   const going = useRef(false);
@@ -86,6 +93,7 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
     setOpened(null);
     setError('');
     setClosed(false);
+    setNote('');
     setSave({ state: 'clean', error: '' });
     setRound(value => value + 1);
   }, []);
@@ -127,10 +135,28 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
   useEffect(() => {
     if (!opened) return;
     let over = false;
+    let timer = 0;
+    const mine = opened.kind === 'wopi' ? new Reopening(opened.run ?? '', {
+      alive: () => api.openAlive(opened.id),
+      frame: () => setSent(value => value + 1),
+      fresh: again,
+      note: setNote,
+      later: (run, ms) => window.setTimeout(run, ms),
+      forget: waiting => window.clearTimeout(waiting as number),
+    }) : null;
+    office.current = mine;
     const alive = () => {
-      api.openAlive(opened.id).catch(err => { if (!over && err instanceof DriveError && err.status === 404) setClosed(true); });
+      window.clearTimeout(timer);
+      timer = window.setTimeout(alive, ALIVE_MS);
+      api.openAlive(opened.id).then(run => { if (!over) mine?.answered(run); }, err => {
+        if (over) return;
+        if (err instanceof DriveError && err.status === 404) { setClosed(true); return; }
+        mine?.unanswered();
+        window.clearTimeout(timer);
+        timer = window.setTimeout(alive, AWAY_MS);
+      });
     };
-    const timer = window.setInterval(alive, ALIVE_MS);
+    timer = window.setTimeout(alive, ALIVE_MS);
     const onLook = () => { if (document.visibilityState === 'visible') alive(); };
     const onHide = () => {
       const current = exchange.current;
@@ -145,7 +171,9 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
     window.addEventListener('pageshow', onShow);
     return () => {
       over = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
+      mine?.stop();
+      if (office.current === mine) office.current = null;
       document.removeEventListener('visibilitychange', onLook);
       window.removeEventListener('pagehide', onHide);
       window.removeEventListener('pageshow', onShow);
@@ -210,8 +238,10 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
       if (!fromFrame || event.origin !== opened.origin) return;
       if (opened.kind === 'message') { void exchange.current?.take(event.data); return; }
       if (opened.kind !== 'wopi') return;
+      office.current?.heard();
       const said = readOfficeMessage(event, opened.origin, fromFrame);
       if (said === 'close') void leave();
+      if (said === 'loaded' || said === 'gave_up') office.current?.take(said);
       if (said === 'ready') post(JSON.stringify({ MessageId: 'Host_PostmessageReady', SendTime: Date.now(), Values: {} }));
     };
     const onRefused = (event: SecurityPolicyViolationEvent) => {
@@ -230,7 +260,7 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
       window.removeEventListener('message', onMessage);
       document.removeEventListener('securitypolicyviolation', onRefused);
     };
-  }, [opened, leave]);
+  }, [opened, leave, sent]);
 
   // Closing the tab while changes are not written yet asks first.
   useEffect(() => {
@@ -250,7 +280,7 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   };
-  const frameName = opened ? `drive-open-${opened.id}` : '';
+  const frameName = opened ? `drive-open-${opened.id}-${sent}` : '';
   const stuck = save.state === 'changed' || save.state === 'failed';
   const status = opened && !opened.write ? t('viewOnly') : late && !stuck ? '' : saveText(save.state, '');
   return (
@@ -272,6 +302,15 @@ export function EditorView({ path, app, phone, onLeave, onSaved, onLost }: {
           <span className="grow">{closed ? t('openEnded') : save.state === 'changed' ? t('changedElsewhere', { name }) : t('notSaved', { reason: save.error })}</span>
           {(stuck || save.state === 'retrying') && <button type="button" className="btn" onClick={downloadMine}>{t('downloadMine')}</button>}
           <button type="button" className="btn" onClick={again}>{t('openAgain')}</button>
+        </div>
+      )}
+      {opened && note && !closed && !error && (
+        <div className="enote" role="alert">
+          <span className="grow">{t(note === 'waiting' ? 'appWaits' : note === 'away' ? 'driveWasAway' : 'appGaveUp', { app: opened.app_name })}</span>
+          {note !== 'waiting' && <>
+            <button type="button" className="btn" onClick={() => office.current?.openAgain()}>{t('openAgain')}</button>
+            <button type="button" className="btn" onClick={() => setNote('')}>{t('close')}</button>
+          </>}
         </div>
       )}
       {error ? (

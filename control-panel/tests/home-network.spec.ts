@@ -414,6 +414,7 @@ function fakeHomeNetwork(options: { parent?: string; hostInterfaces: string[]; s
   const calls: string[] = [];
   const logs: string[] = [];
   const started: string[] = [];
+  const restarted: string[] = [];
   const instances = [
     { name: 'homeassistant', status: 'Stopped', config: { 'user.youeye.app_id': 'homeassistant' }, expanded_devices: { lan0: lanNicDevice('10:66:6a:00:00:01') } },
     { name: 'zigbee2mqtt', status: 'Running', config: { 'user.youeye.app_id': 'zigbee2mqtt' }, expanded_devices: { lan0: lanNicDevice('10:66:6a:00:00:02') } },
@@ -435,8 +436,9 @@ function fakeHomeNetwork(options: { parent?: string; hostInterfaces: string[]; s
   };
   const repair = createHomeNetworkRepair({
     incus, lanParent: async () => options.spine, log: (message) => { logs.push(message); }, startApp: (appId) => { started.push(appId); },
+    restartApp: (appId) => { restarted.push(appId); },
   });
-  return { repair, calls, logs, started, get yelan() { return yelan; } };
+  return { repair, calls, logs, started, restarted, get yelan() { return yelan; } };
 }
 
 test("yelan moves to the box's wired interface when its own is gone, and the apps on it are asked to start", async () => {
@@ -445,15 +447,17 @@ test("yelan moves to the box's wired interface when its own is gone, and the app
   const none = fakeHomeNetwork({ hostInterfaces: ['enp2s0'], spine: wiredNow });
   assert.equal(await none.repair.check(), 'none');
   assert.deepEqual(none.calls, ['GET /1.0/networks/yelan']);
-  // The parent is still there: nothing changes, Spine is not asked.
+  // The parent is still there and nothing says it lost its link: nothing changes.
   const fine = fakeHomeNetwork({ parent: 'enp1s0', hostInterfaces: ['enp1s0'], spine: wiredNow });
+  assert.equal(await fine.repair.check(), 'ok');
   assert.equal(await fine.repair.check(), 'ok');
   assert.ok(!fine.calls.some((call) => !call.startsWith('GET')));
   // A new network card: enp1s0 is gone, the box is wired on enp2s0.
   const moved = fakeHomeNetwork({ parent: 'enp1s0', hostInterfaces: ['enp2s0'], spine: wiredNow });
   assert.equal(await moved.repair.check(), 'moved');
   assert.equal((moved.yelan as { config: Record<string, string> }).config.parent, 'enp2s0');
-  assert.deepEqual(moved.started, ['homeassistant'], 'only the stopped app on yelan');
+  assert.deepEqual(moved.started, ['homeassistant'], 'the stopped app on yelan starts');
+  assert.deepEqual(moved.restarted, ['zigbee2mqtt'], 'the running one has lan0 on the old interface until it restarts');
   assert.ok(moved.logs.some((line) => /moved from enp1s0, which is gone, to the box's wired interface enp2s0/.test(line)));
   assert.equal(await moved.repair.check(), 'ok', 'once moved, nothing more');
   // Gone, and the box has no wired interface (Wi-Fi only now): said once, nothing changed, tried again later.
@@ -464,6 +468,38 @@ test("yelan moves to the box's wired interface when its own is gone, and the app
   assert.match(stuck.logs[0], /enp1s0 is gone .*\(The box is on Wi-Fi\.\)/);
   assert.ok(!stuck.calls.some((call) => call.startsWith('PATCH')));
   assert.deepEqual(stuck.started, []);
+});
+
+test('yelan follows the network cable to another port, once the old one has had no link for two checks', async () => {
+  const cable = (port: string, ...withoutLink: string[]) => (
+    { kind: 'wired' as const, interface: port, address: '192.0.2.10', gateway: '192.0.2.1', withoutLink });
+  const spine = { spine: cable('enp2s0', 'enp1s0') as Awaited<ReturnType<typeof readLanParent>> };
+  const box = fakeHomeNetwork({ parent: 'enp1s0', hostInterfaces: ['enp1s0', 'enp2s0'], get spine() { return spine.spine; } });
+  const parentNow = () => (box.yelan as { config: Record<string, string> }).config.parent;
+  assert.equal(await box.repair.check(), 'ok', 'the first check only notes it');
+  // The link is back for one check: the count starts again.
+  spine.spine = cable('enp2s0');
+  assert.equal(await box.repair.check(), 'ok');
+  spine.spine = cable('enp2s0', 'enp1s0');
+  assert.equal(await box.repair.check(), 'ok');
+  assert.equal(parentNow(), 'enp1s0');
+  assert.equal(await box.repair.check(), 'moved');
+  assert.equal(parentNow(), 'enp2s0');
+  assert.deepEqual([box.started, box.restarted], [['homeassistant'], ['zigbee2mqtt']]);
+  assert.ok(box.logs.some((line) => /moved from enp1s0, which has no cable, to the box's wired interface enp2s0/.test(line)));
+  assert.equal(await box.repair.check(), 'ok', 'once moved, nothing more');
+  // Its own port has no link and the box has no other network, or Wi-Fi: it stays, with no line in the log.
+  for (const now of [{ kind: 'none' as const }, { kind: 'wireless' as const }, { kind: 'unknown' as const }, cable('enp1s0', 'enp2s0')]) {
+    const stays = fakeHomeNetwork({ parent: 'enp1s0', hostInterfaces: ['enp1s0', 'enp2s0'], spine: now });
+    assert.equal(await stays.repair.check(), 'ok');
+    assert.equal(await stays.repair.check(), 'ok');
+    assert.ok(!stays.calls.some((call) => call.startsWith('PATCH')), JSON.stringify(now));
+    assert.deepEqual(stays.logs, []);
+  }
+  // What Spine says, read: only names an interface can have; an older Spine says nothing.
+  const answer = { kind: 'wired', interface: 'enp2s0' };
+  assert.deepEqual((await readLanParent(async () => ({ ...answer, without_link: ['enp1s0', 7, '../x'] }))).withoutLink, ['enp1s0']);
+  assert.equal((await readLanParent(async () => answer)).withoutLink, undefined);
 });
 
 // DNS on the home network: the hook in raw.lxc, run as LXC runs it, and the keeper for apps already there.

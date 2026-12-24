@@ -1,4 +1,5 @@
 import { call, DriveError, signInAgain, type Listing } from './api';
+import { leftBehind } from './format';
 
 /**
  * Uploads in pieces (Drive's /api/uploads): a big file survives a phone that sleeps or a network that drops. Each
@@ -387,10 +388,15 @@ export function droppedFlat(items: DataTransferItemList): { files: File[]; folde
   return { files, folders };
 }
 
-/** The files of a drop, folders included (made in Drive first), and the names left out: those that start with a dot,
- * which Drive's lists hide. */
+/** A name Drive's lists hide: one that starts with a dot, or what a computer leaves behind. Where they show dot names
+ * (`dots`: some apps' folders), only the latter. */
+export function hiddenName(name: string, dots = false): boolean {
+  return (!dots && name.startsWith('.')) || leftBehind(name);
+}
+
+/** The files of a drop, folders included (made in Drive first), and the names left out: those Drive's lists hide. */
 export async function droppedFiles(items: DataTransferItemList, dir: string,
-  mkdir: (path: string) => Promise<void>): Promise<{ files: Array<{ file: File; dir: string }>; hidden: string[] }> {
+  mkdir: (path: string) => Promise<void>, dots = false): Promise<{ files: Array<{ file: File; dir: string }>; hidden: string[] }> {
   const entries = [...items].map(item => item.webkitGetAsEntry?.()).filter((entry): entry is FileSystemEntry => !!entry);
   const out: Array<{ file: File; dir: string }> = [];
   const hidden: string[] = [];
@@ -405,7 +411,7 @@ export async function droppedFiles(items: DataTransferItemList, dir: string,
     }
   };
   const walk = async (entry: FileSystemEntry, into: string) => {
-    if (entry.name.startsWith('.')) {
+    if (hiddenName(entry.name, dots)) {
       hidden.push(entry.name);
       return;
     }

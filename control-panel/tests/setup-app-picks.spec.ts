@@ -2,7 +2,7 @@
 // The apps picked during setup: kept for the setup session of the claimed owner only, through a restart, and queued
 // as the owner once, in list order, when Continue (or the hand-off) passes them on.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { runInNewContext } from 'node:vm';
 import test, { type TestContext } from 'node:test';
 import ts from 'typescript';
 import {
-  confirmSetupAppPicks, PICK_FAILED, readSetupAppPicks, saveSetupAppPicks, setSetupAppPicksPathForTests, skipCodeOf,
+  confirmSetupAppPicks, dropSetupAppPicks, PICK_FAILED, readSetupAppPicks, saveSetupAppPicks, setSetupAppPicksPathForTests, skipCodeOf,
   type ConfirmDeps, type PickQueueResult,
 } from '../src/lib/setup/app-picks';
 import * as starter from '../src/lib/setup/starter-apps';
@@ -42,10 +42,15 @@ function picksFile(t: TestContext): string {
 }
 
 const SETUP = { username: 'anna', isAdmin: true, groups: ['admin'], authMethod: 'setup', setupOwnerId: 'owner-1', setupSessionId: 's1' };
+const PHOTOS = {
+  view: { folders: [{ kind: 'photos', access: 'read' as const, space: 'personal', names: { en: 'Photos', ru: 'Фото', es: 'Fotos', de: 'Fotos', fr: 'Photos' }, private: true }], whole: [] },
+  internet: true,
+};
 const MARKET: starter.StarterMarket = {
   apps: starter.STARTER_APP_IDS.map((id) => ({ id, name: id.toUpperCase(), icon: `h/files/${'b'.repeat(64)}.png` })),
   bundles: [],
-  manifest: async () => ({ credentials: [], containers: [] }) as never,
+  manifest: async (id) => ({ metadata: { id }, credentials: [], containers: [] }) as never,
+  folders: async (manifest) => manifest.metadata.id === 'immich' ? { ...PHOTOS, problems: [] } : null,
 };
 
 /** The routes with a session of the test's choosing; the store is the real one, on a temporary file. */
@@ -112,7 +117,9 @@ test('GET answers the starter list with icon addresses, and no picks on a box wi
   assert.equal(body.exists, false);
   assert.deepEqual(body.apps, []);
   assert.equal(body.confirmed, false);
-  assert.deepEqual(body.groups[0], { id: 'photos', apps: [{ id: 'immich', name: 'IMMICH', icon: '/api/setup/app-picks/icon/immich' }] });
+  // An app with household folders carries what it will see of them; the others say nothing.
+  assert.deepEqual(body.groups[0], { id: 'photos', apps: [{ id: 'immich', name: 'IMMICH', icon: '/api/setup/app-picks/icon/immich', folders: PHOTOS }] });
+  assert.deepEqual(body.groups[1].apps[0], { id: 'jellyfin', name: 'JELLYFIN', icon: '/api/setup/app-picks/icon/jellyfin' });
   const only = await (await r.picks.GET(r.request('GET', undefined, 'csrf-ok', '?list=0'))).json();
   assert.equal(only.groups, undefined);
 });
@@ -131,6 +138,51 @@ test('PUT keeps the whole list in list order; an unknown or repeated id is 400',
   // Unticking stores the shorter list.
   await r.picks.PUT(r.request('PUT', { apps: ['vaultwarden'] }));
   assert.deepEqual((await readSetupAppPicks())?.apps, ['vaultwarden']);
+});
+
+test('dropped picks are gone, and a hand-off afterwards queues nothing; no file is fine', async (t) => {
+  const file = picksFile(t);
+  await dropSetupAppPicks();
+  await saveSetupAppPicks(['immich', 'vaultwarden']);
+  await dropSetupAppPicks();
+  assert.equal(existsSync(file), false);
+  const { calls, deps: d } = deps();
+  const answer = await answerSetupHandoff(handoffDeps({ confirmPicks: async () => { assert.deepEqual(await confirmSetupAppPicks(d), { state: 'none' }); } }),
+    undefined, (error) => assert.fail(String(error)));
+  assert.equal(answer.status, 200);
+  assert.deepEqual(calls, []);
+});
+
+test('picks that can\'t be removed and are still there stop the restore', async (t) => {
+  const file = picksFile(t);
+  // A folder in the file's place: `rm` refuses it, and it stays.
+  mkdirSync(file, { recursive: true });
+  await assert.rejects(dropSetupAppPicks());
+  // The next change still runs.
+  rmSync(file, { recursive: true });
+  await dropSetupAppPicks();
+});
+
+test('the hand-off counts a setup session only while its owner is the box\'s owner (a restored box has other people)', async () => {
+  const asked: { owners: string[]; picks: string[] } = { owners: [], picks: [] };
+  const route = load('src/app/api/appliance/handoff/route.ts', {
+    '@/lib/auth': { getSession: async () => SETUP, verifyCSRFToken: async () => true },
+    '@/lib/auth/mode': { isLocalSetupHost: () => true },
+    '@/lib/identity/config': { getIdentityConfig: async () => ({ externalUrl: 'https://id.box.example.test', dashboardUrl: 'https://home.box.example.test/' }) },
+    '@/lib/identity/setup-handoff': require('../src/lib/identity/setup-handoff'),
+    '@/lib/identity/store': {
+      setupOwnerIsCurrent: async (owner: string) => { asked.owners.push(owner); return asked.owners.length > 1; },
+      createSetupHandoff: async () => 'code', reconcileApplianceSetupComplete: async () => {},
+    },
+    '@/lib/settings': { settingsService: { getRaw: async () => ({ setup_completed: true }) } },
+    '@/lib/setup/app-picks-queue': { confirmPicksAsOwner: async (owner: { id: string }) => { asked.picks.push(owner.id); } },
+  });
+  const { NextRequest } = require('next/server');
+  const post = async () => (await route.POST(new NextRequest('http://192.0.2.10/api/appliance/handoff', { method: 'POST', headers: { host: '192.0.2.10', 'x-csrf-token': 'csrf-ok' } }))).json();
+  assert.deepEqual(await post(), { url: 'https://home.box.example.test/' });
+  assert.deepEqual(asked.picks, []);
+  assert.deepEqual(await post(), { action: 'https://id.box.example.test/identity/handoff', code: 'code' });
+  assert.deepEqual(asked, { owners: ['owner-1', 'owner-1'], picks: ['owner-1'] });
 });
 
 test('the picks are read back after a restart (a fresh module over the same file)', async (t) => {

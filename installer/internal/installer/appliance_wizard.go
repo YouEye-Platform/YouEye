@@ -1,13 +1,18 @@
 package installer
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"github.com/youeye-platform/YouEye/releasecache"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -24,11 +29,12 @@ type applianceWizardStage int
 const (
 	applianceWizardLoading applianceWizardStage = iota
 	applianceWizardTarget
-	applianceWizardNetwork
+	applianceWizardWiFi
 	applianceWizardRelease
 	applianceWizardSSH
 	applianceWizardConsoleAccess
 	applianceWizardReview
+	applianceWizardAdvanced
 	applianceWizardErase
 )
 
@@ -45,6 +51,9 @@ type applianceWizardLoadedMsg struct {
 type applianceWizardModel struct {
 	link          *liveLink
 	wireless      wifiForm
+	lookup        *releaseLookup
+	verdict       releaseVerdict
+	lookupSerial  int
 	width, height int
 	config        installConfig
 	runner        applianceCommandRunner
@@ -62,12 +71,23 @@ type applianceWizardModel struct {
 	identityWarnings map[string]string
 	err              error
 
-	targetCur      int
-	networkCur     int
-	networkAdapter int
-	releaseCur     int
-	sshCur         int
-	consoleCur     int
+	targetCur  int
+	releaseCur int
+	sshCur     int
+	consoleCur int
+
+	// The network: whichever port has the cable, unless the owner chose
+	// something else. network is "dhcp", "static" or "wifi", port a chosen
+	// port's MAC, fixed the address, gateway and DNS, joined the Wi-Fi the
+	// installer is on (its password is not kept here).
+	network  string
+	port     string
+	fixed    [3]string
+	joined   wifi.Credentials
+	advanced advancedForm
+	// wifiStep: the Wi-Fi page is one of this installation's steps.
+	wifiStep bool
+	wifiFrom applianceWizardStage
 
 	networkInputs   []textinput.Model
 	networkFocus    int
@@ -122,7 +142,7 @@ func newApplianceWizardModel(cfg installConfig, runner applianceCommandRunner) a
 	}
 	return applianceWizardModel{
 		config: cfg, runner: runner, answerPath: defaultInteractiveApplianceAnswerPath,
-		stage: applianceWizardLoading, networkInputs: []textinput.Model{address, gateway, dns},
+		stage: applianceWizardLoading, network: "dhcp", networkInputs: []textinput.Model{address, gateway, dns},
 		sshInput: sshKey, releaseInputs: releaseInputs, releaseProvider: defaultApplianceProvider,
 		consoleInputs: []textinput.Model{password, confirm},
 		consolePolicy: defaultConsoleAccessPolicy(),
@@ -199,7 +219,8 @@ func (w applianceWizardModel) Update(msg tea.Msg) (applianceWizardModel, tea.Cmd
 		if msg.err != nil {
 			return w, nil
 		}
-		w.link = newLiveLink(msg.bundle, msg.offline)
+		w.link = newLiveLink(msg.bundle)
+		w.lookup = newReleaseLookup(msg.bundle, msg.offline)
 		w.bundle, w.offline, w.disks, w.adapters = msg.bundle, msg.offline, msg.disks, msg.adapters
 		w.installed, w.identityWarnings = msg.installed, msg.identityWarnings
 		w.stage = applianceWizardTarget
@@ -208,18 +229,92 @@ func (w applianceWizardModel) Update(msg tea.Msg) (applianceWizardModel, tea.Cmd
 			w.targetCur = 0
 			w.inputErr = "No supported installation drive is available."
 		}
+		return w, watchPorts()
+	case portsMsg:
+		if msg.err == nil {
+			w.adapters = msg.adapters
+		}
+		return w, watchPorts()
+	case lookupDue:
+		if int(msg) == w.lookupSerial {
+			return w, w.askRelease()
+		}
+		return w, nil
+	case lookupMsg:
+		if msg.serial == w.lookupSerial {
+			w.verdict = msg.verdict
+			if err := msg.verdict.refusal(); err != nil && w.stage == applianceWizardRelease {
+				w.inputErr = err.Error()
+			}
+		}
 		return w, nil
 	case wifiReply:
 		return w.wifiResult(msg)
 	case wifiTick:
 		return w.wifiProgress(msg)
 	case tea.KeyMsg:
-		if w.wireless.busy || (w.stage == applianceWizardNetwork && w.networkCur == 2) {
+		if w.stage == applianceWizardWiFi {
 			return w.wifiKey(msg)
 		}
 		return w.handleKey(msg)
 	}
 	return w, nil
+}
+
+type portsMsg struct {
+	adapters []applianceNetworkAdapter
+	err      error
+}
+
+// watchPorts reads the wired ports again in a second: a cable plugged in or
+// pulled while the installer is open shows at once.
+func watchPorts() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg {
+		adapters, err := discoverApplianceNetworkAdapters()
+		return portsMsg{adapters: adapters, err: err}
+	})
+}
+
+// needsWiFiStep: only a machine with a radio and no cable is asked about its
+// network.
+func (w applianceWizardModel) needsWiFiStep() bool {
+	return w.link != nil && !cableIn(w.adapters)
+}
+
+type (
+	lookupDue int
+	lookupMsg struct {
+		serial  int
+		verdict releaseVerdict
+	}
+)
+
+// openRelease shows the Software page and asks about the chosen channel.
+func (w applianceWizardModel) openRelease() (applianceWizardModel, tea.Cmd) {
+	w.stage, w.inputErr = applianceWizardRelease, ""
+	return w.releaseChosen(0)
+}
+
+// releaseChosen asks about the chosen source and channel, after a pause while
+// a repository URL is being typed. The page never waits for the answer.
+func (w applianceWizardModel) releaseChosen(pause time.Duration) (applianceWizardModel, tea.Cmd) {
+	w.lookupSerial++
+	w.verdict = w.lookup.verdict(w.releasePolicyAnswer())
+	if w.lookup == nil {
+		return w, nil
+	}
+	if pause == 0 {
+		return w, w.askRelease()
+	}
+	serial := w.lookupSerial
+	return w, tea.Tick(pause, func(time.Time) tea.Msg { return lookupDue(serial) })
+}
+
+func (w applianceWizardModel) askRelease() tea.Cmd {
+	lookup, policy, serial := w.lookup, w.releasePolicyAnswer(), w.lookupSerial
+	return func() tea.Msg {
+		return lookupMsg{serial: serial, verdict: lookup.look(context.Background(), policy)}
+	}
 }
 
 func (w applianceWizardModel) atFirstStep() bool {
@@ -234,8 +329,6 @@ func (w applianceWizardModel) handleKey(msg tea.KeyMsg) (applianceWizardModel, t
 	switch w.stage {
 	case applianceWizardTarget:
 		return w.handleDiskKey(key)
-	case applianceWizardNetwork:
-		return w.handleNetworkKey(msg)
 	case applianceWizardRelease:
 		return w.handleReleaseKey(msg)
 	case applianceWizardSSH:
@@ -246,11 +339,20 @@ func (w applianceWizardModel) handleKey(msg tea.KeyMsg) (applianceWizardModel, t
 		switch key {
 		case "esc":
 			w.stage = applianceWizardConsoleAccess
+			w.inputErr = ""
+		case "a":
+			return w.openAdvanced()
 		case "enter", " ":
+			if err := w.lookup.verdict(w.releasePolicyAnswer()).refusal(); err != nil {
+				w.inputErr = err.Error()
+				return w, nil
+			}
 			w.stage = applianceWizardErase
 			w.eraseCur = 0
 			w.inputErr = ""
 		}
+	case applianceWizardAdvanced:
+		return w.handleAdvancedKey(msg)
 	case applianceWizardErase:
 		switch key {
 		case "esc":
@@ -299,60 +401,11 @@ func (w applianceWizardModel) handleDiskKey(key string) (applianceWizardModel, t
 		}
 		// A drive with YouEye on it is erased like any other: the installer
 		// no longer offers to keep an old installation.
-		w.inputErr = ""
-		w.stage = applianceWizardNetwork
-	}
-	return w, nil
-}
-
-func (w applianceWizardModel) handleNetworkKey(msg tea.KeyMsg) (applianceWizardModel, tea.Cmd) {
-	key := msg.String()
-	switch key {
-	case "w":
-		if w.link != nil && w.networkCur != 1 {
-			w.networkCur = 2
-			return w.wifiStart(wifiAction{Action: "scan"})
+		w.wifiStep = w.needsWiFiStep()
+		if w.wifiStep {
+			return w.openWiFi(applianceWizardTarget)
 		}
-	case "a":
-		if len(w.adapters) > 1 {
-			w.networkAdapter = (w.networkAdapter + 1) % len(w.adapters)
-		}
-		w.inputErr = ""
-	case "up":
-		w.networkCur = 0
-		w.blurNetworkInputs()
-		w.inputErr = ""
-	case "down":
-		w.networkCur = 1
-		w.inputErr = ""
-		return w, w.focusNetworkInput(0)
-	case "tab":
-		if w.networkCur == 1 {
-			return w, w.focusNetworkInput((w.networkFocus + 1) % len(w.networkInputs))
-		}
-	case "shift+tab":
-		if w.networkCur == 1 {
-			return w, w.focusNetworkInput((w.networkFocus + len(w.networkInputs) - 1) % len(w.networkInputs))
-		}
-	case "esc":
-		w.blurNetworkInputs()
-		w.stage = applianceWizardTarget
-		w.inputErr = ""
-	case "enter":
-		if _, err := w.currentAnswer(true, "00000000000000000000000000000000"); err != nil {
-			w.inputErr = err.Error()
-			return w, nil
-		}
-		w.blurNetworkInputs()
-		w.stage = applianceWizardRelease
-		w.inputErr = ""
-	default:
-		if w.networkCur == 1 {
-			w.inputErr = ""
-			var cmd tea.Cmd
-			w.networkInputs[w.networkFocus], cmd = w.networkInputs[w.networkFocus].Update(msg)
-			return w, cmd
-		}
+		return w.openRelease()
 	}
 	return w, nil
 }
@@ -378,10 +431,12 @@ func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardM
 		w.releaseCur = (w.channelIndex() + offered - 1) % offered
 		w.blurReleaseInputs()
 		w.inputErr = ""
+		return w.releaseChosen(0)
 	case "down", "j":
 		w.releaseCur = (w.channelIndex() + 1) % len(w.offeredChannels())
 		w.blurReleaseInputs()
 		w.inputErr = ""
+		return w.releaseChosen(0)
 	case "left", "right":
 		providers := []string{"github", "custom"}
 		index := 0
@@ -407,6 +462,7 @@ func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardM
 		}
 		w.blurReleaseInputs()
 		w.inputErr = ""
+		return w.releaseChosen(0)
 	case "tab":
 		if len(inputKeys) > 0 {
 			w.releaseFocus = (w.releaseFocus + 1) % len(inputKeys)
@@ -419,24 +475,25 @@ func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardM
 		}
 	case "esc":
 		w.blurReleaseInputs()
-		w.stage = applianceWizardNetwork
-		if w.networkCur == 2 {
-			return w.cancelWiFi()
-		}
 		w.inputErr = ""
+		if w.wifiStep {
+			return w.openWiFi(applianceWizardTarget)
+		}
+		w.stage = applianceWizardTarget
 	case "enter":
 		if w.releaseProvider != defaultApplianceProvider && strings.TrimSpace(w.releaseInputs["api"].Value()) == "" {
 			w.inputErr = customRepositoryRequired
 			return w, nil
 		}
-		if _, err := w.currentAnswer(true, "00000000000000000000000000000000"); err != nil {
+		if _, err := w.currentAnswer(true, checkTransactionID); err != nil {
+			w.inputErr = err.Error()
+			return w, nil
+		}
+		if err := w.lookup.verdict(w.releasePolicyAnswer()).refusal(); err != nil {
 			w.inputErr = err.Error()
 			return w, nil
 		}
 		w.blurReleaseInputs()
-		if w.networkCur == 2 {
-			return w.wifiStart(wifiAction{Action: "check", Choices: w.choices()})
-		}
 		w.stage = applianceWizardSSH
 		w.inputErr = ""
 	default:
@@ -450,7 +507,8 @@ func (w applianceWizardModel) handleReleaseKey(msg tea.KeyMsg) (applianceWizardM
 			input, cmd = input.Update(msg)
 			w.releaseInputs[inputKey] = input
 			w.inputErr = ""
-			return w, cmd
+			w, ask := w.releaseChosen(700 * time.Millisecond)
+			return w, tea.Batch(cmd, ask)
 		}
 	}
 	return w, nil
@@ -469,14 +527,13 @@ func (w applianceWizardModel) handleSSHKey(msg tea.KeyMsg) (applianceWizardModel
 		return w, w.sshInput.Focus()
 	case "esc":
 		w.sshInput.Blur()
-		w.stage = applianceWizardRelease
-		w.inputErr = ""
+		return w.openRelease()
 	case "enter":
 		if w.sshCur == 1 && strings.TrimSpace(w.sshInput.Value()) == "" {
 			w.inputErr = "Paste a public SSH key, or select No SSH key."
 			return w, nil
 		}
-		if _, err := w.currentAnswer(true, "00000000000000000000000000000000"); err != nil {
+		if _, err := w.currentAnswer(true, checkTransactionID); err != nil {
 			w.inputErr = err.Error()
 			return w, nil
 		}
@@ -690,7 +747,9 @@ func (w applianceWizardModel) selectedDisk() (applianceDisk, error) {
 // written some other way, and resumes such a journal).
 type applianceChoices struct {
 	// Disk is the installation drive's device path.
-	Disk       string `json:"disk"`
+	Disk string `json:"disk"`
+	// AdapterMAC is a port the owner chose; empty means whichever wired port
+	// has the cable.
 	AdapterMAC string `json:"adapter_mac"`
 	// The interactive Wi-Fi selection identifies a join. It never enters the answer.
 	WiFiSSID     string `json:"wifi_ssid,omitempty"`
@@ -707,26 +766,23 @@ type applianceChoices struct {
 	SSHKey string `json:"ssh_key"`
 }
 
+// checkTransactionID stands in for the installation's own ID while choices are
+// only checked.
+const checkTransactionID = "00000000000000000000000000000000"
+
 const customRepositoryRequired = "Enter the repository URL, or choose the official source."
 
 // choices reads the text wizard's widgets.
 func (w applianceWizardModel) choices() applianceChoices {
-	c := applianceChoices{Network: "dhcp", Channel: w.channel()}
-	if w.networkCur == 2 {
-		c.Network = "wifi"
-		c.WiFiSSID, c.WiFiSecurity = w.wireless.ssid.Value(), w.wireless.security
-	}
+	c := applianceChoices{Network: w.network, AdapterMAC: w.port, Channel: w.channel()}
 	if w.targetCur >= 0 && w.targetCur < len(w.disks) {
 		c.Disk = w.disks[w.targetCur].Path
 	}
-	if w.networkAdapter >= 0 && w.networkAdapter < len(w.adapters) {
-		c.AdapterMAC = w.adapters[w.networkAdapter].MAC
-	}
-	if w.networkCur == 1 {
-		c.Network = "static"
-		c.Address = w.networkInputs[0].Value()
-		c.Gateway = w.networkInputs[1].Value()
-		c.DNS = w.networkInputs[2].Value()
+	switch w.network {
+	case "wifi":
+		c.WiFiSSID, c.WiFiSecurity = w.joined.SSID, w.joined.Security
+	case "static":
+		c.Address, c.Gateway, c.DNS = w.fixed[0], w.fixed[1], w.fixed[2]
 	}
 	if w.releaseProvider != defaultApplianceProvider {
 		c.Repository = w.releaseInputs["api"].Value()
@@ -735,6 +791,27 @@ func (w applianceWizardModel) choices() applianceChoices {
 		c.SSHKey = w.sshInput.Value()
 	}
 	return c
+}
+
+// fixedAddress checks a fixed address in the owner's words, and names the port
+// it belongs to: the chosen one, else the one with the cable.
+func (c applianceChoices) fixedAddress(adapters []applianceNetworkAdapter) (applianceChoices, error) {
+	if ip, _, err := net.ParseCIDR(strings.TrimSpace(c.Address)); err != nil || ip.To4() == nil {
+		return c, errors.New("Enter the fixed address with its prefix length, like 192.0.2.10/24.")
+	}
+	if ip := net.ParseIP(strings.TrimSpace(c.Gateway)); ip == nil || ip.To4() == nil {
+		return c, errors.New("Enter the gateway's address, like 192.0.2.1.")
+	}
+	if ip := net.ParseIP(strings.TrimSpace(c.DNS)); ip == nil || ip.To4() == nil {
+		return c, errors.New("Enter the DNS server's address, like 192.0.2.53.")
+	}
+	if c.AdapterMAC == "" && len(adapters) > 0 {
+		if len(adapters) > 1 && !cableIn(adapters) {
+			return c, errors.New("Choose the port for the fixed address, or plug in its cable.")
+		}
+		c.AdapterMAC = adapters[0].MAC
+	}
+	return c, nil
 }
 
 func (c applianceChoices) networkAnswer() applianceAnswerNetwork {
@@ -757,10 +834,6 @@ func (c applianceChoices) releasePolicy() applianceReleasePolicy {
 		policy.Repository = repository
 	}
 	return policy
-}
-
-func (w applianceWizardModel) networkAnswer() applianceAnswerNetwork {
-	return w.choices().networkAnswer()
 }
 
 // wizardChannels are the release channels in the order the wizard lists them.
@@ -820,11 +893,16 @@ func (w applianceWizardModel) answerFor(c applianceChoices, console consoleAcces
 		}
 	}
 	if c.Network != "" && c.Network != "dhcp" && c.Network != "wifi" && c.Network != "static" {
-		return applianceAnswer{}, fmt.Errorf("Choose Ethernet or Wi-Fi.")
+		return applianceAnswer{}, fmt.Errorf("Choose a network cable or Wi-Fi.")
 	}
 	target, err := w.selectedDisk()
 	if err != nil {
 		return applianceAnswer{}, err
+	}
+	if c.Network == "static" {
+		if c, err = c.fixedAddress(w.adapters); err != nil {
+			return applianceAnswer{}, err
+		}
 	}
 	answer := applianceAnswer{
 		Schema: applianceAnswerSchema, Operation: "erase-install", TransactionID: transactionID,
@@ -863,10 +941,15 @@ func (w applianceWizardModel) finish() (applianceWizardModel, tea.Cmd) {
 		w.inputErr = err.Error()
 		return w, nil
 	}
-	if err := w.link.bind(w.choices(), &w.config, &answer); err != nil {
+	if err := w.lookup.verdict(w.releasePolicyAnswer()).refusal(); err != nil {
 		w.inputErr = err.Error()
 		return w, nil
 	}
+	if err := w.link.bind(w.choices(), &w.config); err != nil {
+		w.inputErr = err.Error()
+		return w, nil
+	}
+	w.config.ownScreens = true
 	if err := writeApplianceAnswerFile(w.answerPath, answer); err != nil {
 		w.inputErr = err.Error()
 		return w, nil
@@ -929,41 +1012,45 @@ func (w applianceWizardModel) View() string {
 		body = theme.Body.Render("Verifying the release and discovering target disks...")
 		hint = "No target disk has been changed"
 	case w.stage == applianceWizardTarget:
-		title, step = "Choose installation drive", wizardStep(1)
+		title, step = "Choose installation drive", w.step(1)
 		body = w.diskListView(w.targetCur)
 		hint = "Up/Down select · Enter continue · Esc turn off"
-	case w.stage == applianceWizardNetwork:
-		title, step = "Network", wizardStep(2)
-		body = w.networkView()
-		hint = "A adapter · Up/Down mode · Tab fields · Enter continue · Esc back"
-		if w.networkCur == 2 {
-			body = w.wireless.view()
-			hint = "Esc return to Ethernet"
-		} else if w.link != nil {
-			body += "\n  W  Wi-Fi (WPA2 or WPA3 Personal)"
+	case w.stage == applianceWizardWiFi:
+		title = "Wi-Fi"
+		if w.wifiFrom == applianceWizardTarget {
+			step = w.step(2)
+		}
+		body, hint = w.wifiView()
+	case w.stage == applianceWizardAdvanced:
+		title = "Advanced network settings"
+		body = w.advancedView()
+		switch networkModes[w.advanced.cur] {
+		case "wifi":
+			hint = "Up/Down choose · Enter choose a Wi-Fi · Esc back"
+		case "static":
+			hint = "Up/Down choose · Tab fields · A port · Enter save · Esc back"
+		default:
+			hint = "Up/Down choose · A port · Enter save · Esc back"
 		}
 	case w.stage == applianceWizardRelease:
-		title, step = "Software", wizardStep(3)
+		title, step = "Software", w.step(3)
 		body = w.releaseView()
-		if w.wireless.busy {
-			body = w.wireless.view()
-		}
 		hint = "Up/Down track · Left/Right source · Tab fields · Enter continue · Esc back"
 		if w.offline != nil {
 			hint = "Enter continue · Esc back"
 		}
 	case w.stage == applianceWizardSSH:
-		title, step = "SSH access", wizardStep(4)
+		title, step = "SSH access", w.step(4)
 		body = w.sshView()
 		hint = "Up/Down select · Enter continue · Esc back"
 	case w.stage == applianceWizardConsoleAccess:
-		title, step = "Console access", wizardStep(5)
+		title, step = "Console access", w.step(5)
 		body = w.consoleAccessView()
 		hint = "Up/Down move · Space toggle · Enter continue · Esc back"
 	case w.stage == applianceWizardReview:
-		title, step = "Review installation", wizardStep(6)
+		title, step = "Review installation", w.step(6)
 		body = w.reviewView()
-		hint = "Enter confirms this plan · Esc back"
+		hint = "Enter confirms this plan · A advanced network settings · Esc back"
 	case w.stage == applianceWizardErase:
 		title = "Erase this drive?"
 		body = w.eraseView()
@@ -972,12 +1059,21 @@ func (w applianceWizardModel) View() string {
 	return installerPanel(w.width, w.height, step, title, body, w.inputErr, hint)
 }
 
-// wizardSteps is how many steps the wizard has, from the drive to the review;
-// the graphical installer counts the same steps.
-const wizardSteps = 6
-
-func wizardStep(n int) string {
-	return fmt.Sprintf("Step %d of %d", n, wizardSteps)
+// step counts the steps as the graphical installer does: six with the Wi-Fi
+// page (n 2), five without it.
+func (w applianceWizardModel) step(n int) string {
+	wifiStep := w.wifiStep
+	if w.stage == applianceWizardTarget {
+		wifiStep = w.needsWiFiStep()
+	}
+	total := 6
+	if !wifiStep {
+		total--
+		if n > 1 {
+			n--
+		}
+	}
+	return fmt.Sprintf("Step %d of %d", n, total)
 }
 
 // wizardWidth is the text installer's content width: its panel is 72 columns,
@@ -1058,27 +1154,6 @@ func fieldLine(label string, width int, input textinput.Model) string {
 	return theme.Cursor(input.Focused()) + fmt.Sprintf("%-*s ", width, label) + input.View()
 }
 
-func (w applianceWizardModel) networkView() string {
-	adapter := "Automatic wired adapter"
-	if w.networkAdapter >= 0 && w.networkAdapter < len(w.adapters) {
-		selected := w.adapters[w.networkAdapter]
-		adapter = fmt.Sprintf("%s · %s", selected.Name, selected.MAC)
-	}
-	rows := []string{
-		fmt.Sprintf("  Wired adapter  %s  %s", adapter, theme.Dim.Render("(")+theme.Key.Render("A")+theme.Dim.Render(" to change)")), "",
-		w.radioLine(0, w.networkCur, "Wired DHCP", "Recommended; configure automatically"),
-		w.radioLine(1, w.networkCur, "Static IPv4", "Set address, gateway, and DNS"),
-	}
-	if w.networkCur == 1 {
-		labels := []string{"Address/CIDR", "Gateway", "DNS"}
-		rows = append(rows, "")
-		for i, label := range labels {
-			rows = append(rows, "  "+fieldLine(label+":", 13, w.networkInputs[i]))
-		}
-	}
-	return strings.Join(rows, "\n")
-}
-
 func (w applianceWizardModel) releaseView() string {
 	if w.offline != nil {
 		return strings.Join(wrapText(offlineReleaseText(w.offline), wizardWidth), "\n")
@@ -1097,7 +1172,10 @@ func (w applianceWizardModel) releaseView() string {
 		label := map[string]string{"api": "Repository URL"}[key]
 		rows = append(rows, "", fieldLine(label+":", 15, w.releaseInputs[key]))
 	}
-	rows = append(rows, "", theme.Dim.Render(strings.Join(wrapText("The installed System comes from this media; first boot may update A/B before installing the Server interface.", wizardWidth), "\n")))
+	rows = append(rows, "", theme.Dim.Render(strings.Join(wrapText(firstStartInternet, wizardWidth), "\n")))
+	if w.verdict.State == "downloads" {
+		rows = append(rows, w.verdict.Text)
+	}
 	return strings.Join(rows, "\n")
 }
 
@@ -1173,13 +1251,8 @@ func reviewRow(label, value string) string {
 
 func (w applianceWizardModel) reviewView() string {
 	target, _ := w.selectedDisk()
-	network := "Wired DHCP"
-	if w.networkCur == 2 {
-		network = "Wi-Fi (" + w.wireless.ssid.Value() + ")"
-	}
-	if w.networkCur == 1 {
-		network = "Static IPv4 " + w.networkInputs[0].Value()
-	}
+	choices := w.choices()
+	network := networkSummary(choices, w.adapters, w.link != nil)
 	ssh := "No SSH key"
 	if w.sshCur == 1 {
 		ssh = "Public key " + shortApplianceText(w.sshInput.Value(), 24)
@@ -1196,21 +1269,19 @@ func (w applianceWizardModel) reviewView() string {
 		reviewRow("SSH", ssh),
 		reviewRow("Console", console),
 	}
-	if w.networkAdapter >= 0 && w.networkAdapter < len(w.adapters) {
-		selected := w.adapters[w.networkAdapter]
-		label := "Adapter"
-		if w.networkCur == 2 {
-			label = "Fallback"
-			selected.Name = "Ethernet " + selected.Name
-		}
-		rows = append(rows, reviewRow(label, fmt.Sprintf("%s (%s)", selected.Name, selected.MAC)))
+	if choices.AdapterMAC != "" && choices.Network != "wifi" {
+		rows = append(rows, reviewRow("Port", portLabel(w.adapters, choices.AdapterMAC)))
 	}
 	if installed, ok := w.installed[target.Path]; ok {
 		rows = append(rows, reviewRow("Existing", installed.label("YouEye", " ")+", erased"))
 	} else if warning := w.identityWarnings[target.Path]; warning != "" {
 		rows = append(rows, reviewRow("Existing", "YouEye (unreadable), erased"))
 	}
-	rows = append(rows, "", theme.Danger.Render(strings.Join(wrapText(w.eraseWarning(), wizardWidth), "\n")))
+	rows = append(rows, "")
+	if w.offline == nil {
+		rows = append(rows, theme.Dim.Render(strings.Join(wrapText(firstStartInternet, wizardWidth), "\n")))
+	}
+	rows = append(rows, theme.Danger.Render(strings.Join(wrapText(w.eraseWarning(), wizardWidth), "\n")))
 	return strings.Join(rows, "\n")
 }
 
