@@ -33,7 +33,10 @@ export interface Place {
   versions?: boolean;
 }
 export interface MeApp {
-  id: string; name: string; icon?: string; url?: string; roots: string[];
+  id: string; name: string; icon?: string;
+  /** Its picture for dark mode, or `tile`: the light one on a light tile. */
+  icon_dark?: string;
+  url?: string; roots: string[];
   /** The app's own files, under the apps folder (Me.apps_root), when the person may see them. */
   files?: { folder: string; kind: 'webdav' | 'tree'; view: 'files' | 'photos' | 'documents'; write: boolean;
     /** Whether new files can be put somewhere in it. */
@@ -78,7 +81,11 @@ export interface Me {
   trash_days: number;
   max_piece: number;
   header?: Header | null;
+  /** The person's own order of the sidebar (sidebar.ts); empty lists: the usual one. */
+  sidebar?: SidebarOrder;
 }
+/** The sidebar's entries, and the folders under the Library, by their keys. */
+export interface SidebarOrder { entries: string[]; library: string[] }
 export interface Entry {
   name: string; dir: boolean; size: number; modified: string; items?: number;
   /** A small picture can be had: made by Drive, or the app's own. */
@@ -131,7 +138,7 @@ export interface MyShare {
 }
 /** An app that opens files, with the types it opens (by file name ending). */
 export interface Opener {
-  app: string; name: string; icon?: string;
+  app: string; name: string; icon?: string; icon_dark?: string;
   /** Whether it saves changes, and the app's own word for it ("Diagram"). */
   types: Record<string, { write: boolean; name?: string }>;
   /** It has said what it opens; false while it starts. */
@@ -141,7 +148,8 @@ export interface Opener {
 export interface Openers { apps: Opener[]; defaults: Record<string, string> }
 /** A file open in an app: how the app is shown, and the token it uses the file with. */
 export interface Opened {
-  id: string; kind: 'wopi' | 'link' | 'message'; name: string; type: string; app: string; app_name: string;
+  /** text: Drive's own text editor has it. */
+  id: string; kind: 'wopi' | 'link' | 'message' | 'text'; name: string; type: string; app: string; app_name: string;
   /** The app's public address, where its frame's messages come from. */
   origin: string;
   url: string; token?: string; token_ttl?: number; file?: string; message?: MessageContract; write: boolean;
@@ -177,14 +185,69 @@ export function ownerOf(path: string) {
   return root === 'with-me' ? owners.get(id) ?? '' : '';
 }
 
-let csrf = '';
+/** What a change did to folders: those whose folders may be others now, and those that have another path. */
+export interface FolderChange { in: string[]; moved?: Array<{ from: string; to: string }> }
+let tellFolders: (change: FolderChange) => void = () => {};
+/** The sidebar's branches hear of every change made here (tree.ts), wherever in the page it was made. */
+export function onFolderChange(listener: typeof tellFolders) { tellFolders = listener; }
+/** The requests for folders and lists, counted as they are made: of two answers, the later request's is newer. */
+let asked = 0;
+export const nextAsked = () => ++asked;
+let tellListing: (path: string, folders: string[], asked: number) => void = () => {};
+/** And of the folders every list that is read has. */
+export function onListing(listener: typeof tellListing) { tellListing = listener; }
 
-export function setCsrf(value: string) {
-  csrf = value;
+const above = (path: string) => path.slice(0, path.lastIndexOf('/'));
+
+/** Tells of a change once it is made; a batch may be made in part. */
+async function changing<T>(request: Promise<T>, change: (answer: T) => FolderChange): Promise<T> {
+  const answer = await request;
+  tellFolders(change(answer));
+  return answer;
 }
 
-/** Back to sign-in, then to where the person was. */
+const movedOf = (results: Result[]) => results.flatMap(({ path, to, error }) => !error && to ? [{ from: path, to }] : []);
+
+let csrf = '';
+let person = '';
+
+/** The session's token for changes, and whose session it is. */
+export function setCsrf(value: string, whose = person) {
+  csrf = value;
+  person = whose;
+}
+export const csrfToken = () => csrf;
+
+/** The sign-in ended and the page stayed (stayWhen). */
+let out = false;
+export const signedOut = () => out;
+/** Someone else is signed in now than when the page was loaded: what it shows is not theirs. */
+let stranger = false;
+export const someoneElse = () => stranger;
+
+let stays: () => boolean = () => false;
+/** Something in the page would be lost by going to the sign-in when a call finds that nobody is signed in any more: it is
+ * asked then, and while it says yes the page stays. One at a time; the answer ends it. */
+export function stayWhen(stay: () => boolean): () => void {
+  stays = stay;
+  return () => { if (stays === stay) stays = () => false; };
+}
+
+/** Takes the session there is now, for a page that outlived its own. To someone else nothing here is open. */
+async function newSession() {
+  const now = await call<Me>('GET', '/api/me?header=kept', undefined, 30_000);
+  stranger = now.person.id !== person;
+  if (stranger) throw new DriveError('not_found', 404);
+  csrf = now.csrf;
+  out = false;
+}
+
+/** Back to sign-in, then to where the person was; not while something would be lost by it. */
 export function signInAgain(): never {
+  if (stays()) {
+    out = true;
+    throw new DriveError('sign_in', 401);
+  }
   window.location.assign(`/auth/sign-in?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
   throw new DriveError('sign_in', 401);
 }
@@ -227,20 +290,32 @@ export const api = {
   forgetHeader: () => call<void>('POST', '/api/header/forget'),
   stars: () => call<SearchResult>('GET', '/api/stars', undefined, 20000),
   star: (path: string, starred: boolean) => call('POST', '/api/stars', { path, starred }, 20000),
-  list: (path: string) => call<Listing>('GET', `/api/files?path=${encodeURIComponent(path)}`),
-  mkdir: (path: string) => call<{ path: string }>('POST', '/api/folders', { path }),
-  rename: (path: string, name: string, id?: string) => call<{ path: string }>('POST', '/api/rename', { path, name, id }),
-  move: (paths: string[], to: string, ids?: ItemIds) => call<{ results: Result[] }>('POST', '/api/move', { paths, to, ids }),
-  copy: (paths: string[], to: string, ids?: ItemIds) => call<{ results: Result[] }>('POST', '/api/copy', { paths, to, ids }),
-  remove: (paths: string[], ids?: ItemIds) => call<{ results: Result[] }>('POST', '/api/delete', { paths, ids }),
+  list: async (path: string) => {
+    const mine = nextAsked();
+    const listing = await call<Listing>('GET', `/api/files?path=${encodeURIComponent(path)}`);
+    tellListing(path, listing.entries.filter(entry => entry.dir).map(entry => entry.name), mine);
+    return listing;
+  },
+  /** The names of the folders in a folder, for the sidebar. */
+  folders: (path: string) => call<{ path: string; folders: Array<{ name: string }> }>('GET', `/api/files?folders=1&path=${encodeURIComponent(path)}`, undefined, 60_000),
+  sidebar: (order: SidebarOrder) => call<void>('PUT', '/api/sidebar', order, 30_000),
+  mkdir: (path: string) => changing(call<{ path: string }>('POST', '/api/folders', { path }), () => ({ in: [above(path)] })),
+  /** A new empty file of a kind Drive has one of; the answer says its path (its name with the kind's ending). */
+  newDocument: (folder: string, name: string, type: string) => call<{ path: string }>('POST', '/api/documents', { folder, name, type }),
+  rename: (path: string, name: string, id?: string) => changing(call<{ path: string }>('POST', '/api/rename', { path, name, id }),
+    answer => ({ in: [above(path)], moved: [{ from: path, to: answer.path ?? `${above(path)}/${name}` }] })),
+  move: (paths: string[], to: string, ids?: ItemIds) => changing(call<{ results: Result[] }>('POST', '/api/move', { paths, to, ids }),
+    answer => ({ in: [...paths.map(above), to], moved: movedOf(answer.results) })),
+  copy: (paths: string[], to: string, ids?: ItemIds) => changing(call<{ results: Result[] }>('POST', '/api/copy', { paths, to, ids }), () => ({ in: [to] })),
+  remove: (paths: string[], ids?: ItemIds) => changing(call<{ results: Result[] }>('POST', '/api/delete', { paths, ids }), () => ({ in: paths.map(above) })),
   trash: () => call<{ items: TrashItem[]; keep_days: number }>('GET', '/api/trash'),
-  restore: (ids: string[]) => call<{ results: Result[] }>('POST', '/api/trash/restore', { ids }),
+  restore: (ids: string[]) => changing(call<{ results: Result[] }>('POST', '/api/trash/restore', { ids }), () => ({ in: ['*'] })),
   purge: (ids: string[]) => call<{ results: Result[] }>('POST', '/api/trash/remove', { ids }),
   emptyTrash: () => call<{ results: Result[] }>('POST', '/api/trash/remove', { all: true }),
   versions: (path: string) => call<{ path: string; versions: Version[] }>('GET', `/api/versions?path=${encodeURIComponent(path)}`),
   versionFiles: (path: string, at: string) => call<{ entries: Entry[] }>('GET', `/api/versions/files?path=${encodeURIComponent(path)}&at=${encodeURIComponent(at)}`),
   /** A file there now goes to the trash; a folder comes back beside the one there now. The answer says where it is. */
-  restoreVersion: (path: string, at: string) => call<Restored>('POST', '/api/versions/restore', { path, at }),
+  restoreVersion: (path: string, at: string) => changing(call<Restored>('POST', '/api/versions/restore', { path, at }), () => ({ in: [above(path)] })),
   shares: () => call<Shares>('GET', '/api/shares'),
   share: (path: string, everyone: ShareLevel, people: Record<string, ShareLevel>) => call<MyShare>('POST', '/api/shares', { path, everyone, people }),
   stopSharing: (id: string) => call<void>('DELETE', `/api/shares/${encodeURIComponent(id)}`),
@@ -248,13 +323,23 @@ export const api = {
   newDevice: (name: string) => call<{ device: Device; password: string }>('POST', '/api/devices', { name }),
   openers: () => call<Openers>('GET', '/api/open'),
   openIn: (path: string, app: string, mobile: boolean) => call<Opened>('POST', '/api/open', { path, app, mobile }, 60_000),
+  /** The file for Drive's own text editor. */
+  openText: (path: string) => call<Opened>('POST', '/api/open', { path, text: true }, 60_000),
   /** The person's app for a type: an app's id, "ask", or "" (none picked). */
   openDefault: (type: string, app: string) => call<void>('PUT', '/api/open/default', { type, app }),
-  /** Answers which run of Drive said so. */
+  /** Answers which run of Drive said so, and whether the app has asked for the file yet. The person may have signed in
+   * again meanwhile, in another tab: the file is still theirs. */
   openAlive: async (id: string) => {
-    let run = '';
-    await call<void>('POST', `/api/open/${encodeURIComponent(id)}/alive`, undefined, 30_000, headers => { run = headers.get('X-Drive-Run') ?? ''; });
-    return run;
+    let answer = { run: '', asked: false };
+    const say = () => call<void>('POST', `/api/open/${encodeURIComponent(id)}/alive`, undefined, 30_000,
+      headers => { answer = { run: headers.get('X-Drive-Run') ?? '', asked: headers.get('X-Drive-Asked') === '1' }; });
+    if (out) await newSession();
+    await say().catch(async err => {
+      if (!(err instanceof DriveError) || err.code !== 'csrf') throw err;
+      await newSession();
+      await say();
+    });
+    return answer;
   },
   signOut: () => call<{ redirect: string }>('POST', '/auth/sign-out'),
 };
@@ -274,7 +359,7 @@ async function openedAnswer(request: Promise<Response>): Promise<Response> {
 }
 
 /** A signal that gives up after this long. */
-const within = (ms: number) => AbortSignal.timeout(ms);
+const within = (ms: number) => AbortSignal.timeout(Math.ceil(ms));
 /** The slowest connection an open file is still sent over. */
 const SLOWEST_BYTES_PER_MS = 25;
 

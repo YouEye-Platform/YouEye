@@ -614,6 +614,292 @@ func TestWopiLockOfARestartedApp(t *testing.T) {
 	}
 }
 
+// An office app that starts again has forgotten every lock it had, however many people have the document open: a lock from
+// before its start gives way to the one it comes back with, and theirs together goes on.
+func TestWopiLockFromBeforeTheAppStarted(t *testing.T) {
+	const both, appOnly, vanished, kept, other = "Drive and the app started again", "the app alone started again",
+		"the earlier pages are gone without a word", "the app kept running", "the lock is another app's"
+	for name, code := range map[string]int{both: 200, appOnly: 200, vanished: 200, kept: 409, other: 409} {
+		t.Run(name, func(t *testing.T) {
+			d, c, sub, _ := openDrive(t)
+			anna, bob := c.People[0], c.People[1]
+			another := c.Handlers[0]
+			another.App, another.Wopi = "another", &WopiHandler{Discovery: another.Wopi.Discovery, Gateway: "10.76.0.225", Clients: "10.76.0.224/27"}
+			c.Handlers = append(c.Handlers, another)
+			var mu sync.Mutex
+			started := time.Now().Add(-time.Hour)
+			appStarts(t, d, c, func(w http.ResponseWriter) {
+				mu.Lock()
+				defer mu.Unlock()
+				writeJSON(w, 200, map[string]any{"started": started.Format(time.RFC3339Nano)})
+			})
+			placeFile(t, filepath.Join(HomePath(anna.ID), "a.docx"), "a")
+			hers := signIn(t, d, sub, anna.ID)
+			id := share(t, hers, "/home/a.docx", "none", map[string]string{bob.ID: "edit"})
+			his := signIn(t, d, sub, bob.ID)
+			first, second := openIn(t, hers, "/home/a.docx", "office"), openIn(t, his, "/with-me/"+id+"/a.docx", "office")
+			app := wopiClient{t: t, d: d, from: officeAddr}
+			do := func(o Opened, override, lock string) int {
+				return app.call("POST", wopiSrc(t, o).String(), o.Token, "", "X-WOPI-Override", override, "X-WOPI-Lock", lock).Code
+			}
+			save := func(o Opened, lock string) int {
+				return app.call("POST", wopiSrc(t, o).String()+"/contents", o.Token, "saved with "+lock, "X-WOPI-Override", "PUT", "X-WOPI-Lock", lock).Code
+			}
+			if a, b := do(first, "LOCK", "one"), do(second, "LOCK", "one"); a != 200 || b != 200 {
+				t.Fatalf("one lock for both: %d, %d", a, b)
+			}
+			if got := do(second, "LOCK", "two"); got != 409 {
+				t.Fatalf("another name while the app runs: %d", got)
+			}
+			if name != kept {
+				mu.Lock()
+				started = time.Now()
+				mu.Unlock()
+			}
+			if name == other {
+				d.withOpens(func(s *openStore, _ time.Time) bool {
+					s.Sessions[tokenHash(first.Token)].App = "another" // (she has it open there)
+					for file, lock := range s.Locks {
+						lock.App = "another"
+						s.Locks[file] = lock
+					}
+					return true
+				})
+			}
+			if name != appOnly {
+				d.opens.mu.Lock()
+				d.opens.loaded, d.opens.Sessions, d.opens.Locks = false, nil, nil
+				d.opens.mu.Unlock()
+			}
+			d.appsService().door.now = func() time.Time { return time.Now().Add(startedKeep) } // (the last answer is old)
+			page := second
+			if name == vanished {
+				page = openIn(t, hers, "/home/a.docx", "office")
+			}
+			if got := do(page, "LOCK", "two"); got != code {
+				t.Fatalf("the app's new lock: %d, want %d", got, code)
+			}
+			if code != 200 {
+				if name == kept && save(first, "one") != 200 {
+					t.Fatal("a save under the lock that holds was refused")
+				}
+				return
+			}
+			if got := do(first, "LOCK", "two"); got != 200 {
+				t.Fatalf("the other page's lock: %d", got)
+			}
+			// A page that wakes up with the lock of before saves nothing over what the others do now.
+			if got := save(first, "one"); got != 409 {
+				t.Fatalf("a save under the lock of before: %d", got)
+			}
+			if got := save(page, "two"); got != 200 || readFile(t, filepath.Join(HomePath(anna.ID), "a.docx")) != "saved with two" {
+				t.Fatalf("a save under the new lock: %d", got)
+			}
+			if got := do(first, "LOCK", "three"); got != 409 {
+				t.Fatalf("a third name: %d", got)
+			}
+		})
+	}
+}
+
+// An office app that kept running while Drive alone was away may have let go of the document, and Drive never heard it: it
+// comes back with a lock of a new name, and the file is open in no other page.
+func TestWopiLockGivenBackWhileDriveWasAway(t *testing.T) {
+	for _, page := range []string{"the same page", "a new page"} {
+		t.Run(page, func(t *testing.T) {
+			d, c, sub, _ := openDrive(t)
+			anna := c.People[0]
+			started := time.Now().Add(-time.Hour)
+			appStarts(t, d, c, func(w http.ResponseWriter) {
+				writeJSON(w, 200, map[string]any{"started": started.Format(time.RFC3339Nano)})
+			})
+			placeFile(t, filepath.Join(HomePath(anna.ID), "a.docx"), "a")
+			b := signIn(t, d, sub, anna.ID)
+			o := openIn(t, b, "/home/a.docx", "office")
+			app := wopiClient{t: t, d: d, from: officeAddr}
+			do := func(o Opened, lock string) int {
+				return app.call("POST", wopiSrc(t, o).String(), o.Token, "", "X-WOPI-Override", "LOCK", "X-WOPI-Lock", lock).Code
+			}
+			if got := do(o, "one"); got != 200 {
+				t.Fatal(got)
+			}
+			if got := do(o, "two"); got != 409 {
+				t.Fatalf("another name in the same run: %d", got)
+			}
+			if page == "a new page" {
+				d.withOpens(func(s *openStore, now time.Time) bool {
+					s.Sessions[tokenHash(o.Token)].Ended = now.Add(-openIdle - time.Minute) // (closed a while ago)
+					return true
+				})
+			}
+			d.opens.mu.Lock()
+			d.opens.loaded, d.opens.Sessions, d.opens.Locks = false, nil, nil
+			d.opens.mu.Unlock()
+			if page == "a new page" {
+				o = openIn(t, b, "/home/a.docx", "office")
+			}
+			if got := do(o, "two"); got != 200 {
+				t.Fatalf("the app's new lock: %d", got)
+			}
+			if got := do(o, "three"); got != 409 {
+				t.Fatalf("a third name: %d", got)
+			}
+		})
+	}
+}
+
+// When Drive can't learn when the app was started, it goes by what it knows itself; it asks at most every few seconds.
+func TestOfficeAppStartNotKnown(t *testing.T) {
+	d, c, _, _ := openDrive(t)
+	door := d.appsService().door
+	ask := func() time.Time { return door.started(t.Context(), d.currentConfig().Door, "office") }
+	if at := ask(); !at.IsZero() {
+		t.Fatalf("without a door: %v", at)
+	}
+	var mu sync.Mutex
+	var answer func(w http.ResponseWriter)
+	asked := 0
+	appStarts(t, d, c, func(w http.ResponseWriter) {
+		mu.Lock()
+		asked++
+		say := answer
+		mu.Unlock()
+		say(w)
+	})
+	clock := time.Now()
+	door.now = func() time.Time { return clock }
+	at := clock.Add(-time.Minute).UTC()
+	said := func(value any) func(w http.ResponseWriter) {
+		return func(w http.ResponseWriter) { writeJSON(w, 200, map[string]any{"started": value}) }
+	}
+	for name, entry := range map[string]struct {
+		say  func(w http.ResponseWriter)
+		want time.Time
+	}{
+		"known":               {said(at.Format(time.RFC3339Nano)), at},
+		"null":                {said(nil), time.Time{}},
+		"not a time":          {said("yesterday"), time.Time{}},
+		"not text":            {said(5), time.Time{}},
+		"in the future":       {said(clock.Add(time.Hour).Format(time.RFC3339)), time.Time{}},
+		"refused":             {func(w http.ResponseWriter) { writeJSON(w, 404, map[string]string{"code": "not_found"}) }, time.Time{}},
+		"no JSON":             {func(w http.ResponseWriter) { fmt.Fprint(w, "<html>") }, time.Time{}},
+		"the connection ends": {func(http.ResponseWriter) { panic(http.ErrAbortHandler) }, time.Time{}},
+	} {
+		mu.Lock()
+		answer, asked = entry.say, 0
+		mu.Unlock()
+		clock = clock.Add(startedKeep)
+		for range 3 {
+			if got := ask(); !got.Equal(entry.want) {
+				t.Fatalf("%s: %v, want %v", name, got, entry.want)
+			}
+		}
+		clock = clock.Add(startedKeep - time.Millisecond)
+		ask()
+		mu.Lock()
+		times := asked
+		mu.Unlock()
+		if times != 1 {
+			t.Fatalf("%s: asked %d times", name, times)
+		}
+	}
+	// A door that takes too long is not waited for.
+	mu.Lock()
+	answer = func(http.ResponseWriter) { time.Sleep(startedWait + 500*time.Millisecond) }
+	mu.Unlock()
+	clock = clock.Add(startedKeep)
+	before := time.Now()
+	if got := ask(); !got.IsZero() || time.Since(before) > startedWait+400*time.Millisecond {
+		t.Fatalf("a slow door: %v after %v", got, time.Since(before))
+	}
+}
+
+// appStarts gives Drive a door that says when the office app was last started.
+func appStarts(t *testing.T, d *Drive, c *Config, say func(w http.ResponseWriter)) {
+	t.Helper()
+	token := strings.Repeat("d", 48)
+	if err := os.WriteFile(filepath.Join(d.StateDir, DoorTokenFile), []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	door := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if json.NewDecoder(r.Body).Decode(&body); r.Method != "POST" || r.URL.Path != "/api/internal/drive/app-started" ||
+			r.Header.Get("Authorization") != "Bearer "+token || len(body) != 1 || body["app"] != "office" {
+			http.Error(w, "no", http.StatusBadRequest)
+			return
+		}
+		say(w)
+	})
+	c.Door = door.URL
+	apply(t, d, c)
+}
+
+// The page learns whether the app has asked for its file yet, so it doesn't take away an app that has, and says so of one
+// that hasn't.
+func TestOpenSaysWhetherTheAppAsked(t *testing.T) {
+	d, c, sub, _ := openDrive(t)
+	anna := c.People[0]
+	placeFile(t, filepath.Join(HomePath(anna.ID), "a.docx"), "a")
+	placeFile(t, filepath.Join(HomePath(anna.ID), "a.txt"), "a")
+	placeFile(t, filepath.Join(HomePath(anna.ID), "a.drawio"), "a")
+	b := signIn(t, d, sub, anna.ID)
+	asked := func(o Opened) bool {
+		t.Helper()
+		rec := b.do("POST", "/api/open/"+o.ID+"/alive", nil)
+		if rec.Code != 204 {
+			t.Fatalf("alive: %d", rec.Code)
+		}
+		return rec.Header().Get("X-Drive-Asked") == "1"
+	}
+	restart := func() {
+		d.opens.mu.Lock()
+		d.opens.loaded, d.opens.Sessions, d.opens.Locks = false, nil, nil
+		d.opens.mu.Unlock()
+	}
+
+	first, second := openIn(t, b, "/home/a.docx", "office"), openIn(t, b, "/home/a.docx", "office")
+	src := wopiSrc(t, first).String()
+	(wopiClient{t: t, d: d, from: "10.76.0.99:1"}).call("GET", src, first.Token, "")
+	(wopiClient{t: t, d: d, from: officeAddr}).call("GET", src, "x"+first.Token[1:], "")
+	if asked(first) {
+		t.Fatal("asked, with no call of the app's own")
+	}
+	restart()
+	if asked(first) {
+		t.Fatal("asked, after a restart of Drive")
+	}
+	if rec := (wopiClient{t: t, d: d, from: officeAddr}).call("GET", src, first.Token, ""); rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+	if !asked(first) || asked(second) {
+		t.Fatalf("after the app's first call: %v, and the other page: %v", asked(first), asked(second))
+	}
+	restart()
+	if !asked(first) || asked(second) {
+		t.Fatalf("after a restart of Drive: %v, and the other page: %v", asked(first), asked(second))
+	}
+
+	// By a link: when the app's page reads the file. Drive's own page reads one that goes by messages.
+	link, message := openIn(t, b, "/home/a.txt", "diagrams"), openIn(t, b, "/home/a.drawio", "diagrams")
+	if asked(link) {
+		t.Fatal("the link was not read yet")
+	}
+	app := &browser{t: t, h: d.webHandler(), cookies: map[string]string{}}
+	app.do("OPTIONS", linkOf(t, link, "from"), nil, "Origin", diagramOrigin, "Sec-Fetch-Site", "same-site")
+	if asked(link) {
+		t.Fatal("the browser's own question is no read")
+	}
+	if rec := app.do("GET", linkOf(t, link, "from"), nil, "Origin", diagramOrigin, "Sec-Fetch-Site", "same-site"); rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+	if rec := b.do("GET", message.File, nil); rec.Code != 200 {
+		t.Fatal(rec.Code)
+	}
+	if !asked(link) || asked(message) {
+		t.Fatalf("after the reads: link %v, messages %v", asked(link), asked(message))
+	}
+}
+
 func TestWopiProof(t *testing.T) {
 	d, c, sub, office := openDrive(t)
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)

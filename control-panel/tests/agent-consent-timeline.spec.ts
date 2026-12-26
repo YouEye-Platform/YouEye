@@ -88,7 +88,7 @@ test('after a wrong PIN an admin keeps "Manage the box" ticked; it is never tick
   // The page as it opens, whatever the agent asked for (the route ticks only what everyone is offered).
   const route = readFileSync(path.join(root, 'src/app/oauth/agent/authorize/route.ts'), 'utf8');
   assert.match(route, /const asked = narrowAgentScopes\(requested, false\);/);
-  assert.match(route, /ticked: again\?\.ticked \?\? ticks\(request\.scopes\),/);
+  assert.match(route, /const opening = again \?\? openingTicks\(request\.scopes, apps, before, sameName\);/);
   const { narrowAgentScopes } = await import('../src/lib/identity/agents');
   assert.deepEqual(narrowAgentScopes(['timeline:read', 'box:manage'], false), ['timeline:read']);
   // Not offered to someone who is no admin.

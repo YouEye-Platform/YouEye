@@ -24,16 +24,16 @@ test('Browse is one grid of apps: title + search, category chips, curated shelve
   assert.doesNotMatch(m, /\/api\/market\/updates/);
 });
 
-test('Browse uses real catalog/status data + category-coloured icon tiles', () => {
+test('Browse uses real catalog/status data + the shared app icon', () => {
   const m = read('src/app/market/page.tsx');
   assert.match(m, /\/api\/market\/catalog/);
   assert.match(m, /\/api\/market\/status/);
-  // Category tiles are DATA-DRIVEN from the catalog `categories:` section, not a hardcoded map.
+  // Categories are DATA-DRIVEN from the catalog `categories:` section, not a hardcoded map.
   assert.match(m, /categoryLookup\(categoryDefs\)/);
-  assert.match(m, /tile=\{categories\.tile\(app\.category\)\}/);
   const parts = read('src/components/market/market-parts.tsx');
   assert.match(parts, /export function MarketIcon/);
-  assert.match(parts, /tile: \(id\?: string\) => of\(id\)\?\.tile \?\? DEFAULT_TILE/);
+  // The one icon every screen draws, with the app's category for the tile of an app without a picture.
+  assert.match(parts, /<AppIcon id=\{app\.id\} icon=\{app\.iconUrl \|\| app\.icon\} iconDark=\{app\.iconDarkUrl\} category=\{app\.category\}/);
   // cards navigate to the detail page, with the source for another market's copy
   assert.match(parts, /export function appHref/);
   assert.match(parts, /\?source=\$\{encodeURIComponent\(app\.sourceId\)\}/);
@@ -72,7 +72,7 @@ test('Sources toggles persist to the real source API (no fake control)', () => {
 
 test('App detail is a store page: header with the one action, facts, screenshots, About', () => {
   const d = read('src/app/market/[appId]/page.tsx');
-  assert.match(d, /<MarketIcon app=\{app\} size=\{88\} tile=\{categories\.tile\(app\.category\)\} \/>/);
+  assert.match(d, /<MarketIcon app=\{app\} size=\{88\} \/>/);
   assert.match(d, /const action = thisInstall \|\| otherInstall \? null : isInstalled \?/);
   assert.match(d, /className="market-facts/);
   assert.match(d, /market\("facts\.signIn"\)/);

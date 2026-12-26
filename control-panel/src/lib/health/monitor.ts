@@ -28,9 +28,10 @@ import { createMemoryThrottle, memInfoKB } from './memory-throttle';
 import { isAppHeld } from '@/lib/market/update-admission';
 import { isContainerHeldByOperation, isContainerMaintenanceActive } from '@/lib/maintenance/container-maintenance';
 import { appReconciler, shouldSuppressAppRecovery, startWatchdogContainer } from '@/lib/apps/app-reconciler';
+import { completeUnfinishedStarts } from '@/lib/apps/unfinished-starts';
 import { startJitteredLoop } from './jittered-timer';
 import { listReadableInstalledApps } from '@/lib/market/metadata';
-import { inspectAppStorage } from '@/lib/market/storage';
+import { inspectAppStorage, type StorageRound } from '@/lib/market/storage';
 import { syncControlRestartHeldIssue } from './control-restart-held';
 import { syncStartupReconciliationIssue } from '@/lib/incus/startup-reconciliation';
 import { retainIncusRestarts, takeIncusRestarts } from '@/lib/incus/incus-restarts';
@@ -276,6 +277,9 @@ async function countRestart(name: string, state: ContainerWatchState, now: numbe
   );
 }
 
+/** A round of `completeUnfinishedStarts` is still going. */
+let completingStarts = false;
+
 async function checkContainerWatchdog(): Promise<void> {
   try {
     const { incusRequest } = await import('@/lib/incus/server');
@@ -289,14 +293,24 @@ async function checkContainerWatchdog(): Promise<void> {
     // Containers of installed apps: the watchdog only observes them. name → [app, recovery allowed]
     const appContainers = new Map<string, { appId: string; recover: boolean }>();
     let appIntentObservationComplete = false;
+    // One look at each storage location for every app.
+    const storage: StorageRound = new Map();
     try {
-      for (const app of await listReadableInstalledApps()) {
+      const apps = await listReadableInstalledApps();
+      // In the background: a start that is finished can wait for Incus, and the watchdog goes on.
+      if (!completingStarts) {
+        completingStarts = true;
+        void completeUnfinishedStarts(apps, new Map(resp.metadata.map((instance) => [instance.name, instance.status])))
+          .catch((error) => console.error('[app-lifecycle] looking for unfinished starts failed:', error))
+          .finally(() => { completingStarts = false; });
+      }
+      for (const app of apps) {
         const stopIntent = shouldSuppressAppRecovery(app);
         let storageUnavailable = false;
         try {
           // A stopped-on-purpose app is never restarted, so its storage needn't be inspected (pool and volume reads
           // for every stopped app, every minute, before).
-          storageUnavailable = !stopIntent && !(await inspectAppStorage(app.storageVolumes)).available;
+          storageUnavailable = !stopIntent && !(await inspectAppStorage(app.storageVolumes, false, storage)).available;
         } catch (error) {
           // Reachability uncertainty is a fail-closed recovery boundary. The
           // app prober records the detailed issue; the watchdog must not race
@@ -601,6 +615,17 @@ function serverMemoryThrottle(): ReturnType<typeof createMemoryThrottle> {
       }
     },
     busy: (appId) => isAppHeld(appId),
+    aiApps: async () => {
+      const { scanInstalledApps } = await import('@/lib/market/metadata');
+      const { aiModelsEntry } = await import('@/lib/pointer/app-providers');
+      const { apps, damaged } = await scanInstalledApps();
+      // An app whose own record is damaged may serve models: it is not limited either.
+      return new Set([...apps.filter((app) => aiModelsEntry(app.provides)).map((app) => app.appId), ...damaged]);
+    },
+    appName: async (appId) => {
+      const { readDashboardAppRegistration } = await import('@/lib/market/app-icon');
+      return (await readDashboardAppRegistration(appId))?.name ?? null;
+    },
     notify: (title, message, type) => notify(title, message, type, '/settings/system/health'),
     log: (message) => console.log(`[throttle] ${message}`),
   });

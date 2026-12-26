@@ -17,7 +17,7 @@ import (
 // Saving from an app: the whole new file is written beside the uploads first and then takes the old one's name, so
 // nobody ever sees half a file. The version before is kept in the trash when it is not one an app saved while the file
 // was open (the first save, or a change made elsewhere in between): an app saves every few minutes, and the trash
-// keeps the version worth going back to.
+// keeps the version worth going back to. One with nothing in it, empty or as Drive made it (documents.go), is none.
 
 var (
 	errTooLarge = &apiError{http.StatusRequestEntityTooLarge, "too_large"}
@@ -124,7 +124,7 @@ func (d *Drive) replaceOpened(s openSession, token, lock string, t target, part 
 		return nil, errStale
 	}
 	kept := ""
-	if !d.savedWhileOpen(s, fileVersion(info)) {
+	if !d.savedWhileOpen(s, fileVersion(info)) && !stillBlank(at, info) {
 		if kept, err = keepReplaced(at, p, info, time.Now()); err != nil {
 			return nil, tooLarge(err)
 		}

@@ -4,15 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/youeye-platform/YouEye/spine/internal/api"
 	"github.com/youeye-platform/YouEye/spine/internal/controlapi"
 	"github.com/youeye-platform/YouEye/spine/internal/corepart"
+	"github.com/youeye-platform/YouEye/spine/internal/incus"
 	"github.com/youeye-platform/YouEye/spine/internal/output"
 )
 
@@ -23,34 +26,55 @@ type incusContainer struct {
 	IP     string
 }
 
-// getIncusContainers returns all containers from Incus via CLI.
+// incusList runs `incus list` with the given columns as CSV (a variable so tests can answer it).
+var incusList = func(columns string) (string, error) {
+	out, err := exec.Command("incus", "list", "--format", "csv", "-c", columns).Output()
+	return string(out), err
+}
+
+// incusRows splits `incus list --format csv` output of two columns.
+func incusRows(out string) [][2]string {
+	var rows [][2]string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if name, rest, ok := strings.Cut(line, ","); ok {
+			rows = append(rows, [2]string{strings.TrimSpace(name), strings.TrimSpace(rest)})
+		}
+	}
+	return rows
+}
+
+// getIncusContainers returns every container's name and state. No addresses: Incus reads each running container's
+// state for them, which takes seconds on a box with many apps (withAddresses adds them to the few that are shown).
 func getIncusContainers() []incusContainer {
-	out, err := exec.Command("incus", "list", "--format", "csv", "-c", "ns4").Output()
+	out, err := incusList("ns")
 	if err != nil {
 		return nil
 	}
 	var result []incusContainer
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ",", 3)
-		if len(parts) < 2 {
-			continue
-		}
-		name := strings.TrimSpace(parts[0])
-		status := strings.ToLower(strings.TrimSpace(parts[1]))
-		ip := ""
-		if len(parts) >= 3 {
-			ipField := strings.TrimSpace(parts[2])
-			if idx := strings.Index(ipField, " "); idx > 0 {
-				ip = ipField[:idx]
-			} else {
-				ip = ipField
-			}
-		}
-		result = append(result, incusContainer{Name: name, Status: status, IP: ip})
+	for _, row := range incusRows(out) {
+		result = append(result, incusContainer{Name: row[0], Status: strings.ToLower(row[1])})
 	}
+	return result
+}
+
+// instanceIPv4 is incus.InstanceIPv4 (a variable so tests can answer it).
+var instanceIPv4 = incus.InstanceIPv4
+
+// withAddresses fills in the IPv4 address of the running containers in list, reading only those from Incus.
+func withAddresses(list []incusContainer) []incusContainer {
+	result := append([]incusContainer(nil), list...)
+	var wg sync.WaitGroup
+	for i := range result {
+		if result[i].Status != "running" {
+			continue
+		}
+		wg.Add(1)
+		go func(c *incusContainer) {
+			defer wg.Done()
+			c.IP, _ = instanceIPv4(c.Name) // unreadable: shown without an address
+		}(&result[i])
+	}
+	wg.Wait()
 	return result
 }
 
@@ -97,8 +121,7 @@ func systemContainers(all []incusContainer) []incusContainer {
 }
 
 // untrackedContainers returns Incus containers not present in the tracked set.
-func untrackedContainers(tracked map[string]bool) []incusContainer {
-	all := getIncusContainers()
+func untrackedContainers(tracked map[string]bool, all []incusContainer) []incusContainer {
 	var untracked []incusContainer
 	for _, c := range all {
 		if !tracked[c.Name] {
@@ -247,9 +270,10 @@ func sseHandler(event controlapi.SSEEvent) {
 	}
 }
 
-// findUnifiedApp looks up an app by id or displayName from /api/apps/unified.
+// findUnifiedApp looks up an app by id or displayName from /api/apps/unified, which then reads only that app (a
+// Control Panel that doesn't know `app` yet answers with all of them).
 func findUnifiedApp(name string) map[string]interface{} {
-	data, err := controlClient.Get("/api/apps/unified")
+	data, err := controlClient.Get("/api/apps/unified?app=" + url.QueryEscape(name))
 	if err != nil {
 		return nil
 	}

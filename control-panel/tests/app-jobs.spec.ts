@@ -85,7 +85,7 @@ function fakeIncus(options: {
 const run = (changes: Partial<AppJobRun> = {}): AppJobRun => ({
   owner, job: job(), image: job().image, environment: { MODE: 'up' },
   volumes: [{ kind: 'custom', pool: 'default', source: 'notes-data', container: '/srv', readOnly: false }],
-  nic: { eth0: { type: 'nic', network: 'ye-app-1' } }, ...changes,
+  nic: { eth0: { type: 'nic', network: 'ye-app-1' } }, secrets: [], ...changes,
 });
 
 test('a job that exits 0: made with the job tag, run on the idle init as the image\'s user and directory, then deleted', async () => {

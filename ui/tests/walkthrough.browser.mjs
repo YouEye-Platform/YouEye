@@ -23,7 +23,7 @@ const source = `
         {innerWidth <= 640 && <PhoneHome widgets={[]} initialLayout={null} renderWidgetGallery={() => null}
           onOpenWallpaper={() => {}} onOpenSettings={() => {}} />}
       </main>
-      <Walkthrough name="Sam" isAdmin={admin} unseen={!params.has("seen")} />
+      <Walkthrough name="Sam" isAdmin={admin} unseen={!params.has("seen")} unfinished={!params.has("done")} />
     </>;
   }
 `;
@@ -134,9 +134,9 @@ test("the first visit, replay, dismissal and keyboard on the dashboard", { skip,
         await press(button(page, i + 1 === ids.length ? "Done" : "Next"));
       }
       assert.equal(await page.locator(".ye-tour-panel").count(), 0);
-      const trigger = page.locator(mobile ? '[data-walkthrough="you"]' : '[data-walkthrough="picture"]');
-      await press(trigger);
-      await press(page.locator('[data-account-item="walkthrough"]'));
+      // Finished: the button is gone, and the way back is Settings, Profile, which opens this address.
+      assert.equal(await page.locator("[data-tour-open]").count(), 0);
+      await page.goto(origin + (admin ? "/?seen&done&walkthrough=1" : "/?member&seen&done&walkthrough=1"));
       await settled(page, "welcome");
       await press(button(page, "Not now"));
       await page.locator(".ye-tour-note").waitFor();
@@ -171,7 +171,7 @@ test("the first visit, replay, dismissal and keyboard on the dashboard", { skip,
     await page.reload();
     await page.waitForTimeout(950);
     assert.equal(await page.locator(".ye-tour-panel").count(), 0);
-    await page.evaluate(() => window.dispatchEvent(new Event("youeye:walkthrough-start")));
+    await page.locator("[data-tour-open]").click();
     await button(page, "Show me").click();
     await button(page, "Skip").click();
     await page.locator(".ye-tour-note").waitFor();

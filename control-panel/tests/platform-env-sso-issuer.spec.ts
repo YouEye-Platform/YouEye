@@ -16,7 +16,7 @@ function platformEnv() {
       return { getIdentityProviderConfig: async () => ({ name: 'Cabin ID', externalUrl: 'https://id.box.example', internalUrl: 'http://youeye-id.youeye:3002' }) };
     }
     if (name === '@/lib/identity/issuer') return { getAppInternalIdentityBase: (id: string) => id.startsWith('youeye-app-') ? 'http://id.youeye:3002' : null };
-    if (name === '@/lib/incus/app-network') return { getAppBridgeGatewayIP: async () => '10.76.3.1', getAppNetworkLease: async () => ({ cidr: '10.76.3.0/24' }) };
+    if (name === '@/lib/incus/app-network') return { getAppBridgeGatewayIP: async () => '10.76.3.1', recordedAppNetwork: async () => ({ cidr: '10.76.3.0/24' }) };
     return {};
   });
 }

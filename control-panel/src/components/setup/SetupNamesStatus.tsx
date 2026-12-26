@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import { AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react';
+import { askBox } from '@/lib/setup/ask-box';
 
 interface NamesStatus {
   stage: string;
@@ -20,7 +21,7 @@ export default function SetupNamesStatus({ fqdn }: { fqdn: string }) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
-        const response = await fetch('/api/setup/names/status', { cache: 'no-store' });
+        const response = await askBox('/api/setup/names/status');
         if (response.ok) {
           const body = await response.json() as NamesStatus;
           if (!active) return;

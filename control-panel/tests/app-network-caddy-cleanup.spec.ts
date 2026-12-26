@@ -1,8 +1,76 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import test from 'node:test';
+import * as nodeAsyncHooks from 'node:async_hooks';
+import test, { type TestContext } from 'node:test';
 import { applyIncusDeviceMergePatch } from '../src/lib/incus/device-merge-patch';
+import * as caddyNic from '../src/lib/incus/app-network-caddy-nic';
+import { loadSource } from './fixtures/update-provider-harness';
+
+/**
+ * The network module over a fake Incus whose change of Caddy's devices takes `seconds` on a clock of its own; the
+ * NIC is gone when it ended, or `goneAfter` seconds.
+ */
+function slowCaddy(t: TestContext, options: { seconds: number; goneAfter?: number; refuses?: boolean }) {
+  let now = 1_000_000;
+  let changed: number | null = null;
+  let next: Record<string, unknown> | null = null;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+  const devices: Record<string, unknown> = { root: { type: 'disk' }, 'net-demo': { type: 'nic', network: 'yeapp1', name: 'eth-demo' } };
+  const passed = () => (changed === null ? 0 : (now - changed) / 1000);
+  const incusRequest = async (method: string, route: string, body?: { devices: Record<string, unknown> }) => {
+    if (method === 'PUT' || method === 'PATCH') {
+      if (options.refuses) return { type: 'error', error: 'device is busy', status_code: 400, error_code: 400 };
+      changed = now; next = body!.devices;
+      return { type: 'async', operation: '/1.0/operations/change' };
+    }
+    const wait = /change\/wait\?timeout=(\d+)/.exec(route);
+    if (wait) {
+      now += Math.max(0, Math.min(Number(wait[1]), options.seconds - passed())) * 1000;
+      return { type: 'sync', metadata: passed() >= options.seconds ? { status: 'Success', status_code: 200 } : { status: 'Running', status_code: 103 } };
+    }
+    if (route.endsWith('/state')) return { type: 'sync', status_code: 200, metadata: { status: 'Stopped' } };
+    const done = next !== null && passed() >= (options.goneAfter ?? options.seconds);
+    return { type: 'sync', status_code: 200, metadata: { config: {}, devices: structuredClone(done ? next : devices) } };
+  };
+  const network = loadSource('lib/incus/app-network.ts', (name) => ({
+    './server': { incusRequest, execShell: async () => ({ exitCode: 0 }) },
+    './app-network-caddy-nic': caddyNic,
+    './device-merge-patch': { applyIncusDeviceMergePatch },
+    async_hooks: nodeAsyncHooks, 'node:async_hooks': nodeAsyncHooks,
+  } as Record<string, unknown>)[name] ?? {}) as { removeCaddyFromAppNetwork: (appId: string) => Promise<void> };
+  return { remove: () => network.removeCaddyFromAppNetwork('demo'), waited: () => passed() };
+}
+
+test('a NIC that leaves Caddy after 65 s is removed', async (t) => {
+  const caddy = slowCaddy(t, { seconds: 65 });
+  await caddy.remove();
+  assert.equal(caddy.waited(), 65);
+});
+
+test('a detach that outlasts the wait is done when the NIC is gone, and a failure while it is there', async (t) => {
+  const gone = slowCaddy(t, { seconds: 1000, goneAfter: 100 });
+  await gone.remove();
+  assert.equal(gone.waited(), 180);
+  t.mock.restoreAll();
+  const there = slowCaddy(t, { seconds: 1000 });
+  await assert.rejects(there.remove(), /Remove Caddy NIC for demo did not finish within 180 s/);
+});
+
+test('a detach Incus refuses fails with its reason', async (t) => {
+  await assert.rejects(slowCaddy(t, { seconds: 1, refuses: true }).remove(), /Remove Caddy NIC for demo failed: device is busy/);
+});
+
+test('only what takes devices away gets the longer wait', async () => {
+  const source = await readFile(path.join(process.cwd(), 'src/lib/incus/app-network.ts'), 'utf8');
+  assert.equal(source.match(/^\s+DETACH_WAIT_SECONDS,$/gm)?.length, 3);
+  for (const what of ['Attach Caddy to', 'Attach proxy devices to', 'Attach system proxies for']) {
+    assert.match(source, new RegExp(`waitForIncusOperation\\(patched, 60, \`${what} `));
+  }
+});
+
 
 test('RFC 7396 device merge deletes only the explicit null entry', () => {
   const current = {
@@ -128,7 +196,7 @@ test('network reconciliation does not turn a supported concurrent app mutation i
   assert.match(reconcile, /await resolveIssue\(`\$\{NETWORK_ISSUE_PREFIX\}\.\$\{originalLease\.appId\}`\)/);
   const lifecycle = reconcile.indexOf('await withAppLifecycle(originalLease.appId');
   const networkLock = reconcile.indexOf("withAppNetworkOperationLock(originalLease.appId, 'reconcile'");
-  const attachmentRepair = reconcile.indexOf('await addCaddyToProvedAppNetwork');
+  const attachmentRepair = reconcile.indexOf('addCaddyToProvedAppNetwork(lease.appId');
   assert.ok(lifecycle >= 0 && lifecycle < networkLock && networkLock < attachmentRepair);
   assert.match(reconcile, /error instanceof AppLifecycleAdmissionError/);
 });

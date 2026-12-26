@@ -92,7 +92,7 @@ func TestInstallerScreensNeverShowTheImageVersion(t *testing.T) {
 			t.Fatalf("%s shows the image version: %s", name, text)
 		}
 	}
-	if !strings.Contains(disks, "Installed YouEye: 0.6.13") || !strings.Contains(review, "Existing: YouEye 0.6.13") {
+	if !strings.Contains(disks, "Installed YouEye: 0.6.13") || !strings.Contains(review, "This drive has YouEye on it.") {
 		t.Fatalf("the recorded release is not shown:\n%s\n%s", disks, review)
 	}
 

@@ -15,7 +15,6 @@ import { forwardRef, useState, type ButtonHTMLAttributes, type MouseEvent, type 
 import {
   ChevronRight,
   Clock,
-  Compass,
   Home,
   LayoutGrid,
   LogOut,
@@ -145,11 +144,10 @@ export interface AccountMenuProps {
   linkTarget?: "_top" | "_self";
 }
 
-const LINK_ICONS: Record<"home" | "timeline" | "settings" | "app-settings" | "walkthrough", LucideIcon> = {
+const LINK_ICONS: Record<"home" | "timeline" | "settings" | "app-settings", LucideIcon> = {
   home: Home,
   timeline: Clock,
   settings: Settings,
-  walkthrough: Compass,
   "app-settings": SlidersHorizontal,
 };
 

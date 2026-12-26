@@ -5,7 +5,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 import { useState } from 'react';
 import {
-  Loader2, Upload, ShieldCheck,
+  ArrowLeft, Loader2, Upload, ShieldCheck,
   ChevronDown,
 } from 'lucide-react';
 import { useTranslations } from 'next-intl';
@@ -150,7 +150,8 @@ export default function SetupTls({ domain, onComplete, onBack }: Props) {
       </div>
 
       <FirstRunActions>
-        <Button type="button" variant="ghost" onClick={onBack} className="first-run-back">
+        <Button type="button" variant="ghost" onClick={onBack} className="first-run-back gap-2">
+          <ArrowLeft aria-hidden="true" className="h-4 w-4" />
           {t('tlsBackToChoice')}
         </Button>
         <Button

@@ -38,11 +38,15 @@ func testCoreCompletion(t *testing.T, busyAt int) {
 	}
 	rows := map[string]*row{}
 	inventory := CoreCheckpointInventory{RequestID: j.RequestID, ManifestSHA256: j.ManifestSHA256, Machine: j.Previous.Machine, Bridge: "incusbr0", IngressPorts: []uint16{80, 443}}
-	_, inventory.AppInventorySHA256, _ = p.installedOwners()
+	unfinishedAppStarts(t, data, "memos", "notes")
+	var err error
+	if _, inventory.AppInventorySHA256, err = p.installedOwners(); err != nil {
+		t.Fatal(err)
+	}
 	yes, no := "true", "false"
-	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-caddy", "youeye-pihole", "youeye-postgres", "youeye-pointer"} {
+	for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-caddy", "youeye-pihole", "youeye-postgres", "youeye-pointer", "app-memos", "app-notes"} {
 		c := CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: true, Autostart: &yes}
-		if name == "youeye-pointer" {
+		if name == "youeye-pointer" || name == "app-memos" {
 			c.Running = false
 			c.Autostart = &no
 		}
@@ -118,7 +122,6 @@ func testCoreCompletion(t *testing.T, busyAt int) {
 	if _, err := p.ReleaseCompleted(ctx, j.RequestID); err == nil || effects != 0 {
 		t.Fatal("uncommitted platform reopened", err, effects)
 	}
-	var err error
 	j, err = m.Advance(ctx, j.RequestID, false)
 	if err != nil || j.Phase != "committed" {
 		t.Fatal(j.Phase, err)

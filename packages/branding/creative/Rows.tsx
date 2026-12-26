@@ -47,9 +47,9 @@ export type GalleryContext = {
   /** The design shown in the big preview while choosing (hover or focus); null shows the current one. */
   preview: (d: Design | null) => void;
   /** Desktop: commit and close. Phone: select it (the preview above shows it); Done commits. */
-  pick: (d: Design, byHand?: boolean) => void;
+  pick: (d: Design) => void;
   /** Commit straight away, on every screen (typed letters, an uploaded photo). */
-  commit: (d: Design, byHand?: boolean) => void;
+  commit: (d: Design) => void;
   pending: Design | null;
 };
 export type RowSpec = {
@@ -80,7 +80,7 @@ export function RowGroup({
 }: {
   rows: RowSpec[];
   onPreview: (d: Design | null) => void;
-  onCommit: (key: string, d: Design, byHand: boolean) => void;
+  onCommit: (key: string, d: Design) => void;
   previewRef?: React.RefObject<HTMLElement | null>;
   className?: string;
 }) {
@@ -104,8 +104,8 @@ export function RowGroup({
     setOpen(null);
     if (focus && was) buttons.current[was]?.focus({ preventScroll: true });
   }
-  function commit(d: Design, byHand = false) {
-    if (open) onCommit(open, d, byHand);
+  function commit(d: Design) {
+    if (open) onCommit(open, d);
     close();
   }
   function toggle(key: string) {
@@ -190,11 +190,11 @@ export function RowGroup({
   const ctx: GalleryContext = {
     sheet,
     preview: (d) => onPreview(d ?? pending),
-    pick: (d, byHand) => {
+    pick: (d) => {
       if (sheet) {
         setPending(d);
         onPreview(d);
-      } else commit(d, byHand);
+      } else commit(d);
     },
     commit,
     pending,
@@ -313,7 +313,6 @@ export function TileGrid({
   searchPlaceholder,
   emptyText,
   className = "",
-  byHand = false,
   query: outerQuery,
   onQuery,
   before,
@@ -325,7 +324,6 @@ export function TileGrid({
   searchPlaceholder?: string;
   emptyText: string;
   className?: string;
-  byHand?: boolean;
   /** Controlled search (the caller filters), e.g. for the symbol library. */
   query?: string;
   onQuery?: (q: string) => void;
@@ -422,7 +420,7 @@ export function TileGrid({
               onKeyDown={(e) => move(e, i)}
               onClick={() => {
                 setPickedId(o.id);
-                ctx.pick(o.design, byHand);
+                ctx.pick(o.design);
               }}
             >
               {o.visual}

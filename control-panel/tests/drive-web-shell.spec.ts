@@ -11,12 +11,14 @@ import test from 'node:test';
 import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AppHeader } from '../drive-web/src/header';
+import { AppIcon } from '../drive-web/src/icons';
 import { PhoneBar } from '../drive-web/src/phone';
-import { pageTitle, phonePlaces, Sidebar } from '../drive-web/src/app';
+import { pageTitle, phonePlaces } from '../drive-web/src/app';
 import {
   FRAME_SANDBOX, PHONE_SHELL_MEDIA, accountFrameSrc, isDrawerSearchShortcut, overlayFrameSrc, readAccountMessage, readOverlayMessage,
   readSheetMessage, sheetFrameSrc,
 } from '../drive-web/src/shell-links';
+import { Sidebar } from '../drive-web/src/side';
 import { coloursFor, themeClassFor } from '../drive-web/src/theme';
 import type { Me } from '../drive-web/src/api';
 import type { Route } from '../drive-web/src/views';
@@ -44,6 +46,17 @@ const order = (html: string, needles: string[]) => {
   assert.ok(at.every(index => index >= 0), `all of ${needles.join(', ')} are there`);
   assert.deepEqual([...at].sort((a, b) => a - b), at, `in the order ${needles.join(', ')}`);
 };
+
+test('an app\'s icon: its picture as it is, its own or a light tile for dark mode, else a plain mark', () => {
+  const light = 'data:image/png;base64,iVBORw0KGgo=', dark = 'https://box.example.test/dark.png';
+  const draw = (app: { icon?: string; icon_dark?: string }) => renderToStaticMarkup(h(AppIcon, { app, size: 24 }));
+  assert.match(draw({ icon: light }), /<img class="app" /);
+  assert.match(draw({ icon: light, icon_dark: 'tile' }), /<img class="app on-tile" /);
+  assert.match(draw({ icon: light, icon_dark: dark }), /<img class="app for-light" [^>]*iVBOR[^>]*><img class="app for-dark" [^>]*dark\.png/);
+  assert.match(draw({ icon: 'cloud' }), /<span class="app none"/);
+  const css = readFileSync(join(ROOT, 'drive-web/src/style.css'), 'utf8');
+  assert.match(css, /\.app\.for-dark, \.dark \.app\.for-light \{ display: none; \}/);
+});
 
 test('the header is Canvas\'s: Drive at the left to its Home, then Home, the drawer, the bell and the account menu', () => {
   const html = renderToStaticMarkup(h(AppHeader, {
@@ -148,29 +161,29 @@ test('seven slots fit the phone bar: no gap, and a pill never wider than its slo
 });
 
 test('the sidebar: Home, Shared with me, Recent, Starred, Apps, the Library with its folders under it, then Trash; Connect at its foot', () => {
-  const html = renderToStaticMarkup(h(Sidebar, { me, route: { view: 'library' }, go: () => {}, onConnect: () => {} }));
+  const html = renderToStaticMarkup(h(Sidebar, { me, route: { view: 'library' }, go: () => {}, onOrder: () => {}, onConnect: () => {} }));
   order(html, ['href="/files/home"', 'href="/shared-with-me"', 'href="/recent"', 'href="/starred"', 'href="/apps"', 'href="/library"', 'href="/files/movies"', 'href="/files/photos"', 'href="/trash"', 'class="dside-foot"', 'Connect your computer']);
-  assert.match(html, /<a class="nav on" href="\/library" aria-current="page">/);
+  assert.match(html, /<a class="nav on" href="\/library" title="Library" aria-current="page">/);
   // Each folder with its own picture, by its name; one with none is a folder.
-  assert.match(html, /<a class="nav in" href="\/files\/movies"><svg[^>]*lucide-film.*?<\/svg><span>Movies<\/span><\/a>/);
-  assert.match(html, /<a class="nav in" href="\/files\/photos"><svg[^>]*lucide-folder.*?<\/svg><span>Photos<\/span><\/a>/);
+  assert.match(html, /<a class="nav in" href="\/files\/movies" title="Movies"><svg[^>]*lucide-film.*?<\/svg><span>Movies<\/span><\/a>/);
+  assert.match(html, /<a class="nav in" href="\/files\/photos" title="Photos"><svg[^>]*lucide-folder.*?<\/svg><span>Photos<\/span><\/a>/);
   // A whole space is on the Library's page alone.
   assert.doesNotMatch(html, /\/files\/media|\/files\/with-me|Household|dtitle/);
-  const starred = renderToStaticMarkup(h(Sidebar, { me, route: { view: 'starred' }, go: () => {}, onConnect: () => {} }));
-  assert.match(starred, /<a class="nav on" href="\/starred" aria-current="page"><svg[^>]*lucide-star.*?<\/svg><span>Starred<\/span><\/a>/);
+  const starred = renderToStaticMarkup(h(Sidebar, { me, route: { view: 'starred' }, go: () => {}, onOrder: () => {}, onConnect: () => {} }));
+  assert.match(starred, /<a class="nav on" href="\/starred" title="Starred" aria-current="page"><svg[^>]*lucide-star.*?<\/svg><span>Starred<\/span><\/a>/);
   assert.equal(starred.match(/aria-current="page"/g)?.length, 1);
-  const inMovies = renderToStaticMarkup(h(Sidebar, { me, route: { view: 'files', path: '/movies/2026' }, go: () => {}, onConnect: () => {} }));
-  assert.match(inMovies, /<a class="nav in on" href="\/files\/movies" aria-current="page">/);
-  assert.equal(inMovies.match(/aria-current="page"/g)?.length, 1);
-  const inGarden = renderToStaticMarkup(h(Sidebar, { me, route: { view: 'files', path: '/with-me/s1/Garden' }, go: () => {}, onConnect: () => {} }));
-  assert.match(inGarden, /<a class="nav on" href="\/shared-with-me" aria-current="page">/);
+  const inMovies = renderToStaticMarkup(h(Sidebar, { me, route: { view: 'files', path: '/movies/2026' }, go: () => {}, onOrder: () => {}, onConnect: () => {} }));
+  assert.match(inMovies, /<a class="nav in on" href="\/files\/movies" title="Movies" aria-current="true">/);
+  assert.equal(inMovies.match(/aria-current=/g)?.length, 1);
+  const inGarden = renderToStaticMarkup(h(Sidebar, { me, route: { view: 'files', path: '/with-me/s1/Garden' }, go: () => {}, onOrder: () => {}, onConnect: () => {} }));
+  assert.match(inGarden, /<a class="nav on" href="\/shared-with-me" title="Shared with me" aria-current="page">/);
   assert.equal(inGarden.match(/aria-current="page"/g)?.length, 1);
   // An app's own folder marks Apps, not the Library.
   const inApp = renderToStaticMarkup(h(Sidebar, {
-    me: { ...me, apps_root: 'apps' }, route: { view: 'files', path: '/apps/Nextcloud' }, go: () => {}, onConnect: () => {},
+    me: { ...me, apps_root: 'apps' }, route: { view: 'files', path: '/apps/Nextcloud' }, go: () => {}, onOrder: () => {}, onConnect: () => {},
   }));
-  assert.match(inApp, /<a class="nav on" href="\/apps" aria-current="page">/);
-  assert.equal(inApp.match(/aria-current="page"/g)?.length, 1);
+  assert.match(inApp, /<a class="nav on" href="\/apps" title="Apps" aria-current="true">/);
+  assert.equal(inApp.match(/aria-current=/g)?.length, 1);
 });
 
 test('the title and the look: the box\'s own name, the person\'s theme', () => {
@@ -199,6 +212,6 @@ test('Drive\'s words: the Library, never Household or shared folders for it, and
     assert.ok(messages.library && messages.recent, `${language}: Library and Recent`);
   }
   // Drive's own menu and its way "back to YouEye" are gone.
-  const sources = ['app.tsx', 'header.tsx', 'phone.tsx', 'views.tsx'].map(file => readFileSync(join(ROOT, 'drive-web/src', file), 'utf8')).join('\n');
+  const sources = ['app.tsx', 'side.tsx', 'header.tsx', 'phone.tsx', 'views.tsx'].map(file => readFileSync(join(ROOT, 'drive-web/src', file), 'utf8')).join('\n');
   assert.doesNotMatch(sources, /backToYouEye|'YouEye'|settingsDrive/);
 });

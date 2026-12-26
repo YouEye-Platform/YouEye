@@ -1,47 +1,11 @@
 "use client";
 
 import { Brand } from "@youeye/branding/brand";
+import type { DrawnTitle } from "@youeye/branding/drawn-title";
+import { FONT_CSS_MAP } from "@youeye/branding/title-fonts";
 import { pageTitleInk } from "@youeye/branding/title-ink";
 import { useEffect } from "react";
 import { CHARACTER_SHAPE_PRESETS, type SiteNameStyle } from "@/lib/wordart-presets";
-
-const FONT_CSS_MAP: Record<string, string> = {
-  Montserrat: "/fonts/montserrat.css",
-  "Playfair Display": "/fonts/playfair-display.css",
-  Inter: "/fonts/inter.css",
-  Poppins: "/fonts/poppins.css",
-  "Space Grotesk": "/fonts/space-grotesk.css",
-  "JetBrains Mono": "/fonts/jetbrains-mono.css",
-  Raleway: "/fonts/raleway.css",
-  Caveat: "/fonts/caveat.css",
-  Outfit: "/fonts/outfit.css",
-  "Plus Jakarta Sans": "/fonts/plus-jakarta-sans.css",
-  Lobster: "/fonts/lobster.css",
-  "Permanent Marker": "/fonts/permanent-marker.css",
-  Orbitron: "/fonts/orbitron.css",
-  "Abril Fatface": "/fonts/abril-fatface.css",
-  Pacifico: "/fonts/pacifico.css",
-  Bungee: "/fonts/bungee.css",
-  "Russo One": "/fonts/russo-one.css",
-  Fredoka: "/fonts/fredoka.css",
-  Satisfy: "/fonts/satisfy.css",
-  Righteous: "/fonts/righteous.css",
-  Bangers: "/fonts/bangers.css",
-  "Bebas Neue": "/fonts/bebas-neue.css",
-  "Dancing Script": "/fonts/dancing-script.css",
-  Comfortaa: "/fonts/comfortaa.css",
-  Oswald: "/fonts/oswald.css",
-  "Titan One": "/fonts/titan-one.css",
-  "Black Ops One": "/fonts/black-ops-one.css",
-  Creepster: "/fonts/creepster.css",
-  Monoton: "/fonts/monoton.css",
-  "Press Start 2P": "/fonts/press-start-2p.css",
-  Audiowide: "/fonts/audiowide.css",
-  Cinzel: "/fonts/cinzel.css",
-  "Great Vibes": "/fonts/great-vibes.css",
-  Quicksand: "/fonts/quicksand.css",
-  "Archivo Black": "/fonts/archivo-black.css",
-};
 
 const DEFAULT_STYLE: SiteNameStyle = {
   fontFamily: "Inter",
@@ -61,13 +25,15 @@ interface SiteNameProps {
   as?: "h1" | "span" | "div";
   /** The title sits straight on the page's background: a colour that can't be read there gives way to the text colour. */
   onPage?: boolean;
+  /** Studio titles the server drew: the one of this name and style needs no font. */
+  drawn?: readonly (DrawnTitle | null | undefined)[];
 }
 
-export function SiteName({ name, style, className, as: Tag = "span", onPage = false }: SiteNameProps) {
+export function SiteName({ name, style, className, as: Tag = "span", onPage = false, drawn }: SiteNameProps) {
   const s = style ?? DEFAULT_STYLE;
 
   useEffect(() => {
-    const cssPath = FONT_CSS_MAP[s.fontFamily];
+    const cssPath = s.mytitle ? null : FONT_CSS_MAP[s.fontFamily];
     if (!cssPath) return;
     const id = `gf-${s.fontFamily.replace(/\s+/g, "-")}`;
     if (document.getElementById(id)) return;
@@ -76,7 +42,7 @@ export function SiteName({ name, style, className, as: Tag = "span", onPage = fa
     link.rel = "stylesheet";
     link.href = cssPath;
     document.head.appendChild(link);
-  }, [s.fontFamily]);
+  }, [s.fontFamily, s.mytitle]);
 
   const cssProps: React.CSSProperties = {
     fontFamily: `"${s.fontFamily}", sans-serif`,
@@ -114,7 +80,7 @@ export function SiteName({ name, style, className, as: Tag = "span", onPage = fa
     ? CHARACTER_SHAPE_PRESETS.find((preset) => preset.id === s.charShapeId) ?? null
     : null;
 
-  if (s.mytitle) return <Tag className={className}><Brand design={s.mytitle} name={name} /></Tag>;
+  if (s.mytitle) return <Tag className={className}><Brand design={s.mytitle} name={name} drawn={drawn} /></Tag>;
 
   if (charShape) {
     const intensity = s.charShapeIntensity ?? 1;

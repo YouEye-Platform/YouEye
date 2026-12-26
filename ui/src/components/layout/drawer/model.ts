@@ -14,6 +14,8 @@ export interface DrawerApp {
   name: string;
   original_name?: string;
   icon: string | null;
+  /** Its picture for dark mode, or "tile": the light one on a light tile. */
+  icon_dark?: string | null;
   custom_icon_url: string | null;
   pinned?: boolean;
   order?: number;

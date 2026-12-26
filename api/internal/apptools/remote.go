@@ -81,8 +81,9 @@ func (c *listCache) put(key string, tools []remoteTool, expires, now time.Time) 
 	c.entries[key] = cachedList{tools: tools, expires: expires}
 }
 
-// remoteTools are the tools of app's own MCP server the caller's access allows. A server that fails offers none.
-func (s *Source) remoteTools(ctx context.Context, caller *auth.Caller, app App) []mcp.Tool {
+// remoteTools are the tools of app's own MCP server the caller's access allows (want as in builtinTools). A server that
+// fails offers none.
+func (s *Source) remoteTools(ctx context.Context, caller *auth.Caller, app App, want string) []mcp.Tool {
 	endpoint, ok := baseURL(app.MCP.URL)
 	if !ok {
 		s.warn(app.ID, "app MCP server skipped: its address is not usable")
@@ -129,6 +130,9 @@ func (s *Source) remoteTools(ctx context.Context, caller *auth.Caller, app App) 
 	for _, t := range list {
 		readOnly := t.Annotations.ReadOnlyHint != nil && *t.Annotations.ReadOnlyHint
 		if !readOnly && app.Access != auth.AppChange {
+			if name := app.ID + "__" + t.Name; name == want {
+				out = append(out, readOnlyTool(name, app))
+			}
 			continue
 		}
 		access := auth.AppChange

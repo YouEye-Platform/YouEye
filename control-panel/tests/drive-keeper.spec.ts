@@ -10,9 +10,10 @@ import { buildDriveConfig, driveFolderName, printableName, type DrivePerson } fr
 import { homeAsideFromVolume, homeFromVolume, nextHomeUid, parseIncusSize, type HomeVolume } from '../src/lib/drive/homes';
 import { admittedByApp } from '../src/lib/drive/admitted';
 import {
-  DriveBusyError, lifecycleRefusalProblem, reconcileDrive, reconcileDriveWith, versionPlacesOf, wantedFolders, withDriveIdle, withDriveLock, withDriveSettled,
+  DriveBusyError, reconcileDrive, reconcileDriveWith, versionPlacesOf, wantedFolders, withDriveIdle, withDriveLock, withDriveSettled,
   dashboardPagesFor, driveReloadDone, driveReloadOwed, setDevicesWith, writeDriveConfig, type DriveDashboardPages, type DriveGate, type DriveKeeperApp, type DriveKeeperIO,
 } from '../src/lib/drive/keeper';
+import { lifecycleRefusalProblem } from '../src/lib/market/update-admission';
 import { driveToken } from '../src/lib/drive/client';
 import type { AdmissionPolicy, AdmissionPrincipal } from '../../shared/admission';
 import { mkdtemp, readFile, rm, symlink, writeFile, lstat } from 'node:fs/promises';
@@ -790,7 +791,8 @@ test('apps keep their dashboard icon and address only when Drive takes them', ()
       { id: 'jellyfin', name: 'Jellyfin', folders: ['media'], icon: 'data:image/png;base64,iVBORw0KGgo=', url: 'https://jellyfin.example.com/' },
       { id: 'immich', name: 'Immich', folders: ['photos'], icon: 'data:text/html;base64,PHNjcmlwdD4=', url: 'javascript:alert(1)' },
       { id: 'big', name: 'Big', folders: ['photos'], icon: `data:image/png;base64,${'A'.repeat(200_000)}` },
-      { id: 'named', name: 'Named', folders: ['photos'], icon: 'film' },
+      { id: 'named', name: 'Named', folders: ['photos'], icon: 'film', icon_dark: 'tile' },
+      { id: 'pair', name: 'Pair', folders: ['photos'], icon: 'data:image/png;base64,iVBORw0KGgo=', icon_dark: `data:image/png;base64,${'A'.repeat(200_000)}` },
     ],
   });
   const byId = Object.fromEntries((config.apps ?? []).map(app => [app.id, app]));
@@ -800,6 +802,9 @@ test('apps keep their dashboard icon and address only when Drive takes them', ()
   assert.equal(byId.immich.url, undefined);
   assert.equal(byId.big.icon, undefined);
   assert.equal(byId.named.icon, 'film');
+  assert.equal(byId.named.icon_dark, undefined, 'a symbol looks the same in both');
+  assert.equal(byId.jellyfin.icon_dark, undefined);
+  assert.equal(byId.pair.icon_dark, 'tile', 'a dark picture too large for Drive: the light one on a light tile');
 });
 
 test('Drive\'s client secret is made once in the Control Panel\'s folder and copied to Drive\'s', async t => {
@@ -1373,12 +1378,14 @@ test('apps that open files reach the config with the people they admit; only an 
   assert.deepEqual(config.apps!.map(app => app.id), ['jellyfin']);
   assert.deepEqual(acls.at(-1), [{ app: 'office', address: '10.76.0.5', port: 9980 }]);
   assert.deepEqual(doors.at(-1), [{ app: 'office', gateway: '10.76.0.1', clients: '10.76.0.0/27' }]);
+  // No app has files in Drive: the Control Panel's door is there for the office app, whose last start Drive asks for.
+  assert.equal(config.door, 'http://10.0.0.16:3000');
 
   // Turned off: gone from the config, and its doorway and rules with it. The others stay.
   const off = box({ apps: OPENING, settings: { ...emptyDriveSettings(), openWith: { office: false } } });
   await reconcileDriveWith(off.io);
   assert.deepEqual(off.configs.at(-1)!.handlers!.map(handler => handler.app), ['diagrams']);
-  assert.deepEqual([off.acls.at(-1), off.doors.at(-1)], [[], []]);
+  assert.deepEqual([off.acls.at(-1), off.doors.at(-1), off.configs.at(-1)!.door], [[], [], undefined]);
 
   // Removed: no handler at all.
   const removed = box({ apps: OPENING.slice(2) });

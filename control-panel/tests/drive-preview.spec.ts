@@ -4,7 +4,8 @@ import type { Entry } from '../drive-web/src/api';
 import { neighbour, previewFiles, previewKind, thumbnailURL, tileKind, tracks, type MediaFile } from '../drive-web/src/media';
 import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { decoded, encodingOf, firstBytes, TextPage } from '../drive-web/src/viewer';
+import { decoded, encodingOf } from '../drive-web/src/textfile';
+import { firstBytes, TextPage } from '../drive-web/src/viewer';
 
 const listing: Entry[] = ['Folder.mp4', 'A.HEIC', 'Books.pdf', 'Cover.mp3', 'D.mov', 'E.csv', 'F.svg', 'G.oga', 'H.tiff', 'I.zip']
   .map((name, index) => ({ name, dir: !index, size: 100, modified: '2026-05-11T06:35:04.123456789Z' }));

@@ -16,6 +16,7 @@ import * as ipam from '../src/lib/incus/app-network-ipam';
 import * as equality from '../src/lib/incus/config-equality';
 import * as caddy from '../src/lib/incus/app-network-caddy-nic';
 import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
+import * as keptReads from '../src/lib/incus/kept-reads';
 const require = createRequire(import.meta.url);
 
 type Lease = { appId: string; bridgeId: number; bridgeName: string; cidr: string; gateway: string; state: string;
@@ -38,6 +39,7 @@ function harness(stage: string, options: { state?: string; lifecycleState?: stri
       throw new Error(`Unexpected Incus request ${method} ${url}`);
     } },
     './config-equality': equality,
+    './kept-reads': keptReads, './instance-round': { listInstancesByName: async () => null },
     './app-network-caddy-nic': caddy,
     // Closed: the gate's own spec is boot-start-order.spec.ts.
     './nic-ipv6': { ...nicIpv6, nicIpv6Gate: async () => ({ allowed: false, noIpv6Networks: new Set<string>() }) },

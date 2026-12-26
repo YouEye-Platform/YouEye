@@ -292,8 +292,9 @@ example after a power cut in the middle of a step), it runs the same recovery as
 (`runCoreContinuationToAnEnd`, `spine/internal/cmd/core_commands.go`):
 
 - once per request: a request that already has a recovery graph is only continued, and a recovery that itself
-  fails stays in `needs-recovery` for a person. Two recovery steps may then be continued by an explicit `recover`
-  (`core_recovery_continue.go`), once their child is proven gone: `recovery-health`, and `recovery-paired-restore`
+  fails stays in `needs-recovery` for a person. Three recovery steps may then be continued by `recover`
+  (`core_recovery_continue.go`), once their child is proven gone: `recovery-fence` (0.13.0 on, see "A fence that
+  gave up is run again"), `recovery-health`, and `recovery-paired-restore`
   (0.8.0 on), which resumes at its checkpoint record's stage (databases, files, roots) and runs only the restores
   that never began; a database, file set or root whose restore may have begun (`requested`) is still refused. So a
   paired restore refused before it changed anything (open database sessions, a full disk) is not terminal;
@@ -637,11 +638,40 @@ Incus stops it) writes no line. When it fails after the checkpoint's first effec
 a hold, a stop), the step ends `failed` with code `native_action_failed` and the evidence "checkpoint stopped while
 closing writers: …", not uncertain, so the coordinator starts the recovery at once instead of after the grace.
 
+**An app that does not stop.** Since 0.13.0 an app's container that is still running after its app's stop and
+Incus's stop (60 s) is stopped by force in the checkpoint too (`stopWriter`; journal: "app-… did not stop (…);
+stopping it by force"), as the Control Panel's own stops do, and the update goes on. Only a container of YouEye
+itself (`youeye-*`) still ends the checkpoint there: by force it is stopped only on the recovery fence's last try.
+Until 0.13.0 one app that ignored its stop ended every update.
+
+**The DHCP clients of app connections.** A connection between two running apps adds a network interface to a running
+container, and the Control Panel starts a DHCP client for it inside the app. On an image whose PID 1 is Incus's init
+that client kept the container running through a clean stop, so an app that was connected and not restarted since did
+not stop in time. Since 0.13.0 the checkpoint, the fence and the update's own restarts of the host end these clients
+first (`endConnectionDhcpClients`, `core_checkpoint_dhcp.go`), with the Control Panel's own script
+(`appNICDhcpStopScript`; `control-panel/tests/spine-dhcp-stop-script.spec.ts` compares the two). Only a running container with
+such an interface (`eth-` and 11 hex digits) is entered, for 8 s at most, and a failure changes nothing of the stop.
+
+**A container Incus is still stopping.** Incus refuses a change of a container it is stopping ("Instance is busy
+running a "stop" operation"), also when whoever asked for the stop is gone. Since 0.13.0 a hold that is refused is
+set again after the container is stopped the way any writer is (`holdWriter`, up to 5 times, 2 s apart); until then
+the checkpoint's own unfinished stop made all three tries of the fence fail at the hold. One that can be neither
+stopped nor held on the fence's last try is left open like a writer that does not stop (below): it carries no hold
+then, and the later recovery steps and the release accept that only after such a fence (`coreWriterHeld`).
+
+**An app's unfinished start or stop.** The checkpoint reads each app's record. An operation that still goes on
+(`lifecycleOperation.state` `applying`) refuses it before anything is touched: "the last start or stop of <app> has
+not finished", and the status carries `code: "app_unsettled"` and `app: "<id>"` on that step (optional fields),
+so Settings names the app. One that ended with an error (`partial`) has nobody working on it and no longer refuses:
+the app's containers are recorded and brought back as they are. The nightly job tries again the next
+night after such a refusal. The Control Panel finishes such records by itself: see
+[troubleshooting.md](troubleshooting.md#a-system-update-is-refused-because-of-an-apps-last-start-or-stop).
+
 **The recovery fence tries again.** Since 0.9.0 the fence runs up to three tries in one action when a try fails at
 a native command, at Incus still busy or at the lifecycle locks; it waits 10 s and for Incus between tries
 (`fenceWithRetries`). Its last try stops a container that is still running after its app's stop and Incus's stop by
 force (`incus stop --force`, said in the journal: "<name> did not stop (…); stopping it by force, the recovery's last
-try"). Any other failure (a changed machine, a changed container identity) fails at once as before. A container that
+try"; since 0.13.0 an app's container is stopped by force on every try). Any other failure (a changed machine, a changed container identity) fails at once as before. A container that
 reads `Stopped` after a stop that Incus reported failed counts as stopped. With the writers closed, the recovery goes
 on as always: a checkpoint that changed no payload is aborted without a restore (`aborted-unapplied`),
 `recovery-health` starts what ran, and the release opens the box on the installed release
@@ -665,10 +695,17 @@ is ("<name> is <state> after the recovery fence could not stop it; it is left as
 release lists it under "could not be started"). The request ends `rolled-back` with its hold released: Settings →
 System shows "The last update was rolled back", with the checkpoint step and its reason. Other causes on the last try
 (Incus still busy, Incus refusing a setting, open database sessions), and any cause after activation (a restore may
-follow, which needs closed writers), still give up ("recovery fence gave up after 3 tries"): the way on is the
-console steps in [troubleshooting.md](troubleshooting.md) ("The recovery stopped at its fence"). A fence that left
+follow, which needs closed writers), still give up ("recovery fence gave up after 3 tries"). A fence that left
 writers open skips its own wait for Incus to settle; `recovery-health` still waits (up to 10 minutes), so a stop that
 never ended in Incus stops the recovery there ("native provider operation remains unsettled").
+
+**A fence that gave up is run again** (since 0.13.0; `coreRecoveryContinued`, `lockSettledRecoveryHealth`).
+`youeye update core recover` and the watchdog run it again once its child is proven gone, also when the child was
+killed, or never launched, and left no result. That is safe: the fence restores nothing, it gives the replaced parts
+their old containers back, holds and stops the writers, and finds each of these done when it runs again. The
+watchdog does it by itself 5 minutes after the box stopped moving, three times; for an update that never activated (nothing to
+restore, the installed release is whole) then every 30 minutes, without end. Until 0.13.0 such a fence was never
+started again, and the way on was the console steps in [troubleshooting.md](troubleshooting.md#the-recovery-stopped-at-its-fence).
 
 **Apps stop by their own signal.** An OCI container whose entry point runs under LXC's init (most Market apps, and
 `youeye-postgres`) is cut off by Incus's stop: that init sends SIGTERM to every process and SIGKILL one second after,
@@ -858,8 +895,8 @@ the Control Panel's resume uses, only when all of these hold:
 - fewer than three continuations were started for this situation, the last one at least 5 minutes ago. Between
   two steps and for a release the situation is the journal state (a continuation that fails there leaves the
   journal as it is). A continuation that fails over a started step or a recovery rewrites the journal, so those
-  are counted per request and step: three in all, however often the journal changes. Two situations are the
-  exception (since 0.6.15): after the three they are started again every 30 minutes, without end.
+  are counted per request and step: three in all, however often the journal changes. Three situations are the
+  exception (the first two since 0.6.15): after the three they are started again every 30 minutes, without end.
   - The release of a finished request: it changes nothing when it fails, and until it succeeds the box is closed.
   - A started `activate-host` or `recovery-host` whose restart did not happen. Such a continuation starts and
     repeats no action; it asks `RebootAgain`, which counts the restarts it asked for in its own record. Counting
@@ -867,6 +904,8 @@ the Control Panel's resume uses, only when all of these hold:
     the 2 minutes after the last request, or the boot ID could not be read just then) used to use up one of
     exactly three: the box then stayed held with a restart owed. Now it ends in a restart or, for
     `activate-host`, in the restore of the previous release.
+  - The recovery fence of an update that never activated (since 0.13.0): it changes nothing that is not already
+    so, and what stopped it, such as an Incus busy with a container, passes.
 
   The slow attempts are one delivery made again: they share one command ID, and before each the previous one's
   transient unit and delivery receipt are removed (`CoreControlRunner.Forget`; never while the unit runs, and

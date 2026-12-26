@@ -5,14 +5,14 @@ import {
 import {
   ensureIdentitySchema, identityRows as rows, identityCommand as command,
   identitySql as sql, identitySqlJson as json,
-  identityStatementRows as statementRows,
+  identityStatementRows as statementRows, identityLockedStatementRows as lockedStatementRows,
 } from '@/lib/identity/store';
 
 import { withAppLifecycle } from '../market/update-admission';
 import { identityOperation } from '../identity/internal-api';
 import { clearForwardAuthCaches } from '../identity/forward-auth-cache';
 import { assertRestoredAdmission } from '../backup/app-restore-intent';
-import { reopenRetainedPolicySql } from './reopen-sql';
+import { reopenRetainedPolicySql, sinceBaselineSql, startDeletedPolicyOverSql } from './reopen-sql';
 import { gateBypassRules, isGateBypassList, type GateBypassEntry, type GateBypassRule } from './gate-bypass';
 
 export { evaluateAdmission };
@@ -120,10 +120,26 @@ export type InstallAccessMode = 'all_users' | 'owner';
 export const isInstallAccessMode = (value: unknown): value is InstallAccessMode =>
   value === 'all_users' || value === 'owner';
 
+/** A refusal the installer knows by its name, which travels from YouEye ID (install-tracker.ts sensitivitySafeInstallError). */
+const refusal = (name: 'KeptDataOwnerError' | 'KeptDataChoiceError' | 'SetAsideAppDataError' | 'AppLeftoversError', message: string) =>
+  Object.assign(new Error(message), { name });
+
+/** Shown as it is (AppLeftoversError). */
+export const appLeftoversMessage = (appId: string) => `Parts of an earlier ${appId} installation are still on this box, `
+  + `so nothing was installed. Remove them first: youeye app remove ${appId} --force --delete-data (deletes its data too)`;
+
+/** Why a removed app's record did not open: data that is set aside, else what `otherwise` says. */
+async function reopenRefusal(installationId: string, otherwise: string): Promise<Error> {
+  const setAside = await rows(`SELECT 1 FROM admission_resources
+    WHERE installation_id = ${sql(installationId)}::uuid AND state = 'quarantined'`);
+  return setAside.length ? refusal('SetAsideAppDataError', `${otherwise} (explicit data disposition)`) : new Error(otherwise);
+}
+
 /**
  * Explicit baseline/adoption; no first-user fallback. Existing policy survives
- * updates/reinstalls. Retained data may only be reopened by its active owner.
- * `mode` applies only when the policy is created: a new install defaults to the whole household; a policy created
+ * updates and a reinstall over kept data, which only its active owner may reopen.
+ * `mode` applies when the policy is created, and again when an app removed with its data is installed: a new install
+ * defaults to the whole household; a policy created
  * for an app that is already installed (`installed`, a recovery path) stays owner-only, as before 0.6.20.
  */
 async function ensureAppAdmissionHere(input: {
@@ -157,20 +173,28 @@ async function ensureAppAdmissionHere(input: {
   const policy = await getAdmissionPolicy(input.appId);
   if (!isAdmissionPolicy(policy)) throw new Error('Application needs owner resolution');
   if (input.restoredIdentity) assertRestoredAdmission(policy, input.restoredIdentity);
-  if (policy.state === 'retained' || policy.state === 'deleted') {
+  if (policy.state === 'retained') {
     if (input.installed) throw new Error('Retained data requires a later authenticated adoption');
     const actor = input.actorId;
-    if (policy.state === 'retained' && input.adoptRetainedData !== true) {
-      throw new Error('Retained application data requires an explicit adoption request');
-    }
-    if (!actor || actor !== policy.ownerId) throw new Error('Retained application data requires explicit owner adoption');
+    if (actor && actor !== policy.ownerId) throw refusal('KeptDataOwnerError', 'Retained application data requires explicit owner adoption');
+    if (input.adoptRetainedData !== true) throw refusal('KeptDataChoiceError', 'Retained application data requires an explicit adoption request');
+    if (!actor) throw new Error('Retained application data requires explicit owner adoption');
     const { ctes, output } = reopenRetainedPolicySql(
       { installationId: policy.installationId, state: policy.state, revision: Number(policy.revision) }, actor);
     const reopened = await statementRows<{ installation_id: string }>(ctes, output);
-    if (!reopened.length) throw new Error('Reinstall requires active owner and explicit data disposition');
+    if (!reopened.length) throw await reopenRefusal(policy.installationId, 'Reinstall requires active owner and explicit data disposition');
+  } else if (policy.state === 'deleted') {
+    // Removed with its data: a new app, of whoever installs it (startDeletedPolicyOverSql).
+    if (input.installed) throw new Error('Retained data requires a later authenticated adoption');
+    if (!input.actorId) throw new Error('Reinstall requires a signed-in administrator');
+    const { ctes, output } = startDeletedPolicyOverSql(
+      { installationId: policy.installationId, revision: Number(policy.revision) }, input.actorId, { mode, chosen: input.chosen });
+    const reopened = await lockedStatementRows<{ installation_id: string }>('youeye-admission-lifecycle', ctes, output);
+    if (!reopened.length) throw await reopenRefusal(policy.installationId, 'Reinstall requires an active administrator and explicit data disposition');
   } else if (policy.state !== 'ready' && !(input.installed && ['pending','quarantined'].includes(policy.state))
     && !(input.restoredIdentity && policy.state === 'pending')) {
-    throw new Error('Application ownership is quarantined');
+    throw policy.state === 'pending' ? refusal('AppLeftoversError', appLeftoversMessage(input.appId))
+      : refusal('SetAsideAppDataError', 'Application ownership is quarantined');
   }
   for (const route of input.routes) {
     const host = route.host.toLowerCase();
@@ -300,8 +324,8 @@ async function updateAdmissionPolicyUnderLifecycleHere(input: {
 /**
  * Install-time public access, called by the install that holds the app's lifecycle. `publicAccess` is the result the
  * install asks for (default true: open). The manifest default (`explicit: false`) applies only while no
- * administrator has decided this installation's access: neither changed its policy nor chose at an install, so a
- * reinstall never overrides an earlier decision; an explicit choice by the installing administrator always applies:
+ * administrator has decided this installation's access: neither changed its policy nor chose at an install (since the app was last installed new), so a
+ * reinstall over kept data never overrides an earlier decision; an explicit choice by the installing administrator always applies:
  * its "Only <site> users" switch on closes a policy a reinstall kept open. An explicit choice is recorded
  * even when the policy already matched it (a closed app installed closed), so a later reinstall that takes the
  * manifest default keeps it. Returns whether public access is now on.
@@ -320,7 +344,8 @@ async function applyInstallPublicAccessHere(input: {
       SELECT p.installation_id, p.public_access, p.revision FROM admission_policies p WHERE p.app_id = ${sql(input.appId)}
         AND p.state = 'ready' AND EXISTS (SELECT 1 FROM actor)
         ${input.explicit ? '' : `AND NOT EXISTS (SELECT 1 FROM admission_audit a
-          WHERE a.installation_id = p.installation_id AND (a.action = 'policy_changed'
+          WHERE a.installation_id = p.installation_id AND ${sinceBaselineSql('a', 'p.installation_id')}
+            AND (a.action = 'policy_changed'
             OR (a.action = 'public_access_at_install' AND a.details->>'source' = 'administrator')))`}
       FOR UPDATE
     ), changed AS (
@@ -342,19 +367,22 @@ async function applyInstallPublicAccessHere(input: {
 /**
  * SQL over the policy `p`: an "everyone" no administrator ever chose people for (closeGateForYouEyeSignIn's rule).
  * An install with YouEye sign-in that chose "everyone" (since 0.10.0 its baseline says `chosen`) counts as a choice.
+ * Only the app as it is installed now counts: a choice made before it was removed with its data does not.
  */
 const UNCHOSEN_EVERYONE = `(p.mode = 'all_users' AND p.user_ids = '[]'::jsonb
         AND p.group_ids = '[]'::jsonb AND NOT EXISTS (SELECT 1 FROM admission_audit i
-          WHERE i.installation_id = p.installation_id AND i.action = 'install_baseline' AND i.details->>'chosen' = 'true')
+          WHERE i.installation_id = p.installation_id AND ${sinceBaselineSql('i', 'p.installation_id')}
+            AND i.action = 'install_baseline' AND i.details->>'chosen' = 'true')
         AND NOT EXISTS (SELECT 1 FROM admission_audit a
-          WHERE a.installation_id = p.installation_id AND a.action = 'policy_changed'
+          WHERE a.installation_id = p.installation_id AND ${sinceBaselineSql('a', 'p.installation_id')}
+            AND a.action = 'policy_changed'
             AND (COALESCE(a.details->>'mode', 'all_users') <> 'all_users'
               OR COALESCE(a.details->'userIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)
               OR COALESCE(a.details->'groupIds', '[]'::jsonb) NOT IN ('[]'::jsonb, 'null'::jsonb)
               OR NOT EXISTS (SELECT 1 FROM admission_audit b WHERE b.installation_id = p.installation_id
-                AND b.action = 'install_baseline' AND b.details->>'mode' = 'all_users')
+                AND ${sinceBaselineSql('b', 'p.installation_id')} AND b.action = 'install_baseline' AND b.details->>'mode' = 'all_users')
               OR EXISTS (SELECT 1 FROM admission_audit c WHERE c.installation_id = p.installation_id
-                AND c.action = 'public_access_closed_youeye_sign_in' AND c.revision < a.revision
+                AND ${sinceBaselineSql('c', 'p.installation_id')} AND c.action = 'public_access_closed_youeye_sign_in' AND c.revision < a.revision
                 AND COALESCE(c.details->>'mode', 'all_users') <> 'all_users'))))`;
 
 /**
@@ -363,7 +391,7 @@ const UNCHOSEN_EVERYONE = `(p.mode = 'all_users' AND p.user_ids = '[]'::jsonb
  */
 /** SQL over the policy `p`: an install has reopened it since it was made (a reinstall over a kept policy). */
 const REINSTALLED = `EXISTS (SELECT 1 FROM admission_audit r WHERE r.installation_id = p.installation_id
-        AND r.action IN ('retained_data_adopted', 'empty_data_reinstalled'))`;
+        AND ${sinceBaselineSql('r', 'p.installation_id')} AND r.action IN ('retained_data_adopted', 'empty_data_reinstalled'))`;
 
 async function unchosenEveryoneHere(appId: string): Promise<boolean> {
   if (!isAppId(appId)) throw new Error('Invalid app');

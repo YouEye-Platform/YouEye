@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { AlertCircle, Loader2, X } from "lucide-react";
+import { AppIcon } from "@youeye/branding/app-icon";
 import {
   installRowView, nextInstallQueue,
   type InstallQueueSnapshot, type InstallRowLine, type InstallRowView,
@@ -82,11 +83,7 @@ export function InstallQueueRowView({ view, urls, variant, onDismiss }: {
           const dim = tile.state === "waiting" || tile.state === "running" || tile.state === "failed";
           const face = (
             <>
-              {tile.icon
-                // The Market's own picture as a data URL: nothing for next/image to fetch or optimise.
-                // eslint-disable-next-line @next/next/no-img-element
-                ? <img src={tile.icon} alt="" width={44} height={44} className={`size-11 rounded-xl bg-white object-contain p-0.5 ${dim ? "opacity-50 grayscale" : ""}`} />
-                : <span aria-hidden="true" className={`grid size-11 place-items-center rounded-xl border border-border bg-muted text-base font-semibold ${dim ? "opacity-50" : ""}`}>{tile.name.slice(0, 1).toUpperCase()}</span>}
+              <AppIcon id={tile.appId} icon={tile.icon} iconDark={tile.iconDark} category={tile.category} size={44} className={dim ? "opacity-50 grayscale" : ""} />
               <span className="w-full truncate text-xs">{tile.name}</span>
               <span data-tile-state={tile.state} className={`flex items-center gap-1 text-[11px] leading-none ${tile.state === "done" ? "font-medium text-primary" : tile.state === "failed" ? "text-destructive" : "text-muted-foreground"}`}>
                 {tile.state === "running" && <Loader2 aria-hidden="true" className="size-3 animate-spin motion-reduce:animate-none" />}

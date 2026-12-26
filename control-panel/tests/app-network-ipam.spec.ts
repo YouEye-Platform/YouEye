@@ -195,6 +195,28 @@ test('atomic store is mode 0600, never resets corrupt input, and serializes conc
   }
 });
 
+test('an unchanged store is checked once: every reader gets its own copy, and a change is seen at once', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'youeye-ipam-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const statePath = path.join(directory, 'networks', 'ipam.json');
+  await writeIpamStateAtomic(createEmptyIpamState(config), statePath);
+  const reserve = (appId: string) => mutateIpamState({ statePath, config },
+    (current) => reserveLease(current, { appId, operationId: `op-${appId}`, requiredAddresses: 4 }));
+  await reserve('one');
+  const first = await readIpamState({ statePath, config });
+  const parse = t.mock.method(JSON, 'parse');
+  const second = await readIpamState({ statePath, config });
+  assert.equal(parse.mock.callCount(), 0);
+  parse.mock.restore();
+  assert.deepEqual(second, first);
+  second.leases.length = 0;
+  assert.equal((await readIpamState({ statePath, config })).leases.length, 1, 'a reader that changes its copy changes no other');
+  // Other pools are checked against the same text, and a new text is read.
+  await assert.rejects(readIpamState({ statePath, config: { ...config, pools: ['10.77.0.0/16'] } }), /strand live lease one/);
+  await reserve('two');
+  assert.deepEqual((await readIpamState({ statePath, config })).leases.map((lease) => lease.appId).sort(), ['one', 'two']);
+});
+
 test('per-app operation lock rejects the second concurrent mutation and allows safe reuse', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'youeye-app-lock-'));
   try {

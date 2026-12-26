@@ -126,3 +126,111 @@ func TestBoxScreenFirstStartKeepsItsWords(t *testing.T) {
 		t.Errorf("installing: %q, %q", snapshot.NetworkPhase, heading)
 	}
 }
+
+// (5) Until setup is finished the page helps to go on with it; only a plain
+// false in the settings says so.
+func TestBoxScreenUntilSetupIsFinished(t *testing.T) {
+	box := newScreenBox(t)
+	box.write("first-deploy/complete", "")
+	box.write("bootstrap/network-status.json", `{"schema":"youeye.bootstrap-network.v1","phase":"ready"}`)
+	box.address = "192.168.1.24"
+	const named = "domain: box.example.test\nsite_name: The Millers\n"
+	for _, value := range []string{"false", "False", "false # until the last step"} {
+		box.write("youeye.yaml", named+"setup_completed: "+value+"\n")
+		snapshot, heading, text := box.page()
+		if consoleReady(snapshot) || heading != "http://youeye.local" || !strings.Contains(text, "Setup is not finished") || strings.Contains(text, "https://box.example.test") {
+			t.Errorf("setup_completed: %s: %q in\n%s", value, heading, text)
+		}
+	}
+	for _, value := range []string{"true", `"false"`, "0", "no", "", "[false]", "{a: false}"} {
+		box.write("youeye.yaml", named+"setup_completed: "+value+"\n")
+		box.everyday("setup_completed: " + value)
+	}
+	box.write("youeye.yaml", named)
+	box.everyday("no setup_completed")
+	for name, change := range map[string]func(){
+		"a damaged file": func() { box.write("youeye.yaml", "setup_completed: false\nsubdomains: [1") },
+		"a missing file": func() {
+			if err := os.Remove(filepath.Join(box.root, "youeye.yaml")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		change()
+		if snapshot, heading, text := box.page(); !consoleReady(snapshot) || heading != "" || !strings.Contains(text, "YouEye") {
+			t.Errorf("%s: %q in\n%s", name, heading, text)
+		}
+	}
+}
+
+// (6) What the last network check found doesn't end the eye while the box may
+// still be getting its address.
+func TestBoxScreenKeepsTheEyeAfterAnOldFailedNetworkCheck(t *testing.T) {
+	box := newScreenBox(t)
+	box.write("first-deploy/complete", "")
+	box.write("bootstrap/network-status.json", networkFailed)
+	screen := startBoxScreen(t)
+	// read takes readings, two seconds apart, and never allows the page.
+	read := func(duration time.Duration) {
+		t.Helper()
+		for end := screen.clock.now.Add(duration); screen.clock.now.Before(end); {
+			screen.state(readApplianceConsoleSnapshot())
+			if heading := screen.screen.compose(screen.clock.now).Heading; heading != "" {
+				t.Fatalf("after %v: %q", screen.clock.now.Sub(screen.screen.started), heading)
+			}
+			screen.pass(2 * time.Second)
+		}
+	}
+	read(4 * time.Second)
+	if screen.showsMain() {
+		t.Fatal("an old failed check ended the eye")
+	}
+	box.address = "192.168.1.24"
+	read(20 * time.Second)
+	if screen.showsMain() {
+		t.Fatal("the eye runs until the dashboard answers")
+	}
+	screen.screen.answer(true)
+	screen.tick()
+	if page := screen.screen.compose(screen.clock.now); !screen.showsMain() || page.Heading != "" || page.Address != "https://box.example.test" {
+		t.Fatalf("the main page: %+v", page)
+	}
+	// Once it had an address, losing it counts at once.
+	box.address = ""
+	screen.state(readApplianceConsoleSnapshot())
+	if heading := screen.screen.compose(screen.clock.now).Heading; heading != "The network needs attention" {
+		t.Fatalf("the cable was pulled: %q", heading)
+	}
+
+	// No address for a minute: the page comes, and nothing else before it.
+	screen = startBoxScreen(t)
+	read(58 * time.Second)
+	if screen.showsMain() {
+		t.Fatal("under a minute without an address")
+	}
+	screen.clock.now = screen.screen.started.Add(boxScreenNoAddress)
+	screen.tick()
+	if heading := screen.screen.page.Heading; !screen.showsMain() || heading != "The network needs attention" {
+		t.Fatalf("a minute without an address: %q", heading)
+	}
+	screen.state(readApplianceConsoleSnapshot())
+	if heading := screen.screen.compose(screen.clock.now).Heading; heading != "The network needs attention" {
+		t.Fatalf("the next reading: %q", heading)
+	}
+
+	// A box in setup, and a change that waits for Keep, say it at once.
+	for name, change := range map[string]func(*applianceConsoleSnapshot){
+		"installing":     func(s *applianceConsoleSnapshot) { s.Complete = false },
+		"in setup":       func(s *applianceConsoleSnapshot) { s.SetupUnfinished = true },
+		"not claimed":    func(s *applianceConsoleSnapshot) { s.ConsoleUnclaimed = true },
+		"change waiting": func(s *applianceConsoleSnapshot) { s.NetworkChangeKeepBy = screen.clock.now.Add(time.Minute) },
+	} {
+		snapshot := readApplianceConsoleSnapshot()
+		change(&snapshot)
+		screen := startBoxScreen(t)
+		screen.state(snapshot)
+		if heading := screen.screen.compose(screen.clock.now).Heading; !screen.showsMain() || heading != "The network needs attention" {
+			t.Errorf("%s: %q", name, heading)
+		}
+	}
+}

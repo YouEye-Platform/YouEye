@@ -657,9 +657,8 @@ func (r NativeCoreRuntime) authorizeRecovery(ctx context.Context, j CoreJournal)
 	return nil
 }
 
-// coreFenceAttempts: how often the recovery fence is tried in its one child before it gives up. A fence that ends
-// uncertain is never run again (RunAction refuses a replay), and the box then stays closed with its Control Panel
-// stopped. A native command that failed (a container still starting when it was stopped) or Incus still busy is
+// coreFenceAttempts: how often the recovery fence is tried in its one child before it gives up. Until recover or
+// the watchdog runs a fence that gave up again, the box stays closed with its Control Panel stopped. A native command that failed (a container still starting when it was stopped) or Incus still busy is
 // tried again after Incus settled; the last try stops by force a writer that does not stop by itself. If even that
 // try cannot stop a writer of a checkpoint that never activated, the fence passes with it left as it is
 // (coreFenceLeftOpenEvidence): the recovery then aborts the checkpoint without a restore, starts what the

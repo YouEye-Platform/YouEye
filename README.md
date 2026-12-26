@@ -163,7 +163,7 @@ devices that use the box. More in [architecture](docs/architecture.md).
 | `contracts/` | Documents two parts exchange, with fixtures both sides test |
 | `docs/` | The documentation |
 
-Go uses toolchain go1.27.5 (Go fetches it when yours is older); Node is exactly 26.15.1 and pnpm exactly 12.30.1.
+Go uses toolchain go1.27.5 (Go fetches it when yours is older); Node is exactly 26.15.1 and pnpm exactly 12.31.0.
 
 ```bash
 pnpm install --frozen-lockfile        # from the repository root

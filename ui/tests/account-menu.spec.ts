@@ -40,13 +40,10 @@ test('the phone sheet is the shared account sheet with the notifications and Edi
   assert.match(src, /<AccountLocaleProvider locale=\{locale\}>/);
 });
 
-test("Show me around follows settings for dashboard people on both surfaces", () => {
+test("the account menu holds no Show me around: it is on a new person's home and in Settings, Profile", () => {
   for (const surface of ["sheet", "panel"] as const) {
-    for (const baseUrl of ["", "https://box.example.test/"]) {
-      const items = accountItems({ surface, baseUrl, appSettings: { name: "Notes", href: "/notes" } });
-      assert.deepEqual(items[items.findIndex(item => item.key === "app-settings") + 1],
-        { key: "walkthrough", kind: "link", href: baseUrl.replace(/\/$/, "") + "/?walkthrough=1" });
-      assert.equal(accountItems({ surface, baseUrl, hasUserContext: false }).length, 2);
-    }
+    const items = accountItems({ surface, baseUrl: "https://box.example.test/", appSettings: { name: "Notes", href: "/notes" } });
+    assert.doesNotMatch(JSON.stringify(items), /walkthrough/);
+    assert.equal(accountItems({ surface, hasUserContext: false }).length, 2);
   }
 });

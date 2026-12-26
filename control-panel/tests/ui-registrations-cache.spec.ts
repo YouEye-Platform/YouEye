@@ -97,7 +97,7 @@ test('every registration write of the Control Panel forgets the kept list once i
   }
   const restore = read('src/lib/backup/postgres.ts');
   const replace = restore.slice(restore.indexOf('export async function replacePlatformDatabase'), restore.indexOf('export async function replaceIdentityDatabase'));
-  assert.match(replace, /if \(database === 'youeye_ui'\) forgetUIRegistrations\(\);/, 'a restored dashboard database is read again');
+  assert.match(replace, /if \(database === 'youeye_ui'\) \{\s*forgetUIRegistrations\(\);/, 'a restored dashboard database is read again');
 });
 
 test('the reconciler keys the list on the starts of youeye-ui and youeye-postgres, and repairs only with a list read in the pass', () => {

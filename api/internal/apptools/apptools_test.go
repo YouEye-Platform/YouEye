@@ -572,6 +572,96 @@ func TestIdentityCatalog(t *testing.T) {
 	}
 }
 
+func TestIdentityCatalogSaysWhatWasKeptBack(t *testing.T) {
+	op := &fakeOperator{answer: `{"apps":[{"id":"immich","name":"Immich","access":"read"},{"id":"paperless","name":"Paperless","access":"change"}],"others":[{"id":"memos","name":"Memos"}]}`}
+	c := IdentityCatalog{Identity: op, Resource: func(context.Context) (string, error) { return "https://box.example/mcp", nil }}
+	caller := person("p", "p", map[string]string{"immich": auth.AppRead, "paperless": auth.AppRead})
+	got, err := c.Access(context.Background(), caller)
+	if err != nil || !got.OthersKnown || len(got.Others) != 1 || got.Others[0].Name != "Memos" || len(got.Given) != 2 ||
+		got.Given[1].Access != auth.AppRead {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if args, _ := json.Marshal(op.args); string(args) != `[{"credential":"cred-p","others":true,"resource":"https://box.example/mcp"}]` {
+		t.Fatalf("args %s", args)
+	}
+	apps, err := c.Apps(context.Background(), caller, Query{App: "memos", Others: true})
+	if err != nil || len(apps) != 3 || apps[2].ID != "memos" || apps[2].Access != "" {
+		t.Fatalf("%+v %v", apps, err)
+	}
+	// Not told (no apps:read, or a YouEye ID that does not know the question): not known, rather than none.
+	op.answer = `{"apps":[]}`
+	if got, err := c.Access(context.Background(), caller); err != nil || got.OthersKnown {
+		t.Fatalf("%+v %v", got, err)
+	}
+	op.answer = `null`
+	if _, err := c.Access(context.Background(), caller); !errors.Is(err, auth.ErrInvalid) {
+		t.Fatalf("a credential that ended: %v", err)
+	}
+}
+
+func TestACallThePersonDidNotAllowSaysWhereToAllowIt(t *testing.T) {
+	kept := immich("http://127.0.0.1:1")
+	kept.Access = ""
+	docs := paperless("http://127.0.0.1:1")
+	docs.Access = auth.AppChange
+	docs.Tools = append(docs.Tools, ToolSpec{Name: "add_tag", Description: "Add a tag.", Access: auth.AppChange, Method: "POST", Path: "/api/tags/",
+		Input: map[string]Input{"name": {Type: "string", In: "body", Description: "Tag."}}})
+	change := "paperless__add_tag"
+	catalog := &fakeCatalog{apps: []App{kept, docs}}
+	s, _ := newSource(t, catalog)
+	server := &mcp.Server{Name: "t", Version: "1"}
+	server.Add(s)
+	call := func(caller *auth.Caller, name string) (string, mcp.Activity) {
+		t.Helper()
+		var lines []mcp.Activity
+		answer := server.Handle(context.Background(), &mcp.Call{Caller: caller, Audit: func(_ context.Context, a mcp.Activity) { lines = append(lines, a) }},
+			[]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+name+`","arguments":{}}}`))
+		raw, _ := json.Marshal(answer)
+		if len(lines) != 1 {
+			t.Fatalf("%d activity lines", len(lines))
+		}
+		return string(raw), lines[0]
+	}
+	agent := person("p", "p", map[string]string{"paperless": auth.AppRead})
+	agent.Kind, agent.Scopes = auth.KindAgent, []string{auth.ScopeAppsRead}
+
+	// An app the person kept back.
+	text, line := call(agent, "immich__search_photos")
+	if !strings.Contains(text, "has not allowed you to use Immich") || !strings.Contains(text, "Settings → Keys and access → AI agents") || !strings.Contains(text, `"isError":true`) ||
+		line.Outcome != mcp.OutcomeRefused || line.App != "immich" || line.Detail != "not allowed to use Immich" {
+		t.Fatalf("%s %+v", text, line)
+	}
+	if q := catalog.queries[len(catalog.queries)-1]; q.App != "immich" || !q.Others {
+		t.Fatalf("query %+v", q)
+	}
+	// So too for one that may use no app at all; a personal key hears of Personal keys.
+	key := person("p", "p", nil)
+	key.Kind, key.Scopes = auth.KindKey, []string{auth.ScopeAppsRead}
+	if text, _ = call(key, "immich__search_photos"); !strings.Contains(text, "Personal keys") {
+		t.Fatal(text)
+	}
+	// A tool that changes things, in an app it may only read.
+	if text, line = call(agent, change); !strings.Contains(text, "lets you only read in Paperless") || line.Outcome != mcp.OutcomeRefused || line.App != "paperless" || line.Action != auth.AppChange {
+		t.Fatalf("%s %+v", text, line)
+	}
+	// Neither is ever in the list.
+	if tools := listTools(t, s, agent); tools[change].Name != "" || tools["immich__search_photos"].Name != "" || len(tools) == 0 {
+		t.Fatalf("listed: %v", tools)
+	}
+	// An app that is none of the person's, and a tool an allowed app does not have, stay unknown.
+	for _, name := range []string{"jellyfin__play", "paperless__no_such_tool"} {
+		if text, line = call(agent, name); !strings.Contains(text, "unknown tool "+name) || line.Outcome != mcp.OutcomeRefused {
+			t.Fatalf("%s %+v", text, line)
+		}
+	}
+	// An agent that may not see the person's apps does not learn of this one, and YouEye ID is not asked.
+	agent.Scopes = nil
+	asked := catalog.count()
+	if text, line = call(agent, "immich__search_photos"); !strings.Contains(text, "unknown tool") || strings.Contains(text, "Immich") || line.Outcome != mcp.OutcomeRefused || catalog.count() != asked {
+		t.Fatalf("%s %+v", text, line)
+	}
+}
+
 func TestVaultChecks(t *testing.T) {
 	dir := t.TempDir()
 	v := Vault{Dir: dir}

@@ -12,12 +12,17 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
+import { SetupNamesCheck, useNamesCheck } from '@/components/setup/SetupNamesCheck';
 import { TLD_OPTIONS } from '@/lib/wordart-presets';
 import { isReservedSetupDomain } from '@/lib/auth/setup-names';
 import { useTranslations } from 'next-intl';
 import { acceptRegistrationProof, runNamesEnrollment } from '@/lib/youeye-names/popup';
+import { askBox } from '@/lib/setup/ask-box';
 import { copyText as copyToClipboard } from '@/lib/copy-text';
 import { useLatestRef } from "@/lib/use-latest-ref";
+
+/** What asks the YouEye Names service through this server: the service's own limits, its retries included. */
+const NAMES_ANSWER_MS = 60_000;
 
 export type TlsChoice = 'youeye-names' | 'byo-provider' | 'letsencrypt' | 'selfsigned' | 'upload';
 
@@ -80,8 +85,8 @@ interface DomainReuseSummary {
 }
 
 interface Props {
+  /** The server's name so far (its title comes after this page): what a home address is made from. */
   siteName: string;
-  setSiteName: (v: string) => void;
   domainSlug: string;
   setDomainSlug: (v: string) => void;
   tld: string;
@@ -103,22 +108,41 @@ interface Props {
   setYenFqdn: (v: string) => void;
   yenTermsVersion: string;
   setYenTermsVersion: (v: string) => void;
-  yenCtAccepted: boolean;
-  setYenCtAccepted: (v: boolean) => void;
-  setYenReusing?: (v: boolean) => void;
   /** A name this server already claimed during setup: continue without a new check. */
+  yenLeaseHeld: boolean;
   setYenLeaseHeld?: (v: boolean) => void;
-  setYenVerifiedSetup?: (v: boolean) => void;
   byoDomain: string;
   setByoDomain: (v: string) => void;
   byoProviderToken: string;
   setByoProviderToken: (v: string) => void;
+  /** The checked name is being claimed (the YouEye Names job is starting). */
+  claiming?: boolean;
+  /** The claim ended here, on this page: the name on it is new, not one from an earlier visit. */
+  justClaimed?: boolean;
+  /** The server does not answer while the claim is followed; the page goes on by itself. */
+  serverAway?: boolean;
+  /** Why the last claim failed: said here, where a new one starts. */
+  claimError?: string;
+  onClaimErrorSeen?: () => void;
+  /** A claim is still under way (another browser, or before a refresh): the page follows it. */
+  onClaiming?: (name: { name: string; fqdn: string }) => void;
+  /** The check was passed: claim the name. */
+  onVerified: (proof: string, kind?: 'verified_setup') => void;
   onNext: () => void;
   onBack: () => void;
 }
 
 function slugify(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
+}
+
+/** Latin letters that are no plain letter with a mark. */
+const PLAIN_LETTERS: Record<string, string> = { ß: 'ss', æ: 'ae', œ: 'oe', ø: 'o', ł: 'l', đ: 'd', ð: 'd', þ: 'th', ı: 'i' };
+
+/** An address from the server's name: "The Riveras" → "the-riveras". Empty for a name without Latin letters. */
+function addressFrom(name: string): string {
+  const plain = Array.from(name.toLowerCase().normalize('NFD').replace(/\p{M}/gu, ''), (letter) => PLAIN_LETTERS[letter] ?? letter);
+  return slugify(plain.join('').trim().replace(/\s+/g, '-'));
 }
 
 function isLocalDomain(tld: string): boolean {
@@ -149,7 +173,7 @@ function isLocalHostname(hostname: string): boolean {
 
 
 export default function SetupServerName({
-  siteName, setSiteName,
+  siteName,
   domainSlug, setDomainSlug,
   tld, setTld,
   customTld, setCustomTld,
@@ -160,12 +184,17 @@ export default function SetupServerName({
   yenName, setYenName,
   yenFqdn, setYenFqdn,
   yenTermsVersion, setYenTermsVersion,
-  yenCtAccepted, setYenCtAccepted,
-  setYenReusing,
+  yenLeaseHeld,
   setYenLeaseHeld,
-  setYenVerifiedSetup,
   byoDomain, setByoDomain,
   byoProviderToken, setByoProviderToken,
+  claiming = false,
+  justClaimed = false,
+  serverAway = false,
+  claimError = '',
+  onClaimErrorSeen,
+  onClaiming,
+  onVerified,
   onNext, onBack,
 }: Props) {
   const locale = useLocale();
@@ -193,6 +222,7 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
 
   const t = useTranslations('setup');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showNotice, setShowNotice] = useState(false);
   const [slugEdited, setSlugEdited] = useState(false);
   const isCustomTld = tld === '__custom__';
 
@@ -200,11 +230,25 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
   const [yenOptions, setYenOptions] = useState<NamePreview[]>([]);
   const [yenIndex, setYenIndex] = useState(0);
   const [yenLoading, setYenLoading] = useState(false);
+  // The human check that registers this installation runs (an older Names service); else only names load.
+  const [yenChecking, setYenChecking] = useState(false);
+  // Why the last claim failed, when no page was there to say it.
+  const [lastClaimError, setLastClaimError] = useState('');
+  const onClaimingRef = useLatestRef(onClaiming);
+  const claimingRef = useLatestRef(claiming);
+  // The service checks in a frame of this page (an older one in a window of its own).
+  const [yenVerifiedSetup, setYenVerifiedSetup] = useState(false);
   const [yenError, setYenError] = useState('');
   const currentYen = yenOptions[yenIndex];
   const [yenDisclosure, setYenDisclosure] = useState<NamesDisclosure | null>(null);
+  // Kept apart from yenError: another name doesn't bring the notice, only asking for it again does.
+  const [noticeError, setNoticeError] = useState('');
   const [yenReadiness, setYenReadiness] = useState<NamesReadinessView | null>(null);
   const [yenRegistered, setYenRegistered] = useState(false);
+  // Counts "Try again": the service is asked once more.
+  const [serviceAsked, setServiceAsked] = useState(0);
+  // The server said whether it holds a name already: only then new ones are asked for.
+  const [namesKnown, setNamesKnown] = useState(false);
   const previewRequest = useRef<AbortController | null>(null);
   const enrollment = useRef<AbortController | null>(null);
   useEffect(() => () => {enrollment.current?.abort();previewRequest.current?.abort();}, []);
@@ -212,7 +256,8 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
   // Reuse: a bundle staged before setup (youeye names import) locks the address.
   const [reusing, setReusing] = useState(false);
   // A name already claimed during this setup: continue with it, or release it.
-  const [lease, setLease] = useState<{ name: string; fqdn: string } | null>(null);
+  const lease = yenLeaseHeld && yenFqdn ? { name: yenName, fqdn: yenFqdn } : null;
+  const heldAtFirst = useRef(yenLeaseHeld);
   const [confirmingRelease, setConfirmingRelease] = useState(false);
   const [releasing, setReleasing] = useState(false);
   const [releaseError, setReleaseError] = useState('');
@@ -231,18 +276,17 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
   const [providerZone, setProviderZone] = useState('');
   const [domainReuse, setDomainReuse] = useState<DomainReuseSummary | null>(null);
 
-  // Auto-fill the own-domain slug. The title is designed after this step, so the suggestion is the YouEye Names
-  // name shown above (unique on the LAN) when there is one, else the default title. A saved address is kept.
+  // The home address follows the server's name (the title, designed after this page) until it is typed. A saved
+  // address is kept.
   const autoSlug = useRef<string | null>(null);
-  const suggestedName = currentYen?.name;
   useEffect(() => {
     if (slugEdited) return;
-    if (autoSlug.current === null && domainSlug) { setSlugEdited(true); return; }
-    const next = slugify(suggestedName || siteName) || 'youeye';
+    const next = addressFrom(siteName) || 'youeye';
+    if (autoSlug.current === null && domainSlug && domainSlug !== next) { setSlugEdited(true); return; }
     autoSlug.current = next;
     setDomainSlug(next);
   // eslint-disable-next-line react-hooks/exhaustive-deps -- domainSlug is read once, to keep a saved address
-  }, [suggestedName, siteName, slugEdited, setDomainSlug]);
+  }, [siteName, slugEdited, setDomainSlug]);
 
   // The identity provider name stays empty unless typed: setup names it
   // after the title, which the owner designs after this step.
@@ -253,7 +297,7 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
     setYenLoading(true);
     setYenError('');
     try {
-      const csrfRes = await fetch('/api/auth/csrf',{signal:request.signal});
+      const csrfRes = await askBox('/api/auth/csrf',{signal:request.signal});
       const { csrfToken } = await csrfRes.json();
       const res = await fetch('/api/tls/youeye-names/preview', {
         method: 'POST',
@@ -264,7 +308,7 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
       const data = await res.json();
       if(request.signal.aborted)return;
       if (!res.ok) throw new Error(data.error || t('yenError'));
-      setYenVerifiedSetup?.(data.verificationMode==='verified_setup');
+      setYenVerifiedSetup(data.verificationMode==='verified_setup');
       const opts: NamePreview[] = (data.previews || []).filter((p: NamePreview) => p.available);
       if (!opts.length) throw new Error(t('yenError'));
       setYenOptions(opts);
@@ -279,7 +323,7 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
     } finally {
       if(previewRequest.current===request) {previewRequest.current=null;if(!request.signal.aborted)setYenLoading(false);}
     }
-  }, [t,setYenVerifiedSetup]);
+  }, [t]);
 
   const startNamesEnrollment = useCallback(async () => {
     if (enrollment.current) return;
@@ -292,6 +336,7 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
       return;
     }
     setYenLoading(true);
+    setYenChecking(true);
     setYenError('');
     const controller = new AbortController();
     enrollment.current = controller;
@@ -299,18 +344,21 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
       await runNamesEnrollment('install_register', { signal: controller.signal, accept: acceptRegistrationProof });
       if (controller.signal.aborted) return;
       setYenRegistered(true);
+      setYenChecking(false);
       await fetchPreviews();
     } catch (error) {
       setYenError(error instanceof Error ? error.message : translateInterface("m2793272b8f41"));
     } finally {
       enrollment.current = null;
+      setYenChecking(false);
       setYenLoading(false);
     }
   }, [fetchPreviews, yenReadiness, translateInterface]);
 
   useEffect(() => {
     let active = true;
-    fetch('/api/tls/youeye-names/readiness', { cache: 'no-store' })
+    setYenReadiness(null);
+    askBox('/api/tls/youeye-names/readiness', {}, NAMES_ANSWER_MS)
       .then(async (response) => {
         const body = await response.json().catch(() => ({})) as NamesReadinessView;
         if (!active) return;
@@ -320,11 +368,12 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
         if (active) setYenReadiness({ reachable: false, error: interfaceTranslationRef.current("m8ef6e612a6a6") });
       });
     return () => { active = false; };
-  }, [interfaceTranslationRef]);
+  }, [interfaceTranslationRef, serviceAsked]);
 
   useEffect(() => {
     let active = true;
-    fetch('/api/tls/youeye-names/disclosure', { cache: 'no-store' })
+    askBox('/api/tls/youeye-names/disclosure', {}, NAMES_ANSWER_MS)
+      .catch(() => { throw new Error(interfaceTranslationRef.current("mbf60fae31c6f")); })
       .then(async (response) => {
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || interfaceTranslationRef.current("mbf60fae31c6f"));
@@ -336,34 +385,44 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
         setYenTermsVersion(data.terms.version);
       })
       .catch((error) => {
-        if (active) setYenError(error instanceof Error ? error.message : interfaceTranslationRef.current("mbf60fae31c6f"));
+        if (active) setNoticeError(error instanceof Error ? error.message : interfaceTranslationRef.current("mbf60fae31c6f"));
       });
     return () => { active = false; };
-  }, [interfaceTranslationRef, setYenTermsVersion]);
+  }, [interfaceTranslationRef, setYenTermsVersion, serviceAsked]);
 
   // Check once for a staged reuse bundle (youeye names import).
   useEffect(() => {
     let active = true;
-    fetch('/api/tls/youeye-names/reuse')
+    askBox('/api/tls/youeye-names/reuse')
       .then((r) => r.json())
       .then((d) => {
         if (!active) return;
+        if (!d?.lease && d?.starting?.name && d.starting.fqdn && onClaimingRef.current) {
+          if (!claimingRef.current) onClaimingRef.current({ name: d.starting.name, fqdn: d.starting.fqdn });
+          return;
+        }
+        if (!d?.lease && typeof d?.startError === 'string') setLastClaimError(d.startError);
+        // Given back elsewhere meanwhile (another browser).
+        if (d?.lease === null && heldAtFirst.current && !claimingRef.current) {
+          setYenLeaseHeld?.(false);
+          setYenName('');
+          setYenFqdn('');
+        }
         if (d?.lease?.name && d.lease.fqdn) {
-          setLease({ name: d.lease.name, fqdn: d.lease.fqdn });
           setYenLeaseHeld?.(true);
           setYenName(d.lease.name);
           setYenFqdn(d.lease.fqdn);
           setTlsChoice('youeye-names');
         } else if (d?.reuse && d.name && d.fqdn) {
           setReusing(true);
-          setYenReusing?.(true);
           setYenName(d.name);
           setYenFqdn(d.fqdn);
         }
       })
       .catch(() => {})
+      .finally(() => { if (active) setNamesKnown(true); });
     return () => { active = false; };
-  }, [setYenFqdn, setYenName, setYenReusing, setYenLeaseHeld, setTlsChoice]);
+  }, [onClaimingRef, claimingRef, setYenFqdn, setYenName, setYenLeaseHeld, setTlsChoice]);
 
   // "Choose a different name": release the claimed name, then the normal preview, check and claim.
   const releaseLease = async () => {
@@ -371,16 +430,19 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
     setReleasing(true);
     setReleaseError('');
     try {
-      const csrfRes = await fetch('/api/auth/csrf');
+      const csrfRes = await askBox('/api/auth/csrf');
       const { csrfToken } = await csrfRes.json();
-      const res = await fetch('/api/tls/youeye-names/release', {
+      const res = await askBox('/api/tls/youeye-names/release', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
         body: JSON.stringify({ confirmation: lease.fqdn }),
-      });
-      if (!res.ok) throw new Error(t('namesLease.releaseFailed'));
-      setLease(null);
+      }, NAMES_ANSWER_MS).catch(() => null);
+      // No answer, or nothing left to release: an earlier try may have gone through. The server says whether it holds one.
+      const released = res && res.status !== 409 ? res.ok
+        : await askBox('/api/tls/youeye-names/reuse').then(async (r) => r.ok && (await r.json()).lease === null);
+      if (!released) throw new Error(t('namesLease.releaseFailed'));
       setConfirmingRelease(false);
+      setYenOptions([]);
       setYenLeaseHeld?.(false);
       setYenName('');
       setYenFqdn('');
@@ -417,9 +479,57 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
     }
   }, [currentYen, setYenFqdn, setYenName]);
 
+  const verifiesHere = yenReadiness?.service?.capabilities?.includes('verified-setup-v1') === true;
   const refreshYen = () => {
-    if (yenRegistered || yenReadiness?.service?.capabilities?.includes('verified-setup-v1')) void fetchPreviews();
+    if (yenRegistered || verifiesHere) void fetchPreviews();
     else void startNamesEnrollment();
+  };
+  /** The next of the names the service gave, then new ones. */
+  const box = useRef<HTMLDivElement | null>(null);
+  const showAnother = () => {
+    setLastClaimError('');
+    onClaimErrorSeen?.();
+    setYenError('');
+    if (yenIndex + 1 < yenOptions.length) setYenIndex(yenIndex + 1);
+    else refreshYen();
+  };
+  const askAgain = () => { setYenError(''); setNoticeError(''); setServiceAsked((times) => times + 1); box.current?.focus(); };
+
+  const onYouEyeNames = tlsChoice === 'youeye-names';
+  // No new name can be had: no internet, or the service gives none out for now.
+  const unavailable = yenReadiness !== null && (!yenReadiness.reachable || yenReadiness.readiness?.installation.canProceedNow !== true);
+  // The page shows a name by itself. An older service registers this server first, which takes a press.
+  const wantsNames = onYouEyeNames && namesKnown && !lease && !reusing && !claiming && verifiesHere && !unavailable &&
+    yenOptions.length === 0 && !yenLoading && !yenError;
+  useEffect(() => { if (wantsNames) void fetchPreviews(); }, [wantsNames, fetchPreviews]);
+
+  const check = useNamesCheck({ name: yenName, fqdn: yenFqdn, verified: yenVerifiedSetup, claiming, onVerified });
+  const checking = check.state !== 'idle';
+  // The line under the address says what happens; the pressed button is gone by then, so the focus moves here.
+  const progressLine = useRef<HTMLDivElement | null>(null);
+  const getButton = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => { if (claiming) progressLine.current?.focus(); }, [claiming]);
+  const getAddress = () => {
+    setLastClaimError('');
+    onClaimErrorSeen?.();
+    void check.start();
+    requestAnimationFrame(() => progressLine.current?.focus());
+  };
+  // What was pressed can go away with it (another way to get an address, a name given back). The focus then goes to the
+  // address, or to the page's heading, not back to the start.
+  const page = useRef<HTMLDivElement | null>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!focused.current || focused.current.isConnected) return;
+    focused.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const heading = page.current?.querySelector('h1');
+    if (heading) heading.tabIndex = -1;
+    (box.current ?? heading)?.focus({ preventScroll: true });
+  });
+  const closeCheck = () => {
+    check.stop();
+    requestAnimationFrame(() => getButton.current?.focus());
   };
 
   const effectiveTld = isCustomTld ? (customTld.startsWith('.') ? customTld : `.${customTld}`) : tld;
@@ -443,11 +553,11 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
   // youeye.local / youeye-<N>.local is the box's setup address, never its domain.
   const reservedDomain = tlsChoice === 'byo-provider' ? isReservedSetupDomain(providerDomain) : isReservedSetupDomain(ownDomain);
 
-  const canProceed = siteName.trim().length > 0 && (tlsChoice === 'youeye-names' || !reservedDomain) && (
+  const canProceed = (tlsChoice === 'youeye-names' || !reservedDomain) && (
     tlsChoice === 'youeye-names'
       ? (reusing || lease
           ? !!yenName && !!yenFqdn
-          : !!currentYen && !!yenDisclosure && !!yenTermsVersion && yenCtAccepted &&
+          : !!currentYen && !!yenDisclosure && !!yenTermsVersion && !yenLoading &&
             yenReadiness?.readiness?.installation.canProceedNow === true)
       : tlsChoice === 'byo-provider'
         ? providerDomain.length > 0 && (usingStagedDomainToken || byoProviderToken.trim().length > 0)
@@ -622,177 +732,166 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
     onNext();
   };
 
-  const onYouEyeNames = tlsChoice === 'youeye-names';
+  const advancedSettings = (
+    <div>
+      <button type="button" aria-expanded={showAdvanced} onClick={() => setShowAdvanced(!showAdvanced)} className="first-run-link text-sm text-muted-foreground hover:text-foreground">
+        {t('advancedSettings')}
+        {showAdvanced ? <ChevronUp aria-hidden="true" className="h-4 w-4" /> : <ChevronDown aria-hidden="true" className="h-4 w-4" />}
+      </button>
+      {showAdvanced && (
+        <div className="first-run-box mt-2 space-y-5 p-4">
+          <fieldset className="space-y-3">
+            <legend className="mb-3 text-sm font-medium">{t('subdomains')}</legend>
+            {[
+              { key: 'control', label: t('controlPanel'), placeholder: 'control' },
+              { key: 'identity', label: t('identityProvider'), placeholder: 'id' },
+              { key: 'dns', label: t('dnsPanel'), placeholder: 'dns' },
+            ].map(({ key, label, placeholder }) => {
+              const suffix = `.${onYouEyeNames ? (yenFqdn || 'name') : `${domainSlug}${effectiveTld}`}`;
+              return (
+                <div key={key} className="grid gap-1.5 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-center sm:gap-3">
+                  <label htmlFor={`subdomain-${key}`} className="text-sm text-muted-foreground">{label}</label>
+                  <div className="flex min-w-0 items-stretch">
+                    <Input
+                      id={`subdomain-${key}`}
+                      value={subdomains[key] || ''}
+                      onChange={e => setSubdomains({ ...subdomains, [key]: e.target.value })}
+                      placeholder={placeholder}
+                      className="min-w-0 flex-1 rounded-r-none border-r-0 font-mono text-sm"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                    />
+                    <span className="flex max-w-[55%] items-center truncate rounded-r-md border bg-muted px-2 font-mono text-xs text-muted-foreground" title={suffix}>
+                      {suffix}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </fieldset>
+          <div className="first-run-field">
+            <Label htmlFor="identityName">{t('identityProviderName')}</Label>
+            <Input id="identityName" value={identityName} onChange={e => setIdentityName(e.target.value)} placeholder={`${siteName || 'YouEye'} ID`} />
+            <p className="first-run-hint">{t('identityNameHelper')}</p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const status = (words: string) => (
+    <p role="status" className="first-run-status"><Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" />{words}</p>
+  );
+  const address = (fqdn: string) => {
+    const dot = fqdn.indexOf('.');
+    return <p className="setup-address-name" aria-live="polite" aria-atomic="true"><span>{fqdn.slice(0, dot)}</span><wbr />{fqdn.slice(dot)}</p>;
+  };
+  const failure = claimError || lastClaimError || (yenOptions.length > 0 ? yenError || noticeError : '');
+  /** What the address box says: one thing at a time. */
+  const addressBox = lease ? (
+    <>
+      {address(lease.fqdn)}
+      <div ref={progressLine} tabIndex={-1} className="setup-address-under">
+        <p role="status" className="setup-address-yours">
+          <Check aria-hidden="true" />{justClaimed ? t('address.yours') : t('namesLease.title')}
+        </p>
+        {justClaimed ? null : confirmingRelease ? (
+          <div className="space-y-3">
+            <p>{t('namesLease.changeConfirm', { fqdn: lease.fqdn })}</p>
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button type="button" variant="outline" onClick={() => setConfirmingRelease(false)} disabled={releasing}>{t('namesLease.cancel')}</Button>
+              <Button type="button" variant="destructive" onClick={() => void releaseLease()} disabled={releasing} className="gap-2">
+                {releasing && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />}
+                {t('namesLease.changeConfirmButton')}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <button type="button" className="setup-address-quiet" onClick={() => setConfirmingRelease(true)}>{t('namesLease.change')}</button>
+        )}
+        {releaseError && <p role="alert" className="text-sm text-destructive">{releaseError}</p>}
+      </div>
+    </>
+  ) : reusing ? (
+    <>
+      {address(yenFqdn)}
+      <p className="text-muted-foreground">{t('yenReuseNote')}</p>
+    </>
+  ) : claiming ? (
+    <>
+      {address(yenFqdn)}
+      <div ref={progressLine} tabIndex={-1} className="setup-address-under">{status(serverAway ? t('serverAway') : t('namesStarting'))}</div>
+    </>
+  ) : unavailable ? (
+    <>
+      <h2 className="first-run-section-title">{yenReadiness?.reachable ? translateInterface("m0090720dbeea") : translateInterface("m67916ee7e215")}</h2>
+      <p className="text-muted-foreground">{yenReadiness?.reachable ? translateInterface("m4d5af7674ab8") : t('yenOfflineNote')}</p>
+      <button type="button" className="setup-address-quiet" onClick={askAgain}><RefreshCw aria-hidden="true" />{translateInterface("m942087cc2d41")}</button>
+    </>
+  ) : currentYen ? (
+    <>
+      {address(currentYen.fqdn)}
+      <div ref={progressLine} tabIndex={-1} className="setup-address-under">
+        {checking ? <SetupNamesCheck check={check} /> : (
+          <button type="button" className="setup-address-quiet" onClick={yenLoading ? undefined : showAnother} aria-disabled={yenLoading || undefined}>
+            <RefreshCw aria-hidden="true" className={yenLoading ? 'animate-spin motion-reduce:animate-none' : undefined} />{t('address.another')}
+          </button>
+        )}
+      </div>
+    </>
+  ) : yenError ? (
+    <>
+      <p role="alert">{yenError}</p>
+      <button type="button" className="setup-address-quiet" onClick={askAgain}><RefreshCw aria-hidden="true" />{translateInterface("m942087cc2d41")}</button>
+    </>
+  ) : yenChecking ? status(translateInterface("m3d4413724801"))
+    : yenReadiness && namesKnown && !verifiesHere ? <p className="text-muted-foreground">{t('address.registerFirst')}</p>
+    : status(t('namesFinding'));
 
   return (
-    <div>
-      <FirstRunHeader title={t('nameYourServer')} lead={t('nameYourServerDesc')} />
+    <div ref={page} onFocus={(event) => { focused.current = event.target; }}>
+      <FirstRunHeader title={t('address.title')} lead={onYouEyeNames ? t('address.lead') : t('address.ownLead')} />
 
       <div className="first-run-body">
-        {/* Server Name (display) */}
-        <div className="first-run-field">
-          <Label htmlFor="siteName">{t('serverName')}</Label>
-          <Input
-            id="siteName"
-            value={siteName}
-            onChange={e => setSiteName(e.target.value)}
-            placeholder={translateInterface("mc2d9a82f6f18")}
-            className="h-12 text-base"
-            disabled={acmeInProgress}
-          />
-        </div>
-
-        {/* ── PRIMARY: YouEye Names address ── */}
+        {/* ── PRIMARY: one YouEye Names address ── */}
         {onYouEyeNames && (
-          <section className="space-y-3" aria-labelledby="setup-address-label">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 id="setup-address-label" className="first-run-section-title">{reusing ? t('yenReuseLabel') : t('yenLabel')}</h2>
-              <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                {reusing ? t('yenReuseBadge') : t('recommended')}
-              </span>
-            </div>
+          <section className="space-y-4">
+            <div ref={box} tabIndex={-1} className="setup-address">{addressBox}</div>
 
-            {yenReadiness && (
-              <div className="first-run-note bg-card">
-                <span className="first-run-dot mt-[7px]" data-tone={
-                  !yenReadiness.reachable || !yenReadiness.readiness?.installation.canProceedNow
-                    ? 'danger'
-                    : yenReadiness.readiness.installation.state === 'degraded'
-                      ? 'warning'
-                      : 'success'
-                } />
-                <div className="min-w-0">
-                  <p className="font-medium text-foreground">
-                    {!yenReadiness.reachable
-                      ? translateInterface("m67916ee7e215")
-                      : yenReadiness.readiness?.installation.state === 'degraded'
-                        ? translateInterface("m9505d66b47f9")
-                        : yenReadiness.readiness?.installation.canProceedNow
-                          ? translateInterface("m27bb77134d1e", { value0: String(yenReadiness.service?.managedZone || translateInterface("me4f24f46b4a2")) })
-                          : translateInterface("m0090720dbeea")}
-                  </p>
-                  {yenReadiness.readiness?.installation.state === 'degraded' && (
-                    <p className="mt-0.5 text-sm text-muted-foreground">{translateInterface("mb85a195f16f0")}</p>
-                  )}
-                  {!yenReadiness.reachable && <p className="mt-0.5 text-sm text-muted-foreground">{t('yenOfflineNote')}</p>}
-                  {/* With no internet (an offline installer's box, say) the home address is the way on. */}
-                  {!yenReadiness.reachable && !reusing && !lease && (
-                    <Button type="button" variant="outline" onClick={() => selectOwn('selfsigned')} className="mt-3 gap-2">
-                      <ShieldAlert className="h-4 w-4" /> {t('yenUseHomeAddress')}
-                    </Button>
+            {!lease && !reusing && !claiming && !checking && failure && (
+              <p role="alert" className="first-run-note" data-tone="danger">{failure}</p>
+            )}
+
+            {!lease && !reusing && !claiming && !checking && currentYen && yenDisclosure && (
+              <div className="text-sm text-muted-foreground">
+                <p>
+                  {t('address.listed')}{' '}
+                  <button type="button" className="setup-address-notice" aria-expanded={showNotice} aria-controls="setup-address-notice" onClick={() => setShowNotice(!showNotice)}>{t('address.notice')}</button>
+                </p>
+                <div id="setup-address-notice" hidden={!showNotice} className="mt-3 space-y-2">
+                  <p>{yenDisclosure.terms.summary}</p>
+                  <p>{translateInterface("mca7e3ae1575c", {hours: yenDisclosure.privacy.rotatingAbuseIdentifiers.individualIpHours, days: yenDisclosure.privacy.rotatingAbuseIdentifiers.subnetDays})}</p>
+                  <p>{translateInterface("m65659145569b")}{yenDisclosure.privacy.version} {translateInterface("m1b9324bf2f40")}{yenDisclosure.terms.version}</p>
+                  {yenDisclosure.service?.privacyPolicyUrl && (
+                    <p><a className="first-run-link" href={yenDisclosure.service.privacyPolicyUrl} target="_blank" rel="noreferrer">{translateInterface("mbc0e3417655a")}</a></p>
                   )}
                 </div>
               </div>
             )}
 
-            {lease ? (
-              <div className="first-run-box space-y-3 p-4">
-                <p className="text-sm font-medium">{t('namesLease.title')}</p>
-                <div className="flex min-w-0 items-center gap-3">
-                  <ShieldCheck aria-hidden="true" className="h-5 w-5 shrink-0 text-primary" />
-                  <p className="min-w-0 truncate font-mono text-base font-medium" title={lease.fqdn}>{lease.fqdn}</p>
-                </div>
-                {confirmingRelease ? (
-                  <div className="space-y-3">
-                    <p className="text-sm">{t('namesLease.changeConfirm', { fqdn: lease.fqdn })}</p>
-                    <div className="flex flex-wrap gap-2">
-                      <Button type="button" variant="destructive" onClick={() => void releaseLease()} disabled={releasing} className="gap-2">
-                        {releasing && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />}
-                        {t('namesLease.changeConfirmButton')}
-                      </Button>
-                      <Button type="button" variant="outline" onClick={() => setConfirmingRelease(false)} disabled={releasing}>{t('namesLease.cancel')}</Button>
-                    </div>
-                  </div>
-                ) : (
-                  <Button type="button" variant="outline" onClick={() => setConfirmingRelease(true)} className="gap-2">
-                    <RotateCcw className="h-4 w-4" /> {t('namesLease.change')}
-                  </Button>
-                )}
-                {releaseError && <p role="alert" className="text-sm text-destructive">{releaseError}</p>}
-              </div>
-            ) : (
-            <div className="space-y-3">
-              {reusing ? (
-                <div className="first-run-box flex min-w-0 items-center gap-3 p-4">
-                  <ShieldCheck aria-hidden="true" className="h-5 w-5 shrink-0 text-primary" />
-                  <p className="min-w-0 truncate font-mono text-base font-medium" title={yenFqdn}>
-                    {yenFqdn}
-                  </p>
-                </div>
-              ) : yenError ? (
-                <p role="alert" className="first-run-note" data-tone="warning">{yenError}</p>
-              ) : yenOptions.length > 0 ? (
-                <div className="space-y-2" role="radiogroup" aria-label={translateInterface("m345621b4e8cf")}>
-                  {yenOptions.map((option, index) => (
-                    <button
-                      key={option.fqdn}
-                      type="button"
-                      role="radio"
-                      aria-checked={yenIndex === index}
-                      onClick={() => setYenIndex(index)}
-                      className="first-run-choice items-center"
-                    >
-                      <span aria-hidden="true" className="first-run-radio mt-0" />
-                      <span className="min-w-0 truncate font-mono text-[15px] font-medium" title={option.fqdn}>{option.fqdn}</span>
-                    </button>
-                  ))}
-                  <Button type="button" variant="ghost" onClick={refreshYen} disabled={yenLoading} className="w-full gap-2">
-                    <RefreshCw className={`h-4 w-4 ${yenLoading ? 'animate-spin motion-reduce:animate-none' : ''}`} />
-                    {translateInterface("m33007e7f96ca")}</Button>
-                </div>
-              ) : yenLoading ? (
-                <p role="status" className="first-run-status">
-                  <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin motion-reduce:animate-none" /> {translateInterface("m3d4413724801")}</p>
-              ) : (
-                <Button
-                  type="button"
-                  onClick={() => void startNamesEnrollment()}
-                  disabled={!yenReadiness?.reachable || yenReadiness.readiness?.installation.canProceedNow === false}
-                  className="h-11 w-full gap-2"
-                >
-                  <ShieldCheck className="h-4 w-4" /> {translateInterface("m22ad1156ddcb")}</Button>
-              )}
-              {reusing && (
-                <p className="first-run-hint">{t('yenReuseNote')}</p>
-              )}
-            </div>
-            )}
+            {(reusing || lease) && advancedSettings}
 
-            {!reusing && !lease && yenDisclosure && (
-              <div className="first-run-box px-4 py-1">
-                <label className="first-run-check-row text-sm">
-                  <input
-                    type="checkbox"
-                    checked={yenCtAccepted}
-                    onChange={(event) => setYenCtAccepted(event.target.checked)}
-                  />
-                  <span>
-                    {translateInterface("m657ed05019d5")}</span>
-                </label>
-                <details className="first-run-disclosure border-t text-sm">
-                  <summary>{translateInterface("ma1a86d8e3724")}<ChevronDown aria-hidden="true" className="text-muted-foreground" /></summary>
-                  <div className="space-y-2 pb-3 leading-relaxed text-muted-foreground">
-                    <p>{yenDisclosure.terms.summary}</p>
-                    <p>{translateInterface("mca7e3ae1575c", {hours: yenDisclosure.privacy.rotatingAbuseIdentifiers.individualIpHours, days: yenDisclosure.privacy.rotatingAbuseIdentifiers.subnetDays})}</p>
-                    <p>{translateInterface("m65659145569b")}{yenDisclosure.privacy.version} {translateInterface("m1b9324bf2f40")}{yenDisclosure.terms.version}</p>
-                    {yenDisclosure.service?.privacyPolicyUrl && (
-                      <p><a className="first-run-link" href={yenDisclosure.service.privacyPolicyUrl} target="_blank" rel="noreferrer">{translateInterface("mbc0e3417655a")}</a></p>
-                    )}
-                  </div>
-                </details>
-              </div>
-            )}
-
-            {/* Secondary options (hidden when reusing or a name is held) */}
-            {!reusing && !lease && (
-              // Folded away while the recommended address works; open when YouEye Names can't be reached.
-              <details className="first-run-disclosure" open={yenReadiness ? !yenReadiness.reachable : undefined}>
-                <summary>{t('yenOtherOptions')}<ChevronDown aria-hidden="true" className="text-muted-foreground" /></summary>
+            {/* Folded away while an address can be had; open when it can't. */}
+            {!reusing && !lease && !claiming && !checking && (
+              <details key={String(unavailable)} className="first-run-disclosure" open={unavailable || undefined}>
+                <summary>{t('address.other')}<ChevronDown aria-hidden="true" className="text-muted-foreground" /></summary>
                 <ul className="first-run-group mb-2">
-                  <li><SecondaryOption icon={Cloud} label={t('tlsOwnDomain')} onClick={() => selectOwn('byo-provider')} /></li>
-                  <li><SecondaryOption icon={ShieldAlert} label={t('tlsSelfSigned')} onClick={() => selectOwn('selfsigned')} /></li>
-                  <li><SecondaryOption icon={Upload} label={t('tlsUploadOwn')} onClick={() => selectOwn('upload')} /></li>
+                  <li><OtherAddress label={t('address.ownDomain')} hint={t('address.ownDomainHint')} onClick={() => selectOwn('byo-provider')} /></li>
+                  <li><OtherAddress label={t('address.home')} hint={t('address.homeHint')} onClick={() => selectOwn('selfsigned')} /></li>
+                  <li><OtherAddress label={t('address.ownFiles')} hint={t('address.ownFilesHint')} onClick={() => selectOwn('upload')} /></li>
                 </ul>
+                {advancedSettings}
               </details>
             )}
           </section>
@@ -1089,58 +1188,35 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
           </div>
         )}
 
-        {/* Advanced Settings */}
-        {!acmeInProgress && !acmeCertIssued && (
-          <div>
-            <button type="button" aria-expanded={showAdvanced} onClick={() => setShowAdvanced(!showAdvanced)} className="first-run-link text-sm text-muted-foreground hover:text-foreground">
-              {t('advancedSettings')}
-              {showAdvanced ? <ChevronUp aria-hidden="true" className="h-4 w-4" /> : <ChevronDown aria-hidden="true" className="h-4 w-4" />}
-            </button>
-            {showAdvanced && (
-              <div className="first-run-box mt-2 space-y-5 p-4">
-                <fieldset className="space-y-3">
-                  <legend className="mb-3 text-sm font-medium">{t('subdomains')}</legend>
-                  {[
-                    { key: 'control', label: t('controlPanel'), placeholder: 'control' },
-                    { key: 'identity', label: t('identityProvider'), placeholder: 'id' },
-                    { key: 'dns', label: t('dnsPanel'), placeholder: 'dns' },
-                  ].map(({ key, label, placeholder }) => {
-                    const suffix = `.${onYouEyeNames ? (yenFqdn || 'name') : `${domainSlug}${effectiveTld}`}`;
-                    return (
-                      <div key={key} className="grid gap-1.5 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-center sm:gap-3">
-                        <label htmlFor={`subdomain-${key}`} className="text-sm text-muted-foreground">{label}</label>
-                        <div className="flex min-w-0 items-stretch">
-                          <Input
-                            id={`subdomain-${key}`}
-                            value={subdomains[key] || ''}
-                            onChange={e => setSubdomains({ ...subdomains, [key]: e.target.value })}
-                            placeholder={placeholder}
-                            className="min-w-0 flex-1 rounded-r-none border-r-0 font-mono text-sm"
-                            autoCapitalize="none"
-                            autoCorrect="off"
-                            spellCheck={false}
-                          />
-                          <span className="flex max-w-[55%] items-center truncate rounded-r-md border bg-muted px-2 font-mono text-xs text-muted-foreground" title={suffix}>
-                            {suffix}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </fieldset>
-                <div className="first-run-field">
-                  <Label htmlFor="identityName">{t('identityProviderName')}</Label>
-                  <Input id="identityName" value={identityName} onChange={e => setIdentityName(e.target.value)} placeholder={`${siteName || 'YouEye'} ID`} />
-                  <p className="first-run-hint">{t('identityNameHelper')}</p>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
+        {!onYouEyeNames && !acmeInProgress && !acmeCertIssued && advancedSettings}
       </div>
 
       {/* Next button */}
-      {acmePhase !== 'records' && acmePhase !== 'verifying' && (
+      {onYouEyeNames && !lease && !reusing ? (
+        <FirstRunActions>
+          {!claiming && (
+            <Button type="button" variant="ghost" onClick={checking ? closeCheck : onBack} className="first-run-back gap-2">
+              <ArrowLeft className="h-4 w-4" />
+              {translateInterface("m76900f1bfd16")}
+            </Button>
+          )}
+          {claiming || (checking && check.state !== 'failed') ? (
+            <Button type="button" disabled className="first-run-primary">{t('continue')}</Button>
+          ) : checking ? (
+            <Button type="button" onClick={getAddress} className="first-run-primary">{translateInterface("m942087cc2d41")}</Button>
+          ) : unavailable ? (
+            // With no internet (an offline installer's box, say) the home address is the way on.
+            <Button type="button" onClick={() => selectOwn('selfsigned')} className="first-run-primary">{t('yenUseHomeAddress')}</Button>
+          ) : currentYen && !yenDisclosure && noticeError ? (
+            // The notice did not load, and without it no address is asked for.
+            <Button type="button" onClick={askAgain} className="first-run-primary">{translateInterface("m942087cc2d41")}</Button>
+          ) : !currentYen && yenReadiness && namesKnown && !verifiesHere && !yenError ? (
+            <Button type="button" onClick={() => void startNamesEnrollment()} disabled={yenLoading} className="first-run-primary">{translateInterface("m22ad1156ddcb")}</Button>
+          ) : (
+            <Button ref={getButton} type="button" onClick={getAddress} disabled={!canProceed} className="first-run-primary">{t('address.get')}</Button>
+          )}
+        </FirstRunActions>
+      ) : acmePhase !== 'records' && acmePhase !== 'verifying' && (
         <FirstRunActions>
           <Button type="button" variant="ghost" onClick={onBack} className="first-run-back gap-2">
             <ArrowLeft className="h-4 w-4" />
@@ -1158,9 +1234,7 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
               ? t('acmeStartOrder')
               : tlsChoice === 'byo-provider' && !providerValid
                 ? translateInterface("m57b8350456ee")
-                : onYouEyeNames && lease
-                  ? t('namesLease.continue', { fqdn: lease.fqdn })
-                  : t('continue')}
+                : t('continue')}
           </Button>
         </FirstRunActions>
       )}
@@ -1168,15 +1242,13 @@ async function readSetupJson(response: Response, fallback: string): Promise<Reco
   );
 }
 
-function SecondaryOption({ icon: Icon, label, onClick }: { icon: typeof Lock; label: string; onClick: () => void }) {
+function OtherAddress({ label, hint, onClick }: { label: string; hint: string; onClick: () => void }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="first-run-row text-[15px]"
-    >
-      <Icon aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1">{label}</span>
+    <button type="button" onClick={onClick} className="first-run-row">
+      <span className="grid min-w-0 flex-1 gap-0.5">
+        <span className="font-medium">{label}</span>
+        <span className="first-run-hint">{hint}</span>
+      </span>
       <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
     </button>
   );

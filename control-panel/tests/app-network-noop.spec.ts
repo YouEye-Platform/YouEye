@@ -9,12 +9,17 @@ import * as equality from '../src/lib/incus/config-equality';
 import * as caddy from '../src/lib/incus/app-network-caddy-nic';
 import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
 import * as connectionNic from '../src/lib/incus/connection-nic';
+import * as changes from '../src/lib/incus/network-changes';
+import * as keptReads from '../src/lib/incus/kept-reads';
 import * as appExec from '../src/lib/market/app-exec';
+import * as containerOrder from '../src/lib/apps/container-order';
 import { spineClient } from '../src/lib/spine/client';
 import { withRealOperations } from './fixtures/update-provider-harness';
 const require = createRequire(import.meta.url);
 
 function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boolean[]; exec?: boolean; reach?: { lanAccess?: boolean; internet?: boolean }; nat?: string;
+  /** The app that uses the shared database, so a doorway of it leads to `youeye-postgres`. */
+  sharedDatabase?: string;
   /** The box's names as Pi-hole answers them (`readBoxNameAddresses`); null: Pi-hole unreadable. None by default. */
   boxNames?: Array<{ name: string; ip: string; local?: boolean }> | null } = {}) {
   const box: { names: Array<{ name: string; ip: string; local?: boolean }> | null; duringRead?: () => Promise<unknown> } = {
@@ -36,7 +41,13 @@ function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boole
     instances['app-example'].status = 'Running';
     instances['app-example-ws'] = { status: 'Running', devices: { eth0: { type: 'nic', network: 'yeapp1', name: 'eth0' } } };
   }
-  const issues: any[] = [];
+  const issues: any[] = []; const resolved: string[] = [];
+  // The pass's own globals: what it keeps between passes (`kept` below).
+  const context: Record<string, any> = {};
+  /** Bridges Incus still lists and no longer has: another app's removal deleted them after the list was answered. */
+  const removed = new Set<string>();
+  /** Moves the reconciler's clock; Incus's unfinished operations; a request that Incus refuses. */
+  const world: { ahead: number; operations: any[]; refuse?: (method: string, url: string) => string | undefined } = { ahead: 0, operations: [] };
   const acls: Record<string, any> = {}; const reads: string[] = []; let failNextAclRead = false; let advanceAtAudit = false; let networkReads = 0; let raced = false;
   const writes: string[] = []; let inventories = 0; let admitted = 0; let locked = false; let deny = false; let advance = false;
   const ips: Record<string, string> = { 'youeye-ui': '192.0.2.11', 'youeye-postgres': '192.0.2.12', 'youeye-control': '192.0.2.13', 'youeye-pihole': '192.0.2.14', 'youeye-caddy': '192.0.2.15', 'youeye-pointer': '192.0.2.16' };
@@ -45,9 +56,16 @@ function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boole
   const mocks: Record<string, any> = {
     './server': { incusRequest: async (method: string, url: string, body?: any) => {
       if (method !== 'GET') { assert.ok(locked, 'every effect stays under app admission and lock'); writes.push(`${method} ${url}`); }
+      // As the real request does (network-changes.ts).
+      const network = changes.networkChangedBy(method, url, body); const acl = changes.aclChangedBy(method, url, body);
+      if (network !== undefined || acl !== undefined) changes.announceIncusChange({ network, acl });
       if (method === 'GET') reads.push(url);
+      const refusal = world.refuse?.(method, url);
+      if (refusal) return { type: 'error', error_code: 400, error: refusal };
+      if (url === '/1.0/operations?recursion=1') return ok({ running: world.operations });
       if (url === '/1.0/networks') { inventories++; return ok(networks.map(n => `/1.0/networks/${n.name}`)); }
       const net = networks.find(n => url === `/1.0/networks/${n.name}`);
+      if (method === 'GET' && net && removed.has(net.name)) return { type: 'error', status: 'Error', status_code: 0, error_code: 404, error: 'Network not found' };
       if (net) {
         networkReads++;
         if (advanceAtAudit && networkReads === count + 1) { leases[0].operationId = 'new-operation'; networks[0].config['user.youeye.operation_id'] = 'new-operation'; raced = true; }
@@ -62,13 +80,21 @@ function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boole
       }
       const name = url.split('/')[3];
       if (instances[name]) { if (method === 'PATCH') instances[name].devices = structuredClone(body.devices); return ok(instances[name]); }
+      if (method === 'GET' && /^\/1\.0\/instances\/youeye-[a-z]+$/.test(url)) return { type: 'error', error_code: 404, error: 'Instance not found' };
       throw Error(`Unexpected request ${method} ${url}`);
     } },
     './config-equality': equality,
+    './kept-reads': keptReads,
+    './instance-round': { listInstancesByName: async () => {
+      reads.push('/1.0/instances?recursion=1');
+      return new Map(Object.entries(structuredClone(instances)).map(([name, record]) => [name, { name, ...record }]));
+    } },
     './app-network-caddy-nic': caddy,
     // Closed: the gate's own spec is boot-start-order.spec.ts.
     './nic-ipv6': { ...nicIpv6, nicIpv6Gate: async () => ({ allowed: false, noIpv6Networks: new Set<string>() }) },
     './connection-nic': connectionNic,
+    '@/lib/apps/container-order': containerOrder,
+    './snapshot': { stopTimeoutSec: () => 1, stopContainerOrForce: async (name: string) => { assert.ok(locked); writes.push(`PUT /1.0/instances/${name}/state`); instances[name].status = 'Stopped'; } },
     './static-ips': { getSystemStaticIP: async (name: string) => ips[name], getSubnetBase: async () => '192.0.2' },
     'fs/promises': { readFile: async (p: string) => p.endsWith('route') ? 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n' : '{}' },
     'yaml': { parse: JSON.parse },
@@ -80,7 +106,7 @@ function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boole
       if (advance) { leases[0].operationId = 'new-operation'; networks[0].config['user.youeye.operation_id'] = 'new-operation'; }
       return fn();
     } },
-    '@/lib/health/issues': { resolveIssue: async () => {}, observeIssue: async (issue: any) => { issues.push(issue); } },
+    '@/lib/health/issues': { resolveIssue: async (id: string) => { resolved.push(id); }, observeIssue: async (issue: any) => { issues.push(issue); } },
     '../market/app-exec': appExec,
     '../market/install-tracker': { getAllActiveInstalls: () => [], isInterruptedInstallCleanupPending: () => false },
     // The background route check after a network gains its route line logs its failure with it.
@@ -91,14 +117,18 @@ function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boole
     '../apps/box-names-dns': { readBoxNameAddresses: async () => { const names = structuredClone(box.names); await box.duringRead?.(); return names; } },
     '../market/metadata': { readInstallMetadata: async (appId: string) => (options.exec
       ? { appId, installationId: 'inst-example', lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true }, { name: 'ws', containerName: `app-${appId}-ws`, type: 'oci' }], execSidecars: ['ws'], databaseMode: 'none', hasSSO: false }
-      : { appId, lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }], databaseMode: 'none', hasSSO: false, ...options.reach }) },
+      : { appId, lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }], databaseMode: options.sharedDatabase === appId ? 'shared' : 'none', hasSSO: false, ...options.reach }) },
   };
   const exports: Record<string, any> = {};
-  vm.runInNewContext(ts.transpileModule(readFileSync('src/lib/incus/app-network.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText, {
-    exports, structuredClone, process: { env: { HOST_IP: '198.51.100.20' } }, console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
+  vm.runInNewContext(ts.transpileModule(readFileSync('src/lib/incus/app-network.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText, Object.assign(context, {
+    exports, structuredClone, process: { env: { HOST_IP: '198.51.100.20' } }, console: { log() {}, warn() {}, error() {} },
+    Date: class extends Date { static now() { return Date.now() + world.ahead; } }, setTimeout, clearTimeout,
     require: withRealOperations((name: string) => { if (name in mocks) return mocks[name]; if (['crypto', 'path', 'node:async_hooks'].includes(name)) return require(name); return {}; }),
-  });
-  return { reconcile: exports.reconcileAppNetworks, writeBoxNames: exports.writeBoxNamesToAppBridges, box, issues, instances, writes, reads, networks, get acl() { return acls['ye-app-example-egress']; }, disconnect() { failNextAclRead = true; }, race() { advanceAtAudit = true; networkReads = 0; acls['ye-app-example-egress'].description = 'racing drift'; }, raced: () => raced, inventories: () => inventories, admitted: () => admitted, deny() { deny = true; }, advance() { advance = true; }, moveOn() { leases[0].operationId = 'new-operation'; networks[0].config['user.youeye.operation_id'] = 'new-operation'; } };
+  }));
+  return { removed, leases, reconcile: exports.reconcileAppNetworks, writeBoxNames: exports.writeBoxNamesToAppBridges, box, issues, resolved, world, instances,
+    /** When a stopped app's network was audited, and when its bridge was read. */
+    kept: { get audits() { return context.__youeyeStoppedNetworkAudits as Map<string, number>; }, get bridges() { return context.__youeyeKeptBridgeReads as Map<string, { at: number; network: { config: Record<string, string> } }>; } },
+    writes, reads, networks, get acl() { return acls['ye-app-example-egress']; }, disconnect() { failNextAclRead = true; }, race() { advanceAtAudit = true; networkReads = 0; acls['ye-app-example-egress'].description = 'racing drift'; }, raced: () => raced, inventories: () => inventories, admitted: () => admitted, deny() { deny = true; }, advance() { advance = true; }, moveOn() { leases[0].operationId = 'new-operation'; networks[0].config['user.youeye.operation_id'] = 'new-operation'; } };
 }
 
 test('real network reconciler converges then performs zero unchanged writes with one full inventory per pass', async () => {
@@ -236,8 +266,9 @@ test('17 unchanged apps share one full audit and one system-device read per pass
   assert.equal((await f.reconcile()).unresolved.length, 0);
   assert.equal(f.inventories() - before, 1);
   assert.deepEqual(f.writes, []);
-  assert.equal(f.reads.filter(p => p === '/1.0/instances/youeye-ui').length, 1);
-  assert.equal(f.reads.filter(p => p === '/1.0/instances/youeye-caddy').length, 1);
+  assert.equal(f.reads.filter(p => p === '/1.0/instances?recursion=1').length, 1);
+  assert.deepEqual(f.reads.filter(p => /^\/1\.0\/instances\/[^/]+$/.test(p)), ['/1.0/instances/youeye-control'],
+    'every container comes from the one list, but the Control Panel\'s own (its route view)');
   // An externally changed ACL is never hidden by the preceding pass's reads.
   f.acl.description = 'external drift';
   await f.reconcile();
@@ -281,6 +312,77 @@ test('a pass reads only the bridges of apps that run, or whose audit is due: a s
   const running = fixture(3); await running.reconcile(); running.reads.length = 0;
   await running.reconcile();
   assert.equal(bridgeReads(running.reads), 3);
+});
+
+test('a time kept from before the box\'s clock went back counts as over: a stopped app\'s bridge is read, its network audited', async () => {
+  const BRIDGE = '/1.0/networks/yeapp1'; const ACL = '/1.0/network-acls/ye-app-example-egress';
+  const later = () => Date.now() + 60 * 60_000;
+  const box = async () => { const f = fixture(1, { stopped: true }); await f.reconcile(); await f.reconcile(); f.reads.length = 0; return f; };
+  // The times as they should be: neither is read.
+  const quiet = await box();
+  await quiet.reconcile();
+  assert.ok(!quiet.reads.includes(BRIDGE) && !quiet.reads.includes(ACL), quiet.reads.join());
+  // The bridge read's time is in the future: read again, and kept with the time it is now.
+  const read = await box();
+  read.kept.bridges.get('yeapp1')!.at = later();
+  await read.reconcile();
+  assert.ok(read.reads.includes(BRIDGE), read.reads.join());
+  assert.ok(!read.reads.includes(ACL), 'its audit is not due');
+  read.reads.length = 0;
+  await read.reconcile();
+  assert.ok(!read.reads.includes(BRIDGE), 'kept again');
+  // The audit's time is in the future: the bridge is read with the inventory (not kept for an audit that is due), and
+  // the network is audited.
+  const audited = await box();
+  audited.kept.audits.set('example', later());
+  audited.networks[0].config['user.note'] = 'now';
+  await audited.reconcile();
+  assert.ok(audited.reads.includes(ACL), audited.reads.join());
+  assert.equal(audited.kept.bridges.get('yeapp1')!.network.config['user.note'], 'now', 'the inventory has the bridge as it is now');
+  audited.reads.length = 0;
+  await audited.reconcile();
+  assert.ok(!audited.reads.includes(ACL) && !audited.reads.includes(BRIDGE), 'both kept again');
+});
+
+test('while Incus\'s events are watched, a pass that finds all in place asks the same for 5 running apps and for 100', async () => {
+  try {
+    for (const count of [5, 100]) {
+      keptReads.incusEventsWatched(true, Date.now() - 60_000);
+      const f = fixture(count); await f.reconcile(); await f.reconcile(); f.reads.length = 0; f.writes.length = 0;
+      assert.equal((await f.reconcile()).unresolved.length, 0);
+      assert.deepEqual(f.reads, ['/1.0/networks', '/1.0/instances/youeye-control', '/1.0/instances?recursion=1',
+        '/1.0/instances/youeye-caddy/state'], `${count} apps`);
+      assert.deepEqual(f.writes, []);
+      // Changed from outside: the event says so, and the next pass repairs it.
+      f.acl.description = 'external drift';
+      keptReads.noteIncusEvent({ action: 'network-acl-updated', source: '/1.0/network-acls/ye-app-example-egress?project=default' });
+      await f.reconcile();
+      assert.deepEqual(f.writes, ['PUT /1.0/network-acls/ye-app-example-egress']);
+      // The stream ended: every running app's bridge and ACL are read on every pass again.
+      keptReads.incusEventsWatched(false);
+      for (let i = 0; i < 2; i++) {
+        f.reads.length = 0;
+        await f.reconcile();
+        const own = f.reads.filter((url) => /^\/1\.0\/network(s|-acls)\/./.test(url));
+        // Caddy's own ACL besides.
+        assert.equal(own.length, 2 * count + 1, own.join());
+      }
+    }
+  } finally { keptReads.incusEventsWatched(false); }
+});
+
+test('a kept answer that no longer fits is read again, and does not keep the app in the locked path', async () => {
+  try {
+    keptReads.incusEventsWatched(true, Date.now() - 60_000);
+    const f = fixture(2); await f.reconcile(); await f.reconcile();
+    // The app moved on (an update) and no event came: the first pass admits a look of its own, the next needs none.
+    f.moveOn();
+    await f.reconcile();
+    const admitted = f.admitted();
+    assert.equal((await f.reconcile()).unresolved.length, 0);
+    assert.equal(f.admitted(), admitted);
+    assert.deepEqual(f.issues, []);
+  } finally { keptReads.incusEventsWatched(false); }
 });
 
 test('a provider disconnect cannot authorize a cached repair and the next live read recovers', async () => {
@@ -387,4 +489,174 @@ test('an installed app with sidecars gets its short names from its record in one
   f.writes.length = 0;
   await f.reconcile();
   assert.deepEqual(f.writes.filter((write) => write.includes('/networks/')), []);
+});
+
+test('another app\'s bridge that goes away between the list and its read is not there, and nothing fails', async () => {
+  const f = fixture(3, { boxNames: [{ name: 'box.example.test', ip: '192.0.2.20' }] });
+  await f.reconcile();
+  // The removal deleted the bridge and gave its lease back.
+  f.removed.add('yeapp2'); f.leases.splice(1, 1);
+  const names = [{ name: 'home.example.test', ip: '192.0.2.20' }];
+  assert.equal(JSON.stringify(await f.writeBoxNames(names)), JSON.stringify({ changed: ['example', 'example3'], failed: [] }));
+});
+
+test('a look between a removal\'s two steps is taken once more; a contradiction that stays is refused', async () => {
+  const f = fixture(3, { boxNames: [{ name: 'box.example.test', ip: '192.0.2.20' }] });
+  await f.reconcile();
+  // The bridge was read just before the removal deleted it, the leases just after it gave the lease back.
+  f.leases.splice(1, 1);
+  const names = [{ name: 'home.example.test', ip: '192.0.2.20' }];
+  const answer = f.writeBoxNames(names);
+  setTimeout(() => { f.networks.splice(1, 1); }, 200);
+  assert.equal(JSON.stringify(await answer), JSON.stringify({ changed: ['example', 'example3'], failed: [] }));
+
+  f.leases.splice(1, 1);
+  await assert.rejects(f.writeBoxNames(names), /yeapp3 has no durable .* lease/);
+});
+
+/** A running app, whose doorways lead to the dashboard's container (`youeye-ui`). */
+async function runningApp() {
+  const f = fixture();
+  f.instances['app-example'].status = 'Running';
+  assert.equal((await f.reconcile()).unresolved.length, 0);
+  f.writes.length = 0; f.issues.length = 0; f.resolved.length = 0;
+  const part = structuredClone(f.instances['youeye-ui']);
+  return { ...f, f, part, acl: f.acl, keptRunning(result: any, when: string) {
+    assert.deepEqual([...result.unresolved], [], when);
+    assert.deepEqual([...result.waiting], ['example'], when);
+    assert.deepEqual(f.writes.filter((write) => write.includes('/state')), [], `${when}: nothing stopped`);
+    assert.equal(f.instances['app-example'].status, 'Running', when);
+  } };
+}
+
+test('a YouEye part that is replaced: its apps keep running, everything else of their network is checked, and the doorway follows', async () => {
+  const { f, part, acl, keptRunning } = await runningApp();
+  delete f.instances['youeye-ui'];
+  acl.description = 'drift';
+  for (const when of ['first pass', 'second pass']) {
+    keptRunning(await f.reconcile(), when);
+    assert.deepEqual(f.issues, [], when);
+  }
+  assert.deepEqual(f.writes, ['PUT /1.0/network-acls/ye-app-example-egress'], 'the outgoing rules were repaired meanwhile');
+  assert.ok(f.resolved.includes('market.app-network.example'), 'an issue of an earlier pass closes');
+  // Back as a new container without the devices.
+  f.instances['youeye-ui'] = { ...part, devices: {} }; f.writes.length = 0;
+  const back = await f.reconcile();
+  assert.deepEqual([...back.unresolved, ...back.waiting], []);
+  assert.deepEqual(f.writes, ['PATCH /1.0/instances/youeye-ui']);
+  assert.equal(f.instances['youeye-ui'].devices['app-example-ui-proxy'].type, 'proxy');
+  f.writes.length = 0;
+  assert.equal((await f.reconcile()).observedNetworks.length, 1);
+  assert.deepEqual(f.writes, []);
+});
+
+test('the proxy missing, or refusing a change while it stops, stops no app either', async () => {
+  const { f, acl, keptRunning } = await runningApp();
+  const caddy = structuredClone(f.instances['youeye-caddy']);
+  delete f.instances['youeye-caddy'];
+  acl.description = 'drift';
+  keptRunning(await f.reconcile(), 'missing');
+  assert.deepEqual(f.writes, ['PUT /1.0/network-acls/ye-app-example-egress'], 'the outgoing rules were repaired meanwhile');
+  f.instances['youeye-caddy'] = { ...caddy, devices: {}, status: 'Running' };
+  f.world.operations = [{ id: 'op-1', class: 'task', status_code: 103, resources: { instances: ['/1.0/instances/youeye-caddy'] } }];
+  f.world.refuse = (method: string, url: string) => method === 'PATCH' && url.endsWith('/youeye-caddy') ? 'Instance is busy running a "stop" operation' : undefined;
+  keptRunning(await f.reconcile(), 'stopping');
+  assert.deepEqual(f.issues, []);
+  // Both away: both are named in the one result.
+  delete f.instances['youeye-caddy']; delete f.instances['youeye-ui'];
+  f.world.ahead = 0; await f.reconcile(); f.world.ahead = 6 * 60_000; await f.reconcile();
+  assert.deepEqual(f.issues.map((issue: any) => issue.id).sort(), ['market.app-network-part.youeye-caddy', 'market.app-network-part.youeye-ui']);
+  // Running, with nothing under way: its refusal is a failure of its own.
+  const { f: g } = await runningApp();
+  g.instances['youeye-caddy'] = { ...caddy, devices: {}, status: 'Running' };
+  g.world.refuse = (method: string, url: string) => method === 'PATCH' && url.endsWith('/youeye-caddy') ? 'refused' : undefined;
+  const failed = await g.reconcile();
+  assert.match(failed.unresolved.join(), /^app-network:example:/);
+  assert.equal(g.issues[0].severity, 'critical');
+});
+
+test('a part being created, started or stopped is not ready, by what Incus says of it and not by its message', async () => {
+  const cases: Record<string, (f: any) => void> = {
+    'not started yet': (f) => { f.instances['youeye-ui'].status = 'Stopped'; f.world.refuse = (method: string, url: string) => method === 'PATCH' && url.endsWith('/youeye-ui') ? 'any words' : undefined; },
+    'a stop under way': (f) => {
+      f.world.operations = [{ id: 'op-1', class: 'task', status_code: 103, resources: { instances: ['/1.0/instances/youeye-ui'] } }];
+      f.world.refuse = (method: string, url: string) => method === 'PATCH' && url.endsWith('/youeye-ui') ? 'Instance is busy running a "stop" operation' : undefined;
+    },
+  };
+  for (const [when, arrange] of Object.entries(cases)) {
+    const { f, keptRunning } = await runningApp();
+    f.instances['youeye-ui'].status = 'Running';
+    f.instances['youeye-ui'].devices = {};
+    arrange(f);
+    keptRunning(await f.reconcile(), when);
+    assert.deepEqual(f.issues, [], when);
+  }
+  // Running, with nothing under way: a refusal is a failure of its own, whatever its words say.
+  const { f } = await runningApp();
+  f.instances['youeye-ui'] = { status: 'Running', devices: {} };
+  f.world.operations = [{ id: 'op-2', class: 'websocket', status_code: 103, resources: { instances: ['/1.0/instances/youeye-ui'] } }];
+  f.world.refuse = (method, url) => method === 'PATCH' && url.endsWith('/youeye-ui') ? 'Instance is busy running a "start" operation' : undefined;
+  const failed = await f.reconcile();
+  assert.deepEqual([...failed.waiting], []);
+  assert.match(failed.unresolved.join(), /^app-network:example:/);
+  assert.equal(f.issues[0].severity, 'critical');
+});
+
+test('a part that became ready between the refusal and the look at it is tried once more in the same pass', async () => {
+  const { f } = await runningApp();
+  f.instances['youeye-ui'] = { status: 'Running', devices: {} };
+  let refusals = 1;
+  f.world.refuse = (method, url) => method === 'PATCH' && url.endsWith('/youeye-ui') && refusals-- > 0 ? 'Instance is busy running a "start" operation' : undefined;
+  const result = await f.reconcile();
+  assert.deepEqual([...result.unresolved, ...result.waiting], []);
+  assert.equal(f.instances['youeye-ui'].devices['app-example-ui-proxy'].type, 'proxy');
+});
+
+test('a part missing for more than 5 minutes: one warning that names it, closed by itself', async () => {
+  const { f, part, keptRunning } = await runningApp();
+  delete f.instances['youeye-ui'];
+  await f.reconcile();
+  f.world.ahead = 4 * 60_000; await f.reconcile();
+  assert.deepEqual(f.issues, []);
+  f.world.ahead = 6 * 60_000; keptRunning(await f.reconcile(), '6 minutes');
+  assert.equal(f.issues.length, 1);
+  assert.equal(f.issues[0].severity, 'warning');
+  assert.equal(f.issues[0].id, 'market.app-network-part.youeye-ui');
+  assert.match(f.issues[0].title, /the YouEye dashboard/);
+  assert.match(f.issues[0].body, /example/);
+  assert.ok(!f.resolved.includes('market.app-network-part.youeye-ui'));
+  f.instances['youeye-ui'] = part;
+  await f.reconcile();
+  assert.ok(f.resolved.includes('market.app-network-part.youeye-ui'));
+  // Away again later: the five minutes start anew.
+  f.issues.length = 0; delete f.instances['youeye-ui']; f.world.ahead = 20 * 60_000;
+  await f.reconcile();
+  assert.deepEqual(f.issues, []);
+});
+
+test('two parts missing: each warning names only the apps that wait for that part', async () => {
+  const f = fixture(2, { sharedDatabase: 'example2' });
+  f.instances['youeye-postgres'] = { devices: {} };
+  for (const app of ['app-example', 'app-example2']) f.instances[app].status = 'Running';
+  assert.deepEqual([...(await f.reconcile()).unresolved], []);
+  delete f.instances['youeye-ui']; delete f.instances['youeye-postgres']; f.issues.length = 0;
+  await f.reconcile();
+  f.world.ahead = 6 * 60_000;
+  assert.deepEqual([...(await f.reconcile()).waiting].sort(), ['example', 'example2']);
+  const waits = Object.fromEntries(f.issues.map((issue: any) => [issue.id.split('.').pop(), /can't reach it: (.*?)\. /.exec(issue.body)?.[1].split(', ').sort()]));
+  assert.deepEqual(waits, { 'youeye-ui': ['example', 'example2'], 'youeye-postgres': ['example2'] });
+});
+
+test('an app whose own isolation fails in the pass that misses a part is stopped, with its critical issue', async () => {
+  const { f, acl } = await runningApp();
+  delete f.instances['youeye-ui'];
+  acl.description = 'drift';
+  f.world.refuse = (method, url) => method === 'PUT' && url.endsWith('/ye-app-example-egress') ? 'the rules could not be written' : undefined;
+  const result = await f.reconcile();
+  assert.deepEqual([...result.waiting], []);
+  assert.match(result.unresolved.join(), /^app-network:example:/);
+  assert.equal(f.instances['app-example'].status, 'Stopped');
+  assert.equal(f.issues.length, 1);
+  assert.equal(f.issues[0].severity, 'critical');
+  assert.equal(f.issues[0].id, 'market.app-network.example');
 });

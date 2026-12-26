@@ -1,13 +1,15 @@
 // The apps picked during setup in a real browser, with the page's own CSS: a ticked app's household folders open below
-// it without moving what is on the screen, and starting a restore forgets the picks.
+// it without moving what is on the screen, only the list scrolls between the progress and Continue (the page as a whole
+// where the window is too low or the text too large for that), and starting a restore forgets the picks.
 // YOUEYE_BROWSER_TEST=1 node --import tsx --test tests/setup-app-picks.browser.mjs
 // Requires the lockfile-pinned Playwright browser. This is not installed acceptance.
-import test from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { reactCompiler } from "./helpers/react-compiler.mjs";
 import { sourceAlias } from "./helpers/source-alias.mjs";
 
 const options = { skip: process.env.YOUEYE_BROWSER_TEST !== "1", timeout: 90_000 };
@@ -44,7 +46,10 @@ async function bundled() {
         import en from "./messages/en.json";
         import ru from "./messages/ru.json";
         import SetupAppPicker from "./src/components/setup/SetupAppPicker";
-        import { FirstRunFrame } from "./src/components/first-run/first-run";
+        import { FirstRunFrame, stepMotion } from "./src/components/first-run/first-run";
+        import SetupProvisioning from "./src/components/setup/SetupProvisioning";
+        import SetupSecureConnection from "./src/components/setup/SetupSecureConnection";
+        import { pickedApps } from "./src/lib/setup/app-picks-view";
         import SetupRestore from "./src/components/setup/SetupRestore";
         import { useSetupAppPicks } from "./src/components/setup/use-setup-app-picks";
         const locale = location.search.includes("ru") ? "ru" : "en";
@@ -59,11 +64,23 @@ async function bundled() {
               : <SetupRestore onStart={picks.forget} onComplete={() => {}} onBack={() => setStep("home")} />}
           </FirstRunFrame></main>;
         }
+        // The step the list belongs to, in the state the test sets.
+        function Provisioning() {
+          const [state, setState] = useState({ steps: [{ id: "a", label: "Preparing", status: "done" }, { id: "b", label: "Securing your address", status: "running" }], isComplete: false, error: "" });
+          window.setProvisioning = (next) => setState((now) => ({ ...now, ...next }));
+          const picks = useSetupAppPicks(true);
+          const [before, setBefore] = useState(location.search.includes("before"));
+          return <main className="onboarding-shell first-run-page"><FirstRunFrame journey={["address", "title"]} current="address"><div className={stepMotion(null)}>
+            {before ? <button onClick={() => setBefore(false)}>To setup</button> : <SetupProvisioning {...state} onRetry={() => {}} onComplete={() => {}} onContinue={() => { window.continued = true; }}
+              picker={<SetupAppPicker list={picks.list} picks={picks.picks} onToggle={picks.toggle} />}
+              picked={picks.list.state === "ready" ? pickedApps(picks.list, picks.picks) : undefined} />}
+          </div></FirstRunFrame>{location.search.includes("secure") && <SetupSecureConnection />}</main>;
+        }
         createRoot(document.getElementById("root")).render(
-          <NextIntlClientProvider locale={locale} messages={{ en, ru }[locale]} timeZone="UTC"><Steps /></NextIntlClientProvider>);` },
+          <NextIntlClientProvider locale={locale} messages={{ en, ru }[locale]} timeZone="UTC">{location.search.includes("provisioning") ? <Provisioning /> : <Steps />}</NextIntlClientProvider>);` },
       bundle: true, platform: "browser", format: "iife", write: false, jsx: "automatic", nodePaths: [join(panel, "node_modules")],
       define: { "process.env.NODE_ENV": '"production"', "process.env": "{}" }, logLevel: "error",
-      plugins: [sourceAlias(() => join(panel, "src"))],
+      plugins: [sourceAlias(() => join(panel, "src")), reactCompiler()],
     }),
     readFile(cssFile, "utf8").then((text) => postcss([require("@tailwindcss/postcss")({ base: panel })]).process(text, { from: cssFile })),
   ]);
@@ -135,6 +152,8 @@ const until = async (what, check) => {
   assert.fail(`never: ${what}`);
 };
 
+describe("apps picked during setup", { concurrency: 3 }, () => {
+
 test("a ticked app says which folders it will see, and what is on the screen stays where it is", options, () => withSetup(async ({ open }) => {
   const page = await open();
   const jellyfin = page.locator("#setup-app-jellyfin");
@@ -179,7 +198,7 @@ test("a ticked app says which folders it will see, and what is on the screen sta
 
 test("starting a restore forgets the ticked apps; going there and back alone does not", options, () => withSetup(async ({ box, open }) => {
   const page = await open();
-  const ticked = () => page.locator(".setup-app-row input:checked").count();
+  const ticked = () => page.locator(".setup-app input:checked").count();
   await page.locator("label[for=setup-app-immich]").click();
   await until("the picks are kept", () => box.picks?.length === 1);
   await page.getByRole("button", { name: "To restore" }).click();
@@ -219,7 +238,7 @@ test("a list still being read when the restore starts brings no old picks back",
   await page.waitForTimeout(300);
   await page.getByRole("button", { name: "To setup" }).click();
   await page.locator("#setup-app-immich").waitFor();
-  assert.equal(await page.locator(".setup-app-row input:checked").count(), 0);
+  assert.equal(await page.locator(".setup-app input:checked").count(), 0);
 }));
 
 test("a save on its way when the restore starts changes nothing once it is answered", options, () => withSetup(async ({ box, open }) => {
@@ -237,5 +256,237 @@ test("a save on its way when the restore starts changes nothing once it is answe
   assert.equal(box.puts.length, 1);
   await page.getByRole("button", { name: "To setup" }).click();
   await page.locator("#setup-app-immich").waitFor();
-  assert.equal(await page.locator(".setup-app-row input:checked").count(), 0);
+  assert.equal(await page.locator(".setup-app input:checked").count(), 0);
 }));
+
+/** Where the bars, the list and the button are, and what is painted in the middle of both bars. */
+const layout = (page) => page.evaluate(() => {
+  const box = (query) => { const { top, bottom, left, right } = document.querySelector(query).getBoundingClientRect(); return { top, bottom, left, right }; };
+  const button = document.querySelector(".first-run-actions .first-run-primary");
+  const area = document.querySelector(".setup-scroll");
+  return { fit: document.querySelector(".setup-screen").dataset.fit, page: scrollY, pageEnd: document.documentElement.scrollHeight - innerHeight,
+    wide: document.documentElement.scrollWidth - innerWidth, list: area.scrollTop, listEnd: area.scrollHeight - area.clientHeight, listWide: area.scrollWidth - area.clientWidth,
+    card: box(".first-run-card"), progress: box(".setup-progress"), area: box(".setup-scroll"), actions: box(".first-run-actions"), button: box(".first-run-actions .first-run-primary"),
+    off: button.disabled, reason: document.getElementById(button.getAttribute("aria-describedby"))?.innerText ?? null, words: button.innerText,
+    shown: [box(".setup-progress"), box(".first-run-actions")].map((bar) => Boolean(document.elementFromPoint((bar.left + bar.right) / 2, (bar.top + bar.bottom) / 2)?.closest(".setup-progress, .first-run-actions"))) };
+});
+/** Every text at twice its size, as a browser set to large text shows it (the page's sizes are in px). */
+const twiceTheText = (page) => page.evaluate(() => {
+  const sizes = [...document.querySelectorAll("body *")].map((element) => [element, getComputedStyle(element)]).map(([element, style]) => [element, parseFloat(style.fontSize) * 2, style.lineHeight.endsWith("px") ? parseFloat(style.lineHeight) * 2 : null]);
+  for (const [element, size, line] of sizes) { element.style.fontSize = `${size}px`; if (line) element.style.lineHeight = `${line}px`; }
+});
+const fitIs = (page, fit) => page.locator(`.setup-screen[data-fit="${fit}"]`).waitFor();
+const shoot = async (page, name) => { if (pictures) { await mkdir(pictures, { recursive: true }); await page.screenshot({ path: join(pictures, `${name}.png`) }); } };
+const FAILURE = { steps: [{ id: "a", label: "Preparing", status: "done" }, { id: "b", label: "Securing your address", status: "error", message: "fixture" }],
+  error: "YouEye Names could not be reached. Check the internet connection, then press Try again." };
+
+/** Every checkbox by keyboard, down and back up: its whole card between the bars (or in the window). */
+async function byKeyboard(page) {
+  const boxes = page.locator(".setup-app input");
+  const count = await boxes.count();
+  const seen = async (index) => {
+    const card = await page.evaluate(() => {
+      const { top, bottom } = document.activeElement.closest(".setup-app").getBoundingClientRect();
+      const whole = document.querySelector(".setup-screen").dataset.fit === "page";
+      const area = document.querySelector(".setup-scroll").getBoundingClientRect();
+      const room = whole ? { top: 0, bottom: innerHeight } : area;
+      return { id: document.activeElement.id, above: top - room.top, below: room.bottom - bottom, taller: bottom - top > room.bottom - room.top - 4 };
+    });
+    assert.equal(card.id, await boxes.nth(index).getAttribute("id"));
+    // A card with large text can be taller than the list's room: then it fills it.
+    assert.ok(card.taller ? card.above <= 2 && card.below <= 2 : card.above >= 2 && card.below >= 2, JSON.stringify(card));
+  };
+  await boxes.first().focus();
+  for (let index = 0; index < count; index += 1) {
+    if (index) await page.keyboard.press("Tab");
+    await seen(index);
+    await page.keyboard.press("Space");
+    // A pick can make the bars higher: two frames for the page to settle, as nobody types between them.
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  }
+  for (let index = count - 2; index >= 0; index -= 1) {
+    await page.keyboard.press("Shift+Tab");
+    await seen(index);
+  }
+  assert.equal(await page.locator(".setup-app input:checked").count(), count);
+}
+
+for (const [width, height] of [[360, 640], [390, 844], [768, 1024], [1280, 800]]) {
+  test(`${width}x${height}: only the list scrolls; the progress and Continue stay in the window`, options, () => withSetup(async ({ open }) => {
+    const page = await open("?provisioning", { width, height });
+    await page.locator("#setup-app-searxng").waitFor();
+    const states = async (name) => {
+      const { listEnd } = await layout(page);
+      for (const [where, y] of [["start", 0], ["end", listEnd]]) {
+        await page.evaluate((top) => document.querySelector(".setup-scroll").scrollTo(0, top), y);
+        const state = await layout(page);
+        const said = `${name}, ${where}: ${JSON.stringify(state)}`;
+        assert.equal(state.fit, "window", said);
+        assert.ok(state.pageEnd <= 0 && state.page === 0, said);
+        assert.ok(state.progress.top >= 0 && state.progress.bottom <= state.area.top + 0.5 && state.area.bottom <= state.actions.top + 0.5, said);
+        assert.ok(state.button.top >= 0 && state.actions.bottom <= height + 0.5, said);
+        assert.ok(state.area.bottom - state.area.top >= 200, said);
+        assert.deepEqual(state.shown, [true, true], said);
+        assert.deepEqual([state.wide, state.listWide], [0, 0], said);
+        // To the card's sides, not past them; on a phone, to the window's.
+        const sides = width < 640 ? { left: 0, right: width } : state.card;
+        for (const part of [state.progress, state.area, state.actions]) assert.ok(Math.abs(part.left - sides.left) <= 1 && Math.abs(part.right - sides.right) <= 1, said);
+        await shoot(page, `provisioning-${width}-${name}-${where}`);
+      }
+      return listEnd;
+    };
+    const listEnd = await states("setting up");
+    if (height < 900) assert.ok(listEnd > 0, "the list scrolls");
+    // The details open below the apps: the list gets longer, the page doesn't.
+    const details = page.locator(".setup-scroll details > summary").last();
+    await details.click();
+    assert.ok(await states("details open") > listEnd);
+    await details.click();
+    const start = await layout(page);
+    assert.deepEqual([start.off, start.words, start.reason], [true, "Continue", "You can continue when your server is ready."]);
+
+    // One column on a phone, two from 640 px; a tap at the card's edge, or on the folder lines, ticks it.
+    const columns = await page.evaluate(() => new Set([...document.querySelectorAll(".setup-app")].map((card) => Math.round(card.getBoundingClientRect().left))).size);
+    assert.equal(columns, width < 640 ? 1 : 2);
+    const card = page.locator(".setup-app").filter({ has: page.locator("#setup-app-jellyfin") });
+    await card.click({ position: { x: 4, y: 4 } });
+    await page.locator("#setup-app-jellyfin-folders").waitFor();
+    assert.equal(await page.locator("#setup-app-jellyfin").isChecked(), true);
+    const size = await card.boundingBox();
+    await card.click({ position: { x: size.width - 6, y: size.height - 6 } });
+    assert.equal(await page.locator("#setup-app-jellyfin").isChecked(), false);
+
+    await byKeyboard(page);
+    // The count and five icons for the eye; the names for a screen reader.
+    assert.equal(await page.locator(".setup-picked-icons > *").count(), 5);
+    assert.match(await page.locator(".setup-picked").innerText(), /9 apps picked\./);
+    assert.match(await page.locator(".setup-picked .sr-only").innerText(), /^9 picked: Immich, Jellyfin/);
+    await states("all picked");
+
+    await page.evaluate((next) => window.setProvisioning(next), FAILURE);
+    await page.getByRole("button", { name: "Try Again" }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Continue" }).count(), 0);
+    assert.match(await page.getByRole("alert").innerText(), /Securing your address\s+YouEye Names could not be reached/);
+    await states("failed");
+    await page.evaluate(() => window.setProvisioning({ error: "", isComplete: true, serverReady: true }));
+    await page.getByText("Your server is ready.", { exact: true }).waitFor();
+    const ready = await layout(page);
+    assert.deepEqual([ready.off, ready.words, ready.reason], [false, "Continue", null]);
+    await page.getByRole("button", { name: "Continue" }).click();
+    assert.equal(await page.evaluate(() => window.continued), true);
+  }));
+
+  test(`${width}x${height}, text at 200 %: everything is reached, a failed step and Try again first`, options, () => withSetup(async ({ open }) => {
+    const page = await open("?provisioning", { width, height });
+    await page.locator("#setup-app-searxng").waitFor();
+    await twiceTheText(page);
+    // On the smallest phone the bars are too high for a list between them: the page scrolls as a whole.
+    if (height < 700) await fitIs(page, "page");
+    await page.waitForTimeout(200);
+    const large = await layout(page);
+    assert.equal(large.wide, 0, JSON.stringify(large));
+    assert.ok(large.fit === "page" || large.area.bottom - large.area.top >= 200, JSON.stringify(large));
+    await shoot(page, `provisioning-${width}-large-text`);
+    await byKeyboard(page);
+    await page.evaluate(() => { scrollTo(0, document.documentElement.scrollHeight); });
+    const end = await layout(page);
+    assert.ok(end.button.top >= 0 && end.actions.bottom <= height + 0.5, JSON.stringify(end));
+
+    await page.evaluate((next) => window.setProvisioning(next), FAILURE);
+    const again = page.getByRole("button", { name: "Try Again" });
+    await again.waitFor();
+    await page.waitForTimeout(200);
+    const failed = await layout(page);
+    // The error is at the top; Try again is in the window, or right below an error that fills it.
+    assert.ok(failed.progress.top >= -0.5 && failed.progress.top < 200, JSON.stringify(failed));
+    assert.ok(failed.button.bottom <= height || Math.abs(failed.actions.top - failed.progress.bottom) <= 1, JSON.stringify(failed));
+    await shoot(page, `provisioning-${width}-large-text-failed`);
+  }));
+}
+
+test("a phone on its side, and a page zoomed in: the page scrolls as a whole", options, () => withSetup(async ({ box, open }) => {
+  for (const [width, height] of [[740, 320], [640, 400]]) {
+    box.picks = null;
+    const page = await open("?provisioning", { width, height });
+    await page.locator("#setup-app-searxng").waitFor();
+    await fitIs(page, "page");
+    const start = await layout(page);
+    assert.ok(start.pageEnd > 200 && start.listEnd === 0 && start.actions.top >= height, JSON.stringify(start));
+    await byKeyboard(page);
+    assert.ok((await layout(page)).progress.top < 0 || (await layout(page)).page < 100);
+    // A step that fails while the person is down the list: the page goes up to it, with Try again below it.
+    await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+    await page.evaluate((next) => window.setProvisioning(next), FAILURE);
+    await page.getByRole("button", { name: "Try Again" }).waitFor();
+    await page.waitForTimeout(100);
+    const failed = await layout(page);
+    assert.ok(failed.progress.top >= -0.5 && failed.button.bottom <= height, JSON.stringify(failed));
+    await shoot(page, `provisioning-${width}-low`);
+    // Turned upright, the bars are back in place.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await fitIs(page, "window");
+    await page.close();
+  }
+}));
+
+test("coming from the step before, the layout settles at once and the list fills the room between the bars", options, () => withSetup(async ({ open }) => {
+  for (const secure of ["", "&secure"]) {
+    const page = await open(`?provisioning&before${secure}`, { width: 390, height: 844 });
+    await page.evaluate(() => {
+      window.fits = [];
+      new MutationObserver(() => {
+        const fit = document.querySelector(".setup-screen")?.dataset.fit;
+        if (fit && fit !== window.fits.at(-1)) window.fits.push(fit);
+      }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-fit"] });
+    });
+    await page.getByRole("button", { name: "To setup" }).click();
+    await page.locator("#setup-app-searxng").waitFor();
+    // Longer than the step's fade: nothing about the layout may still be on its way.
+    await page.waitForTimeout(700);
+    assert.deepEqual(await page.evaluate(() => window.fits), ["window"]);
+    const { area, actions, progress } = await layout(page);
+    assert.ok(area.bottom - area.top > 300 && Math.abs(area.top - progress.bottom) < 1 && Math.abs(actions.top - area.bottom) < 1, JSON.stringify({ area, actions, progress }));
+    await page.close();
+  }
+}));
+
+test("turning the phone keeps the person at the same apps", options, () => withSetup(async ({ open }) => {
+  const page = await open("?provisioning", { width: 390, height: 844 });
+  await page.locator("#setup-app-searxng").waitFor();
+  const topmost = () => page.evaluate(() => {
+    const top = Math.max(0, document.querySelector(".setup-scroll").getBoundingClientRect().top);
+    return [...document.querySelectorAll(".setup-app input")].find((input) => input.getBoundingClientRect().bottom > top + 1).id;
+  });
+  await page.evaluate(() => { const area = document.querySelector(".setup-scroll"); area.scrollTop = area.scrollHeight; });
+  const upright = await topmost();
+  assert.notEqual(upright, "setup-app-immich");
+  await page.setViewportSize({ width: 844, height: 390 });
+  await fitIs(page, "page");
+  const order = GROUPS.flatMap((group) => group.apps.map((app) => `setup-app-${app.id}`));
+  assert.ok(Math.abs(order.indexOf(await topmost()) - order.indexOf(upright)) <= 1, `${upright} → ${await topmost()}`);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fitIs(page, "window");
+  assert.ok(Math.abs(order.indexOf(await topmost()) - order.indexOf(upright)) <= 2, `${upright} → ${await topmost()}`);
+}));
+
+test("the secure-connection panel below: the list makes room for it, and gives way when it opens", options, () => withSetup(async ({ open }) => {
+  for (const [width, height] of [[390, 844], [1280, 800]]) {
+    const page = await open("?provisioning&secure", { width, height });
+    await page.locator("#setup-app-searxng").waitFor();
+    const panel = page.locator(".first-run-aside > button");
+    const closed = await layout(page);
+    const box = await panel.boundingBox();
+    assert.ok(closed.fit === "window" && closed.pageEnd <= 0 && closed.wide === 0, JSON.stringify(closed));
+    assert.ok(box.y >= closed.actions.bottom && box.y + box.height <= height, JSON.stringify({ box, closed }));
+    await shoot(page, `provisioning-${width}-secure`);
+    await panel.click();
+    await fitIs(page, "page");
+    await page.waitForTimeout(200);
+    assert.equal((await layout(page)).fit, "page");
+    await panel.click();
+    await fitIs(page, "window");
+    await page.close();
+  }
+}));
+
+});

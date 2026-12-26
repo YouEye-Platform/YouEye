@@ -25,7 +25,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ app
     if (!evaluateAdmission(policy, principal).allowed) return new Response(null, { status: 404, headers });
 
     const registration = await readDashboardAppRegistration(appId);
-    const image = installedAppIconImage(registration?.icon);
+    const image = installedAppIconImage(registration?.icon, { id: appId, category: registration?.category });
     if (!image) return new Response(null, { status: 404, headers });
     return new Response(image.bytes, {
       headers: { ...headers, 'Content-Type': image.contentType },

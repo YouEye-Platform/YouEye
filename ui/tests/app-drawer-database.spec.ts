@@ -1,5 +1,5 @@
 // Run against an isolated PostgreSQL database whose name starts with app_drawer_ and ends with _test:
-//   APP_DRAWER_TEST_DATABASE_URL=postgresql://postgres@localhost/app_drawer_test?host=/tmp/pg node --import tsx --test tests/app-drawer-database.spec.ts
+//   APP_DRAWER_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/app_drawer_test node --import tsx --test tests/app-drawer-database.spec.ts
 // The drawer holds only what each person pins, All apps keeps its order through the update, a bundle's new apps
 // arrive in one folder, and removing an app, a folder or a person takes their pins with them.
 import assert from "node:assert/strict";
@@ -89,7 +89,7 @@ test("drawer pins, All apps placement and the update on a real database", { skip
     assert.equal(drive.icon, "/icons/drive.svg");
     assert.equal(drive.platform, true);
     assert.equal(drive.launcherVisible, true, "in All apps from the start");
-    assert.deepEqual(anaApps.apps.slice(-3).map((app) => app.id), ["platform-drive", "platform-market", "platform-settings"]);
+    assert.deepEqual(anaApps.apps.slice(-2).map((app) => app.id), ["platform-drive", "platform-settings"]);
     assert.ok(!(await queries.getUserAppsWithConfig(ben.id)).apps.some((app) => app.id === "platform-drive"), "not for someone off the list");
     // Pinned, then gone (an app took drive.<domain>): the pin is left out, and back with Drive.
     await setPins(ana, [{ kind: "app", id: "platform-drive" }]);
@@ -103,6 +103,36 @@ test("drawer pins, All apps placement and the update on a real database", { skip
     assert.deepEqual((await queries.getUserAppsWithConfig(ana.id)).pins, [{ kind: "app", id: "platform-drive" }]);
     await setPins(ana, []);
     await setDrivePages(null);
+  });
+
+  await t.test("only an admin has the Market; a member who had it pinned and placed gets both back as an admin", async () => {
+    const market = { kind: "app" as const, id: "platform-market" };
+    const has = (data: Awaited<ReturnType<typeof queries.getUserAppsWithConfig>>) => data.apps.some((app) => app.id === market.id);
+    // As it was before: pinned and in a folder of All apps.
+    await db.update(users).set({ isAdmin: true }).where(eq(users.id, ben.id));
+    const before = await queries.getUserAppsWithConfig(ben.id);
+    assert.ok(has(before), "an admin has it");
+    await setPins(ben, [{ kind: "app", id: "app3" }, market]);
+    await queries.updateLauncherLayout(ben.id, [{ id: "tools", name: "Tools", order: 0 }],
+      before.apps.map((app, order) => ({ id: app.id, folderId: app.id === market.id ? "tools" : null, order })));
+
+    await db.update(users).set({ isAdmin: false }).where(eq(users.id, ben.id));
+    const member = await queries.getUserAppsWithConfig(ben.id);
+    assert.ok(!has(member), "in no list a screen draws from: the drawer, All apps, search, the home");
+    assert.deepEqual(member.pins, [{ kind: "app", id: "app3" }]);
+    assert.ok(member.apps.some((app) => app.id === "platform-settings"), "Settings is everyone's");
+    assert.equal(await pinTarget(ben.id, { appId: market.id }), null);
+    // The member arranges the drawer: what they can't see stays stored.
+    await setPins(ben, [{ kind: "app", id: "app4" }]);
+
+    await db.update(users).set({ isAdmin: true }).where(eq(users.id, ben.id));
+    const again = await queries.getUserAppsWithConfig(ben.id);
+    assert.deepEqual(again.pins, [{ kind: "app", id: "app4" }, market]);
+    assert.equal(again.apps.find((app) => app.id === market.id)?.folderId, "tools");
+    await setPins(ben, []);
+    await sql`DELETE FROM user_app_config WHERE user_id = ${ben.id}`;
+    await sql`DELETE FROM user_launcher_folders WHERE user_id = ${ben.id}`;
+    await db.update(users).set({ isAdmin: false }).where(eq(users.id, ben.id));
   });
 
   await t.test("a new person's drawer is empty and suggests the first four of All apps", async () => {

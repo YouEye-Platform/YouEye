@@ -246,3 +246,21 @@ test("an update undone for no network address says so in words, never an uncerta
   const one = panel(recovery, { phase: "rolled-back", complete: true, stopped_step: { name: "authenticated-health", state: "started", evidence, code: "no_host_address", minutes: "1" } });
   assert.match(one, /no network address for 1 minute after/);
 });
+
+test("an update refused because an app's last start has not finished says which app and what to do", () => {
+  const evidence = "checkpoint preflight refused before any writer was stopped: the last start or stop of navidrome has not finished";
+  const steps = graph({ "verify-members": { state: "succeeded" }, checkpoint: { state: "failed", evidence, code: "app_unsettled", app: "navidrome", app_name: "Navidrome" } });
+  for (const [locale, words] of [
+    ["en", "the last start or stop of Navidrome has not finished. Turn Navidrome off and on again in Settings → Apps"],
+    ["de", "Schalten Sie Navidrome unter Einstellungen → Apps aus und wieder ein"], ["es", "Apague y vuelva a encender Navidrome"],
+    ["fr", "Désactivez puis réactivez Navidrome"], ["ru", "Выключите и снова включите Navidrome"],
+  ]) {
+    for (const transaction of [{ phase: "cancelled", complete: true }, { phase: "cancelling" }]) {
+      const html = panel(steps, transaction, locale);
+      assert.equal(html.split(words).length, 2, `${locale}: ${html}`);
+      assert.doesNotMatch(html, /preflight|This step failed|Reason:/);
+    }
+  }
+  // A Control Panel that could not read the app's name shows its id.
+  assert.match(panel(graph({ checkpoint: { state: "failed", evidence, code: "app_unsettled", app: "navidrome" } }), { phase: "cancelled", complete: true }), /start or stop of navidrome has/);
+});

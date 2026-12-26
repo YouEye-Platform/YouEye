@@ -2,6 +2,7 @@ import type { Duplex } from 'node:stream';
 import { createDefaultRouteGuard, type GuardDeps } from './default-route-guard';
 import { instanceOfSource, watchLifecycleEvents, type LifecycleEvent } from './incus-events';
 import { noteIncusRestart } from './incus-restarts';
+import { incusEventsWatched, noteIncusEvent } from './kept-reads';
 
 const STARTED = new Set(['instance-started', 'instance-restarted']);
 const SWEEP_MS = 30_000;
@@ -47,6 +48,7 @@ export function runDefaultRouteWatch(
     sweepFailing = true;
   });
   const onEvent = (event: LifecycleEvent) => {
+    noteIncusEvent(event);
     if (!STARTED.has(event.action) || (event.project && event.project !== 'default')) return;
     const name = instanceOfSource(event.source);
     if (!name) return;
@@ -80,11 +82,12 @@ export function runDefaultRouteWatch(
         const stream = watchLifecycleEvents(deps.open, onEvent, () => {
           deps.log(downLogged ? 'Incus event stream is back' : 'watching Incus lifecycle events');
           downLogged = false;
+          incusEventsWatched(true);
           void sweep('stream opened');
           followUp(generation);
         });
         current = stream;
-        await stream.closed.finally(() => { generation++; });
+        await stream.closed.finally(() => { generation++; incusEventsWatched(false); });
       } catch (error) {
         if (!downLogged) deps.log(`Incus event stream unavailable (${error instanceof Error ? error.message : String(error)}); sweeping every 30 s`);
         downLogged = true;

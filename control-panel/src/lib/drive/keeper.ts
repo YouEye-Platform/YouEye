@@ -2,7 +2,7 @@ import { access, chmod, mkdir, rm } from 'fs/promises';
 import { dirname, join } from 'path';
 import { DRIVE_CONFIG_FILE, DRIVE_CONTAINER, DRIVE_DOOR_PORT, DRIVE_RELOAD_OWED_FILE, DRIVE_STATE_DIR } from './constants';
 import { buildDriveConfig, householdWhenUnread, lostFolders, mayUseDrive, type DriveAppUse, type DriveConfig, type DriveHouseholdRecord, type DrivePerson, type DriveWebConfig } from './config';
-import { createHome, deleteHome, homeDevice, listHomes, listHomesAside, nextHomeUid, type HomeAside, type HomeVolume } from './homes';
+import { createHome, deleteHome, homeDevice, listHomes, listHomesAside, nextHomeUid, type HomeAside, type HomeVolume, type VolumeRound } from './homes';
 import { readDriveSettings, type DriveSettings } from './settings';
 import { deleteBackupDisk, ensureBackupDisk, listBackupDisks, type BackupDisk } from './time-machine';
 import { keepsVersions, liveVersionsIO, mayHoldWorkingFolder, versionsRound, type VersionsAppUse, type VersionsRoundResult, type VersionsVolume } from './versions';
@@ -13,6 +13,7 @@ import { ensureDriveDoorToken, rememberDriveConfig } from './door';
 import { driveAppTarget } from './app-files';
 import { installedDriveApps } from './installed-apps';
 import { headerKeySha256 } from './web';
+import type { InstanceRound } from '@/lib/incus/instance-round';
 import type { HouseholdRecord } from '@/lib/market/household-folders';
 import { admittedNow } from './admitted';
 
@@ -52,17 +53,17 @@ export interface DriveKeeperIO {
   setUp(): Promise<boolean>;
   settings(): Promise<DriveSettings>;
   /** Every Home, also one on storage that isn't connected (`available: false`): it is not mounted, and nobody gets
-   * a new one in its place. */
-  homes(): Promise<HomeVolume[]>;
+   * a new one in its place. `volumes`: the pass's one list of the box's volumes, as for the disks and folders below. */
+  homes(volumes?: VolumeRound): Promise<HomeVolume[]>;
   /** Homes Spine holds under another name while it restores one (see HomeAside). */
-  homesAside(): Promise<HomeAside[]>;
+  homesAside(volumes?: VolumeRound): Promise<HomeAside[]>;
   createHome(person: { id: string; username: string }, uid: number, limitBytes: number | null): Promise<HomeVolume>;
   deleteHome(person: string): Promise<void>;
   /** Every Time Machine disk, also one on storage that isn't connected (`available: false`). */
-  disks(): Promise<BackupDisk[]>;
+  disks(volumes?: VolumeRound): Promise<BackupDisk[]>;
   ensureDisk: typeof ensureBackupDisk;
   deleteDisk: typeof deleteBackupDisk;
-  sharedFolders(): Promise<DriveSharedFolder[]>;
+  sharedFolders(volumes?: VolumeRound): Promise<DriveSharedFolder[]>;
   /** The apps that use shared folders, have their own files in Drive or open files (with where Drive reaches those).
    * What could not be read of them is told to `problem`; those apps stay as Drive has them. */
   apps(problem: (text: string) => void): Promise<DriveKeeperApp[]>;
@@ -334,9 +335,10 @@ async function pass(io: DriveKeeperIO, gate: DriveGate, forced: DriveReconcileOu
   // disabled loses Drive at once all the same (only the config changes, and a running Drive reloads it).
   const waiting: DriveReconcileOutcome | null = forced ?? (await io.updateOpen() ? 'update-open' : await io.held() ? 'held' : null);
   const settings = await io.settings();
-  const homes = await io.homes();
-  const disks = await io.disks();
-  const shared = await io.sharedFolders();
+  const volumes: VolumeRound = {};
+  const homes = await io.homes(volumes);
+  const disks = await io.disks(volumes);
+  const shared = await io.sharedFolders(volumes);
   // While an app is installed, updated, restored or removed its record may be away for a moment (a restore takes the old
   // install off first), so what the apps say of a shared folder is not the whole of it.
   const busy = await io.appsBusy?.() ?? false;
@@ -371,7 +373,7 @@ async function pass(io: DriveKeeperIO, gate: DriveGate, forced: DriveReconcileOu
   // The apps that open files, but those the admin turned off.
   const opening = apps.filter(app => app.opens && settings.openWith[app.id] !== false);
   const handlers = opening.map(app => app.opens as DriveHandlerInput);
-  const door = apps.some(app => app.files) && io.door ? await io.door().catch(() => null) : null;
+  const door = (apps.some(app => app.files) || opening.some(app => app.opens?.wopi)) && io.door ? await io.door().catch(() => null) : null;
   // The dashboard follows each config written: Drive's address in the widget and the app drawer, and who may read the
   // header through Drive. Left as it is when the pages could not be worked out (the dashboard keeps what it knows).
   const tell = async (config: DriveConfig) => {
@@ -446,7 +448,7 @@ async function pass(io: DriveKeeperIO, gate: DriveGate, forced: DriveReconcileOu
     const doors = offices.map(({ id, opens }) => ({ app: id, gateway: opens!.wopi!.gateway, clients: opens!.wopi!.clients }));
     await io.acl(targets, doors).catch((error: Error) => { problems.push(`Drive's network rules could not be written: ${error.message}`); });
   }
-  const aside = await io.homesAside();
+  const aside = await io.homesAside(volumes);
   const takenUids = () => [...homes, ...disks, ...aside.filter(home => home.uid !== null).map(home => ({ uid: home.uid as number }))];
   // A person whose Home was deleted but whose Time Machine disk was kept has their uid again: what is on it is theirs.
   const uidFor = (person: string) => {
@@ -628,7 +630,7 @@ const defaultIO: DriveKeeperIO = {
     const { spineClient } = await import('@/lib/spine/client');
     await spineClient.announceDrive(smb, backup);
   },
-  disks: listBackupDisks,
+  disks: volumes => listBackupDisks(volumes),
   ensureDisk: ensureBackupDisk,
   deleteDisk: deleteBackupDisk,
   async people() {
@@ -644,18 +646,20 @@ const defaultIO: DriveKeeperIO = {
     }
   },
   settings: () => readDriveSettings(),
-  homes: () => listHomes(),
-  homesAside: () => listHomesAside(),
+  homes: volumes => listHomes(volumes),
+  homesAside: volumes => listHomesAside(volumes),
   createHome,
   deleteHome,
-  async sharedFolders() {
+  async sharedFolders(round) {
     const { listSharedFolderVolumes } = await import('@/lib/market/storage');
-    return (await listSharedFolderVolumes({ sizes: false })).map(({ group, pool, name, available }) => ({ group, pool, name, ...(available === false ? { available } : {}) }));
+    return (await listSharedFolderVolumes({ sizes: false, round })).map(({ group, pool, name, available }) => ({ group, pool, name, ...(available === false ? { available } : {}) }));
   },
   async apps(problem) {
-    const [{ listInstalledApps }, { readInstalledAppManifest }, { readDashboardAppRegistration }, { wholeSpacesOf }] = await Promise.all([
+    const [{ listInstalledApps }, { readInstalledAppManifest }, { dashboardAppRegistrationsOnce }, { wholeSpacesOf }] = await Promise.all([
       import('@/lib/market/metadata'), import('@/lib/market/frozen-manifest'), import('@/lib/market/app-icon'),
       import('@/lib/market/household-folders')]);
+    // One list of the containers for every app's address.
+    const round: InstanceRound = {};
     return installedDriveApps({
       async installed() {
         const installed = await listInstalledApps();
@@ -663,11 +667,11 @@ const defaultIO: DriveKeeperIO = {
         return installed;
       },
       manifest: readInstalledAppManifest,
-      registration: readDashboardAppRegistration,
+      registration: dashboardAppRegistrationsOnce(),
       icon: driveAppIcon,
       whole: app => wholeSpacesOf(app.storageVolumes),
       admitted: admittedNow,
-      target: driveAppTarget,
+      target: (app, manifest) => driveAppTarget(app, manifest, round),
       lastTarget: async appId => (await (await import('./container')).allowedAppTargets()).find(target => target.app === appId),
       wopi: wopiPlace,
       last: async () => await defaultIO.lastConfig!(),
@@ -781,7 +785,7 @@ const defaultIO: DriveKeeperIO = {
   reloadDone: () => driveReloadDone(),
   oweReload: () => oweDriveReload(),
   async lifecycle(work) {
-    const { withPlatformLifecycle } = await import('@/lib/market/update-admission');
+    const { lifecycleRefusalProblem, withPlatformLifecycle } = await import('@/lib/market/update-admission');
     let entered = false;
     try {
       const value = await withPlatformLifecycle(() => { entered = true; return work(); });
@@ -805,24 +809,6 @@ async function wopiPlace(appId: string, discovery: string, target: DriveAppTarge
     return undefined;
   });
   return officePlaces.place(appId, discovery, network, target, known);
-}
-
-/**
- * Why the platform lifecycle was refused before a pass, when it was not an update's doing: null while an update owns,
- * is taking or waits for the platform, or the lifecycle is busy (wait for it); otherwise the error's message (an
- * unreadable, insecure or invalid reservation, an independent copy owning the platform, a broken lock), so a box
- * where Drive is never made says why.
- */
-export function lifecycleRefusalProblem(error: unknown): string | null {
-  for (let current = error, depth = 0; current && depth < 5; depth++) {
-    if ((current as { refusal?: unknown }).refusal === 'platform_update') return null;
-    current = (current as { cause?: unknown }).cause;
-  }
-  const name = error instanceof Error ? error.name : '';
-  const message = error instanceof Error ? error.message : String(error);
-  if (name === 'AppLifecycleBusyError' || name === 'AppUpdateExecutorLockBusyError' || message === 'App update executor lock is busy') return null;
-  if (message.startsWith('A System update owns the platform lifecycle')) return null;
-  return message;
 }
 
 const KEEPER = Symbol.for('youeye.drive-keeper');
@@ -963,13 +949,13 @@ export function requestDriveReconcile(): void {
 }
 
 /**
- * An app's icon as Drive's pages show it: an image (a Lucide name becomes its SVG, as the dashboard draws it), so the
- * pages carry no icon set of their own. A name Lucide doesn't have is passed on as it is (the pages draw a folder).
+ * An app's icon as Drive's pages show it: an image (a Lucide name becomes its filled tile, as the dashboard draws it),
+ * so the pages carry no icon set of their own. A name Lucide doesn't have is passed on as it is (the pages draw a folder).
  */
-export async function driveAppIcon(icon: string): Promise<string> {
+export async function driveAppIcon(icon: string, app: { id?: string; category?: string | null } = {}): Promise<string> {
   if (icon.startsWith('data:') || icon.startsWith('https:')) return icon;
   const { installedAppIconImage } = await import('@/lib/market/installed-app-icon');
-  const image = installedAppIconImage(icon);
+  const image = installedAppIconImage(icon, app);
   if (!image) return icon;
   return `data:${image.contentType};base64,${Buffer.from(image.bytes).toString('base64')}`;
 }

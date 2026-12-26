@@ -32,17 +32,22 @@ type Fixture = {
   /** Addresses whose HTTP check fails; how long each HTTP check takes on the clock. */
   downAt?: string[];
   checkMs?: number;
+  /** An address whose HTTP check waits for `answer`; every round's wait for a slow check is over at once. */
+  hangs?: { url: string; answer: Promise<void> };
+  /** The install, and what the installed-apps record kept of the last probes (a Control Panel restart). */
+  installedAt?: string;
+  kept?: { failures: number; backoffMs: number; capCycles: number; lastRestartAt: number; healthySince: number | null };
 };
 
 function prober(fixture: Fixture = {}) {
-  const calls = { requests: [] as string[], execs: [] as string[], tcp: [] as string[], fetches: 0, cancelled: 0, statuses: [] as Array<{ state: string; level?: string }>, addresses: [] as string[], urls: [] as string[] };
+  const calls = { requests: [] as string[], execs: [] as string[], tcp: [] as string[], fetches: 0, cancelled: 0, statuses: [] as Array<{ state: string; level?: string }>, addresses: [] as string[], urls: [] as string[], restarts: [] as string[], healthy: [] as string[] };
   const clock = fixture.clock ?? { now: Date.parse('2026-12-13T12:00:00Z') };
   const status = fixture.status ?? { 'app-notes': 'Running' };
   const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(), 'src/lib/market/app-prober.ts'), 'utf8');
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const api: any = {};
   const meta = {
-    appId: 'notes', installedAt: '2026-01-01T00:00:00Z', enabled: true, desiredState: 'running',
+    appId: 'notes', installedAt: fixture.installedAt ?? '2026-01-01T00:00:00Z', enabled: true, desiredState: 'running',
     ...(fixture.appHealthcheck === false ? { healthCheck: false } : {}),
     containers: fixture.containers ?? [{
       name: 'main', containerName: 'app-notes', type: 'native', primary: true, port: 3000,
@@ -50,13 +55,18 @@ function prober(fixture: Fixture = {}) {
     }],
   };
   runInNewContext(code, {
-    exports: api, console, AbortSignal, encodeURIComponent,
+    exports: api, console, AbortSignal, encodeURIComponent, clearTimeout,
+    setTimeout: (run: () => void, ms: number) => {
+      assert.equal(ms, 10_000);
+      return setTimeout(run, fixture.hangs ? 20 : ms);
+    },
     Date: class extends Date { static now() { return clock.now; } },
     async fetch(url: string, init: RequestInit) {
       calls.fetches += 1;
       calls.urls.push(url);
       assert.equal(init.redirect, 'manual');
       clock.now += fixture.checkMs ?? 0;
+      if (fixture.hangs && url.includes(fixture.hangs.url)) await fixture.hangs.answer;
       if (fixture.httpOk === false || fixture.downAt?.some(ip => url.includes(`//${ip}:`))) throw new Error('connection refused');
       const status = fixture.httpStatus ?? 200;
       return { ok: status >= 200 && status < 300, status, body: { cancel: async () => { calls.cancelled += 1; } } };
@@ -73,8 +83,9 @@ function prober(fixture: Fixture = {}) {
       };
       if (id.endsWith('app-reconciler')) return {
         shouldSuppressAppRecovery: (m: { appId: string }) => (fixture.stoppedOnPurpose ?? []).includes(m.appId),
-        appReconciler: () => ({ request() {}, observeHealthy() {} }),
+        appReconciler: () => ({ request(appId: string, kind: string) { calls.restarts.push(`${kind} ${appId}`); }, observeHealthy() {} }),
       };
+      if (id.endsWith('agents/app-catalog')) return { agentCatalogAppHealthy(appId: string) { calls.healthy.push(appId); } };
       if (id.endsWith('installed-apps')) return {
         async getAllInstalledApps() { return ['notes', ...(fixture.apps ?? [])].map(appId => ({ appId })); },
         async updateHealthProbeState() {},
@@ -125,7 +136,7 @@ function prober(fixture: Fixture = {}) {
   });
   return {
     calls, clock, fixture,
-    probe: () => api.probeInstalledApp('notes') as Promise<{ state: string; failingLevel?: string; detail: string }>,
+    probe: () => api.probeInstalledApp('notes', fixture.kept) as Promise<{ state: string; failingLevel?: string; detail: string }>,
     round: async () => JSON.parse(JSON.stringify(await api.probeInstalledApps())) as Awaited<Promise<Array<{ appId: string; state: string; failingLevel?: string; detail: string }>>>,
   };
 }
@@ -357,4 +368,118 @@ test('a check that fails on a freshly read address, or on a kept one that did no
   assert.equal((await same.round())[0].failingLevel, 'L3');
   assert.deepEqual(same.calls.addresses.slice(0, 2), ['app-notes', 'app-notes fresh']);
   assert.equal(same.calls.urls.filter(url => url.endsWith('/health')).length, 1);
+});
+
+// ─── A start gets its time: the health check's `timeout`, from the container's last start ───
+
+const START = Date.parse('2026-12-13T12:00:00Z');
+const at = (seconds: number) => new Date(START + seconds * 1000).toISOString();
+/** An app started at START that takes its time: `timeout` as an install record keeps it (milliseconds). */
+function slowApp(fixture: Fixture = {}, timeout: { timeout?: number } = { timeout: 300_000 }) {
+  return prober({
+    clock: { now: START }, started: { 'app-notes': at(0) }, installedAt: at(-20), httpOk: false,
+    healthCheck: { type: 'http', path: '/health', ...timeout, retries: 3, startPeriod: 0, autoRestart: true }, ...fixture,
+  });
+}
+/** A probe every 30 s from `from` to `to` (seconds after START); the states shown. */
+async function probes(p: ReturnType<typeof prober>, from: number, to: number) {
+  const shown: string[] = [];
+  for (let second = from; second <= to; second += 30) {
+    p.clock.now = START + second * 1000;
+    shown.push((await p.probe()).state);
+  }
+  return shown;
+}
+
+test('an app that takes 200 of its 300 seconds is starting until it answers, and is never restarted', async () => {
+  for (const serviceActive of [false, true]) { // its port refuses (L2), or accepts and answers wrong (L3)
+    const p = slowApp({ serviceActive });
+    assert.deepEqual([...new Set(await probes(p, 15, 195))], ['starting']);
+    p.fixture.httpOk = true;
+    assert.deepEqual(await probes(p, 225, 225), ['running']);
+    assert.deepEqual(p.calls.restarts, []);
+    assert.deepEqual(p.calls.healthy, ['notes'], 'its tools for agents are asked for');
+  }
+});
+
+test('an app that never answers is restarted at the third failure after its time, and its next start has the time again', async () => {
+  const p = slowApp();
+  await probes(p, 15, 345);
+  assert.deepEqual(p.calls.restarts, [], 'two failures after 300 s');
+  await probes(p, 375, 375);
+  assert.deepEqual(p.calls.restarts, ['restart notes']);
+  p.fixture.started!['app-notes'] = at(380);
+  await probes(p, 405, 675);
+  assert.equal(p.calls.restarts.length, 1);
+  await probes(p, 705, 765);
+  assert.equal(p.calls.restarts.length, 2);
+});
+
+test('without a timeout in its record an app has 120 seconds', async () => {
+  const p = slowApp({}, {});
+  await probes(p, 15, 165);
+  assert.deepEqual(p.calls.restarts, []);
+  await probes(p, 195, 195);
+  assert.deepEqual(p.calls.restarts, ['restart notes']);
+});
+
+test('an app restarted by its owner long after its install has its time again', async () => {
+  const p = slowApp({ httpOk: true, installedAt: at(-86_400), started: { 'app-notes': at(-86_400) } });
+  await probes(p, 0, 60);
+  p.fixture.started!['app-notes'] = at(70);
+  p.fixture.httpOk = false;
+  assert.deepEqual([...new Set(await probes(p, 90, 360))], ['starting']);
+  assert.deepEqual(p.calls.restarts, []);
+  await probes(p, 390, 450);
+  assert.deepEqual(p.calls.restarts, ['restart notes']);
+});
+
+test('an app that answered once in this start and then went silent is judged as ever, also after a Control Panel restart', async () => {
+  const p = slowApp({ httpOk: true });
+  await probes(p, 10, 10);
+  p.fixture.httpOk = false;
+  await probes(p, 40, 70);
+  assert.deepEqual(p.calls.restarts, []);
+  await probes(p, 100, 100);
+  assert.deepEqual(p.calls.restarts, ['restart notes']);
+
+  const kept = { failures: 0, backoffMs: 10_000, capCycles: 0, lastRestartAt: 0 };
+  const restarted = slowApp({ kept: { ...kept, healthySince: START + 10_000 } });
+  await probes(restarted, 40, 100);
+  assert.deepEqual(restarted.calls.restarts, ['restart notes']);
+  const before = slowApp({ kept: { ...kept, healthySince: START - 3_600_000 } });
+  await probes(before, 40, 100);
+  assert.deepEqual(before.calls.restarts, [], 'it answered in an earlier start only');
+});
+
+test('a stopped container, and one whose start cannot be read, are judged as ever', async () => {
+  const stopped = slowApp({ status: { 'app-notes': 'Stopped' } });
+  await probes(stopped, 15, 75);
+  assert.deepEqual(stopped.calls.restarts, ['restart notes']);
+  for (const started of ['', 'soon', '0001-01-01T00:00:00Z', at(3600)]) {
+    const p = slowApp({ started: { 'app-notes': started } });
+    await probes(p, 15, 75);
+    assert.deepEqual(p.calls.restarts, ['restart notes'], `started ${started || 'unknown'}`);
+  }
+});
+
+test('an app that takes the connection and never answers does not hold up the other apps', async () => {
+  let answer = () => {};
+  const fixture: Fixture = {
+    apps: ['wiki'], status: { 'app-notes': 'Running', 'app-wiki': 'Running' },
+    addresses: [], hangs: { url: '/health', answer: new Promise<void>(resolve => { answer = resolve; }) },
+  };
+  const p = prober(fixture);
+  const states = async () => (await p.round()).map(({ appId, state }) => `${appId} ${state}`);
+  assert.deepEqual(await states(), ['notes unknown', 'wiki running']);
+  // Its check still runs: no second one beside it, and the others are checked again.
+  assert.deepEqual(await states(), ['notes unknown', 'wiki running']);
+  assert.equal(p.calls.urls.filter(url => url.endsWith('/health')).length, 1);
+  assert.deepEqual(p.calls.restarts, []);
+  // The late answer counts, and the next round checks the app again.
+  answer();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(p.calls.healthy, ['wiki', 'wiki', 'notes']);
+  assert.deepEqual(await states(), ['notes running', 'wiki running']);
+  assert.equal(p.calls.urls.filter(url => url.endsWith('/health')).length, 2);
 });

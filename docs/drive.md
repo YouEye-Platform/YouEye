@@ -123,7 +123,8 @@ The same problem in pass after pass is logged once, and again only after it chan
 Drive's state folder holds `config.json` (written by the Control Panel), `control-token` (made once by the Control
 Panel, 0600), `drive-door-token` (Drive's key for the Control Panel's door, made once by the Control Panel, 0600) and, written by Drive,
 `devices.json`, `shares.json` ([Sharing from a Home](#sharing-from-a-home)), `stars.json` (each person's stars, `youeye.drive.stars.v1`, 0600,
-replaced by rename; [Starred](#search-recent-and-starred)), the box's name as a share now and before
+replaced by rename; [Starred](#search-recent-and-starred)), `sidebar.json` (each person's order of the sidebar, `youeye.drive.sidebar.v1`, 0600,
+replaced by rename; [The sidebar](#the-sidebar)), the box's name as a share now and before
 a rename, and Samba's own state. Drive can write to this folder, so the Control Panel never follows a
 link there: it reads only plain files (`O_NOFOLLOW`) and replaces files by renaming. A server restore stops Drive
 while it replaces the config folder and starts it again after. The admin's choices are kept apart, in
@@ -137,13 +138,13 @@ while it replaces the config folder and starts it again after. The admin's choic
 | `people` | who may use Drive now: `id` (YouEye ID), `username`, `name`, `uid` (their Home's owner), `home` (mounted now), `home_pool` (the storage location their Home is on) and `home_available` (false while that isn't connected; missing means true); `time_machine_limit` in bytes while their Time Machine disk is mounted; `versions` (`<pool>/<volume>` under `/drive/versions`) while their Home has older versions |
 | `shared` | each mounted shared folder, and each one whose storage isn't connected: `group`, `members` (people ids; everyone who may use Drive unless the admin chose; of a space with folders, those who may change every one of them, because a Drive still on an earlier image knows only the space and serves it whole), `pool` and `available` as for a Home; a space of the household folders also has `names` (by language) and `private`; `versions` as for a Home |
 | `household` | the box's [household folders](market.md#household-folders), one a kind: `id`, `names`, `icon` (a Lucide name), `space` (its `shared` group), `at` (its place there) or `parts` (`[{id, names, at}]`), `access` (people's default, `read` or `edit`), `working` (true for downloads), `usedBy` (`[{app, name, access: read\|write\|whole}]`) `state` (`in-use`, or `unused` when no installed app declares it any more), `members` (the people who see it) and `level` (`view` or `edit`: what they may do; an admin among them may always edit) ([The Library](#the-library)) |
-| `apps` | each installed app with the shared folders it uses (for Drive's Apps page), and `files` for an app whose own files Drive shows: `name` (its folder), `kind` (`webdav` or `tree`), `view` (`files`, `photos` or `documents`), `write` (something in it can be changed), `upload` (a new file can be put somewhere in it), and `people` (who the app admits now) |
-| `door` | the Control Panel's door (`http://<address>:3000`), only while an app has `files` |
-| `handlers` | the installed apps that open files ([Open with](#open-with)) and are not turned off: `app`, `name`, `icon`, `origin` (its web address), `people` (who the app admits now), and `wopi` (an office app: `discovery`, its address on the app's network; `gateway`, where the app reaches Drive; `clients`, the app network's addresses) or `files` (its types, address and messages, as in its manifest). An older Drive doesn't read it |
+| `apps` | each installed app with its `name`, `icon` and `icon_dark` (its picture for dark mode, or `tile`: the light one on a light tile; [home.md](home.md#app-icons)), the shared folders it uses (for Drive's Apps page), and `files` for an app whose own files Drive shows: `name` (its folder), `kind` (`webdav` or `tree`), `view` (`files`, `photos` or `documents`), `write` (something in it can be changed), `upload` (a new file can be put somewhere in it), and `people` (who the app admits now) |
+| `door` | the Control Panel's door (`http://<address>:3000`), only while an app has `files` or is an office app |
+| `handlers` | the installed apps that open files ([Open with](#open-with)) and are not turned off: `app`, `name`, `icon`, `icon_dark`, `origin` (its web address), `people` (who the app admits now), and `wopi` (an office app: `discovery`, its address on the app's network; `gateway`, where the app reaches Drive; `clients`, the app network's addresses) or `files` (its types, address and messages, as in its manifest). An older Drive doesn't read it |
 | `keep` | people who can't use Drive now but may come back (disabled, or removed and still restorable): their device passwords and stars are kept |
 | `web` | Drive's pages: `origin`, `domain`, `dashboard`, `site_name`, YouEye ID's addresses (`identity_url` for the browser, `identity_internal_url` for Drive), `client_id`, the box's `language`, and `dashboard_internal_url` with `header_key` (where Drive's server reaches the dashboard, and its key there; always together); missing before the box has a domain and YouEye ID, or while an app holds `drive.<domain>` |
 
-Drive deletes the stars and device passwords of anyone in neither `people` nor `keep` when it reads the config (a config with no
+Drive deletes the stars, the sidebar's order and the device passwords of anyone in neither `people` nor `keep` when it reads the config (a config with no
 people deletes nothing). Fields are only ever added.
 
 ## Folders whose storage isn't connected
@@ -249,7 +250,8 @@ still theirs, and counts on their limit. There are no links for people outside.
 - **With whom:** single people, **Everyone at home** (people added later too), or both; each View or Can edit. A
   person has the higher of the two. A person can have 500 shares.
 - **The mark.** The record in `shares.json` (`youeye.drive.shares.v1`, 0600: `id`, `owner`, `path`, `kind`,
-  `everyone`, `people`, `created`, `changed`) is only half of a share. The item carries the share's id in the extended
+  `everyone`, `people`, `created`, `changed`, and `stale` while an old version may still have the mark) is only half of
+  a share. The item carries the share's id in the extended
   attribute `user.youeye.share`. A share is served only while the item at its path has its mark, so another file that
   merely gets the old name is never shared. Only the owner's own computers can see or change the mark, over SMB, as any
   extended attribute of their files; a mark no record knows says nothing.
@@ -264,6 +266,11 @@ still theirs, and counts on their limit. There are no links for people outside.
   change Drive did not make itself (the owner's, over SMB), Drive looks for the mark in the owner's Home: at most once
   in 5 minutes for each owner, up to 200,000 files and folders, never through a link. Until it is found the share is
   not served.
+- **A folder above a shared file** that the owner renames or moves from a computer takes the share along at once: Drive
+  watches the folders above each shared file too, up to the Home, and changes the records of everything in the folder
+  before it judges what happened after. So a file saved right after its folder was renamed stays shared. A folder moved
+  to where Drive doesn't watch is looked for in the owner's Home by which folder it is on the disk, not by its name: at
+  once, or a minute after the last search of that Home. Moved out of the Home, its shares are Not found.
 - **When it is not found** the owner sees it in Shared by me as Not found, with Stop sharing, and Shared by me carries a
   count of such shares until each is shared again or stopped. If something else has its name now, that file says **No
   longer shared** in Home, with **Share again** there and in Shared by me: the same people and levels, for what is there
@@ -271,13 +278,16 @@ still theirs, and counts on their limit. There are no links for people outside.
 - **When the owner saves it from a computer** it stays shared. Many programs save by putting a new file in the old one's
   place: they rename the old file away or delete it, then give a new one its name. Over the shared file itself
   (WebDAV, someone in a shared folder) Drive makes that rename and gives the new file the mark. The owner's saves over
-  SMB go past Drive, so it watches the folders shared files are in (inotify, `shares_watch.go`; at most 1,000 folders).
+  SMB go past Drive, so it watches the folders shared files are in and those above them (inotify, `shares_watch.go`; at
+  most 1,000 folders, the shared files' own first).
   The new file takes over the share, and the old one loses its mark, only when Drive saw both steps: the file with the
   mark went from its name, renamed or deleted from a computer, and within a minute a regular file of the owner's with
   no share of its own came to the same name in the same folder. In every other case nothing is attached, and the file
   is one that says No longer shared: a name that comes back later, a link or a folder, someone else's file, something
   the owner renamed or put in the trash on Drive's pages, a save made while Drive wasn't running, or more changes at
   once than the kernel reports. A recipient's save holds the share by itself ([Shared with me](#shared-with-me)).
+  When nobody saw where the old file went, the record says so (`stale`) until a search has taken the mark off it, also
+  after a restart of Drive: until then two files may have the mark, and the one at the recorded path is the shared one.
 - **Two items with one mark** (a copy made with its attributes): the one at the recorded path is served until a search
   meets the other. From then on neither is, until one of them is gone. While a program that saves has the shared file
   renamed away, no search takes a copy for it.
@@ -461,6 +471,16 @@ Changes need the
 cookie sent only to `/auth/sign-out`, which answers YouEye ID's end-session with it as `id_token_hint` (no
 confirmation page) while that session is live, and the dashboard when it has already ended.
 
+A page whose session is over goes to the sign-in at its next call, and comes back to where it was. It stays when that
+would lose something (`stayWhen` in `api.ts`, `stillopen.ts`): text in the text editor that isn't saved, or a file open
+in an app that may change it. Then the page says "You are signed out. Sign in again to go on saving.", with **Sign in**
+in a new tab. The file's own token goes on working for about 5 minutes after the page last could say that the file is
+open, so saving works that long. When the person comes back to the page or saves, it first takes the new session's
+CSRF token from `/api/me`, says that the file is still open and then saves. When someone else is signed in now, the
+file isn't open to them: the page says that it is no longer open here and writes nothing. An app that saves by itself,
+under the file's token, is taken out of the page; text in the text editor can still be copied or downloaded, and so
+can what an app that goes by messages handed over. Leaving the file loads the pages anew, as theirs.
+
 **What a person sees.** Their own Home, the Library folders they are among the `members` of, what others share with them,
 and the apps that use those folders: nothing else, admins included (Drive has no admin view of files or shares; admins
 see only space, in Settings → Drive). Paths are `/<root>/<path>`, where the root is `home`, a Library folder's id or a
@@ -474,7 +494,7 @@ never listed or reached.
 
 | Page | Address | What |
 |---|---|---|
-| Home, a Library folder, a shared folder | `/files/<root>/<path>` | a grid, or a list with columns (name, changed, size; a phone shows rows) and sorting; a [search](#search-recent-and-starred), everywhere or in this folder; drag files or folders in to upload; a row's menu: Open (a file: [Open with](#open-with)), Star, Download (a folder as a zip), Share (in Home), Rename, Move, Copy, Older versions (a folder: See as it was, also in the folder's bar), Delete; a View folder has only what changes nothing. What is shared says so in the list |
+| Home, a Library folder, a shared folder | `/files/<root>/<path>` | a grid, or a list with columns (name, changed, size; a phone shows rows) and sorting; a [search](#search-recent-and-starred), everywhere or in this folder; [New](#new-documents) (a new document or folder; on a phone under More); drag files or folders in to upload; a row's menu: Open (a file: [Open with](#open-with)), Star, Download (a folder as a zip), Share (in Home), Rename, Move, Copy, Older versions (a folder: See as it was, also in the folder's bar), Delete; a View folder has only what changes nothing. What is shared says so in the list |
 | Shared with me | `/shared-with-me`; Shared by me: `/shared-with-me/by-me` | what others share, with whose it is and View or Can edit; what the person shares, with whom, its state, Change and Stop sharing |
 | Recent | `/recent` | the files changed lately, everywhere or in Home ([Recent](#search-recent-and-starred)) |
 | Starred | `/starred` | the files and folders the person starred, with where each is; on a phone a switch at Recent's top |
@@ -482,6 +502,7 @@ never listed or reached.
 | Apps | `/apps` | the apps with the person's own files (what each holds, and its state: the key to add, a refused key, not answering), then each app with the folders of the person's it uses, and its own page |
 | An app's folder | `/files/apps/<app>/<path>` | like any folder; the change actions only where the app takes them; Delete says the file goes to the app's trash; Open in the app; Save a copy to Home (and Send to an app from Home) |
 | A file open in an app | `/edit/<root>/<path>?app=<app>` | the app in a frame, under a bar with Back, the file's name and the app's ([Open with](#open-with)); a reload opens it again |
+| A text file being edited | `/edit/<root>/<path>?text` | [Drive's own editor](#the-text-editor); a reload opens it again |
 | Default apps | a dialog | the app that opens each type, or Ask every time; at the sidebar's foot on a computer, in Home's More menu on a phone, while an installed app opens files |
 | Trash | `/trash` | what was deleted in the last 30 days, restore, delete for good, empty; it says how older versions find what is no longer here |
 | A folder as it was | `/versions/<root>/<path>?at=<snapshot>` | the folder at an earlier time, to look at: a list of times and one step earlier or later, what is not in the folder now, and Download and Restore on each item ([Older versions](#older-versions)) |
@@ -493,8 +514,7 @@ sizes and order: Drive's icon and "Drive" at the top left (Drive's Home), then t
 name), the app drawer (Ctrl/Cmd+K), the bell and the dashboard's account menu (`/embed/account?app=drive`, which adds
 "Drive settings" for admins). On a phone, and in the installed app, a floating bar holds Drive's places (Home,
 Shared with me, Library, Upload, Recent, Apps), with Upload as the main action (into the open folder, else into Home; an app's folder that takes no files says so), and the
-person's picture, which opens the dashboard's account sheet. On a computer the sidebar is Home, Shared
-with me, Recent, Starred, Apps, the Library with its folders, then Trash; a phone has Starred as a switch in Recent. The page title is "Drive – <box name>"; with no box name Drive says
+person's picture, which opens the dashboard's account sheet. On a computer there is [the sidebar](#the-sidebar) instead; a phone has Starred as a switch in Recent. The page title is "Drive – <box name>"; with no box name Drive says
 "Drive" or "Home", never "YouEye".
 
 The look follows the box and the person: `/api/me` carries the person's header from the dashboard (name, picture,
@@ -505,6 +525,62 @@ look picked in Drive's account menu makes that copy old; the page's own re-read 
 delete, `/api/me?header=kept`, takes the copy). The box's name is the dashboard's when it answered, none included.
 When the dashboard can't be reached the pages work as before with the last header for up to 10 minutes, then with no
 count on the bell, and try it again after 10 s.
+
+### The sidebar
+
+On a computer the sidebar is Home, Shared with me, Recent, Starred, Apps, the Library with its folders, then Trash.
+
+- **Branches.** Home, each Library folder, and each app under Apps whose files go by their names, open in place: the
+  arrow beside the name shows the folders inside, theirs too, without leaving the page. A branch reads only names
+  (`GET /api/files?folders=1`), when it is opened; it shows 200 folders at most, then "Show all", which opens the
+  folder's page. Photo albums and Paperless-ngx's documents don't open as branches. Which ones are open is kept in the browser, per
+  person. What is made, renamed, moved or deleted in the pages, and every folder list the page reads, keeps them true.
+  From the keyboard it is a tree: up and down between rows, right and left to open and close, Enter to go there.
+- **Everyone's own order.** Drag an entry, or a folder within the Library, to its place; the same is in the row's menu
+  as Move up and Move down, and "Usual order" puts it back. The order is the person's, on every computer:
+  Drive keeps it in `sidebar.json` (`PUT /api/sidebar`), and `/api/me` carries it. It holds the entries' keys
+  (`home`, `library`, …) and the Library folders' ids, not their names. Something new stands after what it usually
+  follows; something that is gone for now keeps its place for when it is back. Two empty lists are the usual order. A person's order goes when
+  their stars do.
+
+### New documents
+
+**New**, in the bar of every folder the person may change (Home, a Library folder, what others share to edit), makes a
+folder or an empty document: it asks for the name, makes the file and opens it.
+
+| Kind | Offered when | Opens in |
+|---|---|---|
+| Text file (`txt`) | always | [Drive's editor](#the-text-editor) |
+| Document, spreadsheet, presentation (`docx`, `xlsx`, `pptx`), drawing (`svg`), diagram (`drawio`), CAD drawing (`dxf`) | an app the person may use saves that type ([Open with](#open-with)) | that app; the person's own choice for the type, or a question, when there are several |
+
+With no office app on the box an admin sees a line that leads to the Market; others see nothing. In an app's own folder New
+has Folder alone, where the app takes folders: files there are the app's.
+
+- `POST /api/documents` `{folder, name, type}` makes the file and answers its `path`. It is there whole or not at all, with the
+  folder's owner and mode, and never in the place of another file (`exists`, 409); a missing ending is put back. A View folder, a
+  Library folder made of several parts, a storage that isn't connected and a full Home refuse it as they refuse a new folder.
+- The empty files are Drive's own (`api/internal/blank`), a few kB each: A4 pages, the document's language from the
+  person's (English, Russian, Spanish, German, French), always the same bytes. Their zip entries are
+  stored, not compressed, with a fixed date and with their sizes in front, because LibreOffice refuses a stored
+  entry whose size only follows it.
+- An empty file saved over for the first time leaves nothing in the trash: the version from before is not kept when it is empty or is, byte
+  for byte, one of Drive's own. One changed by a single byte is somebody's, and is kept as always.
+
+### The text editor
+
+A text file (`txt`, `md`, `log`, `csv`) of up to 1 MiB has **Edit** in the viewer for those who may change it, and a new one opens in the
+editor at once. It is a plain field with Save (Ctrl/Cmd+S), the state in words, and the file's encoding.
+
+- It opens the file as an app does (`POST /api/open` `{path, text: true}`, then `/open/<token>/file` with `If-Match`), with
+  no app involved: only Drive's own page may use the link. So the version from before goes to the trash once per opening, a
+  file an office app has locked is refused (`open_in_office`), and one renamed or deleted meanwhile is not written over.
+- Encoding, byte order mark and line ends stay as they were: UTF-8, UTF-16 with its mark, or the old Windows
+  letters (windows-1251 for a page in Russian, else windows-1252), which can be picked under the text because nothing in the file says which. A character the encoding doesn't have is said before
+  anything is written, with "Save as UTF-8" as the way on.
+- When the file was changed somewhere else since, saving stops and the page offers the person's text as a download and the file to
+  open again. Back, another page of Drive and closing the tab ask first while something isn't saved.
+- When the sign-in ends while something isn't saved, the page stays and says so (Sign-in, above). A save that was refused
+  meanwhile is made by itself once the person is signed in again.
 
 ### Search, Recent and Starred
 
@@ -722,6 +798,7 @@ Control Panel (also under `/settings/api/drive…`):
 | `GET /api/drive/devices` | the signed-in person | Drive's addresses and their device passwords |
 | `POST /api/drive/devices` `{name}` | the signed-in person (CSRF) | a new device password: `{device, password}`, once |
 | `DELETE /api/drive/devices/<id>` | the signed-in person (CSRF) | removes one of theirs |
+| `GET\|POST /api/shared-folders` | admins | what uses each shared folder, and deleting one nothing uses ([market.md](market.md#shared-folders)); Settings → Drive asks for it apart, so it is there while `GET /api/drive` doesn't answer |
 | `GET /api/drive` | admins | each Home (state, limit, use, deleted with the person), each shared folder's members, size and the apps that use it, and a space's Library folders (`folders`: `id`, `names`, `members`, `level`, `apps`); never anyone's files |
 | `PATCH /api/drive` `{defaultHomeLimitBytes}` | admins (CSRF) | the limit a new Home gets |
 | `PATCH /api/drive/time-machine` `{enabled, limit_bytes}` | admins (CSRF) | enable or disable backup disks and choose the size per person |
@@ -742,12 +819,19 @@ The door for apps' own files (on the Control Panel's port 3000, only from `youey
 the container network, with the bearer token in `drive-door-token`): `POST /api/internal/drive/key` `{app, person,
 make}` answers the app's address, the header with the person's key, the key's sha256 and the app's `drive:` with the
 person's values filled in, or `{reason}` (`no_key`, `add_key`, `refused`, `busy`, `not_installed`);
-`POST /api/internal/drive/key-refused` `{app, person, key_sha256}` says the app refused that key
+`POST /api/internal/drive/app-started` `{app}` answers `{started}`, when an office app Drive opens files in was last
+started (RFC 3339; null: not known now; 404 for any other app), and `POST /api/internal/drive/key-refused` `{app, person, key_sha256}` says the app refused that key
 ([Apps' own files](#apps-own-files)).
 
 Drive's control API listens on port 8091, which only `youeye-control` reaches, and needs the bearer token in
 `control-token`: `GET /internal/v1/status`, `POST /internal/v1/reload`, `GET|POST /internal/v1/people/<person>/devices`,
 `DELETE /internal/v1/people/<person>/devices[/<device>]`.
+
+Drive's pages use its API on port 8092 (`/api/…`, with the page's session and, for a change, `X-Drive-CSRF`). It may
+change with the pages, which the same image holds; a page left open over an update loads itself again. Those named in this page:
+`GET /api/me` (the person, their places, `sidebar`), `GET /api/files?path=` (a folder's list; `&folders=1`: only
+`{path, folders: [{name}]}`), `POST /api/documents`, `PUT /api/sidebar` `{entries, library}` (two lists of keys, at most 500 each; 204),
+`POST /api/open` (`{path, app}`, or `{path, text: true}` for Drive's own editor).
 
 **Refusals.** A refused change answers `{error, code}`: `error` is English, for logs and older readers, and `code` says
 why. The pages show the code's sentence in the person's language (`driveRefusals` in `control-panel/messages/`, the
@@ -873,7 +957,7 @@ takes links gets the token in an address, and its own server may log that.
 
 **Saving.** The whole new file is written first and then takes the old one's name, with the folder's owner and mode,
 so nobody sees half a file. The version from before goes to the trash ("Earlier version") at the first save, and
-again when anything else changed the file in between, another app included; saves that follow each other don't fill
+again when anything else changed the file in between, another app included (never one that is empty or [as Drive made it](#new-documents)); saves that follow each other don't fill
 the trash, nor do those of people who edit together in the same office app. A file over the folder's limit is
 refused and the old one stays; so is one that no longer fits the Home of the person who shares it. A type that an app only shows, or can't save, opens to view.
 
@@ -888,10 +972,14 @@ the file locked (`open_in_office`). It takes the right to change the file (401 w
 file open in that app may change it any more (their share ended, or is to look at only). It stays while only the file's
 name is missing, in a folder that is there and may be changed: another program may be putting a new version in its place.
 No other app can reach the doorway, and an older Drive that doesn't know of it
-answers nothing there. An office app that was started again doesn't know its lock's name any more: it may take the lock
-with a new one, when no one else has the file open for writing in it and the old name was not used since Drive's own
-start. So after both were restarted the document can be changed again. Two people who had it open together wait until the
-old lock runs out.
+answers nothing there. An office app that was started again doesn't know its lock's name any more. When it asks for a
+lock its own older one is in the way of, Drive asks the Control Panel's door when the app was last started
+(`app-started`, for at most 3 seconds; the answer is used for 5). A lock last used before that start gives way,
+however many people have the document open: they share the new one, and a page that wakes up later with the old name
+saves nothing (409). Another app's holds. One used since then (the app kept running, and let go of the document while Drive was
+away), or whose app's start is not known (the door does not answer, or the app is being changed), gives way only when
+no one else has the file open for writing in the app and the old name was not used since Drive's own start. Known limit: the start is the container's. An
+app that restarts itself inside a container that keeps running is not seen; its old lock then runs out.
 
 **Links.** `${open.read}` and `${open.save}` are `https://drive.<domain>/open/<token>/file`: GET (with ranges) and
 HEAD read it, PUT saves it, only when the app declares `write` and the person may change the file. Only the app's
@@ -906,6 +994,22 @@ that takes it as text. If the file changed elsewhere in the meantime, saving sto
 own version as a download and the file to open again. A save that could not be sent for 15 seconds is still tried
 every five, and the page offers that download meanwhile.
 
+**When the app isn't there yet** (after a restart of the box Drive answers minutes before the apps do) the page says
+"{app} is still starting. The file opens by itself." and tries again (`reopen.ts`). Drive can't open a file in an office
+app before the app has said what it opens (`app_unreachable`): the page asks again every 3 seconds (`openOnceThere`).
+Then the file has a frame (`begin`), and Drive notes with the open file that the app has asked for it: its first WOPI
+call, or the first read of a link. The answer to the page's "still open" says so (`X-Drive-Asked: 1`), also after a
+restart of Drive.
+- An office app has 15 seconds from when its frame has a page, or a minute when none comes. If it has said nothing by
+  then and not asked for the file, it gets a fresh frame, again and again, with pauses that grow to 30 seconds. One that
+  says something has a minute to ask. One that says it could not get the file, and never asked for it, is tried again at
+  once: its doorway to Drive isn't there yet.
+- An app that takes a link or messages gets the line after 15 seconds, until it has read the file or says that it is
+  ready. Large web apps load slowly, so it gets a fresh frame only after 60, 120 and 240 seconds, and not while the
+  person is in its page (they may be signing in to it).
+- Right before each fresh frame the page asks once more: an app that has asked for the file never gets another one.
+- After ten minutes the page stops and offers **Open again**.
+
 **When Drive was away** (a System update starts it again, often together with the office app) the page brings the
 document back (`reopen.ts`). An office app that says it could not get the file (`Action_Load_Resp` with
 `success: false`, as Collabora does) is opened again in a fresh frame once Drive answers, under the same token. Drive
@@ -914,7 +1018,8 @@ still can't get the file, says nothing for 15 seconds because it isn't there yet
 minute whether it has the file, is tried again with growing pauses, eight times at most; once it says that it has the
 file, nothing more is tried. That happens by itself once for an open document; when the app gives up another time, the
 page says so, with **Open again**. An app that never says whether it has the file (ONLYOFFICE) is not opened again by itself: after Drive
-was away the page shows a line with **Open again**. Each answer to the page's "still open" names the run of Drive that
+was away the page shows a line with **Open again**. Pressed while the app is still starting, the file is tried again in
+the same way until the app says something. Each answer to the page's "still open" names the run of Drive that
 gave it (`X-Drive-Run`), which is how the page knows. An app that still works is left alone, since it holds what was
 typed; what it holds is also there when the person presses **Open again**.
 

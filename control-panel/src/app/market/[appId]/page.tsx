@@ -605,7 +605,7 @@ export default function AppDetailPage() {
 
       <header className="flex flex-col gap-5 sm:flex-row sm:items-start">
         <div className="flex min-w-0 flex-1 items-start gap-4 sm:gap-5">
-          <MarketIcon app={app} size={88} tile={categories.tile(app.category)} />
+          <MarketIcon app={app} size={88} />
           <div className="min-w-0 flex-1 pt-1">
             <h1 className="text-[26px] font-semibold leading-tight tracking-tight [overflow-wrap:anywhere] sm:text-[30px]">{app.name}</h1>
             {summary && <p className="mt-1 text-[15px] leading-snug text-muted-foreground">{summary}</p>}
@@ -762,7 +762,7 @@ export default function AppDetailPage() {
                 const labelId = `market-peer-${peer.appId}`;
                 return (
                   <li key={peer.appId} className="settings-item">
-                    <MarketIcon app={other} size={40} tile={categories.tile(other.category)} />
+                    <MarketIcon app={other} size={40} />
                     <span className="settings-item-text">
                       <Link id={labelId} href={marketHref(other)} className="settings-item-label hover:underline">{other.name}</Link>
                       <span className="settings-item-hint">{peer.connections.find((c) => c.description)?.description || other.tagline || other.description}</span>
@@ -830,8 +830,8 @@ export default function AppDetailPage() {
                 const missingApps = missing.map((id) => listedApp(id, bundle.sourceId)).filter((other): other is MarketApp => !!other);
                 return (
                   <li key={packKey(bundle)} className="settings-item">
-                    <span className="flex shrink-0 -space-x-2" aria-hidden>
-                      {missingApps.map((other) => <span key={other.id} className="rounded-[10px] ring-2 ring-card"><MarketIcon app={other} size={40} tile={categories.tile(other.category)} /></span>)}
+                    <span className="flex shrink-0 gap-1" aria-hidden>
+                      {missingApps.map((other) => <MarketIcon key={other.id} app={other} size={32} />)}
                     </span>
                     <span className="settings-item-text">
                       <span id={`market-pack-${bundle.id}`} className="settings-item-label">{bundle.name}</span>
@@ -921,7 +921,7 @@ export default function AppDetailPage() {
           <section aria-labelledby="market-related" className="space-y-3">
             <h2 id="market-related" className="text-lg font-semibold tracking-tight">{market("related", { category: categories.label(app.category) })}</h2>
             <div className="market-grid">
-              {related.map((other) => <AppTile key={`${other.id}-${other.sourceId ?? ''}`} app={other} installed={false} tile={categories.tile(other.category)} />)}
+              {related.map((other) => <AppTile key={`${other.id}-${other.sourceId ?? ''}`} app={other} installed={false} />)}
             </div>
           </section>
         )}

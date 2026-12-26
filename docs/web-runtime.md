@@ -14,7 +14,7 @@ declared Next build-ID exception; no new comparison exemptions are introduced.
 
 The Control Panel, the dashboard, the six native Web apps (Notes, Wiki, Search,
 Translate, Weather, Cinema) and Canvas use Next.js 16.5.3. All use React/React
-DOM 19.3.1, next-intl 4.14.9, TypeScript 5.9.3, Serwist 9.6.0 and pnpm 12.30.1,
+DOM 19.3.1, next-intl 4.14.9, TypeScript 5.9.3, Serwist 9.6.0 and pnpm 12.31.0,
 and each pins Node to the public Linux x64 Node 26.15.1 LTS distribution in its
 `.node-version`. A dependency round updates these components together. Canvas is
 a source template, so its generated host must provide the declared Node version.

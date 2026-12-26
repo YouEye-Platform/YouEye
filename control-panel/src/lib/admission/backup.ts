@@ -1,6 +1,6 @@
 import { getAdmissionPolicy, getAdmissionPrincipals } from './store';
 import { ensureIdentitySchema, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
-import { readAdmissionBackup, validateResourceRestore, type AdmissionBackup } from '../../../../shared/admission-backup';
+import { readAdmissionBackup, validateResourceRestore, type AdmissionBackup, type TakenOverResource } from '../../../../shared/admission-backup';
 import type { ResourceOwnership } from '../../../../shared/admission';
 import { identityOperation } from '@/lib/identity/internal-api';
 async function getAdmissionShares(): Promise<AdmissionBackup['shares']> {
@@ -30,9 +30,10 @@ async function exportAppAdmissionHere(appId: string): Promise<AdmissionBackup> {
 }
 /**
  * Ordinary app restore/rollback never rewinds newer grants or creates a
- * principal. Full restore restores the coherent identity DB before this check.
+ * principal. Full restore restores the coherent identity DB before this check. `takenOver`: what the restore gives
+ * to the app's present owner (validateResourceRestore).
  */
-async function validateAppAdmissionRestoreHere(value: unknown, appId: string): Promise<AdmissionBackup> {
+async function validateAppAdmissionRestoreHere(value: unknown, appId: string): Promise<AdmissionBackup & { takenOver: TakenOverResource[] }> {
   const backup = readAdmissionBackup(value, appId);
   const current = await getAdmissionPolicy(appId);
   if (!current || current.installationId !== backup.policy.installationId) {
@@ -45,8 +46,8 @@ async function validateAppAdmissionRestoreHere(value: unknown, appId: string): P
   if (!principals.some(p => p.id === current.ownerId && !p.deleted)) {
     throw new Error('Restore contains an unknown or foreign data principal; explicit quarantined disposition is required');
   }
-  validateResourceRestore(backup, principals, resources.map(r => r.declaration), await getAdmissionShares());
-  return backup;
+  const takenOver = validateResourceRestore(backup, principals, resources.map(r => r.declaration), await getAdmissionShares(), current.ownerId);
+  return { ...backup, takenOver };
 }
 
 // YouEye ID's internal API (lib/identity/internal-api.ts): each runs in YouEye ID.

@@ -164,11 +164,11 @@ the drive. Run the installer instead; it lists the VM first:
      `serve` does not start, or when the page never paints. Both build the same answer (`answerFor` in `appliance_wizard.go`).
    - An answer disk (`YOUEYE_ANSWER`, Proxmox mode) still installs silently with NDJSON progress on the serial
      console.
-4. In the installer: pick the installation drive and the channel, optional SSH public keys and, under console
-   access, an optional root password, and confirm erasure. With a network cable in, nothing is asked about the
-   network. Each drive card shows the drive's model, path, size and
-   serial, and what is on it in words: "Empty drive", or "On this drive:" followed by, for example, "a YouEye
-   installation", "Windows (NTFS)", "a Linux file system (ext4)", a file system's label, and "3 partitions"
+4. In the installer: pick the installation drive, check the review and confirm erasure. Without a network cable it
+   also asks for the Wi-Fi. Everything else has a default and waits under **Advanced options** on the review page (`A`
+   in the text installer): software, SSH keys, root password and network. Each drive card shows the drive's model,
+   path, size and serial, and what is on it in words: "Empty drive", or "On this drive:" followed by, for example, "a
+   YouEye installation", "Windows (NTFS)", "a Linux file system (ext4)", a file system's label, and "3 partitions"
    (`describeDiskContents` in `appliance_discovery.go`; the blank-drive checks use the raw signatures).
 
    **Network.** The installer looks at the wired ports and keeps looking while it is open:
@@ -179,12 +179,24 @@ the drive. Run the installer instead; it lists the VM first:
    | no cable, a Wi-Fi adapter | a **Wi-Fi** page after the drive: a network, or its hidden name, and the password; or **Continue without Wi-Fi**. Plugging a cable in makes it optional |
    | no cable, no Wi-Fi adapter | nothing: plug the cable in before or after the first start |
 
-   **Advanced network settings** on the review page has the rest: one particular port, a fixed IPv4 address with its
-   gateway and DNS server, or Wi-Fi although a cable is in. The review names the choice: "Network cable", "Wi-Fi
-   (name)", "Fixed address …" or "Set up later on the box's screen".
+   The review names the choice: "Network cable", "Wi-Fi (name)", "Fixed address …" or "Set up later on the box's
+   screen".
 
-   Wi-Fi: joining the network and getting an address is enough, the internet is not checked. A scan takes up to 15
-   seconds, joining up to 90. Both installers support WPA2 and WPA3 Personal with automatic IPv4 (DHCP). The image
+   **Advanced options.** A short list, each row with its present value and its own page. **Save** keeps the change and
+   returns to the list, **Back** (Esc) drops it. The review shows SSH keys and a root password only when they are set.
+
+   | Row | Default | What its page changes |
+   |---|---|---|
+   | Software | Stable, official releases | the channel, or another repository. The offline installer only names the release it carries |
+   | SSH keys | none | one public key for root |
+   | Root password | not set | a root password, and SSH with it from the local network |
+   | Network | the cable, or the Wi-Fi joined before | one particular port, a fixed IPv4 address with its gateway and DNS server, or Wi-Fi although a cable is in |
+
+   Wi-Fi: the networks show by themselves. Both installers look again 10 seconds after each scan (up to 15 seconds)
+   and pause while a name or password is typed. A network keeps its place in the list and the chosen one stays chosen;
+   new ones come below, and one that is out of range leaves after three scans without it (`appliance/ordering/wifi/list.go`,
+   the same rule as in Settings). Joining the network and getting an address is enough, the internet is not checked.
+   Joining takes up to 90 seconds. Both installers support WPA2 and WPA3 Personal with automatic IPv4 (DHCP). The image
    includes Debian's Wi-Fi and Bluetooth firmware for Intel, Realtek, MediaTek, Qualcomm Atheros (Killer included),
    Broadcom, Marvell and TI adapters that have a driver in the Linux kernel. Older Broadcom cards that need Broadcom's
    own driver (`wl`, or `b43` with downloaded firmware) are not supported. Enterprise, open networks, sign-in pages and
@@ -199,10 +211,12 @@ the drive. Run the installer instead; it lists the VM first:
    settings. A profile with neither (an answer file without a MAC) matches any wired interface (`en*`, `eth*`).
 
    **Release.** The installer saves the channel and leaves the release open; the first start chooses it. When the
-   machine happens to be online, the Software page looks the channel up in the background, for at most 10 seconds and
-   without holding anything up: it says when the first start will download a newer YouEye, and refuses, before the
-   erasure, an ISO that is newer than its channel or too old to read the channel's release ([Old
-   ISOs](#old-isos)). No answer says nothing.
+   machine happens to be online, the installer looks the channel up in the background when the review opens, and again
+   when another source or channel is saved, for at most 10 seconds and without holding anything up. The review then
+   says when the first start will download a newer YouEye. It refuses an ISO that is newer than its channel or too old
+   to read the channel's release ([Old ISOs](#old-isos)): Install is off, and when another channel of the same source
+   takes this ISO, a button offers it, such as **Use Beta** (`U` in the text installer). A refusal that arrives on the
+   erase page goes back to the review. No answer says nothing.
 5. The installing screen names each step in words, with one line on what it does: "Checking the installation
    files", "Creating partitions", "Preparing the settings area", "Starting the installation record", "Preparing the
    data area", "Writing System A", "Writing System B", "Writing Recovery", "Saving this machine's settings",
@@ -236,8 +250,8 @@ release it chose:
   offers …"; it goes on when the channel has caught up, or install again and choose the channel the ISO came from;
 - **the release needs a newer reader** than the ISO has: the box says "Download the current installer".
 
-The installer says the last two before it erases anything when the machine is online. ISOs from before this
-(0.11 and older) still install only the exact release they hold and need internet for it
+The installer says the last two on its review page, before it erases anything, when the machine is online. ISOs from
+before this (0.11 and older) still install only the exact release they hold and need internet for it
 ([troubleshooting.md](troubleshooting.md#an-older-installer-iso-stops)). On Proxmox, `install.sh` runs the installer
 of the release it installs and so is never too old.
 
@@ -267,9 +281,9 @@ trust; a file it lacks comes from the internet as before.
 - checks `bundle.json`, binds its `core-release.json` to the ISO's own image manifest, and checks every file by size
   and SHA-256 before it changes any disk (a damaged stick stops here: "The offline files on this installer are damaged … Nothing
   on any drive was changed.");
-- installs **its own release** and channel, with or without a network: the Software step offers no choice ("This
-  installer holds YouEye 0.12 (Stable). It installs without the internet; once online, the box updates itself like
-  any other."). It never reads a channel index, so an older offline installer never stops working;
+- installs **its own release** and channel, with or without a network: the Software row under Advanced options offers
+  no choice ("This installer holds YouEye 0.12 (Stable). It installs without the internet; once online, the box
+  updates itself like any other."). It never reads a channel index, so an older offline installer never stops working;
 - accepts Ethernet with no internet, and Wi-Fi once joined with an address (the release host is not checked);
 - copies the folder to State (`/var/lib/youeye-state/offline/`, "Copying the offline files"), each file checked again,
   refusing when State would keep less than 512 MiB free once the boot files are there too
@@ -340,8 +354,8 @@ chosen follows that one list:
 - **Owner and admins:** they sign in on the console (Ctrl+Alt+F2, a normal login on TTY2) with their YouEye ID
   username and password, and get `sudo`. The Control Panel gives each admin a console account; nothing needs to be
   set up in the installer. TTY1 is the box's screen, [below](#the-boxs-screen-tty1).
-- **Root password** (the "Console access" page, advanced): off by default, so root is locked. Set one only for
-  emergencies (for example when no admin can sign in). Only its yescrypt hash is stored.
+- **Root password** (**Advanced options** on the installer's review page): off by default, so root is locked. Set one
+  only for emergencies (for example when no admin can sign in). Only its yescrypt hash is stored.
 - **Password SSH:** offered only with a root password, off by default. When on, passwords work for SSH only from the
   directly connected IPv4 subnet. It does not choose the release channel.
 - **SSH keys:** public keys from the installer (and, in Proxmox mode, the Proxmox root keys unless turned off).
@@ -355,8 +369,8 @@ chosen follows that one list:
   previous setting comes back by itself. A fixed address another device already uses is refused (address conflict
   detection). While a change waits for Keep no System update starts, and no change starts while an update is
   staged or running. See [troubleshooting.md](troubleshooting.md#the-box-went-back-to-its-old-network-setting).
-- **Network repair** on the box: `sudo youeye-installer network` on Ctrl+Alt+F2 (**N** on the box's screen offers it directly when a
-  root password is set).
+- **Network repair** on the box: **N** on the box's screen opens its [network page](#the-network-page-n) when a root
+  password is set; an administrator can always run `sudo youeye-installer network` on Ctrl+Alt+F2.
 - **Forgotten owner password:** hold Space while the box starts, choose YouEye Recovery, then **Reset owner
   password**. At the next start the box's screen shows a one-time code; open `https://<box IP address>/settings/reset-owner` (the page answers only on the address, not the name) and enter it (valid 24 hours, once).
 
@@ -444,12 +458,36 @@ A monitor on the box shows, in this order (`youeye-installer screen`, `youeye-sc
   `http://youeye.local`, "or `http://<box IP>`" and a QR code of
   `http://<box IP>` (the IP always works on phones). **Ready to set up:** the same addresses. The `.local` name is the
   one the box actually publishes (`youeye mdns name`): a second unclaimed box on the same LAN becomes `youeye-2.local`.
-- **Needs attention:** what is wrong and what to do. Also when the dashboard has not answered for 10 minutes, or the
-  system gave up starting. An **owner reset code** has its own page with the address to enter it on.
+- **Setup is not finished:** the first account exists, the wizard has not reached its end. The same addresses, code and
+  fingerprint, with "Scan the code, or open the address, and sign in to go on." The page shows while
+  `youeye.yaml` says `setup_completed: false`, which the claim and every later step save; any other value, or a file
+  that is missing or can't be read, counts as set up.
+- **Needs attention:** what is wrong and what to do. Also when the dashboard has not answered for 10 minutes (not
+  counted until setup is finished), or the system gave up starting. An **owner reset code** has
+  its own page with the address to enter it on.
 
 The bottom line has the keys, how to reach Recovery and the installed release's version (`0.11` for
-0.11.0). **Ctrl+Alt+F2** is the login prompt, **Ctrl+Alt+F1** comes back. **N** sets up the network (free while the
+0.11.0). **Ctrl+Alt+F2** is the login prompt, **Ctrl+Alt+F1** comes back. **N** opens the network page (free while the
 box is not claimed, with the root password after that; without one the key is not offered).
+
+#### The network page (N)
+
+After the claim it asks for the root password first. Then it lists the Wi-Fi networks around the box, looks again
+every 10 seconds, and offers **Hidden network…**, **Network cable, automatic** and **More in the terminal**: the text
+prompts of `youeye-installer network`, for a fixed address or one particular port (after the claim they ask for the
+root password again). A box without a Wi-Fi adapter has the last two only. The arrows move, **Enter** chooses, **Esc**
+goes back; **Tab** jumps between the networks and the choices under them, and shows a hidden password. What is typed
+counts as on an English (US) keyboard.
+
+The box then checks the new network as for a change in Settings ([spine.md](spine.md#network-changes)) and shows its
+new address with **Keep** and **Undo**: Undo is marked first, and without an answer the previous network comes back
+after 5 minutes. **Esc** there only closes the page; **N** opens it again, also after a restart of the screen's program.
+A check that failed says why and keeps the name and password for another try. During a first start that waits for a
+network, the setup goes on by itself after Keep.
+
+The page closes after 5 minutes without a key, but not while a change runs or waits for Keep, and the screen stays on
+while it is open. It talks to `youeye network screen` ([spine.md](spine.md#the-network-page-of-the-boxs-screen)); an
+installed YouEye that doesn't have it yet makes N open the text prompts.
 
 There is no start menu: once the box has started well for the first time it is hidden (`LoaderConfigTimeout`, set by
 `youeye-appliance-bless.service` unless it is set already). The computer's firmware keeps that, also through a new
@@ -471,17 +509,26 @@ release's version and the booted slot, `YouEye 0.6.13 · slot A`: the committed 
 deployment records one the version being installed, `YouEye 0.6.13 (installing)`. Neither screen shows the image's
 build name. A serial console always has the text one.
 
-**The screen turns off when nobody looks.** Once the box is set up and claimed, the screen of a box with a monitor
-turns off after 10 minutes without a key (a VESA power-down, so a monitor sleeps), and at once on **S**. Any key turns
-it back on; that key does nothing else. The screen stays on while the box installs, needs attention, shows an owner
-reset code or waits for a network change to be kept, while a network repair runs from the console, and while
-another console (Ctrl+Alt+F2) is shown; a switch to another console, a new reset code or something needing attention
-turns it back on. The minutes are a setting: Settings → System → Machine → **Screen** (never, 1, 5, 10, 30 or 60
-minutes), or `youeye console screen --off-after never|1|5|10|30|60` (`youeye console screen` shows it). `sudo
-youeye-installer console --screen-state` prints `on` or `off`. A serial console never turns anything off.
+**The screen turns off when nobody looks.** Once setup is finished, the screen of a box with a monitor turns off after
+10 minutes without a key (a VESA power-down, so a monitor sleeps), and at once on **S**. Any key turns it back on;
+that key does nothing else. The screen stays on while the box installs or waits for its setup to be finished, needs
+attention, shows an owner reset code or waits for a network change to be kept, while the network page is open or a
+network repair runs from the console, and while another console (Ctrl+Alt+F2) is shown; a switch to another console, a
+new reset code, a setup that begins again or something needing attention turns it back on. The minutes are a setting:
+Settings → System → Machine → **Screen** (never, 1, 5, 10, 30 or 60 minutes), or `youeye console screen --off-after
+never|1|5|10|30|60` (`youeye console screen` shows it). `sudo youeye-installer console --screen-state` prints `on` or
+`off`. A serial console never turns anything off.
+
+**A laptop as the box.** It keeps running with its lid shut: the box never sleeps, neither from the lid nor from a sleep
+key or `systemctl suspend` (`appliance/systemd/logind.conf.d` and `sleep.conf.d`; the power button still turns it off),
+and an install from the YouEye ISO goes on with the lid shut (the installer's screen stays on). While the lid of an
+installed box is shut its screen is off, whatever it would show and whatever its setting says, and keys do nothing;
+opening the lid turns it on. (The network prompts of the text console are the exception.) With an outside monitor plugged
+in, or graphics YouEye has no driver for, the lid counts for nothing. Leave room for air: a shut laptop gets warmer.
 
 "The network needs attention" stays only while the box has no address: once it is set up and has one again, the everyday
-page is back, whatever the last network check said.
+page is back, whatever the last network check said. Once setup is finished, a check that failed earlier counts at a
+start only after a minute without an address: until then the eye goes on, because the router may still be answering.
 
 A network change waiting for Keep adds a line with the time left (on the text console `Network change: keep it in
 Settings or with youeye network keep within 4:12`).
@@ -524,7 +571,7 @@ Open `https://<box IP>` (the certificate is self-signed at this point). On an IP
 - The owner enters a username, password (twice), first name, optional last name and email. The Control Panel
   creates that account in YouEye ID as the box owner (`POST /api/appliance/claim`).
 - Only one claim succeeds. Afterwards the page offers **resume**: the owner signs in again with that account to
-  continue setup.
+  continue setup. The user name field is empty there: nobody on the network is told the admin's user name.
 - Claiming works only from an IP-address host, with a same-origin request and a CSRF cookie, and is limited like a
   sign-in: 10 failures per username and client address and 30 per client address in 15 minutes lock, and a
   username's failures from anywhere only slow it down; a form error, a 409 (already claimed, not yet claimed) or a
@@ -537,14 +584,20 @@ After the claim the browser goes to the Control Panel's `/setup` page (`control-
 1. **Readiness.** Waits until the platform reports it is ready.
 2. **Language.**
 3. **New or restore.** Restore reads a backup and returns to sign-in when done.
-4. **Address and certificate.** One of: a YouEye Name (the default), your own domain through a DNS provider token,
-   Let's Encrypt, a self-signed certificate, or an uploaded certificate (`TlsChoice` in
-   `components/setup/SetupServerName.tsx`). A box that already holds a name offers "Continue with <name>".
-5. **Human check** (YouEye Name). Right after it the certificate job starts in the background
-   ([youeye-names.md](youeye-names.md#setup-flow)).
-6. **Title.** The box's name and its title design, then its icon (the certificate is issued meanwhile). A fresh
-   box opens on a random name from a curated list with a look made for it; a name typed before a retry, a design
-   saved earlier or one restored from a backup is kept ([title-studio.md](title-studio.md#the-package)).
+4. **Address and certificate.** One page with one question: it shows a free YouEye Name and takes it with **Get this
+   address**. Behind **Use my own domain or a home address** are the others: your own domain through a DNS provider
+   token, Let's Encrypt, a self-signed certificate, or an uploaded certificate (`TlsChoice` in
+   `components/setup/SetupServerName.tsx`). A box that already holds a name says so: **Continue**
+   keeps it, **Choose a different name** gives it back.
+5. **Human check** (YouEye Name), in the address page's own box. Right after it the page shows only that the address is being claimed, and the
+   certificate job starts in the background ([youeye-names.md](youeye-names.md#setup-flow)). A refresh, or another
+   browser, comes back to this screen while the claim is under way, and opens the title once the name is held.
+6. **Title.** The box's name and its title design, then its icon, picked from eight side by side (the certificate is
+   issued meanwhile). A fresh box opens on a name made from the owner's last name ("The Riveras", in the setup's
+   language; `lib/setup/household-name.ts`), or without one on a random name from a curated list, with a look made for
+   it; a name typed before a retry, a design saved earlier or one restored from a backup is kept
+   ([title-studio.md](title-studio.md#the-package)). `GET /api/setup/owner-name` gives the last name to the owner's
+   setup session only.
 7. **Confirm.**
 8. **Provisioning.** Save config and Caddy, then YouEye Names, DNS, AI (configures the Pointer built at first boot),
    sign-in for the Control Panel and for the dashboard at the same time, then finalize. Meanwhile the owner can pick
@@ -558,7 +611,7 @@ After the claim the browser goes to the Control Panel's `/setup` page (`control-
    opens the dashboard address, where YouEye ID's sign-in page asks (`POST /api/appliance/handoff`,
    `lib/identity/setup-handoff.ts`). The owner's first visit to the
    dashboard then opens `/onboarding`, which greets them by first name (their full name, then their username, when
-   YouEye ID has none).
+   YouEye ID has none) and lets them pick a picture ([control-panel.md](control-panel.md#a-persons-picture)).
 
 The platform config is `/var/lib/youeye/config/youeye.yaml`; `setup_completed: true` marks the end of setup.
 

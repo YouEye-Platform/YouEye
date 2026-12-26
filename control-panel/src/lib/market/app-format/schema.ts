@@ -591,6 +591,9 @@ const MessageExchange = xobject({
     field: Text.refine(key => !key.includes('${')),
   })).max(4).optional(),
   saved: messageBlock().optional(),
+  /** The app has changes it has not handed over yet, and that it has none any more. */
+  changed: messageBlock().optional(),
+  clean: messageBlock().optional(),
   close: messageBlock().optional(),
   encoding: z.enum(['json-text', 'object']).default('json-text'),
 });

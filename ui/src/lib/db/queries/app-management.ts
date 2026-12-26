@@ -20,6 +20,8 @@ import {
 } from "@/db/schema";
 import { and, eq, or, sql } from "drizzle-orm";
 import { normalizeAppSurfaces, type AppSurface } from "@/lib/surfaces/normalize";
+import { isIconPicture } from "@youeye/branding/app-icon-face";
+import { manifestCategory } from "@/lib/apps/arrangement";
 import { caddyAppUpstreams } from "@/lib/caddy-upstreams";
 
 export interface AppManifest {
@@ -73,6 +75,9 @@ interface SettingField {
   default?: unknown;
 }
 
+/** A picture nobody has checked for the dark theme stands on a light tile there; a symbol needs nothing. */
+const unknownDarkIcon = (icon: string | null | undefined) => (isIconPicture(icon) ? "tile" : null);
+
 /** Register a new app in the database */
 export async function registerApp(data: {
   id: string;
@@ -108,6 +113,8 @@ export async function registerApp(data: {
         containerUrl: data.containerUrl,
         subdomain: data.subdomain,
         icon: data.icon,
+        // Another icon: nobody has said yet how it looks in the dark (the Control Panel does, right after).
+        iconDark: data.icon === undefined || data.icon === existing[0].icon ? existing[0].iconDark : unknownDarkIcon(data.icon),
         manifest: data.manifest ?? existing[0].manifest,
         // Display/manifest refresh cannot change credential authority.
         // Current installation verifiers are published through the lifecycle bridge.
@@ -125,6 +132,7 @@ export async function registerApp(data: {
       containerUrl: data.containerUrl,
       subdomain: data.subdomain,
       icon: data.icon,
+      iconDark: unknownDarkIcon(data.icon),
       manifest: data.manifest ?? {},
       ssoEntryUrl: data.ssoEntryUrl,
       bundleId: data.bundle?.id ?? null,
@@ -150,6 +158,35 @@ export async function setAppSsoEntryUrl(appId: string, ssoEntryUrl: string | nul
     .set({ ssoEntryUrl, updatedAt: new Date() })
     .where(eq(apps.id, appId));
   invalidateAppSurfaceCache();
+}
+
+/** An installed app's icons as the Control Panel sends them; a key left out keeps what is stored. */
+export interface AppIconsUpdate {
+  id: string;
+  icon?: string;
+  /** A picture, "tile", or null for the icon as it is. */
+  iconDark?: string | null;
+}
+
+/** Store the icons that differ from what is there. The ids of the apps written. */
+export async function updateAppIcons(updates: AppIconsUpdate[]): Promise<string[]> {
+  await ensureSchema();
+  const changed: string[] = [];
+  for (const { id, icon, iconDark } of updates) {
+    const differs = [
+      ...(icon === undefined ? [] : [sql`${apps.icon} IS DISTINCT FROM ${icon}`]),
+      ...(iconDark === undefined ? [] : [sql`${apps.iconDark} IS DISTINCT FROM ${iconDark}`]),
+    ];
+    if (differs.length === 0) continue;
+    const written = await db
+      .update(apps)
+      .set({ ...(icon === undefined ? {} : { icon }), ...(iconDark === undefined ? {} : { iconDark }), updatedAt: new Date() })
+      .where(and(eq(apps.id, id), or(...differs)))
+      .returning({ id: apps.id });
+    changed.push(...written.map((row) => row.id));
+  }
+  if (changed.length > 0) invalidateAppSurfaceCache();
+  return changed;
 }
 
 /** Unregister an app and clean up all related data */
@@ -292,6 +329,8 @@ export interface AppMeta {
   /** The app's display name. */
   name: string;
   icon: string | null;
+  icon_dark: string | null;
+  category: string | null;
   accent_color: string | null;
   /** Map of entry_type -> lucide icon name from timeline declarations in manifest */
   entry_icons: Record<string, string>;
@@ -308,6 +347,7 @@ export async function getAppMetaMap(): Promise<Record<string, AppMeta>> {
       id: apps.id,
       name: apps.name,
       icon: apps.icon,
+      iconDark: apps.iconDark,
       manifest: apps.manifest,
     })
     .from(apps)
@@ -342,6 +382,8 @@ export async function getAppMetaMap(): Promise<Record<string, AppMeta>> {
     result[app.id] = {
       name: app.name,
       icon: app.icon ?? null,
+      icon_dark: app.iconDark ?? null,
+      category: manifestCategory(manifest),
       accent_color: accentColor,
       entry_icons: entryIcons,
       timeline_cards: timelineCards,
@@ -398,6 +440,8 @@ type SurfaceDeclarations = Array<{
   containerUrl: string | null;
   subdomain: string | null;
   icon: string | null;
+  iconDark: string | null;
+  category: string | null;
   surfaces: AppSurface[];
 }>;
 const SURFACE_CACHE_TTL_MS = 60_000;
@@ -453,6 +497,8 @@ async function getAppSurfaceDeclarationsUncached(): Promise<SurfaceDeclarations>
           containerUrl: app.containerUrl ?? upstream ?? null,
           subdomain: app.subdomain ?? null,
           icon: app.icon ?? (manifest?.icon as string | undefined) ?? null,
+          iconDark: app.iconDark ?? null,
+          category: manifestCategory(app.manifest ?? null),
           surfaces,
         };
       })

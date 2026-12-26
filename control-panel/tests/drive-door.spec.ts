@@ -10,8 +10,9 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { driveKey, driveKeyRefused, ensureDriveDoorToken, openDriveDoor, readDoorRequest, sha256, type DriveDoorDeps } from '../src/lib/drive/door';
+import { driveAppStarted, driveKey, driveKeyRefused, ensureDriveDoorToken, openDriveDoor, readDoorRequest, readStartedRequest, sha256, type DriveDoorDeps } from '../src/lib/drive/door';
 import { driveFilesSummary, renderDriveDeclaration } from '../src/lib/drive/app-files';
+import { openDoor } from '../src/app/api/internal/drive/handler';
 import { buildDriveConfig, type DriveConfig } from '../src/lib/drive/config';
 import { driveAclRules } from '../src/lib/drive/container';
 import type { SetupStep } from '../src/lib/market/app-format/schema';
@@ -23,6 +24,7 @@ import { immichDrive, nextcloudDrive, paperlessDrive } from './fixtures/drive-ap
 
 const KEY = 'd'.repeat(64);
 const DRIVE = '10.0.0.20';
+const STARTED = '2026-12-26T10:00:00.123456789Z';
 const ANA: KeyPerson = { id: '6f1c2a4e-1b2c-4d5e-8f90-0a1b2c3d4e5f', username: 'ana', email: 'ana@example.test', name: 'Ana', active: true };
 const BEN: KeyPerson = { id: '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', username: 'ben', email: 'ben@example.test', name: 'Ben', active: true };
 const CAL: KeyPerson = { id: '9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c6b', username: 'cal', email: 'cal@example.test', name: 'Cal', active: true };
@@ -117,6 +119,7 @@ async function box(work: (input: { deps: DriveDoorDeps; fake: ReturnType<typeof 
     entry: (appId, personId) => vault.read(appId, personId),
     refused: (appId, personId, key) => engine.personKeyRefused(appId, personId, key),
     identityDown: async () => false,
+    started: async () => STARTED,
   };
   try {
     await work({ deps, fake, vault, state });
@@ -151,6 +154,39 @@ test('only youeye-drive, straight over the container network with its key, is le
   assert.equal(readDoorRequest({ app: 'cloud', person: ANA.id, make: 'yes' }), null);
   assert.equal(readDoorRequest({ app: 'cloud', person: ANA.id, key_sha256: 'abc' }), null);
   assert.equal(readDoorRequest([]), null);
+});
+
+test('when an office app was last started: told to Drive alone, for an office app in its config and no other', async () => {
+  await box(async ({ deps, state }) => {
+    const wopi = { discovery: 'http://10.76.0.2:8080/hosting/discovery', gateway: '10.76.0.1', clients: '10.76.0.0/27' };
+    const office = { app: 'cloud', name: 'Cloud', origin: 'https://cloud.example.com', people: [ANA.id] };
+    state.config = { ...config(), handlers: [{ ...office, wopi }, { ...office, app: 'diagrams', files: [{ types: ['txt'], url: '/', write: false, by: 'link' }] }] };
+    assert.deepEqual(await driveAppStarted({ app: 'cloud' }, deps), { started: STARTED });
+    // Any other app is not said to be here: one that opens files itself, one with files in Drive, one not installed.
+    for (const app of ['diagrams', 'photos']) assert.equal(await driveAppStarted({ app }, deps), undefined);
+    state.config = config();
+    assert.equal(await driveAppStarted({ app: 'cloud' }, deps), undefined);
+    // Not known now: no config yet, a container that never started, an app being changed or whose manifest is not readable.
+    state.config = null;
+    assert.deepEqual(await driveAppStarted({ app: 'cloud' }, deps), { started: null });
+    state.config = { ...config(), handlers: [{ ...office, wopi }] };
+    assert.deepEqual(await driveAppStarted({ app: 'cloud' }, { ...deps, started: async () => null }), { started: null });
+    assert.deepEqual(await driveAppStarted({ app: 'cloud' }, { ...deps, started: async () => { throw new Error('no answer'); } }), { started: null });
+    state.app = null;
+    assert.deepEqual(await driveAppStarted({ app: 'cloud' }, deps), { started: null });
+
+    // The same door as for a key: the right key from Drive's address, straight over the container network.
+    const ask = async (headers: Headers, body: unknown = { app: 'cloud' }) => {
+      const args = await openDoor(new Request('http://10.0.0.16:3000/api/internal/drive/app-started', { method: 'POST', headers, body: JSON.stringify(body) }),
+        readStartedRequest, 'The request names no app', deps);
+      return args instanceof Response ? args.status : args;
+    };
+    assert.deepEqual(await ask(knock()), { app: 'cloud' });
+    assert.equal(await ask(knock({ authorization: `Bearer ${'e'.repeat(64)}` })), 401);
+    assert.equal(await ask(knock({ 'x-youeye-peer': '10.0.0.19' })), 404);
+    assert.equal(await ask(knock({ 'x-youeye-forwarded': '1' })), 404);
+    for (const body of [{}, { app: '../x' }, { app: 5 }, []]) assert.equal(await ask(knock(), body), 400);
+  });
 });
 
 test('a key on first need, made once, with the app\'s address, its header and the declaration filled in', async () => {

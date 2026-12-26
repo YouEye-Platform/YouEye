@@ -42,6 +42,9 @@ export interface BackupSetRecord {
 	skippedHomeFolders?: Array<{ person: string; reason: string }>;
 	mediaId?: string;
 	reason?: 'manual' | 'scheduled' | 'pre-restore';
+	/** Why older automatic backups could not be removed from the drive. The set itself is stored and checked. Only on the
+	 * record `createPlatformBackup` returns. */
+	retentionError?: string;
   sizeBytes?: number;
   verifiedAt?: string;
   source: BackupSourceIdentity;
@@ -231,9 +234,10 @@ type BackupStoreRequest = ReturnType<typeof backupStoreRequest>;
  * shared folders had their own entry), then also with only the
  * source fields a 0.6.11 Spine knows. The catalog of such a Spine says nothing
  * of shared folders, so the set reads as made before them.
+ * Returns why older automatic backups could not be removed from the drive, when they could not.
  */
 export async function storeBackupSet(request: BackupStoreRequest,
-  store: (request: BackupStoreRequest) => Promise<unknown> = body => spineClient.storeBackupSet(body)): Promise<void> {
+  store: (request: BackupStoreRequest) => Promise<unknown> = body => spineClient.storeBackupSet(body)): Promise<string | undefined> {
   const source = request.source as unknown as Record<string, unknown>;
   const olderSource = Object.fromEntries(OLD_SOURCE_FIELDS.filter(field => source[field] !== undefined).map(field => [field, source[field]]));
   const withoutHomes = { ...request };
@@ -248,14 +252,15 @@ export async function storeBackupSet(request: BackupStoreRequest,
   }
   for (const [index, attempt] of attempts.entries()) {
     try {
-      await store(attempt);
-      return;
+      const answer = await store(attempt) as { retention_error?: string } | undefined;
+      return answer?.retention_error || undefined;
     } catch (error) {
       const refusedShape = error instanceof SpineAPIError && error.statusCode === 400
         && /invalid repository store request|unknown field/i.test(error.message);
       if (!refusedShape || index === attempts.length - 1) throw error;
     }
   }
+  return undefined;
 }
 
 /**
@@ -663,8 +668,9 @@ export async function createPlatformBackup(input: unknown | CreatePlatformBackup
 			emit({ step: apps.length + 1, totalSteps: apps.length + 2, status: 'progress', stage: 'external-drive', message: 'Writing and verifying the encrypted recovery point', progress: 92 });
 			await writeFile(storingMarker(id), '', { mode: 0o600 });
 			storing = true;
-			await storeBackupSet(backupStoreRequest(record, options.mediaId, passphrase, useStoredPassphrase));
+			const retentionError = await storeBackupSet(backupStoreRequest(record, options.mediaId, passphrase, useStoredPassphrase));
 			storing = false;
+			if (retentionError) record.retentionError = retentionError;
 			record.verifiedAt = new Date().toISOString();
 			// The durable copy is now the checked external repository. Do not let
 			// recurring backups silently consume YE-DATA with duplicate full sets.

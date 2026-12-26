@@ -25,7 +25,7 @@ test('watchdog keeps Pi-hole and Control Panel outside CP restart ownership', ()
   const monitor = read('src/lib/health/monitor.ts');
   assert.match(monitor, /WATCHDOG_EXCLUDE = new Set\(\['youeye-pihole', 'youeye-control'\]\)/);
   assert.match(monitor, /cfg\['boot\.autostart'\] \?\? 'true'/);
-  assert.match(monitor, /inspectAppStorage\(app\.storageVolumes\)/);
+  assert.match(monitor, /inspectAppStorage\(app\.storageVolumes, false, storage\)/);
   // Unreachable storage or a stop on purpose: the app's containers are observed, never recovered.
   assert.match(monitor, /recover: !stopIntent && !storageUnavailable/);
   assert.doesNotMatch(monitor, /Auto-start when module is imported/);

@@ -165,6 +165,10 @@ export async function register() {
       startInstallQueueBridge();
     })) return;
 
+    // The dashboard's app icons follow the Market: a better picture, or the one for dark mode, needs no reinstall.
+    const { startAppIconsSync } = await import("@/lib/market/app-icons-sync");
+    startAppIconsSync();
+
     // An app never has a host port on every address of the box: one the Market's native deploy used to add,
     // or the old routing table's `lan-web`, is removed here, after update recovery and before the reconciler
     // starts apps. A failure leaves the device.
@@ -285,6 +289,7 @@ export async function register() {
     const { getIdentityIssuerOrigin } = await import('@/lib/identity/config');
     let admissionAwaitsSetup = false;
     let admissionProjecting = false;
+    let removalLoopStarted = false;
     let admissionPassFailure = '';
     // App by app (lifecycle.ts): an app that is busy or fails stays pending alone, and each pass after the first
     // tries again only those. A step every app needs (the gateway) failing leaves them all pending: tried again whole.
@@ -298,18 +303,25 @@ export async function register() {
           setTimeout(reconcileAdmission, 20_000);
           return;
         }
-        const pass = await reconcileInstalledAdmission();
-        admissionPassFailure = '';
-        if (!admissionProjecting) {
-          // The gateway is proven: the UI gets each bound app's policy (apps still pending are left out).
+        // The gateway is proven: the UI gets each bound app's policy (apps still pending are left out).
+        const letIn = () => {
+          if (admissionProjecting) {
+            // Apps bound after the loop started open now, not at its next round.
+            void reconcileAdmissionProjections({ afresh: true }).catch(() => undefined);
+            return;
+          }
           admissionProjecting = true;
           startAdmissionProjectionLoop();
+        };
+        // The apps that are on are let in as soon as they are bound, before the ones that are off are looked at.
+        const pass = await reconcileInstalledAdmission(letIn);
+        admissionPassFailure = '';
+        if (!admissionProjecting || pass.admitted.length) letIn();
+        if (!removalLoopStarted) {
+          removalLoopStarted = true;
           // Removed people whose 7 days have passed: their removal becomes final (checked every minute).
           const { startPersonRemovalLoop } = await import('@/lib/identity/removal');
           startPersonRemovalLoop();
-        } else if (pass.admitted.length) {
-          // Apps bound by a later pass open now, not at the projection loop's next round.
-          void reconcileAdmissionProjections().catch(() => undefined);
         }
         // An app held by an operation of its own (a restart, a backup) is free again in seconds: looked at every 5 s.
         // An update binds its app itself at its end. A failure is tried again every 20 s.

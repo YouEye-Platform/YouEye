@@ -15,9 +15,9 @@ export interface InstalledAppsIO {
   installed(): Promise<InstallMetadata[]>;
   manifest(appId: string): Promise<AppManifest>;
   /** The app on the dashboard: the name and icon the owner gave it; null when it isn't there. */
-  registration(appId: string): Promise<{ name: string; icon: string | null } | null>;
+  registration(appId: string): Promise<{ name: string; icon: string | null; iconDark?: string | null; category?: string | null } | null>;
   /** Its icon as Drive shows it. */
-  icon(icon: string): Promise<string | undefined>;
+  icon(icon: string, app: { id: string; category?: string | null }): Promise<string | undefined>;
   whole(app: InstallMetadata): string[];
   /** Who each app admits now; it throws while YouEye ID can't say. */
   admitted(): Promise<Map<string, string[]>>;
@@ -97,9 +97,11 @@ export async function installedDriveApps(io: InstalledAppsIO, admittedBefore: Ma
     });
     const shown = named ? null : await before(appId);
     const name = registered?.name || shown?.app?.name || shown?.handler?.name || manifest?.metadata?.name || was?.app?.name || was?.handler?.name || appId;
-    const icon = registered?.icon ? await io.icon(registered.icon) : shown?.app?.icon ?? shown?.handler?.icon;
+    const icon = registered?.icon ? await io.icon(registered.icon, { id: app.appId, category: registered.category }) : shown?.app?.icon ?? shown?.handler?.icon;
+    const iconDark = registered?.icon ? registered.iconDark : shown?.app?.icon_dark ?? shown?.handler?.icon_dark;
+    const pictures = { ...(icon ? { icon } : {}), ...(icon && iconDark ? { icon_dark: iconDark } : {}) };
     const url = app.subdomain && app.domain ? `https://${app.subdomain}.${app.domain}/` : undefined;
-    const entry: DriveKeeperApp = { id: appId, name, folders, ...(icon ? { icon } : {}), ...(url ? { url } : {}),
+    const entry: DriveKeeperApp = { id: appId, name, folders, ...pictures, ...(url ? { url } : {}),
       household: (app.householdFolders ?? []).map(({ kind, access }) => ({ kind, access })), whole: io.whole(app) };
 
     if (manifest && (drive || opens)) {
@@ -116,7 +118,7 @@ export async function installedDriveApps(io: InstalledAppsIO, admittedBefore: Ma
       if (opens && url) {
         const wopi = opens.wopi ? await io.wopi(appId, opens.wopi.discovery, entry.target,
           entry.target ? undefined : (await before(appId)).handler?.wopi) : undefined;
-        entry.opens = { app: appId, name, ...(icon ? { icon } : {}),
+        entry.opens = { app: appId, name, ...pictures,
           origin: new URL(url).origin, people, ...(wopi ? { wopi } : {}), ...(opens.files ? { files: opens.files } : {}) };
       }
     } else if (keptFiles || keptOpens) {

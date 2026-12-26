@@ -10,9 +10,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as nextIntl from 'next-intl';
 import SetupProvisioning from '../src/components/setup/SetupProvisioning';
+import { windowFits } from '../src/components/setup/use-window-fit';
 import SetupAppPicker from '../src/components/setup/SetupAppPicker';
 import {
-  afterSetupCompletes, continueTarget, listOf, needsConfirm, orderedPicks, pickedNames, provisioningActions, reloadAfterSetup,
+  afterSetupCompletes, continueTarget, listOf, needsConfirm, orderedPicks, pickedApps, provisioningActions, reloadAfterSetup,
   starterAppMessageKey, type PickerList,
 } from '../src/lib/setup/app-picks-view';
 import { STARTER_GROUPS } from '../src/lib/setup/starter-apps';
@@ -39,7 +40,7 @@ function provisioning(props: Partial<Parameters<typeof SetupProvisioning>[0]>, l
   return html(createElement(SetupProvisioning, {
     steps: STEPS, isComplete: true, error: '', onRetry: () => {}, onComplete: () => {},
     picker: createElement(SetupAppPicker, { list: LIST, picks: ['immich', 'vaultwarden'], onToggle: () => {} }),
-    pickedLine: '2 picked: Immich and Vaultwarden', onContinue: () => {}, ...props,
+    picked: pickedApps(LIST, ['immich', 'vaultwarden']), onContinue: () => {}, ...props,
   }), locale);
 }
 
@@ -58,9 +59,9 @@ test('setup complete and the server answering: Continue, and no jump to the next
   assert.match(continued.slice(0, 900), /await confirmPicks\(\);[\s\S]*continueTarget\(tlsChoice\) === 'upload-step'[\s\S]*goToStep\(5\)[\s\S]*router\.replace\(SETUP_COMPLETE_PATH\)/);
 });
 
-test('while setup runs or the Control Panel restarts: the picked line only; after a failed step: Try again', () => {
-  assert.equal(provisioningActions({ error: false, isComplete: false, serverReady: false }), 'picked-only');
-  assert.equal(provisioningActions({ error: false, isComplete: true, serverReady: false }), 'picked-only');
+test('while setup runs or the Control Panel restarts: Continue is there, off; after a failed step: Try again', () => {
+  assert.equal(provisioningActions({ error: false, isComplete: false, serverReady: false }), 'waiting');
+  assert.equal(provisioningActions({ error: false, isComplete: true, serverReady: false }), 'waiting');
   assert.equal(provisioningActions({ error: true, isComplete: false, serverReady: false }), 'retry');
   assert.equal(provisioningActions({ error: true, isComplete: true, serverReady: true }), 'retry');
 });
@@ -80,7 +81,7 @@ test('a reload after setup: picks not passed on reopen the ready screen; confirm
   // The page asks before it leaves for /setup-complete, and reopens step 4 complete with no setup run.
   const page = source('src/app/setup/page.tsx');
   const done = page.slice(page.indexOf('if (config.setup_completed) {'), page.indexOf('// A saved design or name'));
-  assert.match(done, /fetch\('\/api\/setup\/app-picks\?list=0'/);
+  assert.match(done, /askBox\('\/api\/setup\/app-picks\?list=0'/);
   assert.match(done, /reloadAfterSetup\(kept\) === 'setup-complete'\) \{\s*router\.replace\(SETUP_COMPLETE_PATH\);/);
   assert.match(done, /provisioningStarted\.current = true;[\s\S]*setSetupComplete\(true\);\s*setServerReady\(true\);\s*setStep\(4\);/);
 });
@@ -94,8 +95,8 @@ test('Continue passes on a kept file (even an emptied one) or unsaved picks; not
 test('picks keep the list\'s order, and their names come from the list', () => {
   assert.deepEqual(orderedPicks(LIST, ['wallabag', 'immich', 'vaultwarden', 'immich']), ['immich', 'vaultwarden', 'wallabag']);
   assert.deepEqual(orderedPicks({ state: 'unavailable' }, ['wallabag', 'immich']), ['wallabag', 'immich']);
-  assert.deepEqual(pickedNames(LIST, ['vaultwarden', 'immich']), ['Immich', 'Vaultwarden']);
-  assert.deepEqual(pickedNames({ state: 'unavailable' }, ['immich']), ['immich']);
+  assert.deepEqual(pickedApps(LIST, ['vaultwarden', 'immich']).map((app) => app.name), ['Immich', 'Vaultwarden']);
+  assert.deepEqual(pickedApps({ state: 'unavailable' }, ['immich']), [{ id: 'immich', name: 'immich', icon: null }]);
 });
 
 test('no Market list, or an empty one, is the "can\'t be loaded" line', () => {
@@ -104,36 +105,55 @@ test('no Market list, or an empty one, is the "can\'t be loaded" line', () => {
   assert.equal(listOf({ groups: LIST.state === 'ready' ? LIST.groups : [], exists: false, apps: [], confirmed: false }).state, 'ready');
 });
 
+test('the page is as high as the window only where the bars leave the list room', () => {
+  assert.equal(windowFits(640, 300), true);
+  assert.equal(windowFits(479, 100), false); // a phone on its side
+  assert.equal(windowFits(844, 660), false); // large text
+});
+
 // ─── What the screen shows ──────────────────────────────────
 
 test('ready: "Your server is ready." with the bar full, the picker still there, the picks and Continue', () => {
   const page = provisioning({ serverReady: true });
   assert.match(page, /role="status"[^>]*>.*Your server is ready\./s);
   assert.match(page, /style="width:100%"/);
-  assert.match(page, /7 \/ 7/);
-  assert.match(page, /While you wait: what would you like your server to do\?/);
-  assert.match(page, /<p class="setup-picked-line">2 picked: Immich and Vaultwarden<\/p>/);
-  assert.match(page, /<button[^>]*>Continue<\/button>/);
+  assert.match(page, /7 \/ 7<span class="sr-only"> steps complete/);
+  assert.match(page, /What would you like your server to do\?/);
+  assert.match(page, /<span aria-hidden="true">2 apps picked\.<\/span><span class="sr-only">2 picked: Immich and Vaultwarden<\/span>/);
+  assert.match(page, /<span class="setup-picked-icons" aria-hidden="true">.*icon\/immich.*icon\/vaultwarden/s);
+  assert.match(page, /<button(?![^>]*(?:disabled=""|aria-describedby))[^>]*>Continue<\/button>/);
+  assert.doesNotMatch(page, /You can continue when your server is ready/);
   assert.doesNotMatch(page, /Try Again/);
 });
 
-test('still setting up: the picker and the picks, no Continue', () => {
+test('still setting up: the picker, the picks, and Continue off with its reason', () => {
   const running = provisioning({ isComplete: false, steps: STEPS.map((step, i) => ({ ...step, status: i < 2 ? 'done' : i === 2 ? 'running' : 'pending' })), serverReady: false });
   assert.match(running, /role="status"[^>]*>.*>dns</s);
   assert.match(running, /2 \/ 7/);
   assert.match(running, /2 picked: Immich and Vaultwarden/);
-  assert.doesNotMatch(running, />Continue</);
-  // Complete, the Control Panel restarting: still no Continue.
-  assert.doesNotMatch(provisioning({ isRestarting: true, serverReady: false }), />Continue</);
+  const off = (page: string) => {
+    assert.match(page, /<p id="setup-continue-when">You can continue when your server is ready\.<\/p>/);
+    assert.match(page, /<button[^>]*disabled=""[^>]*aria-describedby="setup-continue-when"[^>]*>Continue<\/button>/);
+  };
+  off(running);
+  // From the first moment, before the server named a step; and nothing picked says so beside the reason.
+  off(provisioning({ isComplete: false, steps: [], serverReady: false, picked: undefined }));
+  assert.match(provisioning({ isComplete: false, serverReady: false, picked: [] }), /<p>No apps picked\. You can add them later\.<\/p>/);
+  // Complete, the Control Panel restarting: still off.
+  off(provisioning({ isRestarting: true, serverReady: false }));
 });
 
 test('a failed step keeps the picker and the picks, with Try again', () => {
   const failed = provisioning({ isComplete: false, error: 'The address could not be checked', serverReady: false });
   assert.match(failed, /role="alert"[^>]*>.*The address could not be checked/s);
-  assert.match(failed, /While you wait/);
+  // The step that failed is named with the error, and its place in the list is open above the apps.
+  const named = provisioning({ isComplete: false, error: 'No answer', serverReady: false, steps: [{ id: 'dns', label: 'Web address', status: 'error', message: 'timeout' }] });
+  assert.match(named, /role="alert"[^>]*>.*Web address<\/p><p>No answer/s);
+  assert.match(named, /<details[^>]*open="">.*: failed<.*timeout.*What would you like/s);
+  assert.match(failed, /What would you like/);
   assert.match(failed, /2 picked/);
   assert.match(failed, />Try Again</);
-  assert.doesNotMatch(failed, />Continue</);
+  assert.doesNotMatch(failed, />Continue<|You can continue when/);
 });
 
 test('passing the picks on: Continue waits, and a failure says so and offers Continue again', () => {
@@ -148,7 +168,8 @@ test('each app is a labelled checkbox with its icon, its line and its name, by g
   const picker = html(createElement(SetupAppPicker, { list: LIST, picks: ['immich'], onToggle: () => {} }));
   assert.match(picker, /<legend class="setup-app-group-title">Photos and memories<\/legend>/);
   assert.match(picker, /<label for="setup-app-immich" class="setup-app-row"><input id="setup-app-immich" type="checkbox" checked=""\/>/);
-  assert.match(picker, /<img class="setup-app-icon" src="\/api\/setup\/app-picks\/icon\/immich" alt=""/);
+  assert.match(picker, /<span class="setup-app-tick" aria-hidden="true"><svg/);
+  assert.match(picker, /<img[^>]* src="\/api\/setup\/app-picks\/icon\/immich"[^>]* alt=""/);
   assert.match(picker, /<span class="setup-app-does">Back up the photos and videos on your phone<\/span><span class="setup-app-name">Immich<\/span>/);
   assert.match(picker, /<input id="setup-app-jellyfin" type="checkbox"\/>/);
   assert.equal((picker.match(/type="checkbox"/g) ?? []).length, 17);
@@ -205,14 +226,14 @@ test('no list: one line, and the screen goes on as usual', () => {
   const picker = html(createElement(SetupAppPicker, { list: { state: 'unavailable' }, picks: [], onToggle: () => {} }));
   assert.match(picker, /The app list can't be loaded now\. You can add apps from the Market later\./);
   assert.doesNotMatch(picker, /type="checkbox"/);
-  const page = provisioning({ serverReady: true, pickedLine: undefined, picker: createElement(SetupAppPicker, { list: { state: 'unavailable' }, picks: [], onToggle: () => {} }) });
+  const page = provisioning({ serverReady: true, picked: undefined, picker: createElement(SetupAppPicker, { list: { state: 'unavailable' }, picks: [], onToggle: () => {} }) });
   assert.match(page, />Continue</);
 });
 
 test('every language shows the picker and its actions, and the picked line counts', () => {
   for (const locale of LANGUAGES) {
     const text = messages(locale).starterApps;
-    const page = provisioning({ serverReady: true, pickedLine: undefined }, locale);
+    const page = provisioning({ serverReady: true, picked: undefined }, locale);
     assert.ok(page.includes(text.serverReady), `${locale} ready`);
     assert.ok(page.includes(text.pickerTitle), `${locale} title`);
     assert.ok(page.includes(`>${text.continue}<`), `${locale} continue`);
@@ -221,5 +242,4 @@ test('every language shows the picker and its actions, and the picked line count
       for (const id of group.apps) assert.ok(page.includes(text.apps[starterAppMessageKey(id)]), `${locale} ${id}`);
     }
   }
-  assert.ok(source('src/app/setup/page.tsx').includes("new Intl.ListFormat(locale, { type: 'conjunction' })"));
 });

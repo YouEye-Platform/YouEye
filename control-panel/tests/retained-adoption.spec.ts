@@ -80,7 +80,7 @@ test('the route and the install use one rule for the owner', () => {
 
 test('the reinstall dialog learns what the kept policy becomes: "everyone" nobody chose is "Only me" with YouEye sign-in; chosen people by name', async () => {
   const kept = async (changes: Partial<AdmissionPolicy>, unchosen = false) => (await retainedDataAnswer('homeassistant', cli,
-    deps({ record: null, policy: { ...policy, state: 'ready', ...changes } as AdmissionPolicy, unchosen: async () => unchosen }))).existingAccess;
+    deps({ record: null, policy: { ...policy, state: 'retained', ...changes } as AdmissionPolicy, unchosen: async () => unchosen }))).existingAccess;
   assert.deepEqual(await kept({ mode: 'all_users' }, true), { publicAccess: false, mode: 'all_users', onlyMeAtInstall: true });
   assert.deepEqual(await kept({ mode: 'all_users', publicAccess: true }), { publicAccess: true, mode: 'all_users', onlyMeAtInstall: false });
   // An id no longer known is left out.
@@ -89,10 +89,18 @@ test('the reinstall dialog learns what the kept policy becomes: "everyone" nobod
   assert.deepEqual(await kept({ mode: 'groups', groupIds: ['g-kids'] }), { publicAccess: false, mode: 'groups', people: ['Kids'] });
   // A deactivated person cannot sign in: not listed as keeping access.
   const inactive = await retainedDataAnswer('homeassistant', cli, deps({ record: null,
-    policy: { ...policy, state: 'ready', mode: 'users', userIds: [OWNER, OTHER] } as AdmissionPolicy,
+    policy: { ...policy, state: 'retained', mode: 'users', userIds: [OWNER, OTHER] } as AdmissionPolicy,
     names: async () => ({ users: [{ id: OWNER, label: 'Ann', active: true }, { id: OTHER, label: 'Bob', active: false }], groups: [] }) }));
   assert.deepEqual(inactive.existingAccess, { publicAccess: false, mode: 'users', people: ['Ann'] });
   assert.deepEqual(await kept({ mode: 'owner' }), { publicAccess: false, mode: 'owner' });
+});
+
+test('an app removed with its data, or whose install never finished, is new to the dialog: no access that is kept', async () => {
+  for (const state of ['deleted', 'ready', 'pending'] as const) {
+    assert.deepEqual(await retainedDataAnswer('homeassistant', signedIn(OTHER),
+      deps({ record: null, policy: { ...policy, state, mode: 'users', userIds: [OTHER], publicAccess: true } as AdmissionPolicy })),
+    { retained: false, existingAccess: null }, state);
+  }
 });
 
 test('an incomplete kept inventory never offers adoption, even to its active owner', async () => {

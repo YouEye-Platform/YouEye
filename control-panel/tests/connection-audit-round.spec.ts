@@ -11,6 +11,8 @@ import ts from 'typescript';
 import { connectionPort } from '../src/lib/market/connection-port';
 import { sameConnectionProjection } from '../src/lib/bridges/connection-projection';
 
+const INSTANCE_ROUND_FRESH_MS = 5_000;
+
 function fixture(options: { unlisted?: string[]; listFails?: boolean } = {}) {
   const requests: string[] = [];
   const singleReads: string[] = [];
@@ -73,6 +75,9 @@ function fixture(options: { unlisted?: string[]; listFails?: boolean } = {}) {
   const environment: Record<string, any> = {};
   vm.runInNewContext(compile('src/lib/bridges/environment.ts'), { exports: environment, require: (name: string) => mocks[name] ?? {} });
   mocks['./environment'] = environment;
+  const instanceRound: Record<string, any> = {};
+  vm.runInNewContext(compile('src/lib/incus/instance-round.ts'), { exports: instanceRound, Date, Map, require: () => mocks['../incus/server'] });
+  mocks['../incus/instance-round'] = instanceRound;
   const exports: Record<string, any> = {};
   vm.runInNewContext(compile('src/lib/bridges/manager.ts'), {
     exports, console, process: { env: {} }, Date, Map, Set, Promise,
@@ -107,11 +112,11 @@ test('the same projection as the reads one by one', async () => {
   assert.equal(single.singleReads.length, 1 + 3 * 2, 'without a round: each provider read for each app');
 });
 
-test('a list older than ADDRESS_ROUND_FRESH_MS is read again', async () => {
+test('a list older than INSTANCE_ROUND_FRESH_MS is read again', async () => {
   const f = fixture();
   const round: { at?: number } = {};
   await f.api.pushConnectionsToUI('c1', { required: true, round });
-  round.at! -= f.api.ADDRESS_ROUND_FRESH_MS + 1;
+  round.at! -= INSTANCE_ROUND_FRESH_MS + 1;
   f.status['app-relay'] = 'Running';
   await f.api.pushConnectionsToUI('c2', { required: true, round });
   assert.equal(f.requests.length, 2);

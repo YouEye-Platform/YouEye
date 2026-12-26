@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"net/http"
+	"sync"
 
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"github.com/youeye-platform/YouEye/spine/internal/networkchange"
 	"github.com/youeye-platform/YouEye/spine/internal/networkstatus"
 )
@@ -25,11 +27,74 @@ type networkChangeService interface {
 // SetNetworkChange lets the API change the box's network setting.
 func (server *Server) SetNetworkChange(service networkChangeService) { server.networkChange = service }
 
+// wifiScans runs one look for Wi-Fi networks at a time. Settings asks again by
+// itself while its sheet is open, and a change must have the radio to itself.
+type wifiScans struct {
+	supported func() bool
+	pending   func() error
+	scan      func(context.Context) wifi.Result
+
+	mu     sync.Mutex
+	held   int
+	cancel context.CancelFunc
+	slot   sync.Mutex
+}
+
+func newWiFiScans() *wifiScans {
+	return &wifiScans{
+		supported: wifi.Supported,
+		pending:   func() error { return networkchange.Pending(networkchange.DefaultRoot) },
+		scan:      wifi.Scan,
+	}
+}
+
+// look answers "busy" when another look runs, a change is unfinished or one
+// ended this look: the caller keeps the list it has.
+func (scans *wifiScans) look(parent context.Context) wifi.Result {
+	busy := wifi.Result{State: "busy"}
+	scans.mu.Lock()
+	if scans.held > 0 || !scans.slot.TryLock() {
+		scans.mu.Unlock()
+		return busy
+	}
+	defer scans.slot.Unlock()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	scans.cancel = cancel
+	scans.mu.Unlock()
+	if scans.pending() != nil {
+		return busy
+	}
+	result := scans.scan(ctx)
+	if ctx.Err() != nil {
+		return busy
+	}
+	return result
+}
+
+// hold ends a running look and lets none begin until release.
+func (scans *wifiScans) hold() (release func()) {
+	scans.mu.Lock()
+	scans.held++
+	if scans.cancel != nil {
+		scans.cancel()
+	}
+	scans.mu.Unlock()
+	scans.slot.Lock()
+	return func() {
+		scans.slot.Unlock()
+		scans.mu.Lock()
+		scans.held--
+		scans.mu.Unlock()
+	}
+}
+
 // The box's network setting.
 //
 //	GET  /api/appliance/network        the live and saved setting, and the last change
 //	PUT  /api/appliance/network        {ipv4:{mode:"dhcp"}|{mode:"static",address,gateway,dns}, keep?}
 //	                                   202 {change}; 400 {error, field}; 409 {code, error}
+//	POST /api/appliance/network/scan   {state, networks}; "busy" when nothing was looked for
 //	POST /api/appliance/network/keep   200 {change}; 409 {code:"nothing_pending"}
 //	POST /api/appliance/network/undo   202 {change}; 409 {code:"nothing_pending"}
 func (server *Server) handleNetworkStatus(response http.ResponseWriter, request *http.Request) {
@@ -57,11 +122,11 @@ func (server *Server) handleNetworkStatus(response http.ResponseWriter, request 
 		return
 	}
 	if route == "POST /api/appliance/network/scan" {
-		if !wifi.Supported() {
+		if !server.wifiScans.supported() {
 			errorResponse(response, "This System has no Wi-Fi support", http.StatusNotImplemented)
 			return
 		}
-		jsonResponse(response, wifi.Scan(request.Context()))
+		jsonResponse(response, server.wifiScans.look(request.Context()))
 		return
 	}
 	var (
@@ -77,7 +142,10 @@ func (server *Server) handleNetworkStatus(response http.ResponseWriter, request 
 			jsonStatusResponse(response, map[string]string{"error": "invalid network change request", "field": "mode"}, http.StatusBadRequest)
 			return
 		}
-		record, err = server.networkChange.Start(body, "settings")
+		func() {
+			defer server.wifiScans.hold()()
+			record, err = server.networkChange.Start(body, "settings")
+		}()
 		status = http.StatusAccepted
 	case "POST /api/appliance/network/keep":
 		record, err = server.networkChange.Keep()

@@ -12,6 +12,8 @@ export interface LauncherApp {
   id: string;
   name: string;
   icon: string | null;
+  /** Its picture for dark mode, or "tile": the light one on a light tile. */
+  icon_dark?: string | null;
   custom_icon_url: string | null;
   status: string | null;
   url: string | null;

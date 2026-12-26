@@ -10,7 +10,7 @@ import (
 // The link an app gets for a file a person opened in it: https://drive.<domain>/open/<token>/file. The app's page
 // reads the file there and, when the person may change it, saves it with PUT. The token in the address is all it needs
 // (no cookie is read), and a browser lets only the app's own pages use it. An app that takes the file by messages never
-// gets the link: Drive's page uses it for the app.
+// gets the link: Drive's page uses it for the app, and for a text file in its own editor.
 
 const (
 	linkMethods = "GET, HEAD, PUT"
@@ -35,9 +35,9 @@ func (d *Drive) handleOpenLink(w http.ResponseWriter, r *http.Request) {
 		d.fail(w, errNotFound)
 		return
 	}
-	allowed := h.origin()
-	if s.Kind == openMessage {
-		allowed = strings.TrimSuffix(web.Origin, "/")
+	allowed := strings.TrimSuffix(web.Origin, "/")
+	if s.Kind == openByLink {
+		allowed = h.origin()
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		if origin != allowed {
@@ -56,6 +56,9 @@ func (d *Drive) handleOpenLink(w http.ResponseWriter, r *http.Request) {
 		header.Set("Access-Control-Max-Age", "600")
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodGet, http.MethodHead:
+		if s.Kind == openByLink {
+			d.appAsked(token, s)
+		}
 		d.readOpenLink(w, r, s, p)
 	case http.MethodPut:
 		d.saveOpenLink(w, r, s, token, p)

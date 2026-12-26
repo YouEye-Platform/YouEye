@@ -9,3 +9,11 @@
 | Drive follow-ups | What is no save must not pass a share on: another file put there later, a rename or a delete on the pages, what Drive itself took away, someone else's save | TestShareEndsWithoutASave, TestSharePagesAreNoSave, TestShareEndsWhereDriveTookIt, TestShareAwayIsNotTheOwners |
 | Drive follow-ups | A shared file moved over another shared one, then saved: its people have the new one, the other's don't | TestOneSharedFileOverAnother |
 | Drive follow-ups | The household's folders `Bibliothèque` and `Vidéos` were not found by a Mac that sends a letter and its mark apart | api `library_test.go` TestLibraryNamesInBothForms |
+| Documents follow-ups | The owner renames the folder of a shared file from a computer (or one further up, or twice) and saves the open document at once: the new file got no mark, and the other person lost the file | api `shares_watch_test.go` TestShareFollowsARenamedFolder (by rename and by delete and create) |
+| Documents follow-ups | A renamed folder must give nothing away: someone else's file at the old place, a folder moved out of the Home | TestRenamedFolderGivesNothingAway |
+| Documents follow-ups | A folder is moved to where Drive doesn't watch, minutes after the last search of that Home, then the file is saved | TestShareFollowsAFolderOutOfSight |
+| Documents follow-ups | Drive starts again between such a save and the search: both files had the mark, and the next search took the share from everyone | TestOldVersionIsFoundAfterARestart |
+| Documents follow-ups | A share that ended after a rename showed only as Not found, without "No longer shared" | TestShareReplacedInARenamedFolder |
+| Documents follow-ups | 1,000 folders to watch: those with shared files come first | TestWatchedFoldersHaveTheSharedFilesFirst |
+| Own review | A folder is moved to where Drive doesn't watch, a shared file in it is saved, and the folder is moved back before it was found: the share was lost; and a private file made there days later, under that name, was shared once the folder was renamed | TestShareFollowsAFolderMovedAndBack |
+| Own review | The same folder still looked for, and the file saved twice with more than a minute between: the share was lost | TestShareSavedTwiceOutOfSight (one made more than a minute after the file was deleted stays private) |

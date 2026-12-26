@@ -179,6 +179,8 @@ export function fileAppSourceName(entry: Pick<FileMarketApp, 'draft'>): string {
 export function fileMarketAppToMarketApp(entry: FileMarketApp): MarketApp {
   return {
     ...manifestToMarketApp(entry.manifest),
+    // Nobody checked its picture for dark mode.
+    iconDarkUrl: 'tile',
     catalogKey: `${entry.sourceId}:app:${entry.appId}`,
     sourceId: entry.sourceId,
     sourceName: fileAppSourceName(entry),

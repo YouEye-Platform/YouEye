@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { nudge, snapMove, snapResize } from "../src/lib/hooks/widget-guides.mjs";
+import { nudge, resizeInProportion, snapMove, snapResize } from "../src/lib/hooks/widget-guides.mjs";
 
 const area = { width: 1000, height: 600 };
 
@@ -89,4 +89,54 @@ test("arrows move a focused widget 10 px, Shift and arrows resize it", () => {
   assert.deepEqual(nudge({ box, key: "ArrowLeft", resize: true, area, min: { w: 195 } }), { x: 100, y: 100, w: 195, h: 100 });
   assert.deepEqual(nudge({ box: { x: 0, y: 0, w: 10, h: 10 }, key: "ArrowLeft", area }), { x: 0, y: 0, w: 10, h: 10 });
   assert.deepEqual(nudge({ box, key: "ArrowDown", resize: true, area, widthOnly: true }), box);
+});
+
+// The home's title: 200 × 50 at its usual size, 8 px of room in its box.
+const title = { size: { w: 200, h: 50 }, room: 8, area, free: true };
+const hug = (x, y, scale) => ({ x, y, w: 200 * scale + 8, h: 50 * scale + 8 });
+const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 0.02, `${what}: ${actual} is not ${expected}`);
+
+test("a title resized by any corner keeps its shape and the opposite corner", () => {
+  const start = hug(300, 200, 1);
+  for (const side of ["se", "sw", "ne", "nw"]) {
+    const dx = side.includes("e") ? 100 : -100;
+    const dy = side.includes("s") ? 25 : -25;
+    const { box, scale, usual } = resizeInProportion({ ...title, start, side, dx, dy, scale: 1 });
+    assert.equal(scale, 1.5, side);
+    assert.equal(usual, false);
+    near((box.w - 8) / (box.h - 8), 4, `${side} shape`);
+    near(side.includes("e") ? box.x : box.x + box.w, side.includes("e") ? 300 : 508, `${side} across`);
+    near(side.includes("s") ? box.y : box.y + box.h, side.includes("s") ? 200 : 258, `${side} down`);
+  }
+});
+
+test("a title stays on the page and between half and four times its size", () => {
+  // The page's right side is 300 px from the left corner.
+  const edge = resizeInProportion({ ...title, start: hug(700, 200, 1), side: "se", dx: 900, dy: 225, scale: 1 });
+  near(edge.box.x + edge.box.w, 1000, "the page's side");
+  // The page's bottom comes first.
+  const low = resizeInProportion({ ...title, start: hug(100, 500, 1), side: "se", dx: 900, dy: 225, scale: 1 });
+  near(low.box.y + low.box.h, 600, "the page's bottom");
+  const wide = { ...title, area: { width: 5000, height: 5000 } };
+  assert.equal(resizeInProportion({ ...wide, start: hug(0, 0, 1), side: "se", dx: 4000, dy: 1000, scale: 1 }).scale, 4);
+  assert.equal(resizeInProportion({ ...wide, start: hug(0, 0, 1), side: "se", dx: -4000, dy: -1000, scale: 1 }).scale, 0.5);
+  // The window's own limit comes in as `max`.
+  assert.equal(resizeInProportion({ ...wide, start: hug(0, 0, 1), side: "se", dx: 4000, dy: 1000, scale: 1, max: 2.5 }).scale, 2.5);
+});
+
+test("within 8 px of its usual size a title takes just that, unless placed freely", () => {
+  const from = { ...title, start: hug(300, 200, 1.5), side: "se", scale: 1.5 };
+  const back = resizeInProportion({ ...from, free: false, dx: -94, dy: -23.5 });
+  assert.deepEqual([back.scale, back.usual, back.guides], [1, true, { x: null, y: null }]);
+  assert.deepEqual(back.box, hug(300, 200, 1));
+  assert.equal(resizeInProportion({ ...from, free: false, dx: -80, dy: -20 }).usual, false);
+  assert.equal(resizeInProportion({ ...from, dx: -94, dy: -23.5 }).usual, false);
+});
+
+test("a title's moved corner snaps to a line, in proportion", () => {
+  // Its right side comes 4 px before the page's centre (500).
+  const r = resizeInProportion({ ...title, free: false, start: hug(100, 200, 1), side: "se", dx: 188, dy: 47, scale: 1 });
+  near(r.box.x + r.box.w, 500, "the page's centre");
+  assert.deepEqual(r.guides, { x: { at: 500, kind: "page-centre" }, y: null });
+  near((r.box.w - 8) / (r.box.h - 8), 4, "shape");
 });

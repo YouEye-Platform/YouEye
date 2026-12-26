@@ -100,6 +100,9 @@ type boxScreen struct {
 	// When the box last had an address, and when the dashboard last answered
 	// or was not expected to.
 	addressed, answered time.Time
+	// earlyFailure: the last network check failed, and the page that says so
+	// waits: the box may still be getting its address.
+	earlyFailure bool
 	// seen: the dashboard has answered since the start; online: the box has
 	// had an address since then.
 	seen, online bool
@@ -115,9 +118,16 @@ type boxScreen struct {
 	missing, lost time.Time
 	notice        string
 	noticeUntil   time.Time
+	plain         bool // it needs nobody's attention
 	told          int
 	// drew: a whole page was drawn, which takes several times its size.
 	drew bool
+
+	// network is the page behind N while it is open; openNetwork starts what it
+	// talks to. typed makes keys of what the terminal sends to it.
+	network     *networkPage
+	openNetwork networkOpener
+	typed       boxKeys
 }
 
 // The steps of a start, in the journal once each: a slow start or a late
@@ -158,7 +168,7 @@ func (screen *boxScreen) state(state boxState) {
 	now := screen.console.clock()
 	previous := screen.console.snapshot
 	snapshot := state.snapshot
-	if !snapshot.Complete || snapshot.ConsoleUnclaimed || snapshot.AtWork {
+	if !snapshot.Complete || snapshot.InSetup() || snapshot.AtWork {
 		// No dashboard yet, or one that an update or a restore may stop.
 		screen.answered = now
 	}
@@ -168,11 +178,19 @@ func (screen *boxScreen) state(state boxState) {
 	case now.Sub(screen.answered) >= boxScreenNoDashboard:
 		snapshot.Attention = consoleDashboardDown
 	}
+	// That check may be days old, and at a start the address takes a few
+	// seconds.
+	screen.earlyFailure = snapshot.Complete && !snapshot.InSetup() && snapshot.NetworkPhase == "needs_attention" &&
+		snapshot.IPv4Address == "" && !snapshot.NetworkChangeWaiting() && !screen.online && now.Sub(screen.started) < boxScreenNoAddress
+	if screen.earlyFailure {
+		snapshot.NetworkPhase = "starting"
+	}
 	screen.console.snapshot, screen.logo, screen.read = snapshot, state.logo, true
 	if screen.seen || snapshot.OwnerResetCode != "" || snapshot.NetworkChangeWaiting() || !consoleReady(snapshot) {
 		screen.main = true
 	}
 	screen.look(previous)
+	screen.closeClaimedNetwork()
 }
 
 // answer takes the result of asking the dashboard.
@@ -184,10 +202,13 @@ func (screen *boxScreen) answer(answered bool) {
 	screen.main = screen.main || screen.read
 }
 
-// key handles one key and returns the program it asks for.
+// key handles what was typed and returns the program it asks for.
 func (screen *boxScreen) key(key string) consoleAction {
-	if screen.console.running {
+	if screen.console.running || screen.console.lidDark {
 		return consoleNothing
+	}
+	if screen.network != nil {
+		return screen.pressNetwork(screen.typed.read(key, screen.console.clock()))
 	}
 	if !screen.main {
 		screen.main = true
@@ -204,11 +225,87 @@ func (screen *boxScreen) key(key string) consoleAction {
 		screen.tell(console.err)
 		screen.console.err = ""
 	}
+	if action != consoleNothing {
+		// The drawn page first; the terminal only when it has to.
+		screen.console.running = false
+		screen.typed = boxKeys{}
+		screen.network = openNetworkPage(action == consoleNetworkWithPassword, screen.openNetwork, screen.console.clock())
+	}
+	return screen.leftNetwork()
+}
+
+// closeClaimedNetwork closes a page that was opened before the box got its
+// administrator: N asks for a password now. A change that was started before
+// may still be kept or undone there.
+func (screen *boxScreen) closeClaimedNetwork() {
+	if page := screen.network; page != nil && !page.protected && !page.closed && !page.changing() &&
+		screen.console.networkSetup() != consoleNetworkFree {
+		screen.closeNetwork(page.problem)
+	}
+}
+
+func (screen *boxScreen) pressNetwork(keys []boxKey) consoleAction {
+	for _, key := range keys {
+		screen.closeClaimedNetwork()
+		if screen.network == nil || screen.network.closed {
+			break
+		}
+		screen.network.press(key, screen.console.clock())
+	}
+	return screen.leftNetwork()
+}
+
+// heard takes news of what the network page talks to.
+func (screen *boxScreen) heard(news networkNews) consoleAction {
+	if screen.network == nil {
+		return consoleNothing
+	}
+	screen.network.hear(news, screen.console.clock())
+	screen.closeClaimedNetwork()
+	return screen.leftNetwork()
+}
+
+// networkTime does what the network page has due by the clock.
+func (screen *boxScreen) networkTime() consoleAction {
+	if screen.network == nil {
+		return consoleNothing
+	}
+	now := screen.console.clock()
+	action := screen.pressNetwork(screen.typed.late(now))
+	if screen.network == nil {
+		return action
+	}
+	screen.network.tick(now)
+	return screen.leftNetwork()
+}
+
+// leftNetwork goes back to the main page once the network page is over, or
+// returns the program with the text prompts.
+func (screen *boxScreen) leftNetwork() consoleAction {
+	page := screen.network
+	if page == nil || !page.closed {
+		return consoleNothing
+	}
+	screen.closeNetwork(page.notice)
+	screen.plain = page.done
+	if !page.terminal {
+		return consoleNothing
+	}
+	action := screen.console.networkSetup()
+	screen.console.running = action != consoleNothing
 	return action
 }
 
+func (screen *boxScreen) closeNetwork(notice string) {
+	screen.network.close("")
+	screen.network, screen.console.idleSince = nil, screen.console.clock()
+	if notice != "" {
+		screen.tell(notice)
+	}
+}
+
 func (screen *boxScreen) tell(notice string) {
-	screen.notice, screen.noticeUntil = notice, screen.console.clock().Add(boxScreenNotice)
+	screen.notice, screen.noticeUntil, screen.plain = notice, screen.console.clock().Add(boxScreenNotice), false
 }
 
 // finished is called when the network setup has given the terminal back.
@@ -217,21 +314,24 @@ func (screen *boxScreen) finished(err error) {
 	screen.console.idleSince = screen.console.clock()
 	screen.painted = false
 	if err != nil {
-		screen.tell("The network setup did not finish. Press N to try again.")
+		screen.tell(networkPageUnfinish)
 	}
 }
 
 // look applies the off timer and the wake rules, shared with the text console.
 func (screen *boxScreen) look(previous applianceConsoleSnapshot) {
-	if !screen.main {
+	off := screen.console.blanked
+	if !screen.main || screen.network != nil {
+		// While the box starts or someone sets the network up, only a shut lid
+		// turns it off.
 		if vt, err := screen.console.screen.ActiveVT(); err == nil {
 			screen.console.activeVT = vt
 		}
+		screen.console, _, _ = screen.console.lidCheck()
 		screen.console.idleSince = screen.console.clock()
-		return
+	} else {
+		screen.console, _ = screen.console.screenCheck(previous)
 	}
-	off := screen.console.blanked
-	screen.console, _ = screen.console.screenCheck(previous)
 	if off && !screen.console.blanked {
 		screen.painted = false
 	}
@@ -254,7 +354,11 @@ func (screen *boxScreen) tick() (time.Duration, error) {
 	if !screen.main && screen.read && now.Sub(screen.addressed) >= boxScreenNoAddress {
 		screen.main = true
 	}
-	screen.look(screen.console.snapshot)
+	previous := screen.console.snapshot
+	if screen.earlyFailure && now.Sub(screen.started) >= boxScreenNoAddress {
+		screen.earlyFailure, screen.console.snapshot.NetworkPhase = false, "needs_attention"
+	}
+	screen.look(previous)
 	if screen.console.blanked || screen.console.activeVT != screen.console.ownVT {
 		// Another console is shown, or nothing: painting would spoil it.
 		screen.painted = false
@@ -284,8 +388,11 @@ func (screen *boxScreen) tick() (time.Duration, error) {
 		return 100 * time.Millisecond, nil
 	}
 	screen.missing, screen.lost = time.Time{}, time.Time{}
-	if !screen.main {
+	switch {
+	case !screen.main:
 		return eyeRests(now.Sub(screen.started)), nil
+	case screen.network != nil && screen.typed.waiting():
+		return boxKeyLate / 2, nil
 	}
 	return boxScreenCheck, nil
 }
@@ -349,11 +456,15 @@ func (screen *boxScreen) paint(now time.Time) error {
 }
 
 func (screen *boxScreen) compose(now time.Time) boxscreen.Page {
+	if screen.network != nil {
+		return screen.network.page(boxPage(screen.console.snapshot, nil, false, "", now).Version, now)
+	}
 	notice := screen.notice
 	if !now.Before(screen.noticeUntil) {
 		notice = ""
 	}
 	page := boxPage(screen.console.snapshot, screen.logo, screen.console.networkSetup() != consoleNothing, notice, now)
+	page.Plain = notice != "" && page.Note == notice && screen.plain
 	if page.Note == boxScreenOffline && !screen.online && now.Sub(screen.started) < boxScreenNoAddress {
 		// A key ended the eye early: the network is only starting.
 		page.Note = ""
@@ -394,7 +505,7 @@ func (screen *boxScreen) drawEye(size image.Point, pose eye.Pose) {
 // leave puts the resting eye on the screen before the program stops: a restart
 // of the box shows it until the machine is off, and a start begins with it.
 func (screen *boxScreen) leave() {
-	if screen.console.running {
+	if screen.console.running || screen.console.lidDark {
 		return
 	}
 	if screen.console.blanked {
@@ -607,6 +718,7 @@ func RunBoxScreen(opts CLIOptions) error {
 	fmt.Print(consoleHideCursor)
 	screen := newBoxScreen(fb.NewDisplay(), painter, vtScreen{fd: os.Stdin.Fd()}, ownVT, time.Now)
 	screen.clearText = func() { fmt.Print(consoleHideCursor + consoleClear) }
+	screen.console.lid = newLaptopLid().dark
 	wait, err := screen.tick()
 	if err != nil {
 		return err
@@ -673,6 +785,17 @@ func RunBoxScreen(opts CLIOptions) error {
 	debug.SetGCPercent(25)
 	var freed time.Time
 	finished := make(chan error, 1)
+	heard := make(chan networkNews)
+	screen.openNetwork = func(password []byte) (networkLink, error) {
+		return startNetworkProgram(ctx, heard, password)
+	}
+	inTerminal := func(action consoleAction) {
+		if action != consoleNothing {
+			keys.stop()
+			fmt.Print(consoleClear + consoleShowCursor)
+			go func() { finished <- runConsoleNetwork(action) }()
+		}
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
@@ -685,11 +808,9 @@ func RunBoxScreen(opts CLIOptions) error {
 		case err := <-keys.lost:
 			return fmt.Errorf("%w: %w", errConsoleLost, err)
 		case key := <-keys.pressed:
-			if action := screen.key(key); action != consoleNothing {
-				keys.stop()
-				fmt.Print(consoleClear + consoleShowCursor)
-				go func() { finished <- runConsoleNetwork(action) }()
-			}
+			inTerminal(screen.key(key))
+		case news := <-heard:
+			inTerminal(screen.heard(news))
 		case state := <-states:
 			screen.state(state)
 		case answered := <-answers:
@@ -706,6 +827,7 @@ func RunBoxScreen(opts CLIOptions) error {
 			}
 		case <-timer.C:
 		}
+		inTerminal(screen.networkTime())
 		if wait, err = screen.tick(); err != nil {
 			return err
 		}

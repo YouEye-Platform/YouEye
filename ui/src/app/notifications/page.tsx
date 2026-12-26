@@ -9,7 +9,8 @@ import { redirect } from "next/navigation";
 import { getBranding } from "@/lib/db/queries/branding";
 import { getUserWordartOverride } from "@/lib/db/queries/settings";
 import { Navbar } from "@/components/layout/navbar";
-import { FontPreloadLink } from "@/components/layout/font-preload";
+import { TitleFontPreload } from "@youeye/branding/title-fonts";
+import { drawnDashboardTitle } from "@/lib/drawn-title";
 import { NotificationsList } from "@/components/notifications/notifications-list";
 import { getTranslations } from "next-intl/server";
 import { resolveTitle } from "@youeye/branding/appearance";
@@ -32,20 +33,18 @@ export default async function NotificationsPage() {
     getUserWordartOverride(session.userId),
   ]);
 
-  // Preload the font being used for the site name
   const title = resolveTitle(branding, wordartOverride);
-  const activeStyle = title.style;
-  const fontFamily = activeStyle?.fontFamily ?? "Inter";
 
   return (
     <div className="relative min-h-screen bg-background">
-      <FontPreloadLink fontFamily={fontFamily} />
+      <TitleFontPreload style={title.style} />
       <Navbar
         username={session.name || session.username}
         email={session.email}
         isAdmin={session.isAdmin}
         siteName={title.name}
         siteNameStyle={title.style}
+        siteNameDrawn={await drawnDashboardTitle(title)}
         logoUrl={branding.logo_url}
         showLogo={branding.site_name_style?.showHeaderLogo === true}
       />

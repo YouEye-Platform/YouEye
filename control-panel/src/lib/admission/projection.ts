@@ -18,9 +18,14 @@ function bridgeToken(): string | null {
 // One round at a time per process: Next.js may load this module more than once (instrumentation and route bundles).
 const runningKey = Symbol.for('youeye.admission-projection-running');
 const runningState = globalThis as typeof globalThis & { [runningKey]?: Promise<void> | null };
-export async function reconcileAdmissionProjections(): Promise<void> {
+/** Joins the round under way; `afresh` waits for it and then has a round that sees what was bound since it began. */
+export async function reconcileAdmissionProjections(options: { afresh?: boolean } = {}): Promise<void> {
   const current = runningState[runningKey];
-  if (current) return current;
+  if (current && !options.afresh) return current;
+  if (current) {
+    await current.catch(() => undefined);
+    return reconcileAdmissionProjections();
+  }
   const round = reconcile();
   runningState[runningKey] = round;
   try { await round; } finally { if (runningState[runningKey] === round) runningState[runningKey] = null; }

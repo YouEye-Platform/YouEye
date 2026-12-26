@@ -275,9 +275,14 @@ func (d *Drive) openFor(r *http.Request) (*davFS, Person) {
 }
 
 func (d *Drive) handleList(w http.ResponseWriter, r *http.Request) {
+	only := r.URL.Query().Get("folders") == "1"
 	if v, rel, ok, err := d.appsPlace(r, r.URL.Query().Get("path")); ok {
 		if err != nil {
 			d.fail(w, err)
+			return
+		}
+		if only {
+			d.appsFolders(w, r, v, rel)
 			return
 		}
 		d.appsList(w, r, v, rel)
@@ -288,6 +293,15 @@ func (d *Drive) handleList(w http.ResponseWriter, r *http.Request) {
 	t, err := lookAt(fsys, r.URL.Query().Get("path"))
 	if err != nil {
 		d.fail(w, err)
+		return
+	}
+	if only {
+		names, err := folderNames(fsys, t)
+		if err != nil {
+			d.fail(w, err)
+			return
+		}
+		writeFolders(w, t.display(), names)
 		return
 	}
 	var entries []Entry

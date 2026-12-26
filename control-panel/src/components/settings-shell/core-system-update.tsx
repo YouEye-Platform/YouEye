@@ -175,6 +175,9 @@ async function headers() {
   const stoppedUpdate = transaction?.complete && (transaction.phase === "cancelled" || transaction.phase === "rolled-back");
   const stoppedStep = stoppedUpdate ? transaction.stopped_step ?? transaction.steps.find(step => step.state === "failed") : undefined;
   const stoppedNotice = !stoppedUpdate ? undefined : transaction.phase === "rolled-back" ? translateInterface("m70549d859aef") : stoppedStep ? translateInterface("m33d5f29d8b07") : undefined;
+  // Refused because an app's last start or stop has not finished: said in words, with what to do.
+  const unsettledStep = (stoppedStep ?? failedStep)?.code === "app_unsettled" ? transaction?.steps.find(step => step.code === "app_unsettled" && step.app) : undefined;
+  const unsettledApp = unsettledStep && <p className="text-sm text-muted-foreground" role="status">{t("update.appUnsettled", { app: unsettledStep.app_name ?? unsettledStep.app! })}</p>;
   const currentStep = transaction?.steps.find(step => step.state !== "succeeded");
   // Spine stops a restart-requiring update before its recovery point until the owner restarts (`awaiting-restart`):
   // nothing runs, so no step is in progress, and Resume would stop at the same place. Restart or Cancel are the ways on.
@@ -205,7 +208,7 @@ async function headers() {
     {connection && <Alert><AlertDescription>{connection}</AlertDescription></Alert>}
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
     {notice && <p className="text-sm text-muted-foreground" role="status">{notice}</p>}
-    {stoppedStep?.code === "no_host_address" && transaction?.phase === "rolled-back" ? <NoAddressUndone minutes={Number("minutes" in stoppedStep ? stoppedStep.minutes : undefined) || 5} /> : stoppedNotice && <div className="space-y-1">
+    {stoppedStep?.code === "no_host_address" && transaction?.phase === "rolled-back" ? <NoAddressUndone minutes={Number("minutes" in stoppedStep ? stoppedStep.minutes : undefined) || 5} /> : stoppedNotice && unsettledApp ? unsettledApp : stoppedNotice && <div className="space-y-1">
       <p className="text-sm text-muted-foreground">{stoppedNotice}</p>
       {stoppedStep && <p className="text-sm text-destructive">{translateInterface("mc505099f7d0c", {step: stepLabels[stoppedStep.name] ?? translateInterface("m89f42c216c85")})}</p>}
       {stoppedStep?.evidence && <p className="break-words text-sm text-muted-foreground">{translateInterface("mae08e67fc5e9", {reason: stoppedStep.evidence})}</p>}
@@ -228,8 +231,9 @@ async function headers() {
       {canRetryAdmission && <p className="text-sm text-muted-foreground">{admissionBlocked ? translateInterface("m2708962963e3") : translateInterface("mfa12e6c66819")}</p>}
       {transaction.error && <p className="text-sm text-destructive">{transaction.error}</p>}
       {uncertainStep?.evidence && <p className="break-words text-sm text-muted-foreground">{translateInterface("mae08e67fc5e9", {reason: uncertainStep.evidence})}</p>}
-      {failedStep && <p className="text-sm text-destructive">{translateInterface("mc505099f7d0c", {step: stepLabels[failedStep.name] ?? translateInterface("m89f42c216c85")})}</p>}
-      {failedStep?.evidence && <p className="break-words text-sm text-muted-foreground">{translateInterface("mae08e67fc5e9", {reason: failedStep.evidence})}</p>}
+      {unsettledApp}
+      {failedStep && !unsettledApp && <p className="text-sm text-destructive">{translateInterface("mc505099f7d0c", {step: stepLabels[failedStep.name] ?? translateInterface("m89f42c216c85")})}</p>}
+      {failedStep?.evidence && !unsettledApp && <p className="break-words text-sm text-muted-foreground">{translateInterface("mae08e67fc5e9", {reason: failedStep.evidence})}</p>}
       {failedStep && canCancel && <p className="text-sm text-muted-foreground">{translateInterface("ma68984fb082f")}</p>}
       {recoveryMessage && <p className="text-sm text-muted-foreground">{recoveryMessage}</p>}
       <div className="flex flex-wrap gap-2">

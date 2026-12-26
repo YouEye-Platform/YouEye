@@ -17,9 +17,14 @@ const installSetup = (extra: Record<string, unknown>) => ({ schema: 'youeye.setu
 const formStep = { http: { method: 'POST', path: '/settings', form: { 'settings-general-enabled': 'true' } } };
 const timedHttp = { http: { method: 'POST', path: '/settings', timeout: 90 } };
 
+const messageApp = (more: Record<string, unknown>) => appDocument({ opens: { files: [{ types: ['drawio'], url: '/', by: 'message', write: true,
+  message: { ready: { event: 'init' }, load: { xml: '${open.text}' }, save: [{ match: { event: 'save' }, field: 'xml' }], ...more } }] } });
+
 /** One example per row: a manifest (+ setup files) that uses the field. A new row needs a new example. */
 const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Record<string, Record<string, unknown>> }> = {
   'app:opens': { manifest: appDocument({ opens: { wopi: { discovery: '/hosting/discovery' } } }) },
+  'app:opens.files[].message.changed': { manifest: messageApp({ changed: { event: 'dirty' } }) },
+  'app:opens.files[].message.clean': { manifest: messageApp({ clean: { event: 'pristine' } }) },
   'app:data[].backup': { manifest: appDocument({ data: [{ path: '/models', backup: false }] }) },
   'app:sidecars[].data[].backup': { manifest: appDocument({
     sidecars: [{ name: 'worker', image: `ghcr.io/example/worker${PIN}`, data: [{ path: '/models', backup: false }] }],
@@ -374,7 +379,7 @@ test('the app network variable is the lease of the app; without a lease a templa
       '@/lib/identity/issuer': { getAppInternalIdentityBase: () => '' },
       '@/lib/releases/installed-release': { installedRelease: async () => ({ version: '0.6.15' }) },
       '@/lib/updates/auto-settings': { readPlatformTimezone: async () => 'UTC', timezoneWriteCount: () => 0 },
-      '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.76.0.1', getAppNetworkLease: async () => lease },
+      '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.76.0.1', recordedAppNetwork: async () => lease },
       './constants': { CONTAINER_DOMAIN: 'incus' },
       './engine-helpers': { getContainerName: (app: string) => `app-${app}` },
       './update-admission': { withAppLifecycle: async (_app: string, fn: () => unknown) => fn() },

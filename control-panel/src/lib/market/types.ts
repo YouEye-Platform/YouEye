@@ -878,6 +878,8 @@ export interface InstallMetadata {
   installationId?: string;
   /** Shared folders (`shared:` groups) the owner approved by installing the app. */
   sharedFolders?: string[];
+  /** The admin gave the app its icon at install: a Market refresh never replaces it (app-icons-sync.ts). */
+  customIcon?: true;
   /**
    * The household folders the app uses (manifest `folders:` and the kinds inside a whole `shared:` space): per
    * container, the kind, how (read, write, whole) and the place it resolved to (household-folders.ts).
@@ -910,6 +912,12 @@ export interface InstallMetadata {
   serviceCredentialDesiredState?: 'running' | 'stopped';
   /** Restores retain pre-existing datasets when an interrupted install is reconciled. */
   recoveryPreserveData?: boolean;
+  /**
+   * A restore from a backup is removing the app to put it back (uninstaller.ts, `preserveAdmission`): a clean-up that
+   * finishes this removal leaves the access record, which the same restore asks for again. A removal the owner asks
+   * for clears it. Optional: an older release ignores it.
+   */
+  removalForRestore?: boolean;
   /**
    * Secrets a restore generated in this install (no earlier YouEye wrote them; recordRestoreGeneratedSecret): the
    * cleanup of the install, if it never finishes, removes them while it keeps the app's data. Recovery record only.
@@ -1146,6 +1154,9 @@ export interface InstallEvent {
     responseBody?: string;
     resolvedVars?: Record<string, string>;
     suggestion?: string;
+    /** A failed deployment's part and reason, from the lists of `infrastructure/deploy-error.ts`. */
+    phase?: string;
+    reason?: string;
   };
 }
 
@@ -1383,6 +1394,8 @@ export interface MarketApp {
   description: string;
   icon: string;
   iconUrl?: string;
+  /** The icon in dark mode: a second picture, or `tile` (`iconUrl` on a light tile); absent, `iconUrl` as it is. */
+  iconDarkUrl?: string;
   category: string;
   integration: 'native' | 'basic';
   version?: string;
@@ -1534,7 +1547,8 @@ export interface RestoreOptions {
    * credential that was never set up on this box stays shown as such.
    */
   lateSecrets?: string[];
-  runtimeInstances?: Record<string, { archivePath: string; pool: string }>;
+  /** Archived native runtimes; `dataOwnerId`: the app's present owner, when the archive names a former one. */
+  runtimeInstances?: Record<string, { archivePath: string; pool: string; dataOwnerId?: string }>;
   /** Verified offline root copies; never accepted from an HTTP request body. */
   retainedRuntimes?: Record<string, { name: string; ownerId: string; pool: string }>;
   /** The earlier install record's native releases, kept for the runtimes recovered above (verified again). */

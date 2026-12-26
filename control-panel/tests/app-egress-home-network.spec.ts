@@ -116,6 +116,26 @@ test('cidrSubtract leaves out nested and outside exclusions', () => {
   assert.deepEqual(cidrSubtract('10.0.0.0/30', ['10.0.0.0/8']), []);
   assert.deepEqual(cidrSubtract('10.0.0.0/29', ['10.0.0.0/30', '10.0.0.1/32', '10.0.0.6/32']), ['10.0.0.4/31', '10.0.0.7/32']);
   assert.deepEqual(cidrSubtract('0.0.0.0/0', ['0.0.0.0/1']), ['128.0.0.0/1']);
+  assert.deepEqual(cidrSubtract('0.0.0.0/0', ['128.0.0.0/1']), ['0.0.0.0/1']);
+  assert.deepEqual(cidrSubtract('255.255.255.252/30', ['255.255.255.255/32']), ['255.255.255.252/31', '255.255.255.254/32']);
+  assert.throws(() => cidrSubtract('10.0.0.0/8', ['10.0.0.1/8']), /network address/);
+});
+
+test('cidrSubtract covers exactly the addresses that are left, once each', () => {
+  let seed = 7;
+  const next = (below: number) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed % below; };
+  for (let round = 0; round < 200; round++) {
+    const excluded = Array.from({ length: 1 + next(5) }, () => {
+      const prefix = 24 + next(9);
+      const size = 2 ** (32 - prefix);
+      return `10.9.8.${Math.floor(next(256) / size) * size}/${prefix}`;
+    });
+    const left = cidrSubtract('10.9.8.0/24', excluded);
+    for (let host = 0; host < 256; host++) {
+      const inside = (cidr: string) => cidrContains(cidr, `10.9.8.${host}/32`);
+      assert.equal(left.filter(inside).length, excluded.some(inside) ? 0 : 1, `${host} of ${excluded.join(' ')}`);
+    }
+  }
 });
 
 test('the record\'s reach: absent stays absent; NAT follows internet or home network', () => {

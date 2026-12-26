@@ -60,6 +60,20 @@ Setup opens only after `first-deploy/complete` exists.
   the box certificate serves a YouEye Names name (`youeye tls fallback`,
   [The YouEye Names certificate isn't renewing](#the-youeye-names-certificate-isnt-renewing)).
 
+## Setup stopped halfway
+
+Nothing is lost: open the setup address again, on any device. The box's screen shows it with a QR code until setup is
+finished ("Setup is not finished"). Sign in with the account made at the start; setup goes on where it stands. The
+page does not say which user name that is.
+
+- **"The check did not reach your server. Run it again."** The robot check passed, but the phone lost the connection
+  before it could tell the box, or the box's Control Panel restarted while it was getting the address. Press the button
+  and do the check once more.
+- **"Your server does not answer right now."** The page goes on by itself once the box answers. If it stays, check that
+  the phone is still on the same Wi-Fi.
+- **"YouEye Names could not be reached."** The box asked three times. Check its internet connection and DNS, then press
+  **Try again**; the reason is in `youeye logs control`.
+
 ## The installer screen stays black or garbled
 
 Choose **Install YouEye (text mode)** in the GRUB menu (or add `youeye.text=1` to the kernel line). The graphical
@@ -67,7 +81,9 @@ installer also falls back to the text installer by itself when its browser fails
 
 ## The box's screen is black or garbled
 
-- Black is normal once the box is set up: the screen turns off after 10 minutes. Press a key.
+- Black is normal once setup is finished: the screen turns off after 10 minutes. Press a key.
+- A laptop's screen is black while its lid is shut, and keys do nothing then: open the lid. If it stays black with the lid
+  open, its lid switch may be stuck: plug in a monitor, and the box ignores the lid.
 - Press **Ctrl+Alt+F2**, sign in, and run `sudo youeye console screen --text on`: the screen shows plain text from now
   on, also after a restart (`--text off` goes back). `systemctl --failed` and the support report then list
   `youeye-screen.service` and the system reads `degraded`: that is expected, it is how the text console takes over.
@@ -80,12 +96,15 @@ installer also falls back to the text installer by itself when its browser fails
 
 An ISO that is **older** than its channel installs normally: the first start downloads the release's System image
 (about 1.3 GB more) and restarts once ([install.md](install.md#old-isos)). Two kinds of ISO can't go on. Online, the
-installer says so before it erases anything; offline, the box says so at its first start and waits:
+installer's review page says so before anything is erased and Install stays off; offline, the box says so at its first
+start and waits:
 
 - **newer than its channel**, most often a Dev ISO with the default Stable channel: "This installer holds YouEye
-  0.12.0-dev.3, but the Stable channel offers 0.11.2 …". Install again and choose the channel the ISO came from,
-  or download the channel's own ISO. Or leave the box on: it goes on by itself when the channel has caught up. YouEye
-  never writes an older image over a newer one;
+  0.12.0-dev.3, but the Stable channel offers 0.11.2 …". In the installer, press **Use Beta** (or the channel it
+  names) when the review offers one. For a Dev or Alpha ISO of another repository, enter that repository first, under
+  Advanced options → Software. Otherwise install again and choose the channel the ISO came from, or download the
+  channel's own ISO. Or leave the box on: it goes on by itself when the channel has caught up. YouEye never writes an
+  older image over a newer one;
 - **too old to read the channel's release**: "This installer is too old for YouEye …. Download the current
   installer and install again."
 
@@ -366,16 +385,19 @@ person.
   above. Start the update again; the nightly job tries again the next night.
 - **The checkpoint stopped at a command** (since 0.9.0; "checkpoint stopped while closing writers: native command
   \"incus stop\" failed (exit status 1); recovery closes the rest and reopens the installed release"). A container
-  did not stop, or Incus refused a change. The recovery starts at once and restores the installed release by itself.
-  What Incus said is in the journal: `journalctl -u 'youeye-core-*' | grep "native command failed"`. The recovery's
-  fence tries up to three times and its last try stops such a container by force ("… did not stop (…); stopping it
-  by force, the recovery's last try"). When even that fails, the update had changed nothing yet, so the box opens
-  again on the installed release with that container left as it is ("the recovery fence could not stop <name> …"
-  in the journal) and the update ends rolled back. Check the container with `incus info <container>` and
+  of YouEye did not stop, or Incus refused a change. The recovery starts at once and restores the installed release by
+  itself. What Incus said is in the journal: `journalctl -u 'youeye-core-*' | grep "native command failed"`. The
+  recovery's fence tries up to three times and its last try stops such a container by force ("… did not stop (…);
+  stopping it by force, the recovery's last try"). When even that fails, the update had changed nothing yet, so the
+  box opens again on the installed release with that container left as it is ("the recovery fence could not stop
+  <name> …" in the journal) and the update ends rolled back. Check the container with `incus info <container>` and
   `journalctl -u incus`; restart it from Settings → Apps or with `incus restart <container>` once Incus answers.
-  If the recovery stops at its fence anyway ("recovery fence gave up after 3 tries: …", after the update had
-  begun to change the box, or on 0.8), see "The recovery stopped at its fence" below: `recover` alone does not
-  run the fence again.
+  An app that does not stop no longer ends the update since 0.13.0: it is stopped by force and the update goes on.
+  On an older box the update ends here every time for an app that ignores its stop, and for one that was connected
+  to another app while both ran and not restarted since: restart that app (Settings → Apps, or `youeye app restart
+  <app>`; one that still does not stop: `incus stop --force app-<app>`, then `youeye app start <app>`) and start the update at once.
+  If the recovery stops at its fence anyway ("recovery fence gave up after 3 tries: …"), see
+  [The recovery stopped at its fence](#the-recovery-stopped-at-its-fence).
 - **A step's outcome is uncertain** (`needs-recovery` with a step left `started`, for example after a crash). When
   the step's action recorded an error, the panel shows it next to the step as "Reason: …"; when the action left no
   result (a killed child), nothing is shown. Since 0.6.15 the coordinator recovers such a request by itself when it
@@ -441,11 +463,19 @@ person.
 The recovery's first step, `recovery-fence`, stops what still writes before anything is restored. When a container does
 not stop there, the request stays in `needs-recovery` with `recovery-fence` left `started` (on 0.8: "native checkpoint
 observation failed"; since 0.9.0: "recovery fence gave up after 3 tries: …"). The Control Panel, YouEye ID and YouEye AI
-can stay stopped. `youeye update core recover` then only answers "native action acknowledgement uncertain; reconcile
-the same request": a step's action runs once, and a second `recover` never starts it again, even after the cause is
-gone. Since 0.9.0 a fence that cannot stop a container before the update changed anything opens the box again by
-itself (see "The checkpoint stopped at a command" above). The steps below are for a 0.8 box, and for a fence that gave
-up after the update had begun to change the box.
+can stay stopped.
+
+Since 0.13.0 the box runs the fence again by itself, about 5 minutes after it stopped moving: three times, and every
+30 minutes without end when the update had not begun to change the box. To run it at once: `youeye update core recover --request <id>`
+(`youeye update core status` shows the ID). If it stops again, remove the cause (step 2 below) and run `recover` once more;
+steps 1 and 3 are not needed.
+
+**A box on 0.12.0 or older** (`youeye version`; what counts is the Spine that runs the update, the one installed before it)
+needs the steps below: there a step's action runs once, `recover` only answers "native action acknowledgement
+uncertain; reconcile the same request", and a second `recover` never starts it again, even after the cause is gone.
+Since 0.9.0 a fence that cannot stop a container before the update changed anything opens the box again by itself
+(see "The checkpoint stopped at a command" above), except when Incus is still busy stopping that container ("Instance is
+busy running a "stop" operation").
 
 1. See where it stands. Go on only when the phase is `needs-recovery` or `recovering`, `recovery-fence` is the step
    left `started`, and no `youeye-core-*` unit is active:
@@ -632,10 +662,20 @@ Check the wireless switch, router and password. A missing adapter may need a dri
 does not include. Try Ethernet. The box automatically rejoins a saved access point when it returns.
 If the router gives it another address, check the box screen and open the new address on the same LAN.
 
-Press **N** on the box before setup or use the root password when prompted. After setup an administrator can
-also sign in on **Ctrl+Alt+F2** and run `sudo youeye-installer network`. Choose **W** for Wi-Fi or connect
-the cable and choose **E** for saved Ethernet. **A** changes the Ethernet adapter or address. Confirm the
-working connection within five minutes. If first deployment stopped after repeated failures, keeping a
+The installer and Settings look for networks by themselves about every 10 seconds, so a network that is missing at
+first shows up once it is in range; there is nothing to press. They pause while a password is typed. In Settings the
+search also stops after five minutes: a click in the sheet starts it again. A network that hides its name never shows
+in the list: choose **Another network** (in Settings **Hidden network**) and enter its name.
+
+On a box that is already on Wi-Fi the search is slower and stops after 15 seconds, so a network on one of the last
+channels (high 5 GHz or 6 GHz) can be missing from the list however long you wait. Join it by name the same way: with
+**Hidden network** in Settings, or **Hidden network…** after **N** on the box's screen.
+
+Press **N** on the box's own screen; after setup it asks for the root password, and without one the key is not
+offered. Choose the network and enter its password, or connect the cable and choose **Network cable, automatic**.
+**Hidden network…** is for a network that is not in the list, **More in the terminal** for a fixed address or one
+particular port. Passwords count as typed on an English (US) keyboard: **Tab** shows what was typed. Choose **Keep**
+within five minutes. An administrator can also sign in on **Ctrl+Alt+F2** and run `sudo youeye-installer network`. If first deployment stopped after repeated failures, keeping a
 working connection retries it. A failed check, timeout or restart before Keep restores the previous setting.
 
 An older fallback System slot uses the saved Ethernet settings. Leave Ethernet connected until both slots
@@ -746,10 +786,16 @@ answering yet. The wait comes before the install takes the app inventory, so a S
 is still starting; try again in a minute". Try again; if it repeats, `youeye doctor platform` and `incus info
 youeye-pihole` show whether Pi-hole runs.
 
-A Pi-hole stopped while the box runs fails an install at once with "The network shield (Pi-hole) is stopped, and an
+A Pi-hole stopped while the box runs (for 5 s, longer than a restart of its container; the queue and the install each look, so about 10 s in all) fails an install with "The network shield (Pi-hole) is stopped, and an
 install needs it …": start it in Settings → System → Services, or wait for Spine's check (every 5 minutes) to start
 it. One that has run for over 2 minutes and still does not answer after 15 s of asking fails with "… does not
 answer …": restart it there.
+
+Pi-hole's web also restarts for a moment after each change of the box's own names (an install or removal writes one),
+and closes the connections the Control Panel kept. A question it cut off or refused then is asked again for up to 15 s
+(`lib/apps/pihole-api.ts`), so an install right after another goes on; only a Pi-hole still away after that gives
+"… does not answer …". Until 0.12.0 such an install failed at once with "Installation failed" (`fetch failed … other
+side closed` in the Control Panel log); trying again a minute later works there.
 
 ### "app-update journals could not be inspected" in the Control Panel log
 
@@ -787,6 +833,50 @@ admin) gives it its sign-in back.
 
 The same error now means the saved file (`/var/lib/youeye/ui/.env` on the host) really is incomplete: a line missing,
 or only one of `IDENTITY_CLIENT_ID` and `IDENTITY_CLIENT_SECRET`. Turning the dashboard on (as above) writes it anew.
+
+## A System update is refused because of an app's last start or stop
+
+Settings → System says "Nothing was installed: the last start or stop of <app> has not finished", with the step's
+reason "the last start or stop of <app> has not finished". Until 0.13.0 the text was "application lifecycle must settle before core checkpoint" and
+named no app. The update stops before it touches anything; the box stays on its release.
+
+It happened on boxes with many apps: Incus needs up to a minute after the box starts to start them all, the Control
+Panel's own start of an app with a household folder (such as Navidrome) gave up after 30 s, and the record stayed that
+way although the app ran. Since 0.13.0:
+
+- a start waits for Incus, and only a start or stop that is still going on refuses the update. One that ended with
+  an error does not: the app is left as it is and comes back as it was;
+- the Control Panel finishes such records by itself, within about a minute: a start whose app runs (`runs; its
+  unfinished start is completed` in its log), and a stop that was cut off, which it tries up to three times;
+- the nightly update tries again the next night, and "Try again" in Settings → System starts it again at once.
+
+If the refusal stays for more than a few minutes, or on an older box, restart the app that has the unfinished record,
+then start the update again:
+
+```
+grep -lE '"state": *"(partial|applying)"' /var/lib/youeye/app-*/install.json
+youeye app restart navidrome
+```
+
+The list also shows an app whose turning off did not finish; a restart refuses that one ("is turned off"). Turn it off
+once more instead: `youeye app stop <app>`.
+
+## Apps are off after a System update, or Health says "Apps wait for …"
+
+"App network isolation could not be verified for <app>" (critical) stops the app: its network rules could not be read or
+written, and the message says what failed. Repair in Health checks it again; then start the app in Settings → Apps.
+
+Until 0.13.0 the same happened to healthy apps in the minute after a System update, when the check met YouEye ID (or the
+dashboard, the database, YouEye AI) while it was being replaced. The message then names that container ("youeye-id",
+"Instance not found", "Instance is busy running …"). Start those apps again in Settings → Apps; nothing else is wrong with them.
+
+Since 0.13.0 the apps keep running and are connected once the container is back. "Apps wait for …" (a warning) appears
+when it has not been ready for more than 5 minutes: `incus list youeye-` shows its state, `youeye logs id` (or `ui`)
+why it does not start, and [The Control Panel does not answer](#the-control-panel-does-not-answer) how to restart it.
+The warning closes by itself.
+
+"YouEye is starting" at an app's address is the same minute seen from a browser: the page opens the app by itself
+([app-admission.md](app-admission.md#an-app-that-is-not-ready-yet)). If it stays, look at Health.
 
 ## A Market app update is stuck and the System update waits for it
 
@@ -846,11 +936,11 @@ waits instead:
   still made when the work ends if the command stops waiting first. A new host address found by the boot or
   5-minute check asks for the restart and goes on keeping Pi-hole and the containers in order meanwhile.
 - **For Pi-hole**, which holds the apps' DNS records and starts about 20 s after a boot, later than the Control
-  Panel. An install waits up to 3 minutes for it before it holds the platform, once per install; meanwhile the queue
+  Panel. An install waits up to 90 s for it before it holds the platform, once per install; meanwhile the queue
   shows "Waiting for the box to finish starting" (the CLI: "Waiting: the box is still starting (Pi-hole does not
   answer yet)"), and the installs and updates asked after it wait behind it. The Control Panel log (`youeye logs
-  control`) says "Pi-hole does not answer yet (the box may have just started); the install waits for it", then
-  "Pi-hole answers; the install goes on".
+  control`) says "Pi-hole does not answer yet; the install waits for it (up to 90 s)", then "Pi-hole answers now; the
+  install goes on".
 - **In the CLI.** Every command that talks to the Control Panel waits up to 3 minutes for one that is restarting or
   still starting, and prints "The Control Panel is restarting; waiting up to 3 minutes..." once. A read, an install
   and any request the Control Panel never received (the connection was refused or closed before it went out) are
@@ -865,6 +955,36 @@ waits instead:
 
 If an install still fails right after a boot, its reason is in the Control Panel log; the queue keeps how it ended
 for an hour ([above](#an-install-or-update-that-waited-failed-after-a-restart)).
+
+## An app install failed: what the message means
+
+`youeye app install` and the Market show the part that failed. Incus's or the registry's own text is only in the
+Control Panel log (`youeye logs control`). A failed install is undone; its message says when something was left.
+
+- **"Failed to deploy `<container>`: `<part>` (`<reason>`)"**, for one container of the app:
+  - "its image could not be downloaded or unpacked": "network/DNS timeout; try again" (the box did not reach the
+    registry), "its registry does not have it" or "does not have it or refuses it" (the market's to fix), "the box has
+    no free space left";
+  - "the container could not be created", "could not be set up", "did not start", or "the box did not confirm the
+    container": "it took too long" (try again when the box has less to do), "the box has no free space left", "something it
+    needs was not found", "an earlier operation on it is still running; try again once it ended", "the box refused it".
+    Without a reason the log has it.
+- **"The job `<name>` failed: …"**: the text after the colon is the app's own
+  ([app-manifest.md](app-manifest.md#jobs-jobs)). Without one, the log has the job's exit code.
+- **"Downloading the app failed (network/DNS timeout); try again"**: a release's file did not arrive. The box already
+  tried five times.
+- **"Another administrator kept the data of this app when it was removed. Only they can install it again and take the
+  data back"**: that administrator installs it. An app removed with its data can be installed by any administrator.
+- **"You kept the data of this app when you removed it. Install it in the Market and choose there to use the kept
+  data"**: `youeye app install` cannot ask, so it installs nothing.
+- **"Data somebody had in this app is set aside, …"**: see
+  [app-admission.md](app-admission.md#after-a-removal). Within 7 days of a person's removal `youeye user restore
+  <user>` hands it back.
+- **"Parts of an earlier `<id>` installation are still on this box, so nothing was installed. Remove them first: youeye
+  app remove `<id>` --force --delete-data (deletes its data too)"** and **"Files of an earlier `<id>` installation are
+  still on this box. …"**: an earlier removal or install did not finish. Run the command, then install again.
+- **"The network shield (Pi-hole) is busy. …"**: all its sessions are taken. They end by themselves; try again after a
+  few minutes.
 
 ## An app update fails at once with "fetch failed"
 
@@ -884,14 +1004,41 @@ curl -sS -o /dev/null -w '%{http_code} connect %{time_connect}s\n' https://regis
 
 ## An app update says "could not be downloaded"
 
-"Update not started: the new version could not be downloaded. Nothing was changed; the app kept running." The
-Control Panel log has the reason: "The new version of `<app>` could not be downloaded: …"
-(`image-download-failed`). The update downloads each new image before it stops the app, and this download failed,
-after its retries, or did not finish within 60 minutes. The app runs its old version and no restore point was made;
-a nightly update tries again the next night. The reason after the colon is Incus's: "manifest unknown" (the market
-names an image its registry no longer has: the market's to fix), a name or connect failure (the box does not reach
-the registry; see above), or no space left. Update again once that is fixed. A System container (Caddy, Pi-hole,
-PostgreSQL) says "The new image of `<container>` could not be downloaded" in the same case and keeps running too.
+"Update not started: the new version could not be downloaded. Nothing was changed; the app kept running." The Control
+Panel log has the reason: "The new version of `<app>` could not be downloaded: …" (`image-download-failed`). A lookup,
+connection or gateway failure is tried again four times (after 2, 5, 15 and 30 seconds) first; a missing file, a
+refusal, a wrong certificate or a wrong checksum is not. The update downloads each new image before it stops the app,
+and this download failed, after its retries, or did not finish within 60 minutes. The app runs its old version and no
+restore point was made; a nightly update tries again the next night. The reason after the colon is Incus's: "manifest
+unknown" (the market names an image its registry no longer has: the market's to fix), a name or connect failure (the
+box does not reach the registry; see above), or no space left. Update again once that is fixed. A System container
+(Caddy, Pi-hole, PostgreSQL) says "The new image of `<container>` could not be downloaded" in the same case and keeps
+running too.
+
+## An app update was cut off by a power loss
+
+The box finishes it or takes it back by itself at the next start. On a box with many apps Incus can be busy for some
+minutes then: the Control Panel tries again for about a quarter of an hour, and longer while something else holds the
+app. Its log says "Incus did not answer the recovery of the `<app>` update; trying again in 30 seconds." and at the end
+"the interrupted `<app>` update is recovered." Until then the app is not available and can't be updated.
+
+Only when that did not work does the issue "`<app>` update recovery requires attention" appear, with the reason. Press
+**Retry recovery** in Settings → Apps, or run `youeye app recover <app>`; it uses the same restore points. Remove the app
+and keep its data (`youeye app remove <app> --keep-data`) only if the retry fails again.
+
+## An app update says "The box was too busy"
+
+"The box was too busy: `<command>` on the app's database did not finish within `<N>` seconds." The update was rolled
+back, or had not started, and the app runs its previous version. Nothing is wrong with the app or its data: update it
+again when the box has less to do.
+
+## An app update says "A part of the app was still in use"
+
+"The update failed and was rolled back: the app runs its previous version. A part of the app was still in use on the
+box. Restart the box, then update the app again." Incus could not replace the stopped app's files because the box still
+had them open or mounted ("device or resource busy" in the Control Panel log). YouEye clears a mount that Incus forgot
+by itself, so this is rare: something on the box still reads the app's files, such as a shell or a copy running in
+`/var/lib/incus/storage-pools/`. The app and its data are fine. A restart of the box ends it.
 
 ## An app update rollback says "blocks the restore"
 
@@ -1245,12 +1392,33 @@ out which instances use it); and the admission loop renews every unchanged app's
 sending every app's projection every 20 seconds. The reconcile pass's audit of each app's connection list takes the
 addresses it shows from one instance list per pass, not one read per app and provider; the Control Panel's and YouEye
 ID's database connections run without PostgreSQL's JIT, which cost more to compile the admission snapshot than to run
-it. The pass's check of the platform containers' IPv6 setting reads the networks with no IPv6 once in 10 minutes (and at
-each install), not every 30 seconds. Nothing in the Control Panel or Spine's door for YouEye ID asks for `GET
+it. The pass's check of the platform containers' IPv6 setting looks at the networks with no IPv6 once in 10 minutes (and
+at each install), not every 30 seconds. Nothing in the Control Panel or Spine's door for YouEye ID asks for `GET
 /1.0/networks?recursion=1` any more: it makes Incus work out every network's users, about a second of its CPU with
 fifty apps installed. They list the network names (`GET /1.0/networks`, cheap) and read each network on its own once,
-keeping it 10 minutes (`lib/incus/kept-networks.ts`); a network the Control Panel creates, changes or deletes is read
-again at once. Sign-in's peer roles (which address is Caddy, which is the host's own) answer from what they keep and
+keeping it 10 minutes (`lib/incus/kept-networks.ts`; longer while events are watched, below); a network the Control Panel creates, changes or deletes is read
+again at once.
+
+The network pass compares every running app's bridge and ACL with what they should be every 30 seconds, and reading one
+of either costs Incus more the more containers there are. So while the Control Panel follows Incus's events (its log
+says "watching Incus lifecycle events") it keeps each answer until an event names that bridge or ACL, it changes it
+itself, or 20 to 40 minutes have passed (`lib/incus/kept-reads.ts`); without the event stream it reads them on every pass.
+A repair always reads what it changes from Incus. The containers of a pass come from one list. A Drive pass lists the
+volumes of each storage location once, and Spine takes the bridge's address from the host's own interface.
+The 30-second round checks the apps' health first and their networks and records two seconds later, so that the two
+bursts never fall together.
+
+To find one container's address, read its state (`incus query /1.0/instances/<name>/state`, about 20 ms), as Spine does
+(`InstanceIPv4` in `spine/internal/incus/instance_address.go`). `incus list` with an address column, or as JSON, gathers
+every container's state and snapshots first, also for one name: 8 seconds with 60 apps.
+
+A pass that looks at many apps (the agents' tool list, app folders in Drive, the connection audit, the admission pass
+at start) takes their containers from one list (`lib/incus/instance-round.ts`), and a stopped app's address is its kept
+lease. The app prober and the watchdog look at each storage pool once per round and take its volumes from one list,
+however many apps use it. `GET /api/apps/unified`, behind Settings → Apps and `youeye app list`, makes one list request
+for all apps; `?app=<id>` (`youeye app info`) answers for that app alone.
+
+Sign-in's peer roles (which address is Caddy, which is the host's own) answer from what they keep and
 are refreshed behind the request. A sign-in waits for them only for the first load after a start (made at start, and tried again
 for up to two minutes until Incus or Spine's door answers),
 after a network or Caddy change (an app install or removal), when they are over 5 minutes old, or for a peer no role
@@ -1325,7 +1493,8 @@ Nothing is removed while a System update or an app operation runs; `left` (or a 
 Each app writes its files as its own user, so before household access (an update brings it) File Browser (user
 1000) could not rename or delete a file qBittorrent (root) had downloaded: "Permission denied" or a delete that
 does nothing. Every shared folder now gets household access: group 1000 may read and write every file in it
-([market.md](market.md#household-access)). Look at it:
+([market.md](market.md#household-access)). Settings → Drive → Library says it beside a folder whose apps don't have it, with
+the reason. On the box:
 
 ```sh
 youeye shared-folders            # HOUSEHOLD ACCESS: ready, being set up (n files so far), waiting for an app …, failed: why
@@ -1428,6 +1597,19 @@ youeye storage care            # whether a scrub or TRIM is due, and what holds 
   the read with an error (`read-failed` in `youeye storage health`), the disk itself refused it: if it stays, keep
   the backup recent and watch the pool's errors, a failing disk can do this.
 
+## The backup drive is full
+
+An automatic backup removes the old automatic ones before it writes (it keeps the last 7 days, 4 weeks and 6 months), and
+one that does not fit is not begun; what a backup that was cut off left goes with the next automatic one.
+
+- **"The backup drive is full. Older automatic backups were already removed; use a larger drive or back up fewer
+  apps."** What is kept and the new backup don't fit. Back up fewer apps, or without the shared folders or Home folders
+  (Settings → Backup), or prepare a larger drive. The backups already on the drive stay and can be restored.
+- **"The backup drive is full. Use a larger drive or back up fewer apps."** The same for a backup you made yourself. Those
+  are never removed automatically.
+- **"Older automatic backups could not be removed from the drive: …"** The new backup was made and checked; only the old
+  ones stay. The next automatic backup tries again. When it keeps coming, the drive may be failing: use another one.
+
 ## A restore failed
 
 `/var/lib/youeye/backups/.restore-status/<operationId>.json` holds the result of a platform restore; the Control
@@ -1509,7 +1691,8 @@ Panel's log (`youeye logs control`) has the details.
   against its restored data, and the rollback failed the same way. Affected: audiobookshelf,
   calibre-web-automated, gramps-web, immich, jellyfin, kavita, memos, paperless-ngx, qbittorrent, trek, wallabag.
   The failed restore also left `/var/lib/youeye/app-<id>/secrets` and the app's database and role, and an install
-  then refuses "App `<id>` has retained data without an active install". On 0.6.13: restore the app from a backup
+  then refuses "App `<id>` has retained data without an active install" (since 0.13.0: "Files of an earlier `<id>`
+  installation are still on this box. Finish its removal first: youeye app remove `<id>` --force --delete-data (deletes them)"). On 0.6.13: restore the app from a backup
   (the restore replaces those leftovers; if it fails it removes them).
 - **After a restore, YouEye ID sign-in to a restored app fails**, and the restore reported "setup/sso.yaml failed:
   turn YouEye ID sign-in for … off and on again": the app came back, but its sign-in setup could not run (it signs

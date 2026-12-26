@@ -8,10 +8,11 @@ import { incusRequest, execShell } from '@/lib/incus/server';
 import { observeIssue, resolveIssue } from '@/lib/health/issues';
 import type { InstallMetadata } from './types';
 import { isContainerMaintenanceActive } from '@/lib/maintenance/container-maintenance';
-import { inspectAppStorage } from './storage';
+import { inspectAppStorage, type StorageRound } from './storage';
 import { isAppHeld, isAppHeldByCaller, isAppUpdateReserved } from './update-admission';
 import { isIntendedRestart } from '@/lib/apps/intended-restarts';
 import { appReconciler, shouldSuppressAppRecovery } from '@/lib/apps/app-reconciler';
+import { agentCatalogAppHealthy } from '@/lib/agents/app-catalog';
 
 export { shouldSuppressAppRecovery };
 
@@ -46,6 +47,14 @@ const HEALTHY_RESET_MS = 10 * 60_000;
 export const SERVICE_CHECK_STEADY_MS = 5 * 60_000;
 const serviceChecks = new Map<string, { at: number; started: string }>();
 
+/**
+ * How long a start may take when the install record's health check names no `timeout`: until then, a running app that
+ * has not answered since its container's last start is starting, not failing.
+ */
+export const START_TIMEOUT_DEFAULT_MS = 120_000;
+/** The container start (`last_used_at`) in which each app last answered. */
+const answeredStarts = new Map<string, string>();
+
 const states = new Map<string, ProbeState>();
 const results = new Map<string, AppProbeResult>();
 
@@ -57,7 +66,7 @@ const results = new Map<string, AppProbeResult>();
  */
 export const ROUND_LIST_FRESH_MS = 5_000;
 type ListedInstance = InstanceRecord & { name: string };
-interface RoundInstances { at: number; records: Map<string, ListedInstance> | null; read: boolean }
+interface RoundInstances { at: number; records: Map<string, ListedInstance> | null; read: boolean; storage: StorageRound }
 const round = new AsyncLocalStorage<RoundInstances>();
 /** The containers' starts (`last_used_at`) the last round listed: the dashboard's tells a status push it restarted. */
 let lastListedStarts = new Map<string, string>();
@@ -66,6 +75,14 @@ export function lastListedStart(name: string): string | null {
   return lastListedStarts.get(name) ?? null;
 }
 
+/**
+ * A round checks the apps one after another, and waits this long for one: an app that takes a connection and never
+ * answers would otherwise hold up the check of every other app, and the restarts, for its whole health limit (up to
+ * five minutes). Its own check goes on to that limit and counts as always; until then the app keeps its last result.
+ */
+export const ROUND_APP_WAIT_MS = 10_000;
+const slowChecks = new Set<string>();
+
 export function getAppProbeResults(): Record<string, AppProbeResult> {
   return Object.fromEntries(results);
 }
@@ -73,9 +90,13 @@ export function getAppProbeResults(): Record<string, AppProbeResult> {
 export async function probeInstalledApps(): Promise<AppProbeResult[]> {
   const apps = await getAllInstalledApps();
   const output: AppProbeResult[] = [];
-  const instances: RoundInstances = { at: 0, records: null, read: false };
+  const instances: RoundInstances = { at: 0, records: null, read: false, storage: new Map() };
   for (const app of apps) {
-    const result = await round.run(instances, () => probeInstalledApp(app.appId, app.healthProbeState)).catch(async (err) => {
+    if (slowChecks.has(app.appId)) {
+      output.push(lastResult(app.appId));
+      continue;
+    }
+    const check = round.run(instances, () => probeInstalledApp(app.appId, app.healthProbeState)).catch(async (err) => {
       const detail = err instanceof Error ? err.message : String(err);
       console.error(`[app-prober] ${app.appId} probe failed:`, err);
       await updateHealthStatus(app.appId, 'unknown', { appHealthState: 'unknown', healthDetail: detail });
@@ -89,15 +110,34 @@ export async function probeInstalledApps(): Promise<AppProbeResult[]> {
         debounce: 1,
       });
       return { appId: app.appId, state: 'unknown' as const, detail };
+    }).then((result) => {
+      results.set(app.appId, result);
+      return result;
     });
-    results.set(app.appId, result);
-    output.push(result);
+    output.push(await withinRound(app.appId, check));
   }
   if (instances.records) {
     forgetLeasesExcept(new Set(instances.records.keys()));
     lastListedStarts = new Map([...instances.records].map(([name, record]) => [name, record.last_used_at ?? '']));
   }
   return output;
+}
+
+function lastResult(appId: string): AppProbeResult {
+  return results.get(appId) ?? { appId, state: 'unknown', detail: 'The app has not answered its check yet' };
+}
+
+/** The check's result, or the app's last one when the check takes longer than a round waits for it. */
+async function withinRound(appId: string, check: Promise<AppProbeResult>): Promise<AppProbeResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const slow = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ROUND_APP_WAIT_MS); });
+  const result = await Promise.race([check, slow]);
+  clearTimeout(timer);
+  if (result) return result;
+  slowChecks.add(appId);
+  const done = () => { slowChecks.delete(appId); };
+  void check.then(done, done);
+  return lastResult(appId);
 }
 
 /** The round's record of `name` (undefined outside a round, or when Incus could not list). */
@@ -181,7 +221,7 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
   }
   const metaAny = meta as any;
 
-  const storage = await inspectAppStorage(meta.storageVolumes);
+  const storage = await inspectAppStorage(meta.storageVolumes, false, round.getStore()?.storage);
   if (!storage.available) {
     states.delete(appId);
     await updateHealthStatus(appId, 'unhealthy', {
@@ -231,7 +271,7 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
     // A failed HTTP or TCP check is a failure: the service is asked at once, not from an earlier answer.
     const check = await serviceRuns(containerName, service, primary.port, instance.started, l3 !== null);
     if (!check.active) {
-      return await handleFailure(appId, containerName, 'L2', check.detail, meta, healthcheck);
+      return await handleFailure(appId, containerName, 'L2', check.detail, meta, healthcheck, instance.started);
     }
   }
 
@@ -241,7 +281,7 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
   }
 
   if (l3 && !l3.ok) {
-    return await handleFailure(appId, containerName, 'L3', l3.detail, meta, healthcheck);
+    return await handleFailure(appId, containerName, 'L3', l3.detail, meta, healthcheck, instance.started);
   }
 
   const previous = states.get(appId);
@@ -253,6 +293,7 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
     healthySince: previous?.healthySince ?? Date.now(),
   };
   states.set(appId, nextState);
+  answeredStarts.set(appId, instance.started);
   await updateHealthProbeState(appId, nextState);
   await updateHealthStatus(appId, 'healthy', {
     appHealthState: 'running',
@@ -261,9 +302,29 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
   await resolveIssue(`app.${appId}.health`);
   // A crash-loop record left by a prober restart clears on this, not on the container merely running.
   appReconciler().observeHealthy(appId);
+  // Its address is there now, when agents' tools still wait for it.
+  agentCatalogAppHealthy(appId);
   return { appId, state: 'running', detail: 'L1/L2/L3 healthy' };
 }
 
+/**
+ * How long the app may still be starting, counted from its container's last start: its health check's `timeout`, while
+ * it has not answered in that start. 0 once it answered, and when the start time cannot be read.
+ */
+function startTimeMs(appId: string, started: string, healthcheck: any, state: ProbeState, now: number): number {
+  const startedAt = Date.parse(started);
+  if (!Number.isFinite(startedAt) || startedAt <= 0 || startedAt > now) return 0;
+  // After a Control Panel restart only the kept state tells it answered, and its first failure clears that.
+  if ((state.healthySince ?? 0) >= startedAt) answeredStarts.set(appId, started);
+  return answeredStarts.get(appId) === started ? 0 : appStartTimeMs(healthcheck);
+}
+
+function appStartTimeMs(healthcheck: any): number {
+  const timeout = Number(healthcheck?.timeoutMs ?? healthcheck?.timeout);
+  return Number.isFinite(timeout) && timeout > 0 ? timeout : START_TIMEOUT_DEFAULT_MS;
+}
+
+/** `started`: the running container's last start; none for a container that does not run (L1). */
 async function handleFailure(
   appId: string,
   containerName: string,
@@ -271,6 +332,7 @@ async function handleFailure(
   detail: string,
   meta: any,
   healthcheck: any,
+  started = '',
 ): Promise<AppProbeResult> {
   if (takenMeanwhile(appId, containerNames(meta))) return busy(appId);
   forgetServiceChecks(containerNames(meta));
@@ -279,12 +341,13 @@ async function handleFailure(
   const threshold = Number(healthcheck?.retries ?? DEFAULT_FAILURES);
   const autoRestart = meta.autoRestart !== false && healthcheck?.autoRestart !== false;
   const installedAt = Date.parse(meta.installedAt || '') || 0;
-  const startReference = Math.max(installedAt, current.lastRestartAt);
+  const startTime = startTimeMs(appId, started, healthcheck, current, now);
+  const starting = startTime > 0 && now - Date.parse(started) < startTime;
   const decision = advanceProbeFailure(current, {
     threshold,
     autoRestart,
-    startPeriodMs: Number(healthcheck?.startPeriod ?? 0),
-  }, now, startReference);
+    startPeriodMs: starting ? startTime : Number(healthcheck?.startPeriod ?? 0),
+  }, now, starting ? Date.parse(started) : Math.max(installedAt, current.lastRestartAt));
   const state = decision.state;
   const resultState = decision.resultState;
 
@@ -298,7 +361,7 @@ async function handleFailure(
 
   if (decision.shouldRestart) {
     appReconciler().request(appId, 'restart',
-      `${failingLevel} failed: ${detail}. Next backoff is ${state.backoffMs / 1000}s.`);
+      `${failingLevel} failed: ${detail}. Next backoff is ${state.backoffMs / 1000}s.`, appStartTimeMs(healthcheck));
   }
 
   await updateHealthStatus(

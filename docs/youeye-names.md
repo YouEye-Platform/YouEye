@@ -35,19 +35,24 @@ are the official ones. `GET /v1/readiness` tells setup whether a new name can be
 
 ## Setup flow
 
-1. Setup loads readiness. `degraded` with `canProceedNow=true` shows an amber warning. Paused, blocked, malformed or
+1. Setup loads readiness. `degraded` with `canProceedNow=true` goes on as usual. Paused, blocked, malformed or
    unreachable blocks only a new Names setup; the own-domain (ACME), self-signed and upload choices stay available.
-2. **Preview.** "Get a secure address" shows generated name choices (`/v1/leases/preview`). A preview creates
-   nothing: no registration, lease, DNS record or certificate.
-3. **Human check.** With the `verified-setup-v1` capability, the box asks the broker for one verification for the
+2. **Preview.** The address page ("Your server's web address") shows one generated name (`/v1/leases/preview`) and
+   **Show another**, which goes through the previewed names and asks for more at the end. A preview creates
+   nothing: no registration, lease, DNS record or certificate. Under it, **Use my own domain or a home address** opens
+   the other choices. With Names unreachable the page says why and offers the home address; when no new name can be
+   made it says that instead.
+3. **Get this address** accepts the terms and privacy notice shown beside it, with the version the service gave
+   (without a readable notice the button stays off), and opens the human check in the same box, under the address.
+   Back closes the check and keeps the address. With the `verified-setup-v1` capability, the box asks the broker for one verification for the
    chosen name (`/v1/human-verification/challenges`). The broker's page opens in an iframe
    (`/enroll/embedded`). Its signed context binds the broker, the box's fingerprint, the chosen name, the box's
    private IP (from Spine), the browser's parent origin and a random session ID, and expires within 5 minutes. The
    parent origin is checked against the request's actual `Host` (`setup-request.ts`). Over plain HTTP the broker
    (since YouEye-Names 1.10.6) and the box admit only `localhost`, a private IP, or exactly `http://youeye.local` /
    `http://youeye-<N>.local` on port 80. The box allows 60 s of clock skew on the challenge's expiry. The result is kept only in
-   memory. If the iframe cannot load, a standalone page (`/enroll/setup`) is offered, and its short code can be
-   pasted back.
+   memory. If the iframe cannot load, a standalone page (`/enroll/setup`) is offered in the same box, and its short
+   code can be pasted back (`components/setup/SetupNamesCheck.tsx`). A check left open too long starts over there.
    - If the service does not advertise `verified-setup-v1`, setup uses a popup instead (`popup.ts`): one check to
      register the box, then a separate proof for the claim.
 4. **Names job starts right after the check** (`POST /api/setup/names/start`, `lib/youeye-names/provision.ts`). The
@@ -56,8 +61,21 @@ are the official ones. `GET /v1/readiness` tells setup whether a new name can be
    accepts the terms, registers the box with the verified session (`/v1/installs/register`), claims the exact name
    and IP with the same session (`/v1/leases/claim`), makes the TLS key and CSR locally (mode `0600`), requests the
    certificate and returns; it keeps waiting in the background (one job per CP process). The human check is never
-   reused for a second name. `GET /api/setup/names/status` returns `{name, fqdn, stage, running, error}`; the title
-   and confirm steps show it.
+   reused for a second name. `GET /api/setup/names/status` returns `{name, fqdn, stage, running, error, starting,
+   startError}`; the title and confirm steps show it.
+   - **The claim itself** can take minutes, and until it succeeds the box holds nothing (`stage: none`). `starting`
+     (`{name, fqdn}`, else null) says that it is under way, also while it still waits for another operation to end;
+     `startError` holds the last failed start's plain words until the next one or until the name is released.
+     `startAttempt` is the mark (`attempt`, 32 hex digits) that the browser gave the start those two speak of. All are
+     in memory only.
+     `GET /api/tls/youeye-names/reuse` and `GET /api/tls/youeye-names/status` have them too (`?claim=1` on the last
+     one answers from memory and the lease alone).
+   - **The page follows the claim** (`lib/setup/names-claim.ts`, setup's and the Settings card's): it sends the start
+     and, from 3 s on, also asks the status every 2 s (8 s each), and at once when the page is shown again or back
+     online. Whichever knows first decides; a `startError` counts only with the page's own mark. With nothing under way and nothing held 20 s after the start, "The check
+     did not reach your server. Run it again."; while the box does not answer the page says so and keeps asking.
+   - **A slow DNS answer:** the job asks for the Names service up to three times (after 2 and 5 s) when it can't be
+     reached, also for a saved name staged before setup; a wrong service document fails at once.
 5. **Provisioning only activates.** Setup's `names` step awaits or resumes the job for the chosen name; it never
    claims or requests again. A retry or restart reuses the same key, CSR and request (the job asks the broker for
    an existing certificate before requesting).
@@ -73,7 +91,9 @@ No private install key, TLS key or human-check token ever reaches browser code.
 | Situation | What happens |
 |---|---|
 | The owner closes the browser after the check | The job keeps running in the CP; the certificate is stored (`lifecycle.json` `healthy`) and Caddy loads it. The box stays "not set up". |
-| The owner comes back (any browser, IP or `youeye.local`) | `GET /api/tls/youeye-names/reuse` reports this box's lease while setup is open; the address step offers **Continue with <name>** (no preview, no new check) or **Choose a different name**. |
+| The page is refreshed, or opened in another browser, during the claim | `starting` names the claim: the address page says that the address is being claimed, and moves on by itself. |
+| The claim failed meanwhile | The address step, with `startError`'s words. |
+| The owner comes back once the name is held (any browser, IP or `youeye.local`) | The title step, with the name filled in. **Back** leads to the address step: `GET /api/tls/youeye-names/reuse` reports this box's lease while setup is open, and the step says that a name is chosen, with **Continue** (no preview, no new check) and **Choose a different name**. |
 | A different name | Confirm, then the signed `POST /api/tls/youeye-names/release` frees the old lease (the broker keeps its 30-day erasure horizon) and resets the setup steps; then the normal preview, check and claim. Going back from the title to the address step is the same path: the name is locked once claimed. |
 | Restart while the job runs | On CP start, with setup open and the lease `provisioning`, the job resumes at once (`resumeNamesJobAtStart`). |
 | Restart during provisioning | The wizard reopens at provisioning and reruns only unfinished steps ([setup-readiness.md](setup-readiness.md)). |
@@ -111,8 +131,7 @@ to get out (release the name, then get one again); it never asks to wait. A kept
 read (renewals failed while it waited) says to press Check now, else release and get one again. While a renewal runs
 the move waits (`names_renewing`): it would carry the old certificate and lose the renewed one.
 
-During setup the address step does the same as before, but with Names unreachable it says why and offers **Use a home
-address** straight away (`yenOfflineNote`).
+During setup the address page, with Names unreachable, says why and offers **A home address** (`yenOfflineNote`).
 
 ## Maintenance
 

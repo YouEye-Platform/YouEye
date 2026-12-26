@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Memory limits on a box that is short of memory: its saved tests (cases.md).
+# From the repository root:
+#   tests/saved/low-memory-limits/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$(git -C "$here" rev-parse --show-toplevel)/control-panel"
+exec node --import tsx --test tests/memory-throttle.spec.ts

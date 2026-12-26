@@ -20,11 +20,12 @@ import { readSmtpPassword } from '@/lib/smtp/secrets';
 import { incusRequest } from '@/lib/incus/server';
 import { containerState, startContainer, stopContainerOrForce, stopTimeoutSec, waitForRunning } from '@/lib/incus/snapshot';
 import { containerTargets, orderContainers } from '@/lib/apps/container-order';
-import { listInstalledApps, listReadableInstalledApps } from './metadata';
+import { listInstalledApps, listReadableInstalledApps, readInstallMetadata } from './metadata';
 import { platformRenderContext, platformVariables } from './platform-env';
 import { readInstalledAppManifest } from './frozen-manifest';
 import { withAppLifecycle } from './update-admission';
 import { resolveVariables } from './variables';
+import { ENVIRONMENT_PREFIX, ownEnvironment, ownEnvironmentPatch } from '../bridges/environment-base';
 import type { AppManifest, InstallMetadata, VariableContext } from './types';
 
 export interface PropagationResult {
@@ -54,16 +55,20 @@ async function patchConfig(containerName: string, config: Record<string, string>
   if (patched.type === 'error') throw new Error(`${containerName}: ${patched.error || patched.status}`);
 }
 
+/** Whether the container holds `config` as the app's own values (one a connection covers: under it). */
 const holds = (current: Record<string, string>, config: Record<string, string>) =>
-  Object.entries(config).every(([key, value]) => current[key] === value);
+  Object.entries(ownEnvironmentPatch(current, config)).every(([key, value]) => current[key] === value);
 
 /**
  * Write `config` (environment keys) to one container unless it already holds every value. true: it was written,
  * and the container is marked as waiting for its restart (`clearEnvRestartPending` after the caller's restart).
+ * They are the app's own values: a key a connection sets keeps the connection's value, and the app gets its own back,
+ * as written here, when the connection ends (`ownEnvironmentPatch`).
  */
 export async function writeContainerEnvironment(containerName: string, config: Record<string, string>): Promise<boolean> {
-  if (holds(await instanceConfig(containerName), config)) return false;
-  await patchConfig(containerName, { ...config, [ENV_RESTART_PENDING]: '1' });
+  const current = await instanceConfig(containerName);
+  if (holds(current, config)) return false;
+  await patchConfig(containerName, { ...ownEnvironmentPatch(current, config), [ENV_RESTART_PENDING]: '1' });
   return true;
 }
 
@@ -342,27 +347,66 @@ const USES_VERSION = /\$\{\s*platform\.version\s*\}/;
  */
 function settingEnvironment(app: InstallMetadata, manifest: AppManifest | null, platform: VariableContext['platform'],
   setting: keyof typeof FOLLOWS): Map<string, Record<string, string>> {
-  const { uses, said } = FOLLOWS[setting];
   const found = new Map<string, Record<string, string>>();
+  for (const { containerName, key, value } of settingValues(app, manifest, platform, setting)) {
+    if (value !== undefined) {
+      found.set(containerName, { ...found.get(containerName), [`environment.${key}`]: value });
+      continue;
+    }
+    const logged = `${setting}:${app.appId}:${key}`;
+    if (!mixedTemplates.has(logged)) console.warn(`[propagation] ${app.appId}: ${key} uses ${FOLLOWS[setting].said} with other values; not written here, it keeps what it holds until the next app update or address change${setting === 'locale' ? ' or language change' : ''} renders it`);
+    mixedTemplates.add(logged);
+  }
+  return found;
+}
+
+/**
+ * Every value the manifest gives an OCI container from one box setting: its template, and `value`, what it renders to
+ * from the platform values alone (undefined for one that mixes the setting with other values).
+ */
+function settingValues(app: InstallMetadata, manifest: AppManifest | null, platform: VariableContext['platform'],
+  setting: keyof typeof FOLLOWS): Array<{ containerName: string; key: string; template: string; value?: string }> {
+  const found: Array<{ containerName: string; key: string; template: string; value?: string }> = [];
   const ctx: Partial<VariableContext> = { platform: { ...platform, domain: platform.domain || app.domain || '' } };
   for (const container of app.containers ?? []) {
     const spec = manifest?.containers?.find(c => c.name === container.name);
     if (!spec || spec.type === 'lxd' || container.type === 'lxd') continue;
-    const values: Record<string, string> = {};
     for (const [key, template] of Object.entries(declarations(app, manifest, container.containerName) ?? {})) {
-      if (typeof template !== 'string' || !uses.test(template)) continue;
+      if (typeof template !== 'string' || !FOLLOWS[setting].uses.test(template)) continue;
+      let value: string | undefined;
       try {
-        if (USES_VERSION.test(template)) throw new Error('mixed with the version');
-        values[`environment.${key}`] = resolveVariables(template, ctx);
+        if (!USES_VERSION.test(template)) value = resolveVariables(template, ctx);
       } catch {
-        const logged = `${setting}:${app.appId}:${key}`;
-        if (!mixedTemplates.has(logged)) console.warn(`[propagation] ${app.appId}: ${key} uses ${said} with other values; not written here, it keeps what it holds until the next app update or address change${setting === 'locale' ? ' or language change' : ''} renders it`);
-        mixedTemplates.add(logged);
+        // It needs the app's own values.
       }
+      found.push({ containerName: container.containerName, key, template, ...(value !== undefined ? { value } : {}) });
     }
-    if (Object.keys(values).length) found.set(container.containerName, values);
   }
   return found;
+}
+
+/**
+ * The templates that mix the box language with the app's own values (a password, its address), which are not rendered
+ * here, as `environment.*` keys by container name. Throws as `languageEnvironmentFor` does.
+ */
+export async function mixedLanguageTemplates(app: InstallMetadata, platform: VariableContext['platform']):
+  Promise<Map<string, Record<string, string>>> {
+  const found = new Map<string, Record<string, string>>();
+  for (const { containerName, key, template, value } of settingValues(app, await installedManifest(app), platform, 'locale')) {
+    if (value === undefined) found.set(containerName, { ...found.get(containerName), [`environment.${key}`]: template });
+  }
+  return found;
+}
+
+/** Whether `held` has the template's fixed text, in order: a value cut down to the bare language has lost it. */
+function holdsFixedText(held: string, template: string): boolean {
+  let from = 0;
+  for (const part of template.split(/\$\{[^}]*\}/).map((text) => text.trim()).filter(Boolean)) {
+    const at = held.indexOf(part, from);
+    if (at < 0) return false;
+    from = at + part.length;
+  }
+  return true;
 }
 
 function zoneEnvironment(app: InstallMetadata, manifest: AppManifest | null, platform: VariableContext['platform']) {
@@ -395,7 +439,16 @@ export interface LocaleRepairDeps {
   lock<T>(appId: string, work: () => Promise<T>): Promise<T>;
   /** Resolves once Incus answers. */
   ready(): Promise<void>;
+  /** The templates `values` leaves out: they need the app's own values too (`mixedLanguageTemplates`). */
+  mixed(app: InstallMetadata, platform: VariableContext['platform']): Promise<Map<string, Record<string, string>>>;
+  /** Renders all the app gets from the language whole, under its own lock (reconfigure `applyLanguageToApp`). */
+  renderWhole(appId: string, locale: string): Promise<boolean>;
+  /** Starts an app that is stopped, unless its owner turned it off. */
+  start(appId: string): Promise<void>;
 }
+
+/** Apps put right whose start did not follow yet (a retry starts them). */
+const startOwed = new Set<string>();
 
 /**
  * Values from the box language (`languageEnvironmentFor`) that a container holds otherwise, rendered again and written
@@ -407,8 +460,13 @@ export interface LocaleRepairDeps {
  * Only a key the container holds is written, never one it never got. An app is taken under its lock only when
  * something differs, and looked at again under it (a language change or an update may have written it meanwhile);
  * one that could not be checked (another operation held it, Incus failed, its installed manifest could not be read) is
- * in `failed`, the others go on. `only`:
- * these apps alone (a retry). Returns the containers written.
+ * in `failed`, the others go on.
+ * A value that mixes the language with the app's own values and was cut the same way (it lacks the template's fixed
+ * text: FreshRSS from before Market 0.6.2, `--user admin --password … --language en` became `en`) is rendered whole as
+ * a language change does it, with the saved language, which restarts the app if it runs; one that stopped over the cut
+ * value is started, unless its owner turned it off. Only its key is ever logged: the value can hold a password. A value
+ * that has the fixed text is left alone.
+ * `only`: these apps alone (a retry). Returns the containers written.
  */
 export async function repairLocaleValues(deps?: LocaleRepairDeps, only?: string[]): Promise<{ repaired: string[]; failed: string[] }> {
   const use = deps ?? await localeRepairDeps();
@@ -426,16 +484,39 @@ export async function repairLocaleValues(deps?: LocaleRepairDeps, only?: string[
     }
     return found;
   };
+  /** The containers holding a mixed value that was cut down. */
+  const cutValues = async (app: InstallMetadata) => {
+    const found: string[] = [];
+    for (const [containerName, templates] of await use.mixed(app, await use.platform())) {
+      const current = await use.config(containerName);
+      if (Object.entries(templates).some(([key, template]) => current[key] !== undefined && !holdsFixedText(current[key], template))) {
+        found.push(containerName);
+      }
+    }
+    return found;
+  };
   for (const app of await use.listApps()) {
     if (only && !only.includes(app.appId)) continue;
     try {
-      if ((await stale(app)).size === 0) continue;
-      await use.lock(app.appId, async () => {
-        for (const [containerName, differs] of await stale(app)) {
-          await use.write(containerName, differs);
-          repaired.push(containerName);
+      if ((await stale(app)).size > 0) {
+        await use.lock(app.appId, async () => {
+          for (const [containerName, differs] of await stale(app)) {
+            await use.write(containerName, differs);
+            repaired.push(containerName);
+          }
+        });
+      }
+      const cut = await cutValues(app);
+      if (cut.length) {
+        startOwed.add(app.appId);
+        if (await use.renderWhole(app.appId, (await use.platform()).locale)) {
+          repaired.push(...cut.filter((containerName) => !repaired.includes(containerName)));
         }
-      });
+      }
+      if (startOwed.has(app.appId)) {
+        await use.start(app.appId);
+        startOwed.delete(app.appId);
+      }
     } catch (error) {
       failed.push(app.appId);
       console.warn(`[propagation] ${app.appId}: its values from the language could not be checked: ${error instanceof Error ? error.message : String(error)}`);
@@ -453,7 +534,7 @@ export function startLocaleRepair(deps?: LocaleRepairDeps, every = 60_000, tries
   const run = (only?: string[]) => {
     left -= 1;
     repairLocaleValues(deps, only).then(({ repaired, failed }) => {
-      if (repaired.length) console.log(`[propagation] ${repaired.join(', ')}: values from the language put right; the app reads them at its next start`);
+      if (repaired.length) console.log(`[propagation] ${repaired.join(', ')}: values from the language put right; an app that was not restarted for them reads them at its next start`);
       if (failed.length && left > 0) setTimeout(() => run(failed), every).unref?.();
     }).catch((error) => {
       console.warn(`[propagation] values that hold the language could not be checked: ${error instanceof Error ? error.message : String(error)}`);
@@ -468,7 +549,9 @@ async function localeRepairDeps(): Promise<LocaleRepairDeps> {
     listApps: listReadableInstalledApps,
     platform: () => platformRenderContext(),
     values: languageEnvironmentFor,
-    config: instanceConfig,
+    // The app's own values: one a connection sets over is compared under it, as it is written.
+    config: async (containerName) => Object.fromEntries(Object.entries(ownEnvironment(await instanceConfig(containerName)))
+      .map(([key, value]) => [ENVIRONMENT_PREFIX + key, value])),
     write: async (containerName, config) => {
       await writeContainerEnvironment(containerName, config);
       // A stopped container reads them at its next start (one an earlier start of the cut value stopped, say): no
@@ -480,6 +563,21 @@ async function localeRepairDeps(): Promise<LocaleRepairDeps> {
       const { waitForIncusReady } = await import('@/lib/incus/readiness');
       await waitForIncusReady();
     },
+    mixed: mixedLanguageTemplates,
+    renderWhole: async (appId, locale) => (await import('../reconfigure')).applyLanguageToApp(appId, locale),
+    // Under the app's lock, as the automatic starts take it: neither starts what the other just started.
+    start: (appId) => withAppLifecycle(appId, async () => {
+      const { appReconciler, restartApp, shouldSuppressAppRecovery, startOrder } = await import('@/lib/apps/app-reconciler');
+      const meta = await readInstallMetadata(appId);
+      if (!meta || shouldSuppressAppRecovery(meta)) return;
+      const main = startOrder(meta).at(-1);
+      if (!main || await containerState(main.name) !== 'Stopped') return;
+      // Its starts on the cut value may have paused its automatic starts: what stopped it is gone.
+      appReconciler().resetCrashLoop(appId);
+      const { restarted, failure } = await restartApp(appId);
+      if (failure) throw failure;
+      if (restarted) console.log(`[propagation] ${appId}: started, its values from the language are whole again`);
+    }),
   };
 }
 

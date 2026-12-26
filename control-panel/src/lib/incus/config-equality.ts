@@ -7,9 +7,7 @@ export function sameIncusFields(actual: Record<string, string> | undefined, expe
 }
 
 export function canonicalIncusRules(rules: Array<Record<string, string>>): string[] {
-  return rules.map(rule => JSON.stringify(Object.fromEntries(
-    Object.entries(rule).filter(([, value]) => value !== '').sort(([a], [b]) => a.localeCompare(b)),
-  ))).sort();
+  return rules.map(rule => JSON.stringify(rule, Object.keys(rule).filter(key => rule[key] !== '').sort())).sort();
 }
 
 export function sameIncusAcl(actual: { description?: string; config?: Record<string, string>; ingress?: Array<Record<string, string>>; egress?: Array<Record<string, string>> }, expected: { description: string; egress: Array<Record<string, string>> }): boolean {

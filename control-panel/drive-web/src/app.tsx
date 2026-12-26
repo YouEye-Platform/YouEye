@@ -1,26 +1,28 @@
-import { Star } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { api, ownerOf, setCsrf, type Header, type Me, type Opener, type Openers } from './api';
+import { api, ownerOf, setCsrf, someoneElse, type Header, type Me, type Opener, type Openers, type SidebarOrder } from './api';
 import { setLanguage, t } from './i18n';
-import { AppWindow, Clock, Grid3x3, HandHelping, House, Laptop, PlaceIcon, Trash2, Upload, Users, X } from './icons';
+import { AppsIcon, Clock, HandHelping, House, Upload, Users, X } from './icons';
 import { AppHeader, usePhoneShell } from './header';
 import { PhoneBar, type PhonePlace } from './phone';
 import { dashboardBase } from './shell-links';
 import { applyTheme } from './theme';
 import { showsDotNames } from './appfiles';
 import { ConnectDialog } from './dialogs';
-import { inLibrary, libraryFolders, placeName } from './places';
-import { Meter } from './ui';
-import { AppsView, BY_ME_URL, filesURL, FolderView, LibraryView, olderURL, TrashView, uploadFiles, WITH_ME_URL, type FileOpening, type Route } from './views';
+import { inLibrary, placeName } from './places';
+import { inWithMe, rootOf, urlOf } from './routes';
+import { Sidebar } from './side';
+import { AppsView, BY_ME_URL, FolderView, LibraryView, TrashView, uploadFiles, WITH_ME_URL, type FileOpening, type Route } from './views';
 import { SharedView } from './with-me';
 import { CollectionView } from './results';
 import { OlderView } from './older';
 import { busy, cancelAll, clearFinished, retryFailed, setupUploads, subscribe, uploadJobs } from './upload';
 import { codeText, errorText } from './errors';
-import { choiceFor, editOf, editURL } from './openwith';
+import { newChoice } from './documents';
+import { choiceFor, editOf } from './openwith';
 import { DefaultAppsDialog, OpenWithDialog } from './opendialogs';
 import { EditorView } from './editor';
-import { extension, usage } from './format';
+import { extension } from './format';
+import { TextEditor } from './texteditor';
 import { driveShows } from './media';
 
 /** Where a file lies: its folder, with it selected; one that is shared by itself lies in no folder but in Shared with me. */
@@ -41,7 +43,8 @@ export function routeOf(location: { pathname: string; search: string }, me: Me):
   if (path === '/apps') return { view: 'apps' };
   if (path === '/trash') return { view: 'trash' };
   const edit = editOf(path, location.search);
-  if (edit?.app) return { view: 'edit', ...edit };
+  if (edit?.app) return { view: 'edit', path: edit.path, app: edit.app };
+  if (edit?.text) return { view: 'text', path: edit.path };
   // Such an address without its app shows the file where it lies.
   if (edit) return whereOf(edit.path, me);
   for (const [top, view] of [['/files/', 'files'], ['/versions/', 'older']] as const) {
@@ -69,32 +72,9 @@ const SAVED_AFTER_MS = 5_000;
 /** How often the header (the unread count, the person's look) is read again. */
 const HEADER_REFRESH_MS = 60_000;
 
-function urlOf(route: Route) {
-  if (route.view === 'edit') return editURL(route.path, route.app);
-  if (route.view === 'older') return olderURL(route.path, route.at);
-  if (route.view === 'files') return filesURL(route.path);
-  return route.view === 'with-me' ? (route.tab === 'by-me' ? BY_ME_URL : WITH_ME_URL) : `/${route.view}`;
-}
-
-/** The place a route is in: its top folder's root (files, now or as they were), else "". */
-function rootOf(route: Route) {
-  return route.view === 'files' || route.view === 'older' ? route.path.split('/')[1] : '';
-}
-
 function homeRouteOf(me: Me): Route {
   const home = me.places.find(place => place.kind === 'home');
   return home ? { view: 'files', path: `/${home.root}` } : { view: 'library' };
-}
-
-/** A link that opens its place in this page (a plain click), or as a link (a new tab, a copied address). */
-function plainClick(event: React.MouseEvent) {
-  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
-}
-
-/** Shared with me, or something in it. */
-function inWithMe(me: Me, route: Route) {
-  const at = rootOf(route);
-  return route.view === 'with-me' || !!at && me.places.some(place => place.kind === 'with-me' && place.root === at);
 }
 
 /**
@@ -113,48 +93,8 @@ export function phonePlaces(me: Me, route: Route, go: (route: Route) => void, on
     { key: 'library', label: t('library'), href: '/library', icon: <Users aria-hidden="true" />, active: route.view === 'library' || inLibrary(me, at), onSelect: () => go({ view: 'library' }) },
     { key: 'upload', label: t('upload'), icon: <Upload aria-hidden="true" />, primary: true, onSelect: onUpload },
     { key: 'recent', label: t('recent'), href: '/recent', icon: <Clock aria-hidden="true" />, active: route.view === 'recent' || route.view === 'starred', onSelect: () => go({ view: 'recent' }) },
-    { key: 'apps', label: t('apps'), href: '/apps', icon: <Grid3x3 aria-hidden="true" />, active: inApps, onSelect: () => go({ view: 'apps' }) },
+    { key: 'apps', label: t('apps'), href: '/apps', icon: <AppsIcon />, active: inApps, onSelect: () => go({ view: 'apps' }) },
   ];
-}
-
-/**
- * Drive's sidebar on a desktop: Home, Shared with me, Recent, Starred, Apps, the Library with its folders under it,
- * then Trash; at its foot the space used and Connect your computer.
- */
-export function Sidebar({ me, route, go, onConnect, onDefaults }: {
-  me: Me; route: Route; go: (route: Route) => void; onConnect: () => void;
-  /** Absent while no app opens files. */
-  onDefaults?: () => void;
-}) {
-  const home = me.places.find(place => place.kind === 'home');
-  const at = rootOf(route);
-  const navLink = (target: Route, label: string, icon: React.ReactNode, on: boolean, key?: string) => (
-    <a key={key} className={`nav${key ? ' in' : ''}${on ? ' on' : ''}`} href={urlOf(target)} aria-current={on ? 'page' : undefined}
-      onClick={event => { if (!plainClick(event)) return; event.preventDefault(); go(target); }}>{icon}<span>{label}</span></a>
-  );
-  return (
-    <aside className="dside" aria-label={t('drive')}>
-      <nav>
-        {home && navLink({ view: 'files', path: `/${home.root}` }, t('home'), <House size={18} aria-hidden="true" />, at === home.root)}
-        {navLink({ view: 'with-me' }, t('withMe'), <HandHelping size={18} aria-hidden="true" />, inWithMe(me, route))}
-        {navLink({ view: 'recent' }, t('recent'), <Clock size={18} aria-hidden="true" />, route.view === 'recent')}
-        {navLink({ view: 'starred' }, t('starred'), <Star size={18} aria-hidden="true" />, route.view === 'starred')}
-        {navLink({ view: 'apps' }, t('apps'), <Grid3x3 size={18} aria-hidden="true" />, route.view === 'apps' || (!!me.apps_root && at === me.apps_root))}
-        {navLink({ view: 'library' }, t('library'), <Users size={18} aria-hidden="true" />, route.view === 'library')}
-        {libraryFolders(me).map(place => navLink({ view: 'files', path: `/${place.root}` }, place.name, <PlaceIcon icon={place.icon} />, at === place.root, place.root))}
-        <div className="side-gap" />
-        {navLink({ view: 'trash' }, t('trash'), <Trash2 size={18} aria-hidden="true" />, route.view === 'trash')}
-      </nav>
-      <div className="dside-foot">
-        {home?.used_bytes !== null && home?.used_bytes !== undefined && <>
-          <div className="small">{usage(home.used_bytes, home.limit_bytes)}</div>
-          <Meter used={home.used_bytes} limit={home.limit_bytes} />
-        </>}
-        {onDefaults && <button type="button" className="nav" onClick={onDefaults}><AppWindow size={18} aria-hidden="true" /><span>{t('defaultApps')}</span></button>}
-        <button type="button" className="nav" onClick={onConnect}><Laptop size={18} aria-hidden="true" /><span>{t('connect')}</span></button>
-      </div>
-    </aside>
-  );
 }
 
 /** How long the apps' answer of what they open is good while the page stays open, and while one of them was starting. */
@@ -208,6 +148,15 @@ function useOpeners(ready: boolean) {
   return { openers, load, get, setDefault };
 }
 
+/** An open text's question before it is left with changes (Back, Drive's own buttons), and its place in the browser's
+ *  history, to stay there. */
+const text: { may: (() => boolean) | null; url: string; state: unknown } = { may: null, url: '', state: null };
+const mayLeave = () => !text.may || text.may();
+const guard = (may: (() => boolean) | null) => {
+  text.may = may;
+  if (may) Object.assign(text, { url: window.location.pathname + window.location.search, state: window.history.state });
+};
+
 interface Toast { key: number; text: string; action?: { label: string; run: () => void } }
 
 export function App() {
@@ -227,8 +176,10 @@ export function App() {
   const phone = usePhoneShell();
   const jobs = useSyncExternalStore(subscribe, uploadJobs);
   const { openers, load: loadOpeners, get: getOpeners, setDefault } = useOpeners(!!me);
-  const [asking, setAsking] = useState<{ full: string; name: string; apps: Opener[]; own: () => void } | null>(null);
+  const [asking, setAsking] = useState<{ full: string; name: string; apps: Opener[]; own?: () => void } | null>(null);
   const [defaults, setDefaults] = useState(false);
+  // The sidebar's order as the person has it here, once they changed it: a later answer may still have the one before.
+  const [order, setOrder] = useState<SidebarOrder | null>(null);
 
   // The header as the dashboard has it: the look is put on only when it changed (a look picked in the menu a moment ago
   // is not undone by the minute's refresh, which may still hold the one before).
@@ -248,8 +199,8 @@ export function App() {
     try {
       const answer = await api.me();
       setLanguage(answer.language);
-      setCsrf(answer.csrf);
-      setupUploads({ csrf: answer.csrf, maxPiece: answer.max_piece, onLanded: () => setTick(value => value + 1) });
+      setCsrf(answer.csrf, answer.person.id);
+      setupUploads({ maxPiece: answer.max_piece, onLanded: () => setTick(value => value + 1) });
       setMe(answer);
       takeHeader(answer.header ?? null);
       setRoute(current => {
@@ -281,12 +232,16 @@ export function App() {
 
   useEffect(() => {
     if (!me) return;
-    const onPop = () => setRoute(routeOf(window.location, me));
+    const onPop = () => {
+      if (!mayLeave()) return window.history.pushState(text.state, '', text.url);
+      if (someoneElse()) return window.location.reload(); // (at the address that Back went to)
+      setRoute(routeOf(window.location, me));
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, [me]);
   const siteName = me?.site_name;
-  const openName = route?.view === 'edit' ? route.path.slice(route.path.lastIndexOf('/') + 1) : '';
+  const openName = route?.view === 'edit' || route?.view === 'text' ? route.path.slice(route.path.lastIndexOf('/') + 1) : '';
   useEffect(() => {
     if (me) document.title = openName ? `${openName} – ${pageTitle(siteName)}` : pageTitle(siteName);
   }, [me, siteName, openName]);
@@ -299,15 +254,22 @@ export function App() {
   }, []);
 
   const go = useCallback((next: Route, instead = false) => {
+    if (!mayLeave()) return;
     const url = urlOf(next);
     const here = window.location.pathname + window.location.search;
+    // (This page is the person's who was signed in before.)
+    if (someoneElse()) return window.location.assign(url);
     setRoute(next);
     if (instead) return window.history.replaceState(null, '', url);
     // A file open in an app remembers the page it was opened from.
-    if (url !== here) window.history.pushState(next.view === 'edit' ? { from: here } : null, '', url);
+    if (url !== here) window.history.pushState(next.view === 'edit' || next.view === 'text' ? { from: here } : null, '', url);
     window.scrollTo(0, 0);
   }, []);
   const openIn = useCallback((full: string, app: string) => go({ view: 'edit', path: full, app }), [go]);
+  const edit = useCallback((full: string) => go({ view: 'text', path: full }), [go]);
+  const saving = useRef<Promise<void>>(Promise.resolve());
+  /** The last order Drive took from here; null: the one it had. */
+  const keptByDrive = useRef<SidebarOrder | null>(null);
   const clicks = useRef(0);
   const openOwn = useCallback(async (full: string, name: string, own: () => void) => {
     const click = ++clicks.current;
@@ -328,6 +290,7 @@ export function App() {
     const where = whereOf(path, me);
     window.history.replaceState(null, '', typeof from === 'string' && from.startsWith('/') && !from.startsWith('//') && !from.startsWith('/edit/')
       ? from : urlOf(where));
+    if (someoneElse()) return window.location.reload();
     const next = routeOf(window.location, me);
     setRoute(next.view === 'files' && where.view === 'files' && next.path === where.path ? where : next);
   }, [me]);
@@ -350,18 +313,38 @@ export function App() {
     openers, openIn, look: () => void loadOpeners(),
     // What Drive shows itself is not held up while the apps haven't answered yet: music may only start with the click.
     open: (full, name, own) => { if (!openers && driveShows(name)) own(); else void openOwn(full, name, own); },
+    edit,
+    created: (full, name, kind) => {
+      // (Also with another text ending: "notes.md".)
+      if (kind === 'txt') return edit(full);
+      const choice = newChoice(openers, name);
+      if (!choice) return;
+      if ('app' in choice) openIn(full, choice.app);
+      else setAsking({ full, name, apps: choice.ask });
+    },
     onDefaults: openers?.apps.length ? () => { void loadOpeners(); setDefaults(true); } : undefined,
   };
   const props = { me, phone, go, toast, tick, files, onChanged: () => setTick(value => value + 1), onConnect: () => setConnect(true) };
   const homeMissing = !home || !home.mounted;
   const noHome = t(home?.unavailable ? 'errors.storage_missing' : 'noHome');
 
-  const editing = route.view === 'edit';
+  // Each change goes after the one before; one that can't be kept is undone here too.
+  const reorder = (next: SidebarOrder) => {
+    setOrder(next);
+    saving.current = saving.current.then(() => api.sidebar(next)).then(() => { keptByDrive.current = next; }).catch(err => {
+      setOrder(now => now === next ? keptByDrive.current : now);
+      toast(errorText(err));
+    });
+  };
+
+  const editing = route.view === 'edit' || route.view === 'text';
   let view;
   if (route.view === 'edit') {
-    view = <EditorView key={`${route.path}?${route.app}`} path={route.path} app={route.app} phone={phone} onLeave={() => leaveFile(route.path)}
+    view = <EditorView key={`${route.path}?${route.app}`} path={route.path} app={route.app} appName={openers?.apps.find(one => one.app === route.app)?.name} phone={phone} onLeave={() => leaveFile(route.path)}
       onSaved={() => { setTick(value => value + 1); setTimeout(() => setTick(value => value + 1), SAVED_AFTER_MS); }}
       onLost={name => toast(t('lostChanges', { name }))} />;
+  } else if (route.view === 'text') {
+    view = <TextEditor key={route.path} path={route.path} guard={guard} onLeave={() => leaveFile(route.path)} onSaved={() => setTick(value => value + 1)} />;
   } else if (route.view === 'files') {
     view = route.path === `/${home?.root}` && homeMissing
       ? <main className="dmain"><p className="muted pad">{noHome}</p></main>
@@ -406,7 +389,7 @@ export function App() {
       <input ref={setUploadPicker} type="file" multiple hidden
         onChange={event => { if (uploadTarget) uploadFiles(event.target.files, uploadTarget.dir, uploadTarget.name, toast, { dots: showsDotNames(me, uploadTarget.dir) }); event.target.value = ''; }} />
       {editing ? view : <div className="drive">
-        {!phone && <Sidebar me={me} route={route} go={go} onConnect={() => setConnect(true)} onDefaults={files.onDefaults} />}
+        {!phone && <Sidebar me={me} route={route} go={go} order={order ?? undefined} onOrder={reorder} onConnect={() => setConnect(true)} onDefaults={files.onDefaults} />}
         <div className="dcol">{view}</div>
       </div>}
       {!editing && <PhoneBar places={places} {...you} />}
@@ -446,7 +429,7 @@ export function App() {
         // (Kept for the next time; the file opens now either way.)
         if (always) api.openDefault(type, app).then(() => setDefault(type, app), err => toast(errorText(err)));
         if (app) openIn(full, app);
-        else own();
+        else own?.();
       }} />}
     </>
   );

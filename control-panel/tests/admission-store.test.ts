@@ -1,33 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { InstallMetadata } from '../src/lib/market/types';
-import { createPlatformDatabase } from '../src/lib/postgres/platform-transport';
+import { scanCleanupWorld, type AccessRecord } from './fixtures/scan-cleanup';
+import { identityTestURL, withIdentityTestDatabase } from './fixtures/identity-database';
 
-const databaseURL = process.env.YOUEYE_ADMISSION_TEST_DB_URL;
-test('actual store SQL preserves grants, enforces administration and restores immutable ownership', { skip: !databaseURL }, async () => {
-  const target = new URL(databaseURL!);
-  const databaseName = target.pathname.slice(1);
-  assert.match(databaseName, /^youeye_admission_test_[a-z0-9_]+$/);
-  const database = createPlatformDatabase(async () => ({ host: target.hostname, port: target.port || '5432',
-    user: decodeURIComponent(target.username), password: decodeURIComponent(target.password), database: databaseName }));
-  // Exercise the production pool and actual stores on a dedicated test database.
-  // Install it before loading the stores, without emulating shell/Incus results.
-  const key = Symbol.for('youeye.platform-postgres');
-  const state = globalThis as typeof globalThis & { [key]?: typeof database };
-  assert.equal(state[key], undefined);
-  state[key] = database;
-  const directory = await mkdtemp(join(tmpdir(), 'admission-store-'));
-  const previousJournal = process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR;
-  process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR = directory;
-  const schema = `admission_test_${randomUUID().replaceAll('-', '')}`;
-  await database.command(`CREATE SCHEMA ${schema}; SET search_path = ${schema}, pg_catalog;`);
-  const { ensureIdentitySchema, identityCommand, ensureClient, createIdentitySession,
+test('actual store SQL preserves grants, enforces administration and restores immutable ownership', { skip: !identityTestURL }, async () => {
+  await withIdentityTestDatabase(async (database, schema) => {
+  const { applyIdentitySchema, identityCommand, ensureClient, createIdentitySession,
   issueRefreshToken, rotateRefreshToken, enqueueLogoutDelivery, identityRows,
-  deleteIdentityUser, createIdentityUser, refreshIdentitySchemaAfterRestore,
+  deleteIdentityUser, createIdentityUser,
   createAuthCode, consumeAuthCode } = await import('../src/lib/identity/store');
   const { ensureAppAdmission, evaluateAppAdmission, getAdmissionSnapshot,
   updateAdmissionPolicy, saveResourceOwnership, evaluateClientAdmission, getAdmissionResourceOwners,
@@ -40,7 +21,6 @@ test('actual store SQL preserves grants, enforces administration and restores im
   const household = '10000000-0000-4000-8000-000000000002';
   const denied = '10000000-0000-4000-8000-000000000003';
   const uiId = '20000000-0000-4000-8000-000000000001';
-  try {
     await database.command(`SET search_path = ${schema}, pg_catalog;
       CREATE TABLE identity_logout_deliveries (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(), session_id uuid, client_id text NOT NULL,
@@ -51,7 +31,7 @@ test('actual store SQL preserves grants, enforces administration and restores im
         WHERE session_id IS NOT NULL;
       INSERT INTO identity_logout_deliveries(session_id,client_id,uri,logout_token,delivered_at)
         VALUES ('40000000-0000-4000-8000-000000000001','client-a','https://a.example.test/logout','legacy',now());`);
-    await ensureIdentitySchema();
+    await applyIdentitySchema();
     const logout = { sessionId: '40000000-0000-4000-8000-000000000001', clientId: 'client-a',
       uri: 'https://a.example.test/logout', token: 'fixture', userId: '10000000-0000-4000-8000-000000000001' };
     await enqueueLogoutDelivery(logout);
@@ -72,7 +52,7 @@ test('actual store SQL preserves grants, enforces administration and restores im
       ALTER TABLE identity_logout_deliveries DROP COLUMN event_key;
       CREATE UNIQUE INDEX identity_logout_session_client_idx ON identity_logout_deliveries(session_id,client_id)
         WHERE session_id IS NOT NULL;`);
-    await refreshIdentitySchemaAfterRestore();
+    await applyIdentitySchema();
     assert.equal((await identityRows(`SELECT event_key FROM identity_logout_deliveries`)).length, 1);
     await enqueueLogoutDelivery({ ...logout, eventKey: 'admission:after-restore' });
     assert.equal((await identityRows(`SELECT event_key FROM identity_logout_deliveries`)).length, 2,
@@ -122,7 +102,7 @@ test('actual store SQL preserves grants, enforces administration and restores im
     await setAdmissionAppEnabled(stopped.appId, stopped.installationId, false);
     const archivedStopped = await exportAppAdmission(stopped.appId);
     await validateAppAdmissionRestore(archivedStopped, stopped.appId);
-    await assert.rejects(ensureAppAdmission({ appId: stopped.appId, routes: [] }), /ownership is quarantined/);
+    await assert.rejects(ensureAppAdmission({ appId: stopped.appId, routes: [] }), { name: 'AppLeftoversError' });
     const rebuilt = await ensureAppAdmission({ appId: stopped.appId, routes: [{ host: 'stopped.example.test' }],
       restoredIdentity: { installationId: stopped.installationId, ownerId: owner } });
     assert.equal(rebuilt.state, 'pending');
@@ -200,16 +180,11 @@ test('actual store SQL preserves grants, enforces administration and restores im
     const foreignResource = { schemaVersion: 1, appId: 'private-native', installationId: native.installationId,
       resourceId: 'runtime:foreign-deleted', scope: 'app_global', enforcement: 'needs_review',
       ownerId: household, identityUserId: null, uiUserId: null, shareId: null, consumerIds: [], state: 'deleted' };
-    // Inject hostile historical metadata directly; the public write API already
-    // refuses this foreign owner. Reinstall must independently refuse it too.
+    // A container of the removed app that somebody else owned: deleted with the app, so nobody's by the next install.
     await identityCommand(`INSERT INTO admission_resources
       (installation_id,resource_id,declaration,owner_id,state)
       VALUES ('${native.installationId}','runtime:foreign-deleted',
         '${JSON.stringify(foreignResource)}','${household}','deleted')`);
-    await assert.rejects(ensureAppAdmission({ appId: 'private-native', actorId: owner, routes: [] }),
-      /explicit data disposition/, 'declared namespace exception must not permit foreign physical-resource ownership');
-    await identityCommand(`DELETE FROM admission_resources WHERE installation_id='${native.installationId}'
-      AND resource_id='runtime:foreign-deleted'`);
     const freshNative = await ensureAppAdmission({ appId: 'private-native', actorId: owner, routes: [] });
     assert.equal(freshNative.installationId, native.installationId,
       'deleted declared namespaces of other known users must not block a fresh empty reinstall');
@@ -220,6 +195,8 @@ test('actual store SQL preserves grants, enforces administration and restores im
       'idempotent install reconciliation reserves users created while the app was uninstalled');
     assert.equal(freshInventory.resources.find(r => r.identityUserId === denied)?.state, 'quarantined',
       'fresh reinstall never reopens a deletion tombstone');
+    assert.ok(!freshInventory.resources.some(r => r.resourceId === 'runtime:foreign-deleted'),
+      'the records of what was deleted with the app are gone');
     await acknowledge();
     assert.equal((await evaluateAppAdmission('private-native', denied)).allowed, false);
     const noop = await updateAdmissionPolicy({ actorId: owner, expectedRevision: changed.revision, policy: changed });
@@ -285,16 +262,241 @@ test('actual store SQL preserves grants, enforces administration and restores im
       WHERE installation_id='${second.installationId}' AND resource_id='volume:shared-fixture';`);
     await identityCommand(`UPDATE admission_policies SET state='deleted',revision=revision+1 WHERE app_id='app-b';`);
     await assert.rejects(ensureAppAdmission({ appId: 'app-b', routes: [] }),
-      /explicit owner adoption/, 'fresh CLI reinstall must carry its resolved authenticated actor');
+      /administrator/, 'fresh CLI reinstall must carry its resolved authenticated actor');
     const fresh = await ensureAppAdmission({ appId: 'app-b', actorId: owner, routes: [] });
     assert.equal(fresh.installationId, second.installationId);
     assert.equal(fresh.ownerId, owner);
-  } finally {
-    await database.command(`DROP SCHEMA ${schema} CASCADE;`);
-    await database.close();
-    delete state[key];
-    if (previousJournal === undefined) delete process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR;
-    else process.env.YOUEYE_APP_UPDATE_JOURNAL_DIR = previousJournal;
-    await rm(directory, { recursive: true, force: true });
-  }
+    assert.deepEqual([fresh.mode, fresh.publicAccess], ['all_users', false], 'deleted data starts from the default of an install');
+    assert.equal((await identityRows<{ state: string }>(`SELECT state FROM admission_resources
+      WHERE installation_id='${second.installationId}' AND resource_id='volume:shared-fixture'`))[0].state, 'active',
+    'a shared folder keeps its record and its owner');
+  });
+});
+
+test('an app removed with its data comes back new; one whose data was kept comes back as it was', { skip: !identityTestURL }, async (t) => {
+  await withIdentityTestDatabase(async () => {
+    const identity = await import('../src/lib/identity/store');
+    const store = await import('../src/lib/admission/store');
+    const { retainAdmissionOnUninstall } = await import('../src/lib/admission/lifecycle');
+    const { quarantineAdmissionData } = await import('../src/lib/admission/management');
+    await identity.applyIdentitySchema();
+    const first = '10000000-0000-4000-8000-0000000000a1';
+    const second = '10000000-0000-4000-8000-0000000000a2';
+    const person = '10000000-0000-4000-8000-0000000000a3';
+    const inactive = '10000000-0000-4000-8000-0000000000a4';
+    const leaving = '10000000-0000-4000-8000-0000000000a5';
+    await identity.identityCommand(`INSERT INTO identity_users(id,username,password_hash,first_name,is_admin,is_active,groups) VALUES
+        ('${first}','first','fixture','First',true,true,'["family"]'), ('${second}','second','fixture','Second',true,true,'[]'),
+        ('${person}','person','fixture','Person',false,true,'["family"]'), ('${inactive}','inactive','fixture','Inactive',true,false,'[]'),
+        ('${leaving}','leaving','fixture','Leaving',false,true,'[]');
+      UPDATE identity_appliance_claim SET owner_user_id='${first}' WHERE singleton;`);
+    const [{ id: family }] = await identity.identityRows<{ id: string }>(`SELECT id::text FROM admission_groups WHERE group_key='family'`);
+    const access = async (appId: string) => {
+      const { ownerId, mode, userIds, groupIds, publicAccess, state } = (await store.getAdmissionPolicy(appId))!;
+      return { ownerId, mode, userIds, groupIds, publicAccess, state };
+    };
+    const fresh = (ownerId: string, mode: 'owner' | 'all_users') =>
+      ({ ownerId, mode, userIds: [], groupIds: [], publicAccess: false, state: 'ready' });
+    /** An installed app: its access record and the records of its container and its data, as the end of an install writes them. */
+    const install = async (appId: string, actorId: string, mode: 'owner' | 'all_users', extra: { chosen?: boolean; adoptRetainedData?: boolean } = {}) => {
+      const policy = await store.ensureAppAdmission({ appId, actorId, mode, ...extra, routes: [{ host: `${appId}.example.test` }] });
+      const owners = await store.getAdmissionResourceOwners(appId);
+      for (const resourceId of [`runtime:app-${appId}`, `volume:ye-${appId}-main-data`]) {
+        await store.saveResourceOwnership({ schemaVersion: 1, appId, installationId: policy.installationId, resourceId,
+          scope: 'app_global', enforcement: 'needs_review', ownerId: owners[`ye-${appId}-main-data`] ?? policy.ownerId,
+          identityUserId: null, uiUserId: null, shareId: null, consumerIds: [], state: 'active' });
+      }
+      return policy;
+    };
+    const change = async (appId: string, wanted: object) => {
+      const policy = (await store.getAdmissionPolicy(appId))!;
+      await store.updateAdmissionPolicy({ actorId: first, expectedRevision: policy.revision, policy: { ...policy, ...wanted } });
+    };
+    const audits = (installationId: string) => identity.identityRows<{ action: string; actor: string; details: Record<string, unknown> }>(
+      `SELECT action, actor_id::text AS actor, details FROM admission_audit WHERE installation_id='${installationId}' ORDER BY id`);
+
+    const opened: Array<[string, object]> = [['everyone', { mode: 'all_users' }], ['people', { mode: 'users', userIds: [person] }],
+      ['groups', { mode: 'groups', groupIds: [family] }], ['public', { mode: 'all_users', publicAccess: true }]];
+    for (const [name, wanted] of opened) {
+      await t.test(`opened to ${name}, removed with its data: the default again`, async () => {
+        const appId = `opened-${name}`;
+        const before = await install(appId, first, 'owner');
+        await change(appId, wanted);
+        await retainAdmissionOnUninstall(appId, false);
+        const after = await install(appId, first, 'owner');
+        assert.deepEqual(await access(appId), fresh(first, 'owner'));
+        assert.equal(after.installationId, before.installationId, 'a backup is restored only onto the same installation');
+        assert.deepEqual((await audits(before.installationId)).at(-1),
+          { action: 'install_baseline', actor: first, details: { mode: 'owner', reinstalled: true } });
+      });
+    }
+
+    await t.test('removed with its data: another administrator installs it and owns it', async () => {
+      const before = await install('handed-on', first, 'all_users');
+      await identity.identityCommand(`INSERT INTO admission_user_data_contracts VALUES ('${before.installationId}')`);
+      const { revision } = (await store.getAdmissionPolicy('handed-on'))!;
+      await quarantineAdmissionData({ appId: 'handed-on', actorId: first, principalId: leaving, expectedRevision: revision });
+      await identity.identityCommand(`UPDATE identity_users SET is_active=false, removed_at=now() WHERE id='${leaving}'`);
+      await retainAdmissionOnUninstall('handed-on', false);
+
+      await assert.rejects(store.ensureAppAdmission({ appId: 'handed-on', mode: 'owner', routes: [] }), 'nobody asked');
+      for (const actorId of [person, inactive]) {
+        await assert.rejects(store.ensureAppAdmission({ appId: 'handed-on', actorId, mode: 'owner', routes: [] }));
+      }
+      assert.equal((await access('handed-on')).state, 'deleted', 'a refusal changes nothing');
+
+      await install('handed-on', second, 'owner', { chosen: true });
+      assert.deepEqual(await access('handed-on'), fresh(second, 'owner'));
+      assert.deepEqual(await store.getAdmissionResourceOwners('handed-on'), { 'ye-handed-on-main-data': second });
+      const resources = await identity.identityRows<{ id: string; owner: string; state: string; declared: string }>(`SELECT resource_id AS id,
+        owner_id::text AS owner, state, declaration->>'state' AS declared FROM admission_resources
+        WHERE installation_id='${before.installationId}' ORDER BY resource_id`);
+      const state = (id: string) => resources.find((row) => row.id === `user-data:${id}`);
+      assert.deepEqual([state(person)?.state, state(person)?.declared], ['active', 'active']);
+      assert.deepEqual([state(leaving)?.state, state(leaving)?.declared], ['quarantined', 'quarantined'], 'a removed person\'s place stays set aside');
+      const baseline = (await audits(before.installationId)).at(-1);
+      assert.deepEqual(baseline?.details, { mode: 'owner', chosen: true, reinstalled: true });
+      assert.equal(baseline?.actor, second, 'a shared database made by this install is theirs too');
+    });
+
+    await t.test('somebody removed after the app was: their place is as in any new app, so restoring them needs nothing', async () => {
+      const before = await install('later', first, 'all_users');
+      await identity.identityCommand(`INSERT INTO admission_user_data_contracts VALUES ('${before.installationId}')`);
+      await retainAdmissionOnUninstall('later', false);
+      const goner = await identity.createIdentityUser({ username: 'goner', firstName: 'Goner', password: 'fixture-pass-123' });
+      await identity.identityCommand(`INSERT INTO admission_resources (installation_id,resource_id,declaration,owner_id,private_user_id,state)
+          SELECT installation_id, 'user-data:${goner.id}', jsonb_set(jsonb_set(jsonb_set(declaration,'{resourceId}','"user-data:${goner.id}"'),
+            '{ownerId}','"${goner.id}"'),'{identityUserId}','"${goner.id}"'), '${goner.id}', '${goner.id}', 'deleted'
+          FROM admission_resources WHERE installation_id='${before.installationId}' AND resource_id='user-data:${person}';
+        UPDATE identity_users SET is_active=false, removed_at=now() WHERE id='${goner.id}'`);
+      await install('later', second, 'all_users');
+      const [row] = await identity.identityRows<{ state: string }>(`SELECT state FROM admission_resources
+        WHERE installation_id='${before.installationId}' AND resource_id='user-data:${goner.id}'`);
+      assert.equal(row.state, 'active');
+    });
+
+    await t.test('two administrators install it at the same moment: one record, one owner', async () => {
+      const before = await install('raced', first, 'owner');
+      await retainAdmissionOnUninstall('raced', false);
+      const tries = await Promise.allSettled([first, second].map((actorId) =>
+        store.ensureAppAdmission({ appId: 'raced', actorId, mode: 'owner', routes: [] })));
+      const { ownerId, state } = await access('raced');
+      assert.equal(state, 'ready');
+      const baselines = (await audits(before.installationId)).filter((row) => row.action === 'install_baseline');
+      assert.equal(baselines.length, 2, 'the first install and one reinstall');
+      assert.equal(baselines[1].actor, ownerId);
+      assert.ok(tries.some((result) => result.status === 'fulfilled'));
+    });
+
+    await t.test('data that is set aside for another reason still refuses', async () => {
+      const before = await install('aside', first, 'owner');
+      await retainAdmissionOnUninstall('aside', false);
+      await identity.identityCommand(`UPDATE admission_resources SET state='quarantined'
+        WHERE installation_id='${before.installationId}' AND resource_id='volume:ye-aside-main-data'`);
+      for (const actorId of [first, second]) {
+        await assert.rejects(store.ensureAppAdmission({ appId: 'aside', actorId, mode: 'owner', routes: [] }),
+          { name: 'SetAsideAppDataError' });
+      }
+    });
+
+    await t.test('a removal finished later, by the network pass or --force: another administrator installs the app', async () => {
+      const removal = async (appId: string, options: Partial<Parameters<typeof scanCleanupWorld>[0]>) => {
+        const { installationId } = await install(appId, first, 'all_users');
+        // What the removal did before it failed: the app is switched off.
+        await store.setAdmissionAppEnabled(appId, installationId, false);
+        return scanCleanupWorld({ appId, installationId, ...options, access: {
+          read: async () => await store.getAdmissionPolicy(appId) as AccessRecord | null,
+          close: (keepData) => retainAdmissionOnUninstall(appId, keepData),
+        } });
+      };
+      const pass = await removal('later-pass', { fail: { dns: 1 } });
+      assert.ok((await pass.cleanup({ keepData: false })).unresolved.length, 'the DNS step failed');
+      await assert.rejects(store.ensureAppAdmission({ appId: 'later-pass', actorId: second, mode: 'owner', routes: [] }),
+        { name: 'AppLeftoversError', message: /youeye app remove later-pass --force/ });
+      assert.deepEqual((await pass.cleanup({ keepData: false })).unresolved, []);
+      const forced = await removal('later-forced', { record: null, instances: [] });
+      assert.deepEqual((await forced.cleanup({ keepData: false, force: true })).unresolved, []);
+      for (const appId of ['later-pass', 'later-forced']) {
+        await install(appId, second, 'owner');
+        assert.deepEqual(await access(appId), fresh(second, 'owner'), appId);
+      }
+      // Nothing but the record is left (a box an older release left so): the next install closes it itself.
+      const stuck = await removal('later-stuck', { record: null, instances: [], volumes: [] });
+      stuck.world.lease = null;
+      await stuck.reconciler.closeAbandonedAccessRecord('later-stuck');
+      await install('later-stuck', second, 'owner');
+      assert.deepEqual(await access('later-stuck'), fresh(second, 'owner'));
+    });
+
+    await t.test('removed keeping its data: the same access and owner, and nobody else takes it', async () => {
+      const before = await install('kept', first, 'owner');
+      await change('kept', { mode: 'users', userIds: [person] });
+      const wanted = await access('kept');
+      await retainAdmissionOnUninstall('kept', true);
+      await assert.rejects(store.ensureAppAdmission({ appId: 'kept', actorId: second, mode: 'owner', adoptRetainedData: true, routes: [] }));
+      await assert.rejects(store.ensureAppAdmission({ appId: 'kept', actorId: first, mode: 'owner', routes: [] }));
+      const after = await install('kept', first, 'owner', { adoptRetainedData: true });
+      assert.equal(after.installationId, before.installationId);
+      assert.deepEqual(await access('kept'), wanted);
+      assert.deepEqual(await store.getAdmissionResourceOwners('kept'), { 'ye-kept-main-data': first });
+    });
+
+    await t.test('choices made for the removed app do not count for the new one', async () => {
+      const gate = (appId: string) => store.closeGateForYouEyeSignIn({ appId, actorId: first, at: 'install', onlyMeUnlessChosen: true });
+      const everyone = { mode: 'all_users' };
+      // Everyone, chosen in Access settings and at the install; removed with its data; installed with YouEye sign-in and no choice.
+      for (const appId of ['chose-everyone', 'chose-everyone-kept']) {
+        await install(appId, first, 'all_users', { chosen: true });
+        await change(appId, { mode: 'owner' });
+        await change(appId, everyone);
+        assert.equal(await store.unchosenEveryone(appId), false);
+      }
+      await retainAdmissionOnUninstall('chose-everyone', false);
+      await install('chose-everyone', first, 'all_users');
+      assert.equal(await store.unchosenEveryone('chose-everyone'), true);
+      assert.deepEqual(await gate('chose-everyone'), { closed: false, onlyMe: true });
+      assert.equal((await access('chose-everyone')).mode, 'owner');
+      // With its data kept the choice still counts.
+      await retainAdmissionOnUninstall('chose-everyone-kept', true);
+      await install('chose-everyone-kept', first, 'all_users', { adoptRetainedData: true });
+      assert.deepEqual(await gate('chose-everyone-kept'), { closed: false, onlyMe: false });
+      assert.equal((await access('chose-everyone-kept')).mode, 'all_users');
+      // A choice at the new install counts.
+      await retainAdmissionOnUninstall('chose-everyone', false);
+      await install('chose-everyone', first, 'all_users', { chosen: true });
+      assert.deepEqual(await gate('chose-everyone'), { closed: false, onlyMe: false });
+
+      // Closed by an administrator; its Market file opens the app at a first install.
+      for (const [appId, keep, open] of [['closed', false, true], ['closed-kept', true, false]] as const) {
+        await install(appId, first, 'all_users');
+        const manifest = { appId, actorId: first, explicit: false };
+        assert.equal(await store.applyInstallPublicAccess(manifest), true);
+        await change(appId, { publicAccess: false });
+        await store.applyInstallPublicAccess({ appId, actorId: first, explicit: true, publicAccess: false });
+        assert.equal(await store.applyInstallPublicAccess(manifest), false, 'an administrator decided');
+        await retainAdmissionOnUninstall(appId, keep);
+        await install(appId, first, 'all_users', keep ? { adoptRetainedData: true } : {});
+        assert.equal(await store.applyInstallPublicAccess(manifest), open, appId);
+      }
+    });
+
+    await t.test('the one-time start pass: only what an older release reopened, by the choices of the app as it is now', async () => {
+      // As 0.10 to 0.12 left it: reopened after a removal, with the old choices and no new baseline.
+      const legacy = async (appId: string, action: string) => {
+        const policy = await install(appId, first, 'all_users');
+        await identity.identityCommand(`INSERT INTO admission_audit (installation_id,actor_id,action,revision)
+          VALUES ('${policy.installationId}','${first}','${action}',1)`);
+      };
+      await legacy('legacy-empty', 'empty_data_reinstalled');
+      await legacy('legacy-kept', 'retained_data_adopted');
+      await legacy('legacy-new', 'retained_data_adopted');
+      await retainAdmissionOnUninstall('legacy-new', false);
+      await install('legacy-new', second, 'all_users');
+      await install('never-removed', first, 'all_users');
+      const appIds = ['legacy-empty', 'legacy-kept', 'legacy-new', 'never-removed'];
+      assert.deepEqual(await store.narrowYouEyeSignInOnce({ appIds, release: '0.13.0' }), ['legacy-empty', 'legacy-kept']);
+      assert.equal(await store.narrowYouEyeSignInOnce({ appIds, release: '0.13.0' }), null, 'once');
+      assert.equal((await access('legacy-new')).mode, 'all_users');
+    });
+  });
 });

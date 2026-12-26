@@ -64,7 +64,58 @@ func pages(t *testing.T) map[string]Page {
 		Body: []string{"Restart the box. If it stays like this, open the terminal and run: sudo youeye status"}, Keys: keys, Version: "0.12"}
 	reset := Page{Logo: millers, Name: "The Millers", Status: "Owner password reset", Tone: ToneWarn, Heading: "K7QF2-9XMPD", Code: true,
 		Body: []string{"Open https://192.168.100.150/settings/reset-owner and enter this code.", "It works once, for 24 hours."}, Keys: keys, Version: "0.12"}
+	networks := func(count int) (rows []Row) {
+		names := []string{"Mill House", strings.Repeat("W", 32), "Mill House Garden", cyrillic, "我的家 5G"}
+		for index := range count {
+			row := Row{Name: fmt.Sprintf("Neighbour %d", index+1), Locked: true, Signal: 3 - index%3}
+			if index < len(names) {
+				row.Name = names[index]
+			}
+			rows = append(rows, row)
+		}
+		if count > 1 {
+			rows[0].Note, rows[1].Note = "WPA2", "WPA3"
+		}
+		return rows
+	}
+	listKeys := []Key{{"↑ ↓", "move"}, {"Enter", "choose"}, {"Tab", "other choices"}, {"Esc", "close"}}
+	choices := []string{"Hidden network…", "Network cable, automatic", "More in the terminal"}
+	list := Page{Title: "Network", Body: []string{"Choose how this box connects."}, List: &List{Rows: networks(3), Choices: choices}, Keys: listKeys, Version: "0.12"}
+	listed := func(count, marked, near int) Page {
+		page := list
+		page.List = &List{Rows: networks(count), Choices: choices, Marked: marked, Near: near, Empty: "Looking for Wi-Fi networks…"}
+		return page
+	}
+	joinKeys := []Key{{"Enter", "join"}, {"Tab", "show the password"}, {"Esc", "back"}}
+	join := Page{Title: "Network", Heading: "Join Mill House", Body: []string{"The keys count as on an English (US) keyboard."},
+		Fields: []Field{{Label: "Password", Text: "corr3ct-horse", Hidden: true, Focused: true}}, Keys: joinKeys, Version: "0.12"}
+	keep := Page{Title: "Network", Heading: "The box now uses 192.168.100.150",
+		Body:    []string{"Keep the new network? Without an answer the old one comes back in 4:12.", "Keep a network cable at hand: the box's other System version can't use Wi-Fi yet."},
+		Buttons: []string{"Keep", "Undo"}, Marked: 1, Keys: []Key{{"← →", "move"}, {"Enter", "choose"}, {"Esc", "decide later"}}, Version: "0.12"}
 	return map[string]Page{
+		"list-0":         listed(0, 0, 0),
+		"list-3":         list,
+		"list-64":        listed(64, 0, 0),
+		"list-64-middle": listed(64, 31, 31),
+		"list-64-choice": listed(64, 65, 40),
+		"list-problem": with(listed(3, 1, 1), func(page *Page) {
+			page.Body, page.Status, page.Tone = nil, "The box got no usable address with the new setting: the address is already used by another device, or no DHCP server answered. The previous network is back.", ToneBad
+		}),
+		"list-no-radio": with(list, func(page *Page) { page.List = &List{Choices: choices[1:]} }),
+		"join":          join,
+		"join-shown": with(join, func(page *Page) {
+			page.Heading = "Join " + strings.Repeat("W", 32)
+			page.Fields = []Field{{Label: "Password", Text: strings.Repeat("Wm0Ol1I|", 8)[:63], Focused: true}}
+		}),
+		"join-hidden": with(join, func(page *Page) {
+			page.Heading = "Join a hidden network"
+			page.Fields = []Field{{Label: "Network name", Text: "Mill House Attic", Focused: true}, {Label: "Password", Text: "corr3ct-horse", Hidden: true}}
+			page.Problem = "Could not join Wi-Fi. Check the wireless switch, password, signal and router. The previous network is back."
+			page.Keys = append([]Key{{"↑ ↓", "other line"}}, joinKeys...)
+		}),
+		"working": {Title: "Network", Status: "Checking the new network", Tone: ToneWork, Heading: "Joining 我的家 5G", Working: true,
+			Body: []string{"This can take two minutes."}, Keys: []Key{{"Esc", "close"}}, Version: "0.12"},
+		"keep":         keep,
 		"home":         home,
 		"home-sticker": with(home, func(page *Page) { page.Logo = logo(1500, 1000) }),
 		"home-tall":    with(home, func(page *Page) { page.Logo = logo(300, 1000) }),
@@ -219,7 +270,7 @@ func TestWritePictures(t *testing.T) {
 	}
 	painter := painterFor(t)
 	for name, page := range pages(t) {
-		for _, size := range []image.Point{{1920, 1080}, {800, 600}, {1080, 1920}} {
+		for _, size := range []image.Point{{1920, 1080}, {800, 600}, {1080, 1920}, {1024, 768}, {3840, 2160}} {
 			file, err := os.Create(filepath.Join(folder, fmt.Sprintf("%s-%dx%d.png", name, size.X, size.Y)))
 			if err != nil {
 				t.Fatal(err)

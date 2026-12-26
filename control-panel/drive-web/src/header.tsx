@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { createPortal } from 'react-dom';
 import { api } from './api';
 import { t } from './i18n';
-import { Bell, House } from './icons';
+import { AppsIcon, Bell, House } from './icons';
 import {
   FRAME_SANDBOX, PHONE_SHELL_MEDIA, accountFrameSrc, anchorOf, badgeText, dashboardOrigin, initialsOf, isDrawerSearchShortcut,
   overlayFrameSrc, readAccountMessage, readOverlayMessage, type OverlayKind,
@@ -107,14 +107,6 @@ function OverlayFrame({ kind, frameRef, active, preload, base, origin, mode, foc
   );
 }
 
-function DotsIcon() {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" width={16} height={16} aria-hidden="true">
-      {[4, 12, 20].map(cy => [4, 12, 20].map(cx => <circle key={`${cx}-${cy}`} cx={cx} cy={cy} r="2" />))}
-    </svg>
-  );
-}
-
 /** Home: the dashboard, named by the box's own name (Home when it has none). */
 export function HomeButton({ base, siteName }: { base: string; siteName?: string }) {
   const label = siteName || t('shell.home');
@@ -188,7 +180,7 @@ export function AppDrawer({ base }: { base: string }) {
     <>
       <button ref={button} type="button" className="ye-hb" aria-label={t('shell.drawer')} title={t('shell.drawer')} disabled={!base}
         aria-keyshortcuts="Control+K Meta+K" onFocus={warm} onPointerEnter={warm} onClick={() => open('drawer')}>
-        <DotsIcon />
+        <AppsIcon size={16} />
       </button>
       <OverlayFrame kind="drawer" frameRef={drawerFrame} active={overlay === 'drawer'} focus={focusSearch ? 'search' : undefined}
         preload={prewarm} base={base} origin={origin} mode={mode} title={t('shell.drawerFrame')} />

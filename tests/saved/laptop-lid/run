@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# A laptop as the box: its saved tests (cases.md). From the repository root:
+#   tests/saved/laptop-lid/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+bash "$top/appliance/build/build_appliance_test.sh"
+cd "$top/installer"
+go test ./internal/installer -count=1 -run 'LaptopLid|ScreenLid'

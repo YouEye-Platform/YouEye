@@ -46,6 +46,25 @@ export function snapResize(input: {
   gap?: number;
 }): { box: GuideBox; guides: Guides };
 
+export type ResizeCorner = "ne" | "nw" | "se" | "sw";
+
+export function resizeInProportion(input: {
+  start: GuideBox;
+  side: ResizeCorner;
+  dx: number;
+  dy: number;
+  scale: number;
+  size: { w: number; h: number };
+  room?: number;
+  area: { width: number; height: number };
+  others?: readonly GuideBox[];
+  free?: boolean;
+  min?: number;
+  max?: number;
+  snap?: number;
+  gap?: number;
+}): { box: GuideBox; scale: number; usual: boolean; guides: Guides };
+
 export function nudge(input: {
   box: GuideBox;
   key: string;

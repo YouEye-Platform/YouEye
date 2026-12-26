@@ -11,9 +11,11 @@
 
 "use client";
 
-import { useEffect, useState, useRef, useCallback, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useState, useRef, useCallback, type CSSProperties } from "react";
 import { getClockPreset, type ClockTheme } from "@/lib/clock-presets";
 import { useLocale } from "next-intl";
+import { fontReady } from "./font-ready";
+import { ownSize } from "./own-size";
 
 interface ClockWidgetProps {
   settings?: {
@@ -151,6 +153,20 @@ export function ClockWidget({ settings, onAutoSize }: ClockWidgetProps) {
     day: "numeric",
   });
 
+  const fitRef = useRef(() => {});
+  /** The time has been fitted in its own font: before that it stands at a size of no meaning, which is never reported. */
+  const fitted = useRef(false);
+
+  /** The height the time and the date take, once they stand in their own fonts. */
+  const report = useCallback(() => {
+    const c = containerRef.current;
+    if (!c || !fitted.current || ![...c.children].every((child) => fontReady(child, () => fitRef.current()))) return;
+    let totalH = 0;
+    for (const child of c.children) totalH += ownSize(child).height;
+    // Not drawn yet (no size).
+    if (totalH > 0) onAutoSizeRef.current?.({ height: Math.ceil(totalH) + 4 });
+  }, []);
+
   const fitText = useCallback(() => {
     const container = containerRef.current;
     const timeEl = timeRef.current;
@@ -160,24 +176,19 @@ export function ClockWidget({ settings, onAutoSize }: ClockWidgetProps) {
     if (cw <= 0) return;
 
     const currentSize = parseFloat(getComputedStyle(timeEl).fontSize);
-    const textW = timeEl.getBoundingClientRect().width;
+    const textW = ownSize(timeEl).width;
 
     if (textW <= 0 || currentSize <= 0) return;
 
     const newSize = Math.max(10, Math.min(currentSize * (cw / textW) * 0.95, 400));
-    setFitSize(newSize);
+    fitted.current = fontReady(timeEl, () => fitRef.current());
+    // Another size reports once it is drawn (below).
+    if (Math.abs(newSize - currentSize) < 0.05) report();
+    else setFitSize(newSize);
+  }, [report]);
+  useLayoutEffect(() => { fitRef.current = fitText; }, [fitText]);
 
-    requestAnimationFrame(() => {
-      const c = containerRef.current;
-      if (c) {
-        let totalH = 0;
-        for (const child of c.children) {
-          totalH += (child as HTMLElement).getBoundingClientRect().height;
-        }
-        onAutoSizeRef.current?.({ height: Math.ceil(totalH) + 4 });
-      }
-    });
-  }, []);
+  useLayoutEffect(() => { report(); }, [fitSize, report]);
 
   useEffect(() => {
     const container = containerRef.current;

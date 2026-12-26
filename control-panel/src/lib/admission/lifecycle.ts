@@ -7,7 +7,8 @@ import { listInstalledApps, readInstallMetadata, readRetainedInstallMetadata, sa
 import { getConfig, setConfig, buildForwardAuthHandler, currentControlPanelDials, resolveCaddyUpstreamDial } from '@/lib/caddy/client';
 import { applyControlPanelRetry, canonicalJSON } from '@/lib/caddy/servers';
 import { getIdentityConfig } from '@/lib/identity/config';
-import { getContainerIP } from '@/lib/incus/container-ip';
+import { runningInstanceAddress } from '@/lib/incus/container-ip';
+import { listInstancesByName } from '@/lib/incus/instance-round';
 import { reconcileAdmissionProjections } from './projection';
 import type { InstallMetadata } from '@/lib/market/types';
 import { isDeepStrictEqual } from 'node:util';
@@ -48,7 +49,7 @@ async function bindInstalledAdmissionUnderLifecycle(metadata: InstallMetadata, a
     const manifest = await readFrozenUpdateManifest(metadata.appId, metadata.installedVersion);
     metadata.perUserData = manifest.data_ownership?.per_user;
   }
-  const host = `${metadata.subdomain}.${metadata.domain}`.toLowerCase();
+  const host = appHost(metadata);
   onStep('policy');
   const policy = await ensureAppAdmission({
     appId: metadata.appId, actorId, clientId: metadata.ssoClientId, installed: true,
@@ -185,17 +186,25 @@ export function describeAdmissionError(error: unknown): string {
  * The first pass of a process sets every app's acknowledgement back to 0, once: each app stays pending until it is
  * bound in this process (`start-pending.ts`). An app another operation holds is left for later (that operation binds
  * it when it ends; an update does); an app that fails stays pending with its failure logged once, and the next pass
- * tries again only the apps still pending. A failure of a step every app needs (the gateway) throws
- * `AdmissionPassError`: nothing was bound, and the caller tries the whole pass again.
+ * tries again only the apps still pending. Each app is bound with its record as it is then, read under its lock: one
+ * started or turned off since the inventory stays so, one removed is dropped. A failure of a step every app needs
+ * (the gateway) throws `AdmissionPassError`: nothing was bound, and the caller tries the whole pass again.
+ *
+ * The apps that are on come first: on a box with many apps turned off, the people waiting for a running app don't wait
+ * for those. Once the apps that are on were tried, `onRunning` hears it (when any was admitted), so the caller lets
+ * them in before the others are bound. One of them another operation held is tried again between the others, as soon
+ * as it is free.
  */
-export async function reconcileInstalledAdmission(): Promise<InstalledAdmissionPass> {
+export async function reconcileInstalledAdmission(
+  onRunning: () => void = () => {},
+): Promise<InstalledAdmissionPass> {
   const start = startAdmissionState();
   let step = 'schema';
   try {
     await ensureIdentitySchema();
     step = 'inventory';
     const active = (await listInstalledApps())
-      .filter(metadata => !metadata.lifecycleState || metadata.lifecycleState === 'active');
+      .filter(isActiveInstall);
     let selected: InstallMetadata[];
     if (!start.reset) {
       for (const metadata of active) start.pending.add(metadata.appId);
@@ -213,35 +222,89 @@ export async function reconcileInstalledAdmission(): Promise<InstalledAdmissionP
     step = 'gateway';
     const bindings = await gateInstalledRoutes(selected);
     const pass: InstalledAdmissionPass = { admitted: [], waiting: [], failed: [] };
+    // The gate step took a while: on or off is what the app's record says now.
+    const running: GatedApp[] = [];
+    const off: GatedApp[] = [];
     for (const binding of bindings) {
-      const { appId } = binding.metadata;
-      // Another operation of this process holds the app: it binds the app when it ends (an update does), or the next
-      // pass does. Trying now would only fail on its lock.
-      if (isAppHeld(appId)) { pass.waiting.push(appId); continue; }
-      let bindStep = 'lifecycle';
-      try {
-        await bindInstalledAdmission(binding.metadata, undefined, current => { bindStep = current; });
-        bindStep = 'routes';
-        await ensureAppAdmission({ appId, routes: binding.routes, installed: true });
-        start.pending.delete(appId);
-        pass.admitted.push(appId);
-        if (start.reported.delete(appId)) console.log(`[admission] ${appId} is admitted now`);
-      } catch (error) {
-        if (isAppUpdateExecutorLockBusy(error)) { pass.waiting.push(appId); continue; }
-        start.pending.add(appId);
-        const message = describeAdmissionError(error);
-        pass.failed.push({ appId, step: bindStep, error: message });
-        const key = `${bindStep}\n${message}`;
-        if (start.reported.get(appId) !== key) {
-          start.reported.set(appId, key);
-          console.error(`[admission] ${appId}: ${bindStep} failed: ${message}; the app stays pending and is tried again`);
-        }
+      const current = await readInstallMetadata(binding.metadata.appId).catch(() => null);
+      (isTurnedOn(current ?? binding.metadata) ? running : off).push(binding);
+    }
+    let held: GatedApp[] = [];
+    for (const binding of running) {
+      if (isAppHeld(binding.metadata.appId)) held.push(binding);
+      await bindInPass(start, pass, binding);
+    }
+    if (pass.admitted.length) onRunning();
+    for (const binding of off) {
+      await bindInPass(start, pass, binding);
+      for (const waited of held.filter(({ metadata }) => !isAppHeld(metadata.appId))) {
+        held = held.filter(other => other !== waited);
+        // Its operation bound it when it ended (an update does): nothing is left to do.
+        pass.waiting = pass.waiting.filter(appId => appId !== waited.metadata.appId);
+        if (!start.pending.has(waited.metadata.appId)) continue;
+        const before = pass.admitted.length;
+        await bindInPass(start, pass, waited);
+        if (pass.admitted.length > before) onRunning();
       }
     }
     return report(start, pass);
   } catch (error) {
     throw new AdmissionPassError(step, error);
   }
+}
+
+/** Bind one gated app under its own lock, and note in the pass whether it was admitted, has to wait or failed. */
+async function bindInPass(start: ReturnType<typeof startAdmissionState>, pass: InstalledAdmissionPass,
+  binding: GatedApp): Promise<void> {
+  const { appId } = binding.metadata;
+  // Another operation of this process holds the app: it binds the app when it ends (an update does), or the next
+  // pass does. Trying now would only fail on its lock.
+  if (isAppHeld(appId)) { pass.waiting.push(appId); return; }
+  let bindStep = 'lifecycle';
+  try {
+    // The gate step took a while: the app may have been started, turned off, updated or removed since the
+    // inventory. Its record is read again once its lock is held, and that one is bound and saved.
+    const outcome = await withAppLifecycle(appId, async (): Promise<'bound' | 'gone' | 'moved'> => {
+      bindStep = 'install record';
+      const current = await readInstallMetadata(appId);
+      if (!current || !isActiveInstall(current)) return 'gone';
+      // At another address now: its routes are not the ones gated above. The next pass gates and binds it there.
+      if (appHost(current) !== appHost(binding.metadata)) return 'moved';
+      await bindInstalledAdmission(current, undefined, step => { bindStep = step; });
+      bindStep = 'routes';
+      await ensureAppAdmission({ appId, routes: binding.routes, installed: true });
+      return 'bound';
+    });
+    if (outcome === 'gone') { start.pending.delete(appId); start.reported.delete(appId); return; }
+    if (outcome === 'moved') { start.pending.add(appId); pass.waiting.push(appId); return; }
+    start.pending.delete(appId);
+    pass.admitted.push(appId);
+    if (start.reported.delete(appId)) console.log(`[admission] ${appId} is admitted now`);
+  } catch (error) {
+    if (isAppUpdateExecutorLockBusy(error)) { pass.waiting.push(appId); return; }
+    start.pending.add(appId);
+    const message = describeAdmissionError(error);
+    pass.failed.push({ appId, step: bindStep, error: message });
+    const key = `${bindStep}\n${message}`;
+    if (start.reported.get(appId) !== key) {
+      start.reported.set(appId, key);
+      console.error(`[admission] ${appId}: ${bindStep} failed: ${message}; the app stays pending and is tried again`);
+    }
+  }
+}
+
+/** The app is meant to run: its owner did not turn it off. */
+function isTurnedOn(metadata: InstallMetadata): boolean {
+  return metadata.enabled !== false && metadata.desiredState !== 'stopped';
+}
+
+/** Installed and settled: not being installed, updated or removed. */
+function isActiveInstall(metadata: InstallMetadata): boolean {
+  return !metadata.lifecycleState || metadata.lifecycleState === 'active';
+}
+
+function appHost(metadata: InstallMetadata): string {
+  return `${metadata.subdomain}.${metadata.domain}`.toLowerCase();
 }
 
 /** One line per pass that leaves nothing pending, else one when what is pending changes. */
@@ -263,22 +326,30 @@ function report(start: ReturnType<typeof startAdmissionState>, pass: InstalledAd
   return pass;
 }
 
+/** An app with the routes the gateway has for it, each behind the gate. */
+interface GatedApp { metadata: InstallMetadata; routes: Array<{ host: string; pathPrefix: string }> }
+
 /** The fail-closed gate in Caddy for these apps' routes; returns each app with its routes. */
-async function gateInstalledRoutes(installed: InstallMetadata[]) {
+async function gateInstalledRoutes(installed: InstallMetadata[]): Promise<GatedApp[]> {
   const config = await getConfig();
+  // One read for all apps. Without it no app's routes are known for sure, so nothing is bound yet.
+  const instances = await listInstancesByName();
+  if (!instances) throw new Error('The containers could not be read');
   const gate = await admissionForwardAuth();
   const controlDials = await currentControlPanelDials();
   let changed = false;
-  const bindings: Array<{ metadata: InstallMetadata; routes: Array<{ host: string; pathPrefix: string }> }> = [];
+  const bindings: GatedApp[] = [];
   for (const metadata of installed) {
-    const binding = { metadata, routes: [] as Array<{ host: string; pathPrefix: string }> };
+    const binding: GatedApp = { metadata, routes: [] };
     bindings.push(binding);
     const addresses = new Set<string>();
     for (const container of metadata.containers || []) {
       addresses.add(container.containerName);
       addresses.add(`${container.containerName}.youeye`);
-      const ip = await getContainerIP(container.containerName);
-      if (ip) addresses.add(ip);
+      // Only a running container has an address the gateway could still send to.
+      const instance = instances.get(container.containerName);
+      const { address } = instance ? await runningInstanceAddress(instance) : { address: null };
+      if (address) addresses.add(address);
     }
     for (const server of Object.values(config.apps?.http?.servers || {})) {
       for (const route of server.routes || []) {
@@ -469,12 +540,12 @@ async function resourceOwnerHere(installationId: string, resourceId: string): Pr
   return row ? { ownerId: row.owner_id } : null;
 }
 
-/** Who installed the app, by its first baseline audit record. */
+/** Who installed the app, by its newest baseline audit record (an app removed with its data starts a new one). */
 async function installBaselineActorHere(installationId: string): Promise<string | null> {
   await ensureIdentitySchema();
   const [baseline] = await rows<{ actor_id: string }>(`SELECT actor_id::text FROM admission_audit
     WHERE installation_id = ${sql(installationId)}::uuid AND action IN ('owner_only_baseline', 'install_baseline')
-    ORDER BY id LIMIT 1`);
+    ORDER BY id DESC LIMIT 1`);
   return baseline?.actor_id ?? null;
 }
 

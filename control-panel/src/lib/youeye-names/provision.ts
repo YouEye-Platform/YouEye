@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { tlsStorage, type StoredCert } from '@/lib/acme/storage';
 import { withCaddyMutation } from '@/lib/caddy/serial';
 import { isPlatformUpdateRefusal, withIndependentCopyExclusion } from '@/lib/market/update-admission';
+import { StepFailure } from '@/lib/setup/provisioning-steps';
 import { spineClient } from '@/lib/spine/client';
 import {
   applyBundleIdentity,
@@ -27,6 +28,7 @@ import {
   heartbeat,
   NamesBrokerError,
   namesErrorMessage,
+  namesLogReason,
   registerVerifiedSetup,
   requestCertificate,
   updateIp,
@@ -78,16 +80,37 @@ export interface NamesJobIO {
   exclusive<T>(work: () => Promise<T>): Promise<T>;
 }
 
+/** Home DNS servers that drop the first question for a new name answer the next one: three tries, not one. */
+const SERVICE_RETRY_MS = [2_000, 5_000];
+const SERVICE_UNAVAILABLE = 'youeye_names_service_unavailable';
+
+/** The Names service's document, asked for again while the service can't be reached; a wrong document fails at once. */
+export async function discoverPatiently(
+  discover: () => Promise<NamesService> = () => discoverNamesService(),
+  delay: (ms: number) => Promise<void> = (ms) => sleep(ms),
+): Promise<NamesService> {
+  for (const wait of SERVICE_RETRY_MS) {
+    try {
+      return await discover();
+    } catch (error) {
+      if (!(error instanceof Error && error.message === SERVICE_UNAVAILABLE)) throw error;
+      await delay(wait);
+    }
+  }
+  return discover();
+}
+
 export const defaultNamesJobIO: NamesJobIO = {
   currentIp: async () => (await spineClient.getMetrics()).primary_ip,
   terms: () => getCertificateTerms(),
-  service: () => discoverNamesService(),
+  service: () => discoverPatiently(),
   registerVerifiedSetup: (session) => registerVerifiedSetup(session),
   claim: async (name, ip, proof, session) => { await claimName(name, ip, undefined, proof, session); },
   getLease: async (name) => { await getLease(name); },
   generateCsr: (fqdn) => generateCsr(fqdn),
   requestCertificate: async (name, csrPem, termsVersion) => { await requestCertificate(name, csrPem, termsVersion, true); },
-  currentCertificate: (name) => getCurrentCertificate(name),
+  // Asked for up to 10 minutes: the service is found (and kept for a minute) the patient way here too.
+  currentCertificate: async (name) => { await discoverPatiently(); return getCurrentCertificate(name); },
   validate: (input) => validateCertificateMaterial(input),
   loadIntoCaddy: async (certPem, keyPem, domains) => { await loadCertificateIntoCaddy(certPem, keyPem, domains); },
   store: (cert) => tlsStorage.storeCert(cert),
@@ -109,15 +132,63 @@ export class NamesJobError extends Error {
 }
 
 const JOB_MESSAGES: Record<string, string> = {
+  [SERVICE_UNAVAILABLE]: 'YouEye Names could not be reached. Check the internet connection, then press Try again.',
   names_certificate_timeout: 'Your YouEye Names certificate is taking longer than usual. It may still arrive shortly; retry this step in a few minutes.',
   names_job_missing: 'This YouEye Names address was not claimed yet. Go back to the address step and verify again.',
   youeye_names_provisioning_service_mismatch: 'The YouEye Names service changed while your certificate was being issued. Choose a different name.',
   youeye_names_certificate_metadata_mismatch: 'YouEye Names returned inconsistent certificate metadata. Nothing was installed.',
 };
 
-type Registry = { follow: Promise<void> | null; startTail?: Promise<void> };
+/** A name being claimed, before lifecycle.json knows of it. */
+export interface NamesStarting { name: string; fqdn: string }
+type Registry = {
+  follow: Promise<void> | null;
+  startTail?: Promise<void>;
+  /** The starts under way, oldest first, each with the mark its browser gave it. */
+  starting?: (NamesStarting & { attempt: string | null })[];
+  /** Why the last start failed, in plain words, and its mark; a new start or a released name clears it. */
+  startError?: { message: string; attempt: string | null } | null;
+};
 const registry = (globalThis as typeof globalThis & { __youeyeNamesJob?: Registry });
 const job: Registry = registry.__youeyeNamesJob ??= { follow: null };
+
+/**
+ * The claim under way (it can take minutes) and why the last one failed. Only in memory: a browser that lost the
+ * start's answer, or was opened again meanwhile, reads here what became of it. `startAttempt` is the mark of the start
+ * that `starting` or `startError` speaks of.
+ */
+export function namesStartStatus(): { starting: NamesStarting | null; startError: string | null; startAttempt: string | null } {
+  const starting = job.starting?.[0];
+  if (starting) return { starting: { name: starting.name, fqdn: starting.fqdn }, startError: null, startAttempt: starting.attempt };
+  return { starting: null, startError: job.startError?.message ?? null, startAttempt: job.startError?.attempt ?? null };
+}
+
+/** The name was released: why an earlier start failed says nothing about the next one. */
+export function forgetNamesStartError(): void {
+  job.startError = null;
+}
+
+/** Why a start failed, in plain words: what its answer says and what the status keeps. */
+export function namesStartFailure(error: unknown): string {
+  return error instanceof NamesJobError ? error.message : namesErrorMessage(error);
+}
+
+async function trackStart<T>(input: NamesStarting, mark: unknown, work: () => Promise<T>): Promise<T> {
+  const attempt = typeof mark === 'string' && /^[0-9a-f]{32}$/.test(mark) ? mark : null;
+  const starting = { ...input, attempt };
+  (job.starting ??= []).push(starting);
+  job.startError = null;
+  try {
+    const result = await work();
+    job.startError = null;
+    return result;
+  } catch (error) {
+    job.startError = { message: namesStartFailure(error), attempt };
+    throw error;
+  } finally {
+    job.starting = job.starting.filter((other) => other !== starting);
+  }
+}
 
 /** One `startNamesJob` at a time in this process (two browser tabs, a double click): one claim, one key and CSR. */
 function serialStart<T>(work: () => Promise<T>): Promise<T> {
@@ -177,6 +248,8 @@ export interface NamesStartInput {
   ctAccepted?: unknown;
   humanVerificationProof?: unknown;
   verifiedSetupSession?: unknown;
+  /** The browser's mark of this start (lib/setup/names-claim.ts), for the status. */
+  attempt?: unknown;
 }
 
 export type NamesJobStage = 'none' | ProvisioningStage | 'ready' | 'attention';
@@ -189,8 +262,15 @@ export interface NamesJobStatus {
   error: string | null;
 }
 
+/** What lib/youeye-names throws: a code, never words for a person. */
+const NAMES_CODE = /^youeye_names_[a-z_]+$/;
+/** Those about this server's own files of the name; the others are about what the service sent. */
+const OWN_FILES_CODE = /^youeye_names_(identity|lifecycle|bundle|fallback|provisioning)_/;
+
 function errorMessage(code: string, requestId: string | null): string {
   if (JOB_MESSAGES[code]) return JOB_MESSAGES[code];
+  if (OWN_FILES_CODE.test(code)) return 'The YouEye Names files on this server cannot be used. The Control Panel log says why.';
+  if (NAMES_CODE.test(code)) return 'YouEye Names gave an answer this server cannot use. Press Try again in a few minutes.';
   return namesErrorMessage(new NamesBrokerError({ status: 409, code, requestId: requestId ?? undefined }));
 }
 
@@ -210,11 +290,19 @@ export function namesJobStatusOf(state: NamesLifecycleState | null): NamesJobSta
   };
 }
 
-export async function namesJobStatus(): Promise<NamesJobStatus> {
-  return namesJobStatusOf(await readNamesLifecycleState());
+export async function namesJobStatus(): Promise<NamesJobStatus & ReturnType<typeof namesStartStatus>> {
+  // The claim first: one that ends between the two reads shows as the name it got, never as nothing at all.
+  const start = namesStartStatus();
+  return { ...namesJobStatusOf(await readNamesLifecycleState()), ...start };
 }
 
-/** Generate (or reuse) the key and CSR, then request the certificate. */
+/** What setup's "Securing your address" step says about a failure: plain words, the code only in the record and log. */
+export function namesStepFailure(error: unknown): unknown {
+  if (error instanceof NamesBrokerError) return new StepFailure(namesErrorMessage(error), namesLogReason(error));
+  if (error instanceof Error && NAMES_CODE.test(error.message)) return new StepFailure(errorMessage(error.message, null), error.message);
+  return error;
+}
+
 /**
  * The certificate request with the job's key and CSR (made and saved first when there are none). `write` runs each
  * write of the job's state: the background job takes a short hold for each (`io.exclusive`), never one across the
@@ -242,9 +330,25 @@ async function requestWithCsr(
  * The synchronous part of the job, up to the certificate request. Starting the
  * same name again never claims or requests again: it only reports the state.
  * A different name while a lease is held is refused (release it first).
+ * `admitted` lets the work in (setup's request work); it may wait for another operation, and the status already says
+ * `starting` meanwhile.
  */
-export function startNamesJob(input: NamesStartInput, io: NamesJobIO = defaultNamesJobIO): Promise<NamesJobStatus> {
-  return serialStart(() => startNamesJobNow(input, io));
+export async function startNamesJob(
+  input: NamesStartInput,
+  io: NamesJobIO = defaultNamesJobIO,
+  admitted: <T>(work: () => Promise<T>) => Promise<T> = (work) => work(),
+): Promise<NamesJobStatus> {
+  const { name, fqdn } = requestedName(input);
+  return trackStart({ name, fqdn }, input.attempt, () => admitted(() => serialStart(() => startNamesJobNow({ ...input, name, fqdn }, io))));
+}
+
+function requestedName(input: NamesStartInput): NamesStarting {
+  const name = typeof input.name === 'string' ? input.name.trim().toLowerCase() : '';
+  const fqdn = typeof input.fqdn === 'string' ? input.fqdn.trim().toLowerCase().replace(/\.+$/, '') : '';
+  if (!NAME_PATTERN.test(name) || fqdn.length > 253 || !fqdn.startsWith(`${name}.`)) {
+    throw new NamesJobError('names_name_invalid', 'Select a valid YouEye Names address first.', 400);
+  }
+  return { name, fqdn };
 }
 
 /** Report an existing (not released) job for this name, or refuse another name. */
@@ -256,11 +360,7 @@ function existingJobStatus(existing: NamesLifecycleState, name: string, fqdn: st
 }
 
 async function startNamesJobNow(input: NamesStartInput, io: NamesJobIO): Promise<NamesJobStatus> {
-  const name = typeof input.name === 'string' ? input.name.trim().toLowerCase() : '';
-  const fqdn = typeof input.fqdn === 'string' ? input.fqdn.trim().toLowerCase().replace(/\.+$/, '') : '';
-  if (!NAME_PATTERN.test(name) || !fqdn.startsWith(`${name}.`)) {
-    throw new NamesJobError('names_name_invalid', 'Select a valid YouEye Names address first.', 400);
-  }
+  const { name, fqdn } = input;
   const existing = await readNamesLifecycleState();
   if (existing && existing.status !== 'released') return existingJobStatus(existing, name, fqdn);
   if (await getStagedBundle()) {
@@ -272,7 +372,9 @@ async function startNamesJobNow(input: NamesStartInput, io: NamesJobIO): Promise
   if (!privateNamesAddress(ip)) {
     throw new NamesJobError('names_private_address_unavailable', 'Could not determine this server’s private network address. Check its network connection and try again.');
   }
-  const [terms, service] = await Promise.all([io.terms(), io.service()]);
+  // The service first: it is asked again when it doesn't answer, and the terms then use what was found.
+  const service = await io.service();
+  const terms = await io.terms();
   validateManagedName(service, name, fqdn, `*.${fqdn}`);
   if (input.ctAccepted !== true || typeof input.termsVersion !== 'string' || input.termsVersion !== terms.version) {
     throw new NamesJobError('names_terms_required', 'Review and accept the current YouEye Names certificate notice before continuing.', 400);
@@ -561,6 +663,8 @@ export async function activateStagedNamesBundle(name: string, fqdn: string): Pro
     expiresAt: staged.certificate.expiresAt,
     issuedAt: staged.certificate.issuedAt,
   });
+  // The service first, asked again when a lookup is slow: what follows then uses what was found.
+  await discoverPatiently();
   // Resume the lease and repoint DNS at this server's current IP (DNS only).
   try {
     await claimName(staged.name, ip, identity);

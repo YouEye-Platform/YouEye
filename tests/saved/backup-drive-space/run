@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# What a backup drive keeps, and a full one: their saved tests (cases.md). Those on a real restic need restic on PATH,
+# the full drive also root; they are skipped without. From the repository root:
+#   tests/saved/backup-drive-space/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+(cd "$top/spine" && go test ./internal/backup -count=1) &
+spine=$!
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/backup-scheduler-left-out.spec.ts tests/backup-set-running-update.spec.ts
+wait "$spine"

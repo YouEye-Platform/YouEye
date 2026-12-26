@@ -2,9 +2,10 @@ import { waitForIncusOperation } from '../incus/operations';
 import { incusDownloadFile, incusRequest, incusUploadFile } from '../incus/server';
 import type { ContainerMeta, InstallMetadata } from '../market/types';
 import type { Bridge, EnvMapping } from './store';
+import {
+  ENVIRONMENT_BASE_PREFIX as BASE_PREFIX, ENVIRONMENT_PREFIX as PREFIX, environmentBaseValue as baseValue, ownEnvironment,
+} from './environment-base';
 
-const PREFIX = 'environment.';
-const BASE_PREFIX = 'user.youeye.bridge-env-base.';
 const APP_TOKEN = 'YOUEYE_APP_TOKEN';
 
 export function primaryConnectionContainer(meta: InstallMetadata | null | undefined): ContainerMeta | undefined {
@@ -33,30 +34,8 @@ export function activeConnectionEnvironment(bridges: Bridge[], appId: string, ex
   return new Map(ordered.flatMap(bridge => mappingsWithValues(bridge.envMappings)));
 }
 
-function baseValue(value: string): string | undefined {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (parsed === null) return undefined;
-    if (typeof parsed === 'string') return parsed;
-  } catch {
-    // The stored value can contain a secret. Report the record, never its contents.
-  }
-  throw new Error('Invalid saved connection environment value');
-}
-
-/** Render updates from the app's own values, including the ones shadowed by a connection. */
-export function ociEnvironmentForUpdate(config: Record<string, string>): Record<string, string> {
-  const env = new Map(Object.entries(config)
-    .filter(([key]) => key.startsWith(PREFIX)).map(([key, value]) => [key.slice(PREFIX.length), value]));
-  for (const [key, value] of Object.entries(config)) {
-    if (!key.startsWith(BASE_PREFIX)) continue;
-    const name = key.slice(BASE_PREFIX.length);
-    const base = baseValue(value);
-    if (base === undefined) env.delete(name);
-    else env.set(name, base);
-  }
-  return Object.fromEntries(env);
-}
+/** Updates render from the app's own values, including the ones a connection's value covers. */
+export const ociEnvironmentForUpdate = ownEnvironment;
 
 /** Replace the runtime environment and record the newly rendered defaults under the active overrides. */
 export function renderOCIConnectionEnvironment(

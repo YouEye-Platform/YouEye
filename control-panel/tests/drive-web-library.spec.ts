@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { folderMenu, FolderView, LibraryView, trashPlace, type ViewProps } from '../drive-web/src/views';
+import { AppsView, folderMenu, FolderView, LibraryView, trashPlace, type ViewProps } from '../drive-web/src/views';
 import { folderRules, libraryPlaces, takesFiles } from '../drive-web/src/places';
 import { catalogs } from '../drive-web/src/i18n';
 import { codeText } from '../drive-web/src/errors';
@@ -35,7 +35,7 @@ const me: Me = {
   ],
   office: [], connect: { domain: 'box.example.test', smb: '', windows: '', webdav: '', login: 'anna' }, trash_days: 30, max_piece: 1 << 20,
 };
-const props = (who: Me = me, phone = false): ViewProps => ({ me: who, phone, go: () => {}, toast: () => {}, tick: 0, onConnect: () => {} });
+const props = (who: Me = me, phone = false): ViewProps => ({ me: who, phone, go: () => {}, toast: () => {}, tick: 0, onConnect: () => {}, files: { openers: null, open: () => {}, openIn: () => {}, look: () => {}, edit: () => {}, created: () => {} } });
 const library = (who?: Me, phone?: boolean) => renderToStaticMarkup(h(LibraryView, props(who, phone)));
 const folder = (path: string, phone = false) => renderToStaticMarkup(h(FolderView, { ...props(me, phone), path }));
 const row = (html: string, name: string) => html.match(/<(tr|li)>.*?<\/\1>/g)!.find(text => text.includes(`<span class="nm">${name}</span>`)) ?? '';
@@ -53,6 +53,20 @@ test('the Library page: each folder, who can see it, the apps that use it; a who
   assert.doesNotMatch(html, /<span class="nm">(Home|Shared with me)<\/span>/);
   assert.match(html, /href="https:\/\/box\.example\.test\/settings\/drive"/);
   assert.doesNotMatch(html, /household|shared folder/i);
+});
+
+test('the Apps page has the apps\' own files alone; without any it says where the folders apps use are', () => {
+  const apps = (who: Me) => renderToStaticMarkup(h(AppsView, props(who)));
+  const none = apps(me);
+  assert.ok(none.includes(catalogs.en.appsNone), none);
+  assert.match(none, /The folders your apps use are in the <a class="lnk" href="\/library">Library<\/a>\./);
+  assert.doesNotMatch(none, /Movies|Downloads|<table/, 'a shared folder is not listed here a second time');
+  assert.doesNotMatch(apps({ ...me, apps: [] }), /href="\/library"/);
+  const cloud = { id: 'cloud', name: 'Cloud', roots: [], files: { folder: 'Cloud', kind: 'webdav', view: 'files', write: true, upload: true } };
+  const one = apps({ ...me, apps: [...me.apps, cloud as unknown as Me['apps'][number]] });
+  assert.match(one, /<span class="nm">Cloud<\/span>/);
+  assert.ok(!one.includes(catalogs.en.appsNone));
+  assert.doesNotMatch(one, /Movies|Downloads/);
 });
 
 test('View only and Unavailable are said in words, where they are so', () => {
@@ -82,14 +96,14 @@ test('a folder the person may only look in offers no change', () => {
     const html = folder('/downloads', phone);
     assert.match(html, /View only/);
     assert.match(html, /Who can see it: Anna and Tom/);
-    assert.doesNotMatch(html, /<button[^>]*>(<svg.*?<\/svg>)?(Upload|New folder)<\/button>|Take a photo/);
+    assert.doesNotMatch(html, /<button[^>]*>(<svg.*?<\/svg>)?(Upload|New)(<svg.*?<\/svg>)?<\/button>|Take a photo/);
   }
   const mine = folder('/movies');
   assert.doesNotMatch(mine, /View only/);
-  assert.match(mine, /New folder<\/button>.*Upload<\/button>/);
+  assert.match(mine, /New<svg[^>]*lucide-chevron-down.*?<\/svg><\/button>.*Upload<\/button>/);
   // One made of several folders: its top holds only them, in them it is as any other.
-  assert.doesNotMatch(folder('/photos'), /New folder<\/button>|Upload<\/button>|View only/);
-  assert.match(folder('/photos/Albums'), /New folder<\/button>.*Upload<\/button>/);
+  assert.doesNotMatch(folder('/photos'), /New<svg|Upload<\/button>|View only/);
+  assert.match(folder('/photos/Albums'), /New<svg[^>]*lucide-chevron-down.*?<\/svg><\/button>.*Upload<\/button>/);
 });
 
 const file: Entry = { name: 'Letter.docx', dir: false, size: 12, modified: '2026-12-22T10:00:00Z' };

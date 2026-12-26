@@ -9,6 +9,7 @@ import { requireAdmin } from '@/lib/auth/rbac';
 import { verifyCSRFToken } from '@/lib/auth/session';
 import { getInstalledApp } from '@/lib/market/installed-apps';
 import { updateMarketApp } from '@/lib/market/updater';
+import { timedOutDatabaseCommand } from '@/lib/incus/unanswered';
 import { getAppUpdateOperation } from '@/lib/market/update-operations';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import {
@@ -32,6 +33,10 @@ const COMMITTED_CLEANUP_PENDING = 'The new version is installed and the app is o
 
 const ROLLED_BACK = 'The update failed and was rolled back: the app runs its previous version. The cause is in the '
   + 'Control Panel log.';
+
+/** Incus could not replace the old container's files: something on the box still held them (snapshot.ts `rebuildContainer`). */
+const RUNTIME_BUSY = 'The update failed and was rolled back: the app runs its previous version. A part of the app was '
+  + 'still in use on the box. Restart the box, then update the app again.';
 
 /** Database moves the new engine refused (update-provider.ts `moveOwnDatabase`), before any data was emptied. */
 const MOVE_REFUSALS = new Set(['database-extension-missing', 'database-engine-downgrade']);
@@ -138,6 +143,17 @@ export function resultFailureMessage(result: { errorCode?: string; error?: strin
   // address); the rollback put the old engine and files back before the database was touched.
   if (own?.rolledBack && MOVE_REFUSALS.has(result.errorCode ?? '') && result.error) {
     return `${result.error} The update was rolled back: the app runs its previous version, its database unchanged.`;
+  }
+  // A job of the new version failed: its name, and what it says to people itself (job-message.ts).
+  if (own?.rolledBack && result.errorCode === 'app-job-failed' && /^The job [a-z0-9-]+ failed(?:: |$)/.test(result.error ?? '')) {
+    return `${result.error}${/[.!?]$/.test(result.error!) ? '' : '.'} The update was rolled back: the app runs its previous version.`;
+  }
+  if (own?.rolledBack && result.errorCode === 'runtime-busy') return RUNTIME_BUSY;
+  // The box was too busy for a command on the app's database: said with the command's name, for it is worth another try.
+  const slow = timedOutDatabaseCommand(result.error);
+  if (slow && (!own || own.rolledBack)) {
+    return `The box was too busy: ${slow.command} on the app's database did not finish within ${slow.seconds} seconds. `
+      + (own ? 'The update was rolled back: the app runs its previous version.' : 'The update was not started.') + ' Try again later.';
   }
   return own?.rolledBack ? ROLLED_BACK : publicUpdateFailure(result.errorCode);
 }

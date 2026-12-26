@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -27,19 +28,21 @@ func TestApplianceWizardCreatesValidatedAnswerFromKeyboardJourney(t *testing.T) 
 		t.Fatalf("load result = stage %v err %v", wizard.stage, wizard.err)
 	}
 
-	for _, expected := range []applianceWizardStage{
-		applianceWizardRelease,
-		applianceWizardSSH,
-		applianceWizardConsoleAccess,
-	} {
-		wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
-		if wizard.stage != expected {
-			t.Fatalf("stage = %v, want %v", wizard.stage, expected)
-		}
+	if view := wizard.View(); !strings.Contains(view, "Step 1 of 2") {
+		t.Fatalf("drive page:\n%s", view)
 	}
 	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if wizard.stage != applianceWizardReview {
 		t.Fatalf("stage = %v, want %v: %s", wizard.stage, applianceWizardReview, wizard.inputErr)
+	}
+	view := wizard.View()
+	for _, gone := range []string{"SSH", "Root password", "Channel", "Layout", "Source tree", "Port"} {
+		if strings.Contains(view, gone) {
+			t.Errorf("the review speaks of %q:\n%s", gone, view)
+		}
+	}
+	if !strings.Contains(view, "Step 2 of 2") || !strings.Contains(view, "Stable · Official releases") || !strings.Contains(view, "Network cable") {
+		t.Errorf("review:\n%s", view)
 	}
 	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if wizard.stage != applianceWizardErase || wizard.done {
@@ -79,7 +82,14 @@ func TestApplianceWizardCreatesValidatedAnswerFromKeyboardJourney(t *testing.T) 
 
 func TestApplianceWizardSetsOptionalRootPassword(t *testing.T) {
 	wizard := newApplianceWizardModel(installConfig{}, &applianceExecutionRunner{})
-	wizard.stage = applianceWizardConsoleAccess
+	wizard, _ = wizard.openOptions()
+	for range 2 {
+		wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if wizard.stage != applianceWizardConsoleAccess {
+		t.Fatalf("stage = %v", wizard.stage)
+	}
 	if view := wizard.consoleAccessView(); strings.Contains(view, "Confirm password") || !strings.Contains(view, "YouEye ID password") {
 		t.Fatalf("default console access page shows password fields or misses the admin note:\n%s", view)
 	}
@@ -93,7 +103,7 @@ func TestApplianceWizardSetsOptionalRootPassword(t *testing.T) {
 			press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{character}})
 		}
 	}
-	press(tea.KeyMsg{Type: tea.KeyUp}, tea.KeyMsg{Type: tea.KeyEnter}) // root password on
+	press(tea.KeyMsg{Type: tea.KeyEnter}) // root password on
 	press(tea.KeyMsg{Type: tea.KeyDown}, tea.KeyMsg{Type: tea.KeySpace})
 	press(tea.KeyMsg{Type: tea.KeyDown})
 	typeText("emergency pass")
@@ -102,9 +112,12 @@ func TestApplianceWizardSetsOptionalRootPassword(t *testing.T) {
 	if view := wizard.consoleAccessView(); strings.Contains(view, "emergency pass") {
 		t.Fatal("the root password was rendered in plain text")
 	}
+	if wizard.consoleInputs[0].Value() != "emergency pass" {
+		t.Fatal("the space was not typed")
+	}
 	press(tea.KeyMsg{Type: tea.KeyDown}, tea.KeyMsg{Type: tea.KeyEnter})
-	if wizard.stage != applianceWizardReview {
-		t.Fatalf("stage = %v, want review: %s", wizard.stage, wizard.inputErr)
+	if wizard.stage != applianceWizardOptions || !strings.Contains(wizard.View(), "Set, also for SSH on the local network") {
+		t.Fatalf("stage = %v, want the options: %s", wizard.stage, wizard.inputErr)
 	}
 	if !validYescryptHash(wizard.consolePolicy.RootPasswordHash) || !wizard.consolePolicy.PasswordSSH {
 		t.Fatalf("root password and password SSH were not recorded: %+v", wizard.consolePolicy)
@@ -124,9 +137,7 @@ func TestApplianceWizardDefaultsToNoForUsedTargets(t *testing.T) {
 	wizard := newApplianceWizardModel(cfg, runner)
 	wizard.answerPath = filepath.Join(t.TempDir(), "answer.json")
 	wizard, _ = wizard.Update(wizard.Init()())
-	for range 4 {
-		wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	}
+	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if wizard.stage != applianceWizardReview {
 		t.Fatalf("stage = %v, want review", wizard.stage)
 	}
@@ -190,9 +201,8 @@ func TestApplianceCompleteViewSaysEnterTurnsOff(t *testing.T) {
 	}
 }
 
-func TestAdvancedNetworkSettingsAreStableAndPortBound(t *testing.T) {
+func TestTheNetworkPageIsStableAndPortBound(t *testing.T) {
 	wizard := newApplianceWizardModel(installConfig{}, &applianceExecutionRunner{})
-	wizard.stage = applianceWizardReview
 	wizard.disks = []applianceDisk{{Path: "/dev/vda", Serial: "TARGET", SizeBytes: 64 * applianceGiB}}
 	wizard.adapters = []applianceNetworkAdapter{
 		{Name: "enp1s0", MAC: "02:00:00:00:00:01", Carrier: true},
@@ -210,7 +220,7 @@ func TestAdvancedNetworkSettingsAreStableAndPortBound(t *testing.T) {
 			wizard, _ = wizard.Update(msg)
 		}
 	}
-	press("a")
+	wizard, _ = wizard.openNetwork()
 	for _, size := range []tea.WindowSizeMsg{{Width: 120, Height: 40}, {Width: 72, Height: 22}, {Width: 48, Height: 14}} {
 		resized, _ := wizard.Update(size)
 		first, second := resized.View(), resized.View()
@@ -224,19 +234,21 @@ func TestAdvancedNetworkSettingsAreStableAndPortBound(t *testing.T) {
 	}
 	// Esc leaves everything as it was, Enter keeps it.
 	press("esc")
-	if wizard.stage != applianceWizardReview || wizard.port != "" {
+	if wizard.stage != applianceWizardOptions || wizard.port != "" {
 		t.Fatalf("Esc saved the port %q", wizard.port)
 	}
-	press("a", "a", "a", "enter")
+	wizard, _ = wizard.openNetwork()
+	press("a", "a", "enter")
 	answer, err := wizard.currentAnswer(true, checkTransactionID)
-	if err != nil || wizard.stage != applianceWizardReview || answer.Network.AdapterMAC != "02:00:00:00:00:02" {
+	if err != nil || wizard.stage != applianceWizardOptions || answer.Network.AdapterMAC != "02:00:00:00:00:02" {
 		t.Fatalf("port not in the answer: %+v %v", answer.Network, err)
 	}
 	if view := wizard.View(); !strings.Contains(view, "Network cable, port enp2s0 (not plugged") {
-		t.Fatalf("review:\n%s", view)
+		t.Fatalf("options:\n%s", view)
 	}
 	// Past the last port it is whichever has the cable again.
-	press("a", "a", "enter")
+	wizard, _ = wizard.openNetwork()
+	press("a", "enter")
 	if wizard.port != "" {
 		t.Fatalf("port = %q", wizard.port)
 	}
@@ -359,6 +371,69 @@ func TestApplianceWizardReleasePolicyOffersChannelsAndCustomRepository(t *testin
 	}
 }
 
+// Each page of Advanced options: Save keeps the change, Back drops it, and
+// both return to the list.
+func TestAdvancedOptionsKeepOrDropAChange(t *testing.T) {
+	enter, esc, down, tab := tea.KeyMsg{Type: tea.KeyEnter}, tea.KeyMsg{Type: tea.KeyEsc}, tea.KeyMsg{Type: tea.KeyDown}, tea.KeyMsg{Type: tea.KeyTab}
+	typed := func(text string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text)} }
+	key := testPublicSSHKey(t)
+	for row, tc := range []struct {
+		title  string
+		change []tea.KeyMsg
+		row    string
+	}{
+		{"Software", []tea.KeyMsg{{Type: tea.KeyRight}, down, down, tab, typed("https://jk.example.test/owner/YouEye")}, "Alpha · Repository URL"},
+		{"SSH keys", []tea.KeyMsg{down, typed(key)}, "Public key ssh-ed25519"},
+		{"Root password", []tea.KeyMsg{enter, down, down, typed("a long one"), down, typed("a long one"), down}, "Set"},
+		{"Network", []tea.KeyMsg{down, typed("192.0.2.10/24"), tab, typed("192.0.2.1"), tab, typed("192.0.2.53")}, "Fixed address 192.0.2.10/24"},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			h := newServeHarness(t)
+			wizard := newApplianceWizardModel(h.server.config, &applianceExecutionRunner{})
+			wizard, _ = wizard.Update(wizard.Init()())
+			press := func(keys ...tea.KeyMsg) {
+				for _, key := range keys {
+					wizard, _ = wizard.Update(key)
+				}
+			}
+			answer := func() applianceAnswer {
+				answer, err := wizard.currentAnswer(true, checkTransactionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return answer
+			}
+			press(enter, typed("a"))
+			defaults, listed := answer(), wizard.View()
+			if !strings.Contains(listed, "Advanced options") {
+				t.Fatalf("A on the review:\n%s", listed)
+			}
+			for range row {
+				press(down)
+			}
+			press(enter)
+			if !strings.Contains(wizard.View(), tc.title) || wizard.stage == applianceWizardOptions {
+				t.Fatalf("the page:\n%s", wizard.View())
+			}
+			press(tc.change...)
+			press(esc)
+			if wizard.stage != applianceWizardOptions || !reflect.DeepEqual(answer(), defaults) || strings.Contains(wizard.View(), tc.row) {
+				t.Fatalf("Back kept the change:\n%s", wizard.View())
+			}
+			press(enter)
+			press(tc.change...)
+			press(enter)
+			if wizard.stage != applianceWizardOptions || reflect.DeepEqual(answer(), defaults) || !strings.Contains(wizard.View(), tc.row) {
+				t.Fatalf("Save lost the change (%s):\n%s", wizard.inputErr, wizard.View())
+			}
+			press(esc)
+			if view := wizard.View(); wizard.stage != applianceWizardReview || !strings.Contains(view, tc.row) {
+				t.Fatalf("review:\n%s", view)
+			}
+		})
+	}
+}
+
 // An answer for the official source with a channel it does not publish is
 // refused with the plain sentence; the same channel from a repository URL is
 // accepted.
@@ -396,16 +471,10 @@ func TestApplianceWizardErasesADriveWithYouEye(t *testing.T) {
 	loaded.installed = map[string]installedApplianceIdentity{loaded.disks[0].Path: {ImageVersion: "0.6.1", ReleaseVersion: "0.6.13"}}
 	wizard, _ = wizard.Update(loaded)
 	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if wizard.stage != applianceWizardRelease {
-		t.Fatalf("after the drive: stage = %v, want software: %s", wizard.stage, wizard.inputErr)
-	}
-	for range 3 {
-		wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	}
 	if wizard.stage != applianceWizardReview {
 		t.Fatalf("stage = %v, want review: %s", wizard.stage, wizard.inputErr)
 	}
-	if view := wizard.View(); !strings.Contains(view, "Step 5 of 5") || !strings.Contains(view, "This drive has YouEye on it.") || strings.Contains(view, "reserve") {
+	if view := wizard.View(); !strings.Contains(view, "Step 2 of 2") || !strings.Contains(view, "This drive has YouEye on it.") || strings.Contains(view, "reserve") {
 		t.Fatalf("review = %s", view)
 	}
 	wizard, _ = wizard.Update(tea.KeyMsg{Type: tea.KeyEnter})

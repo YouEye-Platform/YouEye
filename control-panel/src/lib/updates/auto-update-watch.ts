@@ -23,6 +23,7 @@ import {
   APP_AUTO_UPDATES_AVAILABLE, readAutoUpdateSettings, validTimeZone, writeAutoUpdateSettings, type AutoUpdateSettings,
 } from '@/lib/updates/auto-settings';
 import { appendUpdateHistory, notifyOnce, readUpdateHistory } from '@/lib/updates/history';
+import { unsettledApp } from '@/lib/updates/unsettled-app';
 import { readSystemAutoRecord, type SystemAutoAttempt, type SystemAutoRecord } from '@/lib/updates/system-auto';
 
 const INTERVAL_MS = 10 * 60_000;
@@ -44,6 +45,8 @@ export interface AutoUpdateWatchDeps {
   resolve: typeof resolveIssue;
   translator: (language: unknown) => Promise<Translate>;
   now: () => Date;
+  /** An app's name by its id; by its installed manifest when left out. */
+  appName?: (appId: string) => Promise<string>;
   log: (message: string) => void;
 }
 
@@ -111,10 +114,13 @@ export async function sendAutomaticUpdatesNotice(deps: AutoUpdateWatchDeps, sett
 const failed = (attempt: SystemAutoAttempt) => attempt.result === 'rolled-back' || attempt.result === 'failed';
 
 /** The notice and issue text for a failed attempt: tried again the next night, or not again. */
-function failureText(attempt: SystemAutoAttempt, t: Translate): { title: string; body: string } {
+async function failureText(deps: AutoUpdateWatchDeps, attempt: SystemAutoAttempt, t: Translate): Promise<{ title: string; body: string }> {
   const values = { version: displayRelease(attempt.target_version), from: displayRelease(attempt.from_version), reason: attempt.reason?.trim() || t('noReason') };
   if (attempt.result === 'failed' && attempt.retry) {
-    return { title: t('retryTitle'), body: t(attempt.step === 'checkpoint' ? 'retrySpaceBody' : 'retryBody', values) };
+    const app = await unsettledApp(attempt.reason, deps.appName);
+    if (app) return { title: t('retryTitle'), body: t('retryAppBody', { ...values, app }) };
+    const space = attempt.step === 'checkpoint' && /space|capacity/i.test(values.reason);
+    return { title: t('retryTitle'), body: t(space ? 'retrySpaceBody' : 'retryBody', values) };
   }
   return { title: t('failedTitle'), body: t(attempt.result === 'rolled-back' ? 'rolledBackBody' : 'failedBody', values) };
 }
@@ -131,7 +137,7 @@ export async function recordSystemAttempts(deps: AutoUpdateWatchDeps, record: Sy
       ...(attempt.retry && attempt.result === 'failed' ? { retry: true } : {}),
     });
     if (!failed(attempt)) continue;
-    const { title, body } = failureText(attempt, t);
+    const { title, body } = await failureText(deps, attempt, t);
     // Once per release and outcome: a release refused for the same reason night after night is said once.
     const outcome = attempt.retry && attempt.result === 'failed' ? 'retry' : attempt.result;
     await notifyOnce(`system-auto-failed:${attempt.target_version}:${outcome}:${reason ?? ''}`, () => deps.notify({
@@ -142,7 +148,7 @@ export async function recordSystemAttempts(deps: AutoUpdateWatchDeps, record: Sy
   const latest = [...record.attempts].reverse().find(attempt => attempt.result === 'installed' || failed(attempt));
   const installed = status?.installed?.release.version;
   if (latest && failed(latest) && (!installed || installed === latest.from_version)) {
-    const { title, body } = failureText(latest, t);
+    const { title, body } = await failureText(deps, latest, t);
     await deps.observe({ id: FAILED_ISSUE, severity: 'warning', source: 'updates', title, body, learnMore: SETTINGS_URL, debounce: 1 });
   } else {
     await deps.resolve(FAILED_ISSUE);

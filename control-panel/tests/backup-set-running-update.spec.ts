@@ -41,6 +41,8 @@ interface Options {
   /** The update ends waiting for recovery (its journal record reserves the app). */
   endsReserved?: boolean;
   sharedFolders?: boolean;
+  /** What Spine answers to the store. */
+  storeAnswer?: Record<string, unknown>;
 }
 
 async function fixture(t: test.TestContext, options: Options = {}) {
@@ -77,7 +79,7 @@ async function fixture(t: test.TestContext, options: Options = {}) {
     return work();
   }, { attempts: 2, pause: async () => {} });
   const spineClient = {
-    async storeBackupSet(request: Record<string, any>) { state.stored.push(request); },
+    async storeBackupSet(request: Record<string, any>) { state.stored.push(request); return options.storeAnswer; },
     async getBackupConfig() { return { sharedFolders: options.sharedFolders === true }; },
   };
   const installed = [
@@ -124,6 +126,16 @@ test('a set that starts while an app update downloads waits for it, then backs u
   assert.equal(record.skippedApps, undefined);
   assert.deepEqual(f.state.stored[0].apps, ['memos', 'photos'], 'the drive gets the whole set');
   assert.ok(f.state.messages.includes('Waiting for the update of memos to end before backing up'));
+});
+
+test('a stored set says why old automatic backups stay on the drive', async t => {
+  const reason = 'Older automatic backups could not be removed from the drive: the drive has errors';
+  const f = await fixture(t, { storeAnswer: { status: 'verified', retention_error: reason } });
+  const record = await f.create();
+  assert.equal(record.status, 'completed');
+  assert.equal(record.retentionError, reason);
+  const clean = await fixture(t, { storeAnswer: { status: 'verified' } });
+  assert.equal('retentionError' in await clean.create(), false);
 });
 
 test('an update still running after an hour fails the set before anything is made, saying why', async t => {

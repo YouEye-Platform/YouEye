@@ -52,6 +52,11 @@ images on their own pinned base (`.youeye/build/oci-base.json`) and are never
 rebased. Move the pin with the monthly Debian snapshot bump
 (`fetch-container-base.sh --bump`), so the containers get Debian's fixes too.
 
+A box never sleeps: `appliance/systemd/logind.conf.d/20-youeye-appliance.conf` (a shut
+lid and the sleep keys do nothing) and `appliance/systemd/sleep.conf.d/20-youeye-appliance.conf`
+(no suspend, no hibernation) go into the System image and into the installer's live
+system, both under `/usr/lib/systemd`.
+
 `BUILD_INPUTS_PATH` (default `appliance/build-inputs.json`, absent from source)
 names a `youeye.build-inputs.v1` file, validated by `build-inputs.sh`. It names
 the exact Spine, Control Panel and UI artifacts by git tree and sha256, and no

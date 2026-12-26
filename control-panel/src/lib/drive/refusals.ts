@@ -8,6 +8,8 @@ export const DRIVE_REFUSALS = [
   'no_such_person', 'no_such_home', 'no_such_folder', 'no_such_app', 'no_such_disk',
   'home_in_use', 'still_in_use', 'storage_not_connected', 'storage_refused', 'limit_refused',
   'backup_over_limit', 'time_machine_on',
+  // Deleting a shared folder (lib/market/shared-folders.ts).
+  'folder_in_use', 'folder_kept', 'installing', 'backup_running', 'app_updating', 'apps_busy', 'several_storages',
 ] as const;
 export type DriveRefusal = (typeof DRIVE_REFUSALS)[number];
 

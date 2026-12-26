@@ -102,6 +102,7 @@ export function useAutoUpdateStandingText(): (view: AutoUpdateView) => string | 
       case 'failed':
         switch (view.code) {
           case 'rolled-back': return t('failedRolledBack', { version });
+          case 'runtime-busy': return t('failedRuntimeBusy', { version });
           case 'recovery-required': return t('failedRecovery', { version });
           default: return t('failedOther', { version });
         }

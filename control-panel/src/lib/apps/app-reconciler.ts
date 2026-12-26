@@ -43,7 +43,7 @@ export type ReconcileEvent =
   | { type: 'restarted'; appId: string; reason: string }
   | { type: 'retry'; appId: string; cause: 'busy' | 'user'; delayMs: number }
   | { type: 'failed'; appId: string; error: unknown }
-  | { type: 'crash-loop'; appId: string; container: string; starts: number }
+  | { type: 'crash-loop'; appId: string; container: string; starts: number; minutes: number }
   | { type: 'crash-loop-cleared'; container: string };
 
 export interface RestartOptions {
@@ -91,7 +91,12 @@ export interface ReconcilerDeps {
   report(event: ReconcileEvent): void | Promise<void>;
 }
 
-interface Asked { kind: ReconcileKind; reason: string }
+interface Asked {
+  kind: ReconcileKind;
+  reason: string;
+  /** How long the prober lets a start of this app take before it asks for the next restart. */
+  startTimeMs?: number;
+}
 
 interface AppQueue {
   pending?: Asked;
@@ -110,6 +115,8 @@ interface ContainerStarts {
   appId: string; at: number[]; paused: boolean; issueRaised: boolean;
   /** The last start was a restart the prober asked for: only a healthy probe clears the record, not "Running". */
   unhealthy?: boolean;
+  /** When the prober last found the app healthy: a start before it is not one of a row that never answered. */
+  answeredAt?: number;
 }
 
 export interface ReconcilerState {
@@ -144,8 +151,8 @@ export function createAppReconciler(
   }
 
   /** start + start = start; anything + restart = restart. */
-  function request(appId: string, kind: ReconcileKind, reason: string): void {
-    ask(appId, { kind, reason });
+  function request(appId: string, kind: ReconcileKind, reason: string, startTimeMs = 0): void {
+    ask(appId, { kind, reason, startTimeMs });
   }
 
   function ask(appId: string, asked: Asked): void {
@@ -263,7 +270,7 @@ export function createAppReconciler(
         if (result.failure !== undefined) throw result.failure;
         if (result.restarted) {
           await deps.report({ type: 'restarted', appId, reason: asked.reason });
-          await recordStart(appId, result.restarted, true);
+          await recordStart(appId, result.restarted, true, asked.startTimeMs);
         }
         return result.yielded ? 'user' : 'done';
       }
@@ -278,6 +285,8 @@ export function createAppReconciler(
   }
 
   // ─── Crash loop: 3 automatic starts in 5 minutes pause the container ───
+  // The prober gives every start its time to answer before it restarts the app again, so restarts of an app that never
+  // answers are that much further apart: the two start times between three of them come on top of the five minutes.
 
   function startsPaused(name: string): boolean {
     const record = state.starts.get(name);
@@ -289,16 +298,19 @@ export function createAppReconciler(
     return false;
   }
 
-  async function recordStart(appId: string, name: string, proberRestart = false): Promise<void> {
+  async function recordStart(appId: string, name: string, proberRestart = false, startTimeMs = 0): Promise<void> {
     const now = deps.now();
     const record: ContainerStarts = state.starts.get(name) ?? { appId, at: [], paused: false, issueRaised: false };
-    record.at = [...record.at.filter(at => now - at < CRASH_LOOP_WINDOW_MS), now];
+    const windowMs = CRASH_LOOP_WINDOW_MS + (CRASH_LOOP_STARTS - 1) * startTimeMs;
+    record.at = [...record.at.filter(at => now - at < CRASH_LOOP_WINDOW_MS
+      || (now - at < windowMs && at > (record.answeredAt ?? 0))), now];
     record.unhealthy = proberRestart;
     state.starts.set(name, record);
     if (record.at.length < CRASH_LOOP_STARTS) return;
     record.paused = true;
     record.issueRaised = true;
-    await deps.report({ type: 'crash-loop', appId, container: name, starts: record.at.length });
+    await deps.report({ type: 'crash-loop', appId, container: name, starts: record.at.length,
+      minutes: Math.ceil(Math.max(CRASH_LOOP_WINDOW_MS, now - record.at[0]) / 60_000) });
   }
 
   /**
@@ -322,6 +334,7 @@ export function createAppReconciler(
    */
   function observeHealthy(appId: string): void {
     for (const [name, record] of state.starts) {
+      if (record.appId === appId) record.answeredAt = deps.now();
       if (record.appId === appId && record.unhealthy && deps.now() - (record.at.at(-1) ?? 0) >= CRASH_LOOP_CLEAR_MS) {
         forget(name, record);
       }
@@ -547,7 +560,7 @@ async function report(event: ReconcileEvent): Promise<void> {
       });
     } else if (event.type === 'crash-loop') {
       // Paused, not stopped for good: startsPaused allows one more round 10 minutes after the last start.
-      const body = `${event.container} failed to stay running after ${event.starts} starts in 5 minutes. `
+      const body = `${event.container} failed to stay running after ${event.starts} starts in ${event.minutes} minutes. `
         + 'Automatic starts are paused; one more try 10 minutes after the last start.';
       console.error(`[app-reconciler] ${event.appId}: ${event.container} keeps crashing; automatic starts paused, one more try in 10 minutes`);
       const { observeIssue } = await import('../health/issues');

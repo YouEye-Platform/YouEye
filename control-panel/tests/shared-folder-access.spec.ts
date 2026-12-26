@@ -292,8 +292,8 @@ test('the call sites: install, restore, Control Panel start, the API and Setting
   assert.match(route, /householdAccess: await householdAccessStatus\(folder\.pool, folder\.volume\)/);
   assert.match(route, /body\?\.action === 'access'/);
   for (const locale of ['en', 'de', 'es', 'fr', 'ru']) {
-    const strings = JSON.parse(read(`messages/${locale}.json`)).settingsApps.sharedFolders;
-    for (const key of ['householdReady', 'householdRunning', 'householdPending', 'householdRemovePending', 'householdWaiting', 'householdFailed', 'householdRemoving', 'householdOff', 'householdUnavailable']) {
+    const strings = JSON.parse(read(`messages/${locale}.json`)).driveAdmin;
+    for (const key of ['accessRunning', 'accessPending', 'accessRemovePending', 'accessWaiting', 'accessFailed', 'accessRemoving', 'accessOff', 'accessUnavailable']) {
       assert.equal(typeof strings[key], 'string', `${locale} ${key}`);
     }
   }

@@ -178,8 +178,7 @@ test("the panel: the shared rows in order, the app's settings row, links in the 
   assert.match(html, /anna@example\.test/);
   assert.match(html, /Hi, Anna/);
   const order = [...html.matchAll(/data-account-item="([a-z-]+)"/g)].map((match) => match[1]);
-  assert.match(html, /href="\/\?walkthrough=1" target="_top"/);
-  assert.deepEqual(order, ["timeline", "settings", "app-settings", "walkthrough", "appearance", "sign-out"]);
+  assert.deepEqual(order, ["timeline", "settings", "app-settings", "appearance", "sign-out"]);
   assert.match(html, /href="\/settings\/apps\/notes\?tab=app-settings" target="_top"/);
   assert.match(html, /Notes settings/);
   assert.match(html, /href="\/timeline" target="_top"/);
@@ -196,8 +195,7 @@ test("the panel: the shared rows in order, the app's settings row, links in the 
 test("an app that is not a registered native app gets no settings row", () => {
   const html = render({ appSettings: null });
   const order = [...html.matchAll(/data-account-item="([a-z-]+)"/g)].map((match) => match[1]);
-  assert.match(html, /href="\/\?walkthrough=1" target="_top"/);
-  assert.deepEqual(order, ["timeline", "settings", "walkthrough", "appearance", "sign-out"]);
+  assert.deepEqual(order, ["timeline", "settings", "appearance", "sign-out"]);
   assert.doesNotMatch(html, /settings\/apps\//);
 });
 
@@ -205,8 +203,7 @@ test("the sheet: places, the dashboard's own notifications, appearance and sign 
   const html = render({ surface: "sheet", appSettings: { name: "Notes", href: "/settings/apps/notes?tab=app-settings" } }, "ru");
   assert.match(html, /data-account-embed="sheet"/);
   const order = [...html.matchAll(/data-account-item="([a-z-]+)"/g)].map((match) => match[1]);
-  assert.match(html, /href="\/\?walkthrough=1" target="_top"/);
-  assert.deepEqual(order, ["home", "apps", "timeline", "settings", "app-settings", "walkthrough", "appearance", "sign-out"]);
+  assert.deepEqual(order, ["home", "apps", "timeline", "settings", "app-settings", "appearance", "sign-out"]);
   assert.match(html, /Здравствуйте, Anna/);
   assert.match(html, /Настройки Notes/);
   assert.match(html, /id="account-sheet-notifications"/);

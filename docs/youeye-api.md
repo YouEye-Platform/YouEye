@@ -1,8 +1,9 @@
 # youeye-api: the box's API for AI agents
 
 youeye-api lets an AI agent (Claude Code, Cursor, any client of the Model Context Protocol) act for one person on the
-box: it serves `https://<domain>/mcp`. The person connects the agent with their YouEye account in a browser, or gives
-a script a personal key; Settings → You → Keys and access lists both, with what each may do and what it did lately,
+box: it serves `https://<domain>/mcp`. The person pastes one prompt into the agent (Settings → Keys and access →
+Connect an agent); the agent sets itself up from `https://<domain>/agents.md` and gives them a link where they sign
+in and tick what it may do. A script uses a personal key; Settings → You → Keys and access lists both, with what each may do and what it did lately,
 and Remove stops one at once. Source: `api/` (Go), YouEye ID's side in `control-panel/src/lib/identity/agents.ts`
 ([youeye-id.md](youeye-id.md#ai-agents)), Spine's in `spine/internal/apihost/`.
 
@@ -47,10 +48,22 @@ and Remove stops one at once. Source: `api/` (Go), YouEye ID's side in `control-
 
 ## Only with a YouEye Name
 
-Caddy routes `/mcp` and `/.well-known/oauth-protected-resource[/…]` at the box's apex to youeye-api only when the
+Caddy routes `/mcp`, `/mcp/*`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/*` and
+`/agents.md` (`AGENT_API_PATHS`) at the box's apex to youeye-api only when the
 box's domain is its YouEye Name (`agentApiDial` in `control-panel/src/lib/caddy/client.ts`). An agent needs a
 certificate it trusts and an address that is the same wherever the person is. On another domain the paths are not
-routed, and Settings says agents need a YouEye Name.
+routed, and Settings says agents need a YouEye Name. A path added by an update reaches a box whose route was written
+before: the health monitor's pass puts a route back that lacks one of its paths, as it does a missing route.
+
+## /agents.md
+
+`GET https://<domain>/agents.md` (`api/internal/server/agents.md`, inside the binary; also `HEAD`) is a page for the
+agent, in English, as `text/markdown`, without a sign-in: whether it can reach the box at all (an agent in the cloud
+can't), how each agent (Claude Code, Codex, Gemini CLI, VS Code, Cursor, Claude Desktop, any other) adds this MCP
+server and starts its sign-in, that the person opens the link themselves on the computer the agent runs on, how to
+check that it works and what to do when it doesn't. Only the server's own address is filled in: it holds nothing
+about the box or its people, so anyone on the network may read it. It answers 503 while youeye-api has no address. Its commands are those the
+dialog in Settings shows under "Set it up by hand"; `control-panel/tests/agent-connect.spec.ts` compares them.
 
 ## Signing in
 
@@ -79,8 +92,19 @@ A script uses a personal key (`yek_…`) instead, as `Authorization: Bearer yek_
   a refused one (no name, arguments that are not an object, a tool outside the grant) and a failed one too. When
   YouEye ID cannot take the line within 5 seconds it is lost and youeye-api logs it: the answer is not held back.
 - A stop (a restart, a replacement after an update) lets requests under way finish, up to 10 seconds.
-- The person's own tools read only: `whoami` (no scope), `list_my_apps` (`apps:read`: the apps the person may open, from
-  the dashboard), `list_my_notifications` (`notifications:read`), `list_my_timeline` and `get_timeline_entry`
+- **The introduction.** `initialize` answers `instructions` made for the caller
+  (`api/internal/tools/introduction.go`), at most 2,000 characters: the box's name, whose account it is, the apps the
+  agent may read, change (deleting included) and not use, whether it may manage the box, and where the person changes
+  that. The apps it may not use are named only to an agent with `apps:read`. A long list is cut with "and N more:
+  list_my_apps". When YouEye ID does not answer in 3 seconds, a general text goes out and `initialize` succeeds all the
+  same. Agents read it once, when they connect; `whoami` has the current state.
+- **What is not allowed says so.** A call to a tool of an app the person did not allow, or to a tool that changes
+  things in an app the agent may only read, is refused with the app's name and where the person can allow it (Settings →
+  Keys and access → AI agents, or Personal keys). An agent without `apps:read` gets "unknown tool" for an app it was
+  not given, as for one that does not exist.
+- The person's own tools read only: `whoami` and `youeye_guide` (no scope), `list_my_apps` (`apps:read`: the apps the person may open, from
+  the dashboard, each with `agentAccess`: `read`, `change`, `not-allowed`, or `no-tools` for an app that offers agents
+  nothing now; left out when YouEye ID does not say), `list_my_notifications` (`notifications:read`), `list_my_timeline` and `get_timeline_entry`
   (`timeline:read`). The timeline's entries are encrypted with the person's timeline PIN: an agent reads them only
   when the person allowed it with the PIN, for one read, a set time or until they take it back
   ([youeye-id.md](youeye-id.md#timeline-entries-for-agents)); `list_my_timeline` filters by part, app, type and time,
@@ -88,7 +112,10 @@ A script uses a personal key (`yek_…`) instead, as `Authorization: Bearer yek_
   each part holds and whether it collects, with a hint on how the agent asks the person (where in Settings: under AI
   agents, or Personal keys for a personal key), and `get_timeline_entry` is refused with the same hint. The activity
   line of a read names the entries it returned; a one-time read that found nothing or failed says it was used up all
-  the same. A date in `from` or `to` is a whole day in UTC. The dashboard answers them at
+  the same. A date in `from` or `to` is a whole day in UTC. `whoami` says who the person is, the agent's scopes, its
+  `apps` (id, name, `read` or `change`), `notAllowed` (with `apps:read`) and `changeIn`, where the person changes them;
+  `youeye_guide` says how the tools are named, what to do when an app needs a key or a request waits for the person,
+  and what to tell the person when something isn't allowed. The dashboard answers the others at
   `/api/agent-bridge/apps|notifications|timeline` (GET) and `/api/agent-bridge/timeline/entries|entry` (POST, with
   the wrapped key YouEye ID gave for this call) with youeye-api's key and the person's YouEye ID, as that person.
   The key is what lets a request in (the dashboard compares it); Caddy also strips `X-Agent-Bridge-Token` from every

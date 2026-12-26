@@ -36,6 +36,8 @@ type Drive struct {
 	store *Store
 	index nameIndex
 	stars starStore
+	// sidebar is each person's order of the sidebar (sidebar.go).
+	sidebar sidebarStore
 
 	// applyMu keeps one writer of Samba's files at a time (a reload and a device change may come together).
 	applyMu sync.Mutex
@@ -385,6 +387,9 @@ func (d *Drive) reload() (sessionEnds, error) {
 	}
 	if err := d.stars.reload(d.StateDir, keep); err != nil {
 		d.log.Warn("Drive could not load or save stars", "error", err)
+	}
+	if err := d.sidebar.reload(d.StateDir, keep); err != nil {
+		d.log.Warn("Drive could not load or save the sidebar's orders", "error", err)
 	}
 	before := d.currentConfig()
 	if err := d.writeSamba(c, d.store.All()); err != nil {

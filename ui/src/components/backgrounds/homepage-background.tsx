@@ -11,11 +11,10 @@ import { useEffect, useRef, useState } from "react";
 import { fade, finished } from "@youeye/motion";
 import { BackgroundErrorBoundary } from "./background-error-boundary";
 import { LiveWallpaper } from "./live-wallpaper";
+import { wallpaperStyle } from "./wallpaper-ground";
 import {
   DEFAULT_BACKGROUND,
   normalizeBackground,
-  safeImageUrl,
-  safeSolidColor,
   type BackgroundConfig,
 } from "./background-config";
 
@@ -41,26 +40,10 @@ function Picture({ config, isDark, shouldDisableAnimations }: {
   shouldDisableAnimations: boolean;
 }) {
   switch (config.type) {
-    case "solid": {
-      const color = safeSolidColor(config.settings.solidColor) ?? (isDark ? "#111827" : "#f9fafb");
-      // Gradient CSS strings (e.g. "linear-gradient(...)") are saved as solid backgrounds too.
-      const isGradient = color.startsWith("linear-gradient") || color.startsWith("radial-gradient");
-      return (
-        <div
-          className="absolute inset-0 w-full h-full"
-          style={isGradient ? { background: color } : { backgroundColor: color }}
-        />
-      );
-    }
+    case "solid":
     case "image": {
-      const url = safeImageUrl(config.settings.imageUrl);
-      if (!url) return null;
-      return (
-        <div
-          className="absolute inset-0 w-full h-full bg-cover bg-center"
-          style={{ backgroundImage: `url("${url}")` }}
-        />
-      );
+      const style = wallpaperStyle(config, isDark);
+      return style && <div className="absolute inset-0 w-full h-full" data-wallpaper-picture="" style={style} />;
     }
     case "animated": {
       const s = config.settings;

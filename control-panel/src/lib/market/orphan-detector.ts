@@ -140,7 +140,7 @@ export async function detectOrphans(): Promise<OrphanResource[]> {
       }>>('GET', `/1.0/storage-pools/${encodeURIComponent(pool)}/volumes/custom?recursion=1`);
       for (const volume of Array.isArray(response.metadata) ? response.metadata : []) {
         // A shared folder (kind=shared) is the household's: it outlives its apps and is deleted only on purpose
-        // (Settings → Apps → Shared folders, `youeye shared-folders delete`), never as an orphan.
+        // (Settings → Drive → Library, `youeye shared-folders delete`), never as an orphan.
         const kind = volume.config?.['user.youeye.kind'];
         if (volume.type !== 'custom' || kind !== 'app') continue;
         const identifier = `${pool}/${volume.name}`;

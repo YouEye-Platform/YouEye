@@ -640,7 +640,30 @@ export async function imageInStore(fingerprint: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * Incus can leave a stopped container's root mounted: it counts who uses the mount and lowers the count in a hook of
+ * the container's own monitor process, so when that process dies the count stays too high until Incus restarts. The
+ * rebuild then fails with "device or resource busy". Spine, which sees the host, unmounts such a root. This only
+ * helps the rebuild: no answer, a refusal or a Spine without the call (404) leaves everything as it is.
+ */
+async function releaseStoppedRoot(name: string): Promise<void> {
+  try {
+    const { metadata } = await incusRequest<{ expanded_devices?: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${name}`);
+    const pool = Object.values(metadata?.expanded_devices ?? {}).find(d => d.type === 'disk' && d.path === '/')?.pool;
+    if (!pool) return;
+    const { spineClient } = await import('../spine/client');
+    const { state, unmounted } = await spineClient.releaseStoppedInstanceRoot(pool, name);
+    if (state === 'released') console.warn(`[Snapshot] The root of ${name} was still mounted after its stop; Spine unmounted it (${unmounted ?? 0})`);
+  } catch (error) {
+    const { statusCode, code } = error as { statusCode?: number; code?: string };
+    if (statusCode === 404 || code === 'appliance_required') return;
+    console.warn(`[Snapshot] The root of ${name} could not be checked before its rebuild: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 async function rebuildFrom(name: string, from: LocalImage): Promise<void> {
+  // Nothing may come between the two: any use of the root (a snapshot, a copy) makes Incus leave it mounted again.
+  await releaseStoppedRoot(name);
   const resp = await incusRequest<Record<string, unknown>>(
     'POST', `/1.0/instances/${name}/rebuild`, buildImageRebuildRequest(from), { timeout: 660_000 });
   if (resp.type === 'error' || resp.status_code >= 400 || (resp.error && resp.error !== '')) {
@@ -671,6 +694,11 @@ export async function rebuildContainer(name: string, local: LocalImage): Promise
     await rebuildFrom(name, from);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    // The old root is still in use though the container is stopped, and Spine could not unmount it: the update says
+    // that a restart of the box helps.
+    if (error instanceof Error && /deleting storage volume[^]*failed to remove [^]*device or resource busy/i.test(message)) {
+      throw Object.assign(error, { code: 'runtime-busy' });
+    }
     if (!/image not provided|image not found/i.test(message) || await imageInStore(from.fingerprint)) throw error;
     from = await downloadAgain(from);
     await rebuildFrom(name, from);

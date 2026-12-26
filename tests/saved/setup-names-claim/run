@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Setting up from a phone, from the robot check to the title step: the saved tests (cases.md). The Control Panel's specs
+# (the claim and what the server says about it, following it, the first account's page), then the set-up page itself in
+# a real browser where the pinned Playwright browser is installed. From the repository root:
+#   tests/saved/setup-names-claim/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+CONTROL_PANEL_ROOT=$PWD node --import tsx --test tests/names-provision.spec.ts tests/names-claim.spec.ts \
+  tests/youeye-names-status-route.spec.ts tests/names-setup-recovery.spec.mjs tests/appliance-claim-route.spec.ts \
+  tests/appliance-first-browser-claim.spec.mjs tests/names-after-setup.spec.mjs
+if node -e 'require("../node_modules/.pnpm/playwright@1.59.1/node_modules/playwright").chromium
+  .launch({ args: ["--no-sandbox"] }).then((browser) => browser.close(), () => process.exit(1))' 2>/dev/null; then
+  YOUEYE_BROWSER_TEST=1 node --import tsx --test tests/setup-names-claim.browser.mjs
+else
+  echo "no Playwright browser here: tests/setup-names-claim.browser.mjs skipped"
+fi

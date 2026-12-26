@@ -49,7 +49,7 @@ var appListCmd = &cobra.Command{
 		}
 		// Cross-reference with Incus to find untracked containers and group as apps
 		tracked := trackedContainerNames(appsRaw)
-		untracked := untrackedContainers(tracked)
+		untracked := untrackedContainers(tracked, getIncusContainers())
 		untrackedApps := groupUntrackedAsApps(untracked)
 		for _, app := range untrackedApps {
 			// Aggregate status from containers

@@ -3,6 +3,7 @@
  *
  * Selectable visual themes for the clock widget, matching the greeting
  * widget's preset structure. 5 categories, 17 curated styles.
+ * Their names are messages (`widgets.clockThemes`, `widgets.clockCategories`).
  * Self-hosted fonts: Caveat, Dancing Script, Playfair Display (in /public/fonts/).
  */
 
@@ -22,7 +23,6 @@ export interface ClockThemeCSS {
 
 export interface ClockTheme {
   readonly id: string;
-  readonly name: string;
   readonly category: ClockCategory;
   readonly time: ClockThemeCSS;
   readonly date: Partial<ClockThemeCSS> & { readonly color: string };
@@ -34,19 +34,12 @@ export interface ClockTheme {
 
 export type ClockCategory = "classic" | "minimal" | "decorative" | "animated" | "fun";
 
-export const CLOCK_CATEGORIES: readonly { readonly id: ClockCategory; readonly label: string }[] = [
-  { id: "classic", label: "Classic" },
-  { id: "minimal", label: "Minimal" },
-  { id: "decorative", label: "Decorative" },
-  { id: "animated", label: "Animated" },
-  { id: "fun", label: "Fun" },
-] as const;
+export const CLOCK_CATEGORIES: readonly ClockCategory[] = ["classic", "minimal", "decorative", "animated", "fun"];
 
 export const CLOCK_PRESETS: readonly ClockTheme[] = [
   // ─── Classic ───
   {
     id: "gradient",
-    name: "Default",
     category: "classic",
     time: {
       fontFamily: "inherit",
@@ -69,7 +62,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "elegant",
-    name: "Elegant",
     category: "classic",
     time: {
       fontFamily: "'Playfair Display', Georgia, serif",
@@ -88,7 +80,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "luxury",
-    name: "Luxury",
     category: "classic",
     time: {
       fontFamily: "'Playfair Display', Georgia, serif",
@@ -110,7 +101,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   // ─── Minimal ───
   {
     id: "monochrome",
-    name: "Monochrome",
     category: "minimal",
     time: {
       fontFamily: "system-ui, -apple-system, sans-serif",
@@ -127,7 +117,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "clean",
-    name: "Clean",
     category: "minimal",
     time: {
       fontFamily: "inherit",
@@ -145,7 +134,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "brutalist",
-    name: "Brutalist",
     category: "minimal",
     time: {
       fontFamily: "'Courier New', Courier, monospace",
@@ -167,7 +155,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   // ─── Decorative ───
   {
     id: "handwritten",
-    name: "Handwritten",
     category: "decorative",
     time: {
       fontFamily: "'Caveat', cursive",
@@ -185,7 +172,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "calligraphy",
-    name: "Calligraphy",
     category: "decorative",
     time: {
       fontFamily: "'Dancing Script', cursive",
@@ -203,7 +189,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "vaporwave",
-    name: "Vaporwave",
     category: "decorative",
     time: {
       fontFamily: "inherit",
@@ -222,7 +207,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "sunset",
-    name: "Sunset",
     category: "decorative",
     time: {
       fontFamily: "inherit",
@@ -243,7 +227,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   // ─── Animated ───
   {
     id: "cyberpunk",
-    name: "Cyberpunk",
     category: "animated",
     needsDarkBg: true,
     time: {
@@ -265,7 +248,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "neon-pulse",
-    name: "Neon Pulse",
     category: "animated",
     needsDarkBg: true,
     time: {
@@ -285,7 +267,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "shimmer",
-    name: "Shimmer",
     category: "animated",
     time: {
       fontFamily: "inherit",
@@ -305,7 +286,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "terminal",
-    name: "Terminal",
     category: "animated",
     needsDarkBg: true,
     time: {
@@ -328,7 +308,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   // ─── Fun ───
   {
     id: "playful",
-    name: "Playful",
     category: "fun",
     time: {
       fontFamily: "'Caveat', cursive",
@@ -348,7 +327,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "retro",
-    name: "Retro",
     category: "fun",
     time: {
       fontFamily: "'Courier New', Courier, monospace",
@@ -368,7 +346,6 @@ export const CLOCK_PRESETS: readonly ClockTheme[] = [
   },
   {
     id: "dreamy",
-    name: "Dreamy",
     category: "fun",
     time: {
       fontFamily: "'Dancing Script', cursive",

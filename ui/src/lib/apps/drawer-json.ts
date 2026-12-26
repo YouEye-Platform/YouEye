@@ -38,6 +38,7 @@ export function drawerAppJson(app: AppWithConfig, options: DrawerJsonOptions) {
     name: app.customName ?? app.name,
     original_name: app.name,
     icon: app.icon,
+    icon_dark: app.iconDark,
     custom_icon_url: app.customIconUrl,
     pinned: app.pinned,
     visible: app.pinned,

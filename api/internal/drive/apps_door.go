@@ -157,6 +157,8 @@ type doorClient struct {
 	// gen counts reloads: an answer asked for before a reload is used once and not kept (the reload may have taken
 	// the app away from the person).
 	gen uint64
+	// starts are the last answers to when an office app was started, by app.
+	starts map[string]*appStart
 }
 
 func newDoorClient(stateDir string) *doorClient {
@@ -171,6 +173,7 @@ func newDoorClient(stateDir string) *doorClient {
 		now:       time.Now,
 		cache:     map[string]doorEntry{},
 		asking:    map[string]chan struct{}{},
+		starts:    map[string]*appStart{},
 	}
 }
 
@@ -316,6 +319,52 @@ func (c *doorClient) ask(ctx context.Context, door, app, person string, make boo
 	}
 	return &appKey{base: base, header: [2]string{answer.Header.Name, answer.Header.Value}, sha: answer.KeySHA,
 		decl: answer.Drive}, nil, nil
+}
+
+// startedWait is how long Drive waits for the door to say when an office app was started, and startedKeep how long it
+// uses the answer (also that there was none).
+const (
+	startedWait = 3 * time.Second
+	startedKeep = 5 * time.Second
+)
+
+// appStart is when an office app was last started, as the door said it. mu is held while it is asked, so the pages of
+// one document ask once.
+type appStart struct {
+	mu   sync.Mutex
+	at   time.Time // (zero: not known)
+	read time.Time
+}
+
+// started is when an office app was last started; the zero time when that is not known: no door, no answer, or none
+// that makes sense.
+func (c *doorClient) started(ctx context.Context, door, app string) time.Time {
+	c.mu.Lock()
+	s := c.starts[app]
+	if s == nil {
+		s = &appStart{}
+		c.starts[app] = s
+	}
+	c.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.read.IsZero() && c.now().Sub(s.read).Abs() < startedKeep {
+		return s.at
+	}
+	// (For everyone who waits here: not cut short by the first one's app hanging up.)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startedWait)
+	defer cancel()
+	var answer struct {
+		Started string `json:"started"`
+	}
+	s.at = time.Time{}
+	if c.post(ctx, door, "app-started", map[string]any{"app": app}, &answer) == nil {
+		if at, err := time.Parse(time.RFC3339Nano, answer.Started); err == nil && !at.After(c.now()) {
+			s.at = at
+		}
+	}
+	s.read = c.now()
+	return s.at
 }
 
 // refused tells the door the app refused the key (it checks it, and makes a new one or marks it refused), and forgets

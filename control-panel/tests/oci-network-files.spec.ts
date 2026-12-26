@@ -86,9 +86,9 @@ test('a failure to check or replace is an install error that names the path, nev
 
 test('app containers are fixed after creation and after an update\'s rebuild, before they start', () => {
   const deployer = readFileSync(path.join(root, 'src/lib/infrastructure/oci-deployer.ts'), 'utf8');
-  const deploy = deployer.slice(deployer.indexOf('export async function deployOCIContainer('));
+  const deploy = deployer.slice(deployer.indexOf('async function deployContainer('));
   const create = deploy.indexOf("'/1.0/instances',");
-  const replace = deploy.lastIndexOf('await replaceSymlinkedNetworkFiles(manifest.containerName)');
+  const replace = deploy.lastIndexOf('replaceSymlinkedNetworkFiles(manifest.containerName)');
   const start = deploy.lastIndexOf('await startOCIContainer(manifest.containerName)');
   assert.ok(create > 0 && replace > create && start > replace);
   assert.match(deploy, /if \(options\?\.owner\) \{\s*const \{ replaceSymlinkedNetworkFiles \}/);

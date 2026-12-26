@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, downloadURL, DriveError, firstError, idsOf, type AppPlace, type Entry, type Me, type MeApp, type Openers, type Place, type TrashItem } from './api';
-import { currentLanguage, names, t } from './i18n';
+import { currentLanguage, names, rich, t } from './i18n';
 import { bytes, extension, isDocument, kindOf, usage, when } from './format';
 import {
-  AppIcon, AppWindow, ChevronDown, ChevronRight, ChevronUp, Copy, Download, Ellipsis, FolderInput, FolderOpen, FolderPlus,
-  KindIcon, Laptop, Pencil, RotateCcw, Search, Settings, Store, Trash2, Upload, Camera, Users, ExternalLink, Eye, History, House, PlaceIcon, Send, TriangleAlert, UserRoundPlus,
+  AppIcon, AppWindow, ChevronDown, ChevronRight, ChevronUp, Copy, Download, DraftingCompass, Ellipsis, FileSpreadsheet, FileText, FileType, FolderInput, FolderOpen, FolderPlus,
+  KindIcon, Laptop, Pencil, Plus, Presentation, RotateCcw, Search, Settings, Store, Trash2, Upload, Camera, Users, ExternalLink, Eye, History, House, PlaceIcon, Send, Shapes, TriangleAlert, UserRoundPlus, Workflow,
 } from './icons';
 import { appAbilities, appKindText, appOfPath, appsRoot, sendTargets, showsDotNames, stateNote, stateOf } from './appfiles';
 import { LayoutGrid, List, Star } from 'lucide-react';
@@ -16,9 +16,10 @@ import { driveShows, previewFiles, previewKind, type MediaFile } from './media';
 import { usePlayerActions } from './player';
 import { Viewer } from './viewer';
 import { TilePicture } from './tiles';
-import { Initial, Menu, type MenuItem } from './ui';
+import { Initial, Menu, plainClick, type MenuItem } from './ui';
 import { ConfirmDialog, NameDialog, OlderVersionsDialog, PickFolderDialog, restoredText } from './dialogs';
-import { folderRules, keepsVersions, libraryPlaces, OLDER_DAYS, placeName } from './places';
+import { freeName, newChoices, type Kind } from './documents';
+import { folderRules, keepsVersions, libraryFolders, libraryPlaces, OLDER_DAYS, placeName } from './places';
 import { endedAt, loadShares, shareAt, useShares } from './shares';
 import { ShareDialog, SharedBadge, SharingEnded } from './sharing';
 import { errorText } from './errors';
@@ -30,6 +31,8 @@ import { droppedFiles, droppedFlat, enqueue, hiddenName } from './upload';
 export type Route =
   | { view: 'files'; path: string; select?: string }
   | { view: 'edit'; path: string; app: string }
+  /** A text file in Drive's own editor. */
+  | { view: 'text'; path: string }
   /** A folder as it was; without `at`, the newest there is. */
   | { view: 'older'; path: string; at?: string }
   | { view: 'with-me'; tab?: 'with-me' | 'by-me' }
@@ -55,6 +58,10 @@ export interface FileOpening {
   /** As a click on the file does: the person's app for its type, Drive itself (`own`), or a question. */
   open: (full: string, name: string, own: () => void) => void;
   openIn: (full: string, app: string) => void;
+  /** Opens a text file in Drive's own editor. */
+  edit: (full: string) => void;
+  /** A file just made: opens where its kind is written. */
+  created: (full: string, name: string, kind: Kind) => void;
   /** A menu is opening: apps that were still starting are asked again. */
   look: () => void;
   /** Shows Default apps; absent while no app opens files. */
@@ -67,14 +74,20 @@ export function openItems(files: FileOpening, me: Me, full: string, name: string
   const apps = openersOf(files.openers, name);
   if (apps.length) {
     return [{ label: t('openWith'), icon: <AppWindow size={16} />, items: apps.map(app => ({
-      label: app.name, hint: openerNote(app, type) || undefined, icon: <AppIcon icon={app.icon} size={18} />, onSelect: () => files.openIn(full, app.app),
+      label: app.name, hint: openerNote(app, type) || undefined, icon: <AppIcon app={app} size={18} />, onSelect: () => files.openIn(full, app.app),
     })) }];
   }
   if (!files.openers || !isDocument(name)) return [];
   const starting = startingApp(files.openers, name);
   if (starting) return [{ note: t('appStarting', { app: starting.name }) }];
-  if (driveShows(name)) return [];
-  return [{ note: <><span>{t('officeHint')}</span> <a className="lnk" href={`${me.dashboard.replace(/\/$/, '')}/market?q=office`}>{t('officeMarket')}</a></> }];
+  // (Only an admin can put one on the box.)
+  if (driveShows(name) || !me.person.admin) return [];
+  return [{ note: <><span>{t('officeHint')}</span> <a className="lnk" href={officeMarket(me)}>{t('officeMarket')}</a></> }];
+}
+
+/** The Market's office apps. */
+function officeMarket(me: Me) {
+  return `${me.dashboard.replace(/\/$/, '')}/market?q=office`;
 }
 
 export function joinPath(dir: string, name: string) {
@@ -141,7 +154,9 @@ export function openFile(full: string, id?: string) {
  * Opening files from a list: the ones the viewer shows open in it, with the list's others before and after (`files`,
  * in the order shown); music plays, with the list's other songs next; anything else downloads.
  */
-export function useViewer(shown: MediaFile[] | null, items: (file: MediaFile) => Array<MenuItem | 'separator'>, star?: (path: string) => ReactNode) {
+export function useViewer(shown: MediaFile[] | null, items: (file: MediaFile) => Array<MenuItem | 'separator'>, star?: (path: string) => ReactNode,
+  /** Opens a text file to change it; undefined for one the person may only look at. */
+  edit?: (file: MediaFile) => (() => void) | undefined) {
   const player = usePlayerActions();
   const [opened, setOpened] = useState<{ path: string; files: MediaFile[] } | null>(null);
   // While the list can't be read again (`shown` is null), the viewer goes on with the files it was opened with.
@@ -157,11 +172,11 @@ export function useViewer(shown: MediaFile[] | null, items: (file: MediaFile) =>
     if (kind === 'video') player.pause();
     view(file);
   };
-  return { open, viewer: current && <Viewer current={current} files={files} open={open} follow={view} close={() => setOpened(null)} items={items} star={star} /> };
+  return { open, viewer: current && <Viewer current={current} files={files} open={open} follow={view} close={() => setOpened(null)} items={items} star={star} edit={edit} /> };
 }
 
 type Dialogs =
-  | { kind: 'mkdir' }
+  | { kind: 'new'; what: 'folder' | Kind }
   | { kind: 'delete-in-app'; entry: Entry }
   | null;
 
@@ -172,7 +187,7 @@ function AppStatePanel({ me, app, code, onRetry }: { me: Me; app: MeApp; code: s
   if (!note) return null;
   return (
     <div className="empty appstate" role="status">
-      <AppIcon icon={app.icon} size={40} />
+      <AppIcon app={app} size={40} />
       <p className="appstate-text">{note.text}</p>
       <div className="appstate-actions">
         {note.actions.map(action => <a key={action.href + action.label} className="btn" href={action.href}>{action.label}</a>)}
@@ -270,14 +285,14 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
   const [sort, setSort] = useState<Sort>({ by: 'name', up: true });
   const [menu, setMenu] = useState<{ anchor: HTMLElement; entry: Entry } | null>(null);
   const [moreSheet, setMoreSheet] = useState(false);
+  const [newMenu, setNewMenu] = useState<HTMLElement | null>(null);
   const [selected, setSelected] = useState(select ?? '');
   const [dialog, setDialog] = useState<Dialogs>(null);
   const [dragging, setDragging] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
-  const addFrom = (kind: 'photo' | 'mkdir' | 'older' | 'connect' | 'defaults') => {
+  const addFrom = (kind: 'photo' | 'older' | 'connect' | 'defaults') => {
     if (kind === 'photo') camera.current?.click();
-    else if (kind === 'mkdir') setDialog({ kind: 'mkdir' });
     else if (kind === 'older') go({ view: 'older', path });
     else if (kind === 'defaults') files.onDefaults?.();
     else onConnect();
@@ -416,7 +431,8 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
   });
 
   const media = (entry: Entry): MediaFile => ({ path: joinPath(path, entry.name), entry, person: me.person.id });
-  const viewer = useViewer(error ? null : shown.map(media), file => menuItems(file.entry), canStar ? stars.button : undefined);
+  const viewer = useViewer(error ? null : shown.map(media), file => menuItems(file.entry), canStar ? stars.button : undefined,
+    file => !inApps && rules.change ? () => files.edit(file.path) : undefined);
   const open = (entry: Entry) => {
     if (entry.dir) openFolder(entry);
     // An app's own files open in that app, not here: Drive shows or downloads them.
@@ -471,11 +487,17 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
   // connects.
   const moreRows = [
     ...(canUpload ? [{ kind: 'photo', icon: <Camera size={20} />, label: t('takePhoto') }] as const : []),
-    ...(canMkdir ? [{ kind: 'mkdir', icon: <FolderPlus size={20} />, label: t('newFolder') }] as const : []),
     ...(older ? [{ kind: 'older', icon: <History size={20} />, label: t('seeAsItWas') }] as const : []),
     ...(place?.kind === 'home' ? [{ kind: 'connect', icon: <Laptop size={20} />, label: t('connect') }] as const : []),
     ...(place?.kind === 'home' && files.onDefaults ? [{ kind: 'defaults', icon: <AppWindow size={20} />, label: t('defaultApps') }] as const : []),
   ];
+
+  // New: a folder, and in the person's own folders the files an app here writes. An app's folder takes folders alone.
+  const choices = newChoices(files.openers, me);
+  const newRows = [{ what: 'folder' as const, icon: (size: number) => <FolderPlus size={size} />, label: t('folder') },
+    ...(inApps ? [] : choices.kinds.map(what => ({ what, icon: KIND_ICONS[what], label: t(`newKinds.${what}`) })))];
+  const newNote = inApps ? null : choices.starting ? t('appStarting', { app: choices.starting.name })
+    : choices.market ? <a className="lnk" href={officeMarket(me)}>{t('officeInMarket')}</a> : null;
 
   const inputs = <>
     <input ref={picker} type="file" multiple hidden onChange={event => { upload(event.target.files); event.target.value = ''; }} />
@@ -566,7 +588,7 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
             <div className="small muted">{place && parts.length === 1 ? usage(place.used_bytes, place.limit_bytes) : ''}</div></div>
           {!appStuck && !everywhere && switchView}
           {!appStuck && <button type="button" className={`ib${searching ? ' on' : ''}`} aria-label={searchLabel} aria-expanded={searching} onClick={() => { search(''); setSearching(!searching); }}><Search size={20} /></button>}
-          {moreRows.length > 0 && <button type="button" className="ib" aria-label={t('more')} title={t('more')} aria-haspopup="dialog" onClick={() => setMoreSheet(true)}><Ellipsis size={20} /></button>}
+          {(moreRows.length > 0 || canMkdir) && <button type="button" className="ib" aria-label={t('more')} title={t('more')} aria-haspopup="dialog" onClick={() => { files.look(); setMoreSheet(true); }}><Ellipsis size={20} /></button>}
         </div>
       ) : (
         <div className="tbar">
@@ -578,7 +600,8 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
             {older && <button type="button" className="btn ghost" aria-label={t('seeAsItWas')} title={t('seeAsItWas')} onClick={() => go({ view: 'older', path })}>
               <History size={16} aria-hidden="true" /><span className="wide">{t('seeAsItWas')}</span></button>}
             {app?.url && <a className="btn ghost" href={app.url}><ExternalLink size={16} aria-hidden="true" />{t('openIn', { app: app.name })}</a>}
-            {canMkdir && <button type="button" className="btn" onClick={() => setDialog({ kind: 'mkdir' })}><FolderPlus size={16} aria-hidden="true" />{t('newFolder')}</button>}
+            {canMkdir && <button type="button" className="btn" aria-haspopup="menu" aria-expanded={!!newMenu}
+              onClick={event => { files.look(); setNewMenu(newMenu ? null : event.currentTarget); }}><Plus size={16} aria-hidden="true" />{t('new')}<ChevronDown size={14} aria-hidden="true" /></button>}
             {canUpload && <button type="button" className="btn primary" onClick={() => picker.current?.click()}><Upload size={16} aria-hidden="true" />{t('upload')}</button>}
           </div>
         </div>
@@ -618,17 +641,36 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
           <div className="sheet" role="dialog" aria-modal="true" aria-label={folderName}>
             <div className="grab" aria-hidden="true" />
             <h2 className="h">{folderName}</h2>
+            {canMkdir && <div role="group" aria-label={t('new')}>
+              <h3 className="sheet-sec small muted" aria-hidden="true">{t('new')}</h3>
+              {newRows.map((row, index) => (
+                <button key={row.what} type="button" className="sheet-row" autoFocus={index === 0}
+                  onClick={() => { setMoreSheet(false); setDialog({ kind: 'new', what: row.what }); }}>{row.icon(20)}{row.label}</button>
+              ))}
+              {newNote && <p className="small muted sheet-note">{newNote}</p>}
+            </div>}
             {moreRows.map((row, index) => (
-              <button key={row.kind} type="button" className="sheet-row" autoFocus={index === 0}
+              <button key={row.kind} type="button" className="sheet-row" autoFocus={index === 0 && !canMkdir}
                 onClick={() => { setMoreSheet(false); addFrom(row.kind); }}>{row.icon}{row.label}</button>
             ))}
           </div>
         </div>
       )}
-      {dialog?.kind === 'mkdir' && (
-        <NameDialog title={t('newFolder')} label={t('folderName')} dots={dots} action={t('create')} onClose={() => setDialog(null)}
-          onSave={async name => { await api.mkdir(joinPath(path, name)); await load(); }} />
-      )}
+      {newMenu && <Menu anchor={newMenu} label={t('new')} onClose={() => setNewMenu(null)} items={[
+        ...newRows.map(row => ({ label: row.label, icon: row.icon(16), onSelect: () => setDialog({ kind: 'new', what: row.what }) })),
+        ...(newNote ? [{ note: newNote }] : []),
+      ]} />}
+      {dialog?.kind === 'new' && <NewDialog what={dialog.what} path={path} dots={dots} taken={(listing ?? []).map(entry => entry.name)} onClose={() => setDialog(null)}
+        onMade={async full => {
+          if (dialog.what !== 'folder') {
+            // This dialog goes first: what opens the file may ask, and then has the keyboard.
+            setDialog(null);
+            files.created(full, baseName(full), dialog.what);
+          }
+          await load();
+          setSelected(baseName(full));
+          toShow.current = baseName(full);
+        }} />}
       {actions.dialog}
       {dialog?.kind === 'delete-in-app' && app && (
         <ConfirmDialog title={t('delete')} text={t('deleteInAppConfirm', { name: dialog.entry.name, app: app.name })} action={t('delete')}
@@ -642,6 +684,23 @@ export function FolderView({ me, phone, go, toast, tick, onChanged, onConnect, f
       )}
     </main>
   );
+}
+
+const KIND_ICONS: Record<Kind, (size: number) => ReactNode> = {
+  txt: size => <FileText size={size} />, docx: size => <FileType size={size} />, xlsx: size => <FileSpreadsheet size={size} />,
+  pptx: size => <Presentation size={size} />, svg: size => <Shapes size={size} />, drawio: size => <Workflow size={size} />, dxf: size => <DraftingCompass size={size} />,
+};
+
+/** Asks for the name of a new folder or file, with a free one filled in, and makes it. */
+function NewDialog({ what, path, dots, taken, onMade, onClose }: {
+  what: 'folder' | Kind; path: string; dots: boolean; taken: string[]; onMade: (full: string) => Promise<void>; onClose: () => void;
+}) {
+  const folder = what === 'folder';
+  const label = t(folder ? 'newFolder' : `newKinds.${what}`);
+  // (As it was when the dialog opened: a list read again must not change what is being typed.)
+  const [suggested] = useState(() => freeName(label, folder ? '' : what, taken));
+  return <NameDialog title={label} label={t(folder ? 'folderName' : 'fileName')} initial={suggested} fresh dots={dots} action={t('create')} onClose={onClose}
+    onSave={async name => { await onMade((folder ? await api.mkdir(joinPath(path, name)) : await api.newDocument(path, name, what)).path); }} />;
 }
 
 /** Where Shared with me is, and its tab of what the person shares. */
@@ -695,7 +754,7 @@ export function SharedNote({ owner, viewOnly }: { owner?: string; viewOnly: bool
 function AppsUsing({ me, place }: { me: Me; place: Place }) {
   const apps = me.apps.filter(app => app.roots.includes(place.root));
   if (!apps.length) return <span className="muted">{t('noApps')}</span>;
-  return <span className="who"><span className="apps">{apps.slice(0, 6).map(app => <AppIcon key={app.id} icon={app.icon} />)}</span>
+  return <span className="who"><span className="apps">{apps.slice(0, 6).map(app => <AppIcon key={app.id} app={app} />)}</span>
     {names(apps.map(app => app.name))}</span>;
 }
 
@@ -750,12 +809,11 @@ export function LibraryView({ me, phone, go }: ViewProps) {
 
 /**
  * Apps: the apps' own files (an app's files read with the person's own key: Nextcloud's files, Immich's albums), each
- * with how it stands, then the folders the person's apps use.
+ * with how it stands. The folders apps share are the Library's.
  */
 export function AppsView({ me, phone, go }: ViewProps) {
-  const used = me.places.filter(place => me.apps.some(app => app.roots.includes(place.root)));
-  const sizes = used.some(place => typeof place.used_bytes === 'number');
   const withFiles = me.apps.filter(app => app.files).sort((a, b) => a.files!.folder.localeCompare(b.files!.folder));
+  const usesLibrary = libraryFolders(me).some(place => me.apps.some(app => app.roots.includes(place.root)));
   const top = appsRoot(me);
   const [states, setStates] = useState<Record<string, string> | null>(null);
   useEffect(() => {
@@ -766,7 +824,6 @@ export function AppsView({ me, phone, go }: ViewProps) {
     }, () => { if (live) setStates({}); });
     return () => { live = false; };
   }, [top]);
-  const openPlace = (place: Place) => go({ view: 'files', path: `/${place.root}` });
   const openApp = (app: MeApp) => go({ view: 'files', path: `${top}/${app.files!.folder}` });
   const stateLine = (app: MeApp) => {
     const note = states ? stateNote(stateOf(states[app.files!.folder]), app, me) : null;
@@ -783,7 +840,7 @@ export function AppsView({ me, phone, go }: ViewProps) {
       {phone ? (
         <ul className="prows">{withFiles.map(app => (
           <li key={app.id}><button type="button" className="prow-main" onClick={() => openApp(app)}>
-            <AppIcon icon={app.icon} size={22} />
+            <AppIcon app={app} size={22} />
             <span className="grow"><span className="nm">{app.files!.folder}</span>
               <span className="small muted">{stateLine(app)}</span></span>
             <ChevronRight size={18} className="muted" aria-hidden="true" /></button></li>
@@ -793,36 +850,9 @@ export function AppsView({ me, phone, go }: ViewProps) {
           <thead><tr><th>{t('app')}</th><th>{t('inIt')}</th><th className="act"><span className="sr">{t('actionsColumn')}</span></th></tr></thead>
           <tbody>{withFiles.map(app => (
             <tr key={app.id}>
-              <td><button type="button" className="fn" onClick={() => openApp(app)}><AppIcon icon={app.icon} /><span className="nm">{app.files!.folder}</span></button></td>
+              <td><button type="button" className="fn" onClick={() => openApp(app)}><AppIcon app={app} /><span className="nm">{app.files!.folder}</span></button></td>
               <td className="muted"><span className="statew">{stateLine(app)}{stateActions(app).length > 0 && <span className="links">{stateActions(app)}</span>}</span></td>
               <td className="r"><button type="button" className="btn ghost" onClick={() => openApp(app)}>{t('open')}</button></td>
-            </tr>
-          ))}</tbody>
-        </table>
-      )}
-    </section>
-  );
-  const folders = !used.length ? null : (
-    <section aria-labelledby="app-folders">
-      {files && <h2 className="h sec" id="app-folders">{t('appFoldersTitle')}</h2>}
-      <p className="muted small lead">{t('appsHint')}</p>
-      {phone ? (
-        <ul className="prows">{used.map(place => (
-          <li key={place.root}><button type="button" className="prow-main" onClick={() => openPlace(place)}>
-            <PlaceIcon icon={place.icon} size={22} className="fic k-folder" />
-            <span className="grow"><span className="nm">{place.name}</span>
-              <span className="small muted">{names(me.apps.filter(app => app.roots.includes(place.root)).map(app => app.name))}</span></span>
-            <ChevronRight size={18} className="muted" aria-hidden="true" /></button></li>
-        ))}</ul>
-      ) : (
-        <table className="ftable">
-          <thead><tr><th>{t('folder')}</th><th>{t('usedBy')}</th>{sizes && <th className="r">{t('size')}</th>}<th /></tr></thead>
-          <tbody>{used.map(place => (
-            <tr key={place.root}>
-              <td><button type="button" className="fn" onClick={() => openPlace(place)}><PlaceIcon icon={place.icon} className="fic k-folder" /><span className="nm">{place.name}</span></button></td>
-              <td><AppsUsing me={me} place={place} /></td>
-              {sizes && <td className="r muted num">{bytes(place.used_bytes)}</td>}
-              <td className="r"><button type="button" className="btn ghost" onClick={() => openPlace(place)}>{t('open')}</button></td>
             </tr>
           ))}</tbody>
         </table>
@@ -832,16 +862,14 @@ export function AppsView({ me, phone, go }: ViewProps) {
   return (
     <main className="dmain">
       <Title>{t('apps')}</Title>
-      {!files && !folders && <>
-        <p className="muted small lead">{t('appsHint')}</p>
-        <div className="empty"><Store size={40} aria-hidden="true" /><p className="muted">{t('appsNone')}</p></div>
-      </>}
+      {!files && <div className="empty"><Store size={40} aria-hidden="true" /><p className="muted">{t('appsNone')}</p>
+        {usesLibrary && <p className="muted">{rich('appsInLibrary', {}, text => <a className="lnk" href="/library"
+          onClick={event => { if (!plainClick(event)) return; event.preventDefault(); go({ view: 'library' }); }}>{text}</a>)}</p>}</div>}
       {files}
-      {folders}
       {!!me.apps.length && (
         <div className="applinks">
           {me.apps.filter(app => app.url).map(app => (
-            <a key={app.id} className="btn ghost" href={app.url}><AppIcon icon={app.icon} size={18} />{t('openIn', { app: app.name })}</a>
+            <a key={app.id} className="btn ghost" href={app.url}><AppIcon app={app} size={18} />{t('openIn', { app: app.name })}</a>
           ))}
         </div>
       )}

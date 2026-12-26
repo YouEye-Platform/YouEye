@@ -15,7 +15,8 @@
  *   the page's edges and centre, to other widgets' edges and centres, and to a 16 px gap beside another widget,
  *   with a line for what it snapped to (Alt or Option places freely). A widget held at the screen's side for
  *   0.6 s goes to the page beyond (a new one past the last). Arrows move a focused widget 10 px, Shift and arrows
- *   resize it (Escape, handled by the Edit home toolbar, closes a gallery and then leaves). On a touch screen, holding a widget for 0.45 s starts edit mode with it picked up.
+ *   resize it. The server's name keeps its shape: its corners make it bigger or smaller, Shift and arrows by 10 px,
+ *   and near the size it usually has it takes just that (Escape, handled by the Edit home toolbar, closes a gallery and then leaves). On a touch screen, holding a widget for 0.45 s starts edit mode with it picked up.
  *
  * Every widget lives in one layer over the pages' track (its page's offset added to its place), so carrying one
  * to another page never mounts it again.
@@ -39,7 +40,9 @@ import {
   wheelStart,
   wheelStep,
 } from "@/lib/hooks/home-pages.mjs";
-import { nudge, snapMove, snapResize, type GuideBox, type Guides, type ResizeSide } from "@/lib/hooks/widget-guides.mjs";
+import { shownBox } from "./widget-auto-size";
+import { MAX_TITLE_SCALE, MIN_TITLE_SCALE, TITLE_ROOM, TITLE_WINDOW_MARGIN, largestTitleScale, titleScale } from "@/components/widgets/title-size";
+import { nudge, resizeInProportion, snapMove, snapResize, type GuideBox, type Guides, type ResizeCorner, type ResizeSide } from "@/lib/hooks/widget-guides.mjs";
 import type { WidgetData } from "./widget-grid";
 
 /** Never smaller than this while resizing (px). */
@@ -67,7 +70,7 @@ export interface DesktopHomeProps {
   editing: boolean;
   onEditingChange: (editing: boolean) => void;
   /** A widget moved, resized or carried to another page (percentages of the page). */
-  onBoxChange: (id: string, box: Partial<Box> & { page?: number }) => void;
+  onBoxChange: (id: string, box: Partial<Box> & { page?: number; titleScale?: number }) => void;
   /** Every widget at once, from the latest ones (empty pages closed up). */
   onWidgetsReplace: (update: (widgets: WidgetData[]) => WidgetData[]) => void;
   onPositionChange: (id: string, x: number, y: number) => void;
@@ -80,6 +83,8 @@ export interface DesktopHomeProps {
   onPageChange: (page: number) => void;
   /** A widget's declared min and max size (percentages of the page). */
   sizeLimits: (widget: WidgetData) => { min?: Size; max?: Size };
+  /** What a widget is called. */
+  nameOf: (widget: WidgetData) => string;
   /** Whose home this is (the page in view is remembered per account). */
   account: string;
   /** How far a panel open at the left (a gallery) reaches into the home, in px: the left arrow and the
@@ -94,6 +99,8 @@ interface Act {
   x: number;
   y: number;
   from: GuideBox;
+  /** A title's size when it was picked up (a factor of its usual one). */
+  scale: number;
   lift: Animation | null;
 }
 
@@ -119,12 +126,11 @@ function scrollsSideways(el: Element | null, root: Element | null) {
 const typingTarget = (el: Element | null) =>
   !!el?.closest?.("input, textarea, select, [contenteditable=''], [contenteditable='true'], [role='dialog'], [role='menu'], [role='listbox']");
 
-const pxBox = (w: Box, a: Size): GuideBox => ({
-  x: (w.positionX / 100) * a.width,
-  y: (w.positionY / 100) * a.height,
-  w: (w.width / 100) * a.width,
-  h: (w.height / 100) * a.height,
-});
+/** Where a widget stands on the page (px), as it is shown. */
+const pxBox = (w: WidgetData, a: Size): GuideBox => {
+  const { positionX, positionY, width, height } = shownBox(w, titleScale(w.settings) !== 1);
+  return { x: (positionX / 100) * a.width, y: (positionY / 100) * a.height, w: (width / 100) * a.width, h: (height / 100) * a.height };
+};
 const percentBox = (b: GuideBox, a: Size): Box => ({
   positionX: (b.x / a.width) * 100,
   positionY: (b.y / a.height) * 100,
@@ -156,6 +162,7 @@ export function DesktopHome({
   onAddWidget,
   onPageChange,
   sizeLimits,
+  nameOf,
   account,
   leftReach = 0,
 }: DesktopHomeProps) {
@@ -178,7 +185,10 @@ export function DesktopHome({
   const [announce, setAnnounce] = useState("");
   const [position, setPosition] = useState("");
   /** The widget being moved or resized, what it snapped to, and its size while resizing. */
-  const [held, setHeld] = useState<{ id: string; guides: Guides; page: number; sizeTag: string | null } | null>(null);
+  const [held, setHeld] = useState<{ id: string; guides: Guides; page: number; resizing: boolean; sizeTag: string | null } | null>(null);
+  /** Each title's usual size (px), as it last said. */
+  const usualSizes = useRef(new Map<string, Size>());
+  const rememberUsual = useCallback((id: string, usual: Size) => { usualSizes.current.set(id, usual); }, []);
 
   const count = Math.max(pageCount(widgets), shownPages);
   // A page is the whole home, as before pages, so a layout saved then stays where it was; the side
@@ -380,15 +390,45 @@ export function DesktopHome({
   }, []);
 
   // ── Moving and resizing (edit mode) ──────────────────────────────────────────────────────────────
+  /** The title `w` resized by a corner from `from`, the pointer moved by `dx`, `dy`; saved with its size in one go. */
+  const resizeTitle = useCallback((w: WidgetData, from: { box: GuideBox; scale: number }, side: ResizeCorner, dx: number, dy: number, others: GuideBox[], free: boolean) => {
+    const { area: a } = live.current;
+    const usual = usualSizes.current.get(w.id);
+    if (!usual) return null;
+    const next = resizeInProportion({
+      start: from.box, side, dx, dy, scale: from.scale, size: { w: usual.width, h: usual.height }, room: TITLE_ROOM, area: a, others, free,
+      min: MIN_TITLE_SCALE, max: largestTitleScale(usual, window.innerWidth - TITLE_WINDOW_MARGIN, a.height),
+    });
+    live.current.onBoxChange(w.id, { ...percentBox(next.box, a), titleScale: next.scale });
+    return next;
+  }, []);
+  /** The size a title has now: what was saved, as far as this window has room for it. */
+  const shownScale = useCallback((w: WidgetData) => {
+    const usual = usualSizes.current.get(w.id);
+    const most = usual ? largestTitleScale(usual, window.innerWidth - TITLE_WINDOW_MARGIN, live.current.area.height) : MAX_TITLE_SCALE;
+    return Math.min(titleScale(w.settings), most);
+  }, []);
+
   const nudgeWidget = useCallback((id: string, key: string, resize: boolean) => {
     const { widgets: all, area: a } = live.current;
     const w = all.find((x) => x.id === id);
     if (!w || a.width <= 0) return;
     const meta = getWidgetMeta(w.widgetType);
-    if (resize && meta?.fixedSize) return;
+    if (resize && meta?.resize === "scale") {
+      const usual = usualSizes.current.get(id);
+      if (!usual) return;
+      const step = key === "ArrowRight" || key === "ArrowDown" ? 10 : -10;
+      const from = { box: pxBox(w, a), scale: shownScale(w) };
+      // Along the diagonal, so it gets just that much wider or narrower; past its usual size it stops there first.
+      const crosses = (from.scale - 1) * (from.scale + step / usual.width - 1) < -1e-9;
+      const dx = crosses || Math.abs(from.scale + step / usual.width - 1) * usual.width < 1 ? (1 - from.scale) * usual.width : step;
+      const next = resizeTitle(w, from, "se", dx, (dx * usual.height) / usual.width, [], true);
+      if (next?.usual) setAnnounce(t("usualSize"));
+      return;
+    }
     const next = nudge({ box: pxBox(w, a), key, resize, area: a, ...limitsPx(live.current.sizeLimits(w), a), widthOnly: !!meta?.autoFit });
     live.current.onBoxChange(id, percentBox(next, a));
-  }, []);
+  }, [resizeTitle, shownScale, t]);
 
   const edgeTimer = useRef<{ side: -1 | 1; timer: ReturnType<typeof setTimeout> } | null>(null);
   const clearEdge = useCallback(() => { if (edgeTimer.current) { clearTimeout(edgeTimer.current.timer); edgeTimer.current = null; } }, []);
@@ -403,10 +443,10 @@ export function DesktopHome({
     finishTurn();
     swipe.current = null;
     const lift = side ? null : animate(bodyOf(rootRef.current, id), [{ transform: "none" }, { transform: "scale(1.03)" }], "lift", { fill: "forwards" });
-    act.current = { pointer, id, side, x, y, from: pxBox(w, a), lift };
-    setHeld({ id, guides: { x: null, y: null }, page: pageOf(w), sizeTag: null });
+    act.current = { pointer, id, side, x, y, from: pxBox(w, a), scale: shownScale(w), lift };
+    setHeld({ id, guides: { x: null, y: null }, page: pageOf(w), resizing: side !== null, sizeTag: null });
     getSelection()?.removeAllRanges();
-  }, [finishTurn]);
+  }, [finishTurn, shownScale]);
 
   /** A widget carried to the page beyond `side`: put down there, at the side it came in from. */
   const carry = useCallback((side: -1 | 1) => {
@@ -461,10 +501,16 @@ export function DesktopHome({
       return;
     }
     const meta = getWidgetMeta(w.widgetType);
+    if (meta?.resize === "scale") {
+      if (a.side.length !== 2) return;
+      const next = resizeTitle(w, { box: a.from, scale: a.scale }, a.side as ResizeCorner, dx, dy, others, free);
+      if (next) setHeld((h) => (h ? { ...h, guides: next.guides, sizeTag: next.usual ? t("usualSize") : `${Math.round(next.box.w)} × ${Math.round(next.box.h)}` } : h));
+      return;
+    }
     const { box, guides } = snapResize({ start: a.from, side: a.side, dx, dy, area: size, others, free, ...limitsPx(live.current.sizeLimits(w), size), widthOnly: !!meta?.autoFit });
     live.current.onBoxChange(w.id, percentBox(box, size));
     setHeld((h) => (h ? { ...h, guides, sizeTag: `${Math.round(box.w)} × ${Math.round(box.h)}` } : h));
-  }, [watchEdge]);
+  }, [watchEdge, resizeTitle, t]);
 
   const endAct = useCallback(() => {
     const a = act.current;
@@ -651,7 +697,7 @@ export function DesktopHome({
         onScroll={(e) => { e.currentTarget.scrollLeft = 0; e.currentTarget.scrollTop = 0; }}
         role="region"
         aria-label={t("pages")}
-        className={`absolute inset-0 z-10 overflow-hidden [-webkit-touch-callout:none] ${held ? "select-none" : ""} ${held && !held.sizeTag ? "cursor-grabbing" : ""}`}
+        className={`absolute inset-0 z-10 overflow-hidden [-webkit-touch-callout:none] ${held ? "select-none" : ""} ${held && !held.resizing ? "cursor-grabbing" : ""}`}
         style={{ touchAction: "pan-y pinch-zoom" }}
       >
         <div ref={trackRef} className="absolute inset-0 will-change-transform">
@@ -694,11 +740,14 @@ export function DesktopHome({
               <WidgetContainer
                 key={widget.id}
                 widget={widget}
+                name={nameOf(widget)}
                 isEditMode={editing}
                 containerSize={area}
                 offset={{ x: p * W, y: 0 }}
                 inert={p !== page}
                 active={held?.id === widget.id}
+                resizing={held?.id === widget.id && held.resizing}
+                onUsualSize={rememberUsual}
                 sizeTag={held?.id === widget.id ? held.sizeTag : null}
                 onEditPointerDown={onEditPointerDown}
                 onPositionChange={onPositionChange}

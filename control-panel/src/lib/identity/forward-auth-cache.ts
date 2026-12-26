@@ -110,11 +110,12 @@ export function forwardAuthCaches(): ForwardAuthCaches {
   return holder[key] ??= createForwardAuthCaches();
 }
 
-/** Drop the cached "pending" denials (an app acknowledged since); every other decision stays. */
+/** Drop the cached "pending" denials and "public access not applied yet" (an app acknowledged since); the rest stays. */
 export function dropPendingForwardAuthDecisions(): void {
   holder[key]?.decisions.dropWhere(value =>
     (value as { kind?: string; pending?: boolean } | undefined)?.kind === 'deny'
     && (value as { pending?: boolean }).pending === true);
+  holder[key]?.publicApplied.dropWhere(value => value === false);
 }
 
 /** Drop every cached route, policy and decision in this process. */

@@ -18,6 +18,9 @@ export interface MessageContract {
   save?: Array<{ match: Pattern; field: string }>;
   /** What Drive answers when the file is written. */
   saved?: unknown;
+  /** The app's message that it has changes it has not handed over yet, and the one that it has none any more. */
+  changed?: Pattern;
+  clean?: Pattern;
   /** The app's message that the person closed it. */
   close?: Pattern;
   /** Messages are JSON text (the usual), or plain objects. */
@@ -35,6 +38,8 @@ export interface ExchangeIO {
   /** Says that the file is still open here (after a sleep Drive may have closed it); false: it can't be any more. */
   revive(): Promise<boolean>;
   close(): void;
+  /** The app is there. */
+  ready?(): void;
   /** How saving stands, and why it failed. */
   state(state: SaveState, error?: unknown): void;
   /** The file could not be read. */
@@ -107,6 +112,9 @@ export class Exchange {
   private written: Uint8Array<ArrayBuffer> = new Uint8Array();
   private version = '';
   private waiting: Uint8Array<ArrayBuffer> | null = null;
+  /** The app said that it has changes, and has not handed them over since. */
+  private withApp = false;
+  private handed: Array<() => void> = [];
   private writing: Promise<void> | null = null;
   private wroteAt = -Infinity;
   /** Writes without an answer: one of them may have landed. */
@@ -115,13 +123,20 @@ export class Exchange {
   private revived = false;
   private timer: unknown = null;
   private stopped = false;
+  /** Why nothing is written any more, when the page said so (halt). */
+  private halted: unknown = null;
   private flushing = false;
   private over = false;
 
   constructor(private contract: MessageContract, private open: { name: string; type: string; write: boolean; mime: string }, private io: ExchangeIO) {}
 
-  /** Whether something the app saved is not written yet. */
+  /** Whether something is not written yet: what the app saved, or changes it says it still has. */
   get unsaved(): boolean {
+    return this.withApp || this.unwritten;
+  }
+
+  /** Whether something the app saved is not written yet. */
+  get unwritten(): boolean {
     return this.waiting !== null || this.writing !== null;
   }
 
@@ -153,22 +168,40 @@ export class Exchange {
     if (!message || typeof message !== 'object' || Array.isArray(message)) return;
     const said = message as Record<string, unknown>;
     if (matches(said, this.contract.ready)) {
+      this.io.ready?.();
       try {
         await this.start();
       } catch (error) {
         if (!this.over) this.io.failed(error);
         return;
       }
-      if (!this.over) this.send(this.filled());
+      if (this.over) return;
+      // (What it had and did not hand over is gone from it now.)
+      this.inHand();
+      this.send(this.filled());
       return;
     }
-    const save = this.contract.save?.find(entry => matches(said, entry.match));
-    if (save && this.open.write && this.version) {
-      const content = Object.hasOwn(said, save.field) ? savedContent(said[save.field]) : null;
-      if (content) this.save(content);
+    if (this.open.write && this.version) {
+      if (matches(said, this.contract.changed)) {
+        this.withApp = true;
+        if (!this.unwritten) this.io.state('clean'); // ("Saved" is no longer so)
+      }
+      if (matches(said, this.contract.clean)) this.inHand();
+      const save = this.contract.save?.find(entry => matches(said, entry.match));
+      const content = save && Object.hasOwn(said, save.field) ? savedContent(said[save.field]) : null;
+      if (content) {
+        this.save(content);
+        this.inHand();
+      }
     }
     // (One message may save and close.)
     if (matches(said, this.contract.close)) this.io.close();
+  }
+
+  /** The app has nothing any more that it did not hand over. */
+  private inHand() {
+    this.withApp = false;
+    for (const done of this.handed.splice(0)) done();
   }
 
   private filled(): unknown {
@@ -189,10 +222,20 @@ export class Exchange {
     this.content = content;
     this.waiting = content;
     // (Stopped: kept for the person's own copy.)
+    if (this.halted) this.io.state('failed', this.halted);
     if (this.stopped || this.flushing || this.writing || this.timer !== null) return;
     const wait = this.wroteAt + WRITE_EVERY_MS - this.io.now();
     if (wait <= 0) void this.write();
     else this.timer = this.io.later(() => { this.timer = null; void this.write(); }, wait);
+  }
+
+  /** Like flush, and first waits for the changes the app says it has, for as long as it takes. */
+  async finish(): Promise<void> {
+    await this.flush();
+    while (this.withApp && !this.stopped && !this.over) {
+      await new Promise<void>(done => { this.handed.push(done); });
+      await this.flush();
+    }
   }
 
   /** Writes what waits now. Resolves when it is written, or can't be. */
@@ -212,14 +255,23 @@ export class Exchange {
   }
 
   /**
-   * The page is going now: the newest content is sent without waiting for anything. With a write whose end is not
-   * known the file's version isn't either, so none is asked for: Drive keeps what it replaces in the trash unless this
-   * page saved it.
+   * The page is going now: the newest content the app handed over is sent without waiting for anything. With a write
+   * whose end is not known the file's version isn't either, so none is asked for: Drive keeps what it replaces in the
+   * trash unless this page saved it.
    */
   lastBreath(): void {
-    if (!this.unsaved || this.stopped || !this.version) return;
+    if (!this.unwritten || this.stopped || !this.version) return;
     this.unwait();
     void this.io.write(this.content, this.writing || this.unanswered.length ? '' : this.version, true).catch(() => {});
+  }
+
+  /** The file is no longer open here: nothing more is written, and what the app saves is kept for the person's own copy. */
+  halt(error: unknown) {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.halted = error;
+    this.unwait();
+    if (this.unwritten) this.io.state('failed', error);
   }
 
   /** The view is gone: nothing more is taken or sent. */
@@ -292,7 +344,7 @@ export class Exchange {
           // Someone else's version is there now: it is not written over.
           this.stopped = true;
           this.io.state('changed', error);
-        } else if (status === 0 || status === 429 || status >= 500 && status !== 507) {
+        } else if (status === 0 || status === 401 || status === 429 || status >= 500 && status !== 507) {
           this.io.state('retrying', error);
         } else {
           this.stopped = true;
@@ -301,7 +353,7 @@ export class Exchange {
         return;
       }
     }
-    this.io.state('saved');
+    this.io.state(this.withApp ? 'clean' : 'saved');
     if (!this.waiting && !this.over && this.contract.saved !== undefined) this.send(this.contract.saved);
   }
 }

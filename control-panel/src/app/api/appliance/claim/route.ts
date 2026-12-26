@@ -16,6 +16,7 @@ import {
 } from '@/lib/identity/store';
 import { validateIdentityPassword } from '@/lib/identity/password-policy';
 import { validateIdentityUsername } from '@/lib/identity/username-policy';
+import { spineClient } from '@/lib/spine/client';
 
 const CLAIM_CSRF_COOKIE = 'ye-claim-csrf';
 
@@ -148,6 +149,10 @@ export async function POST(request: NextRequest) {
         signInNotCounted(attempt);
         return NextResponse.json({ error: 'The owner account could not be claimed. Reload to see the current state.' }, { status: 409 });
       }
+      // The box's own screen helps until setup is finished: it needs the value itself, not its absence.
+      await spineClient.patchConfig({ setup_completed: false }).catch((error) => {
+        console.error('[appliance-claim] The box screen may not show that setup is unfinished:', error instanceof Error ? error.message : 'unknown error');
+      });
       // The owner is a person apps that serve AI models may let in (Only me is the owner).
       void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
     } else {

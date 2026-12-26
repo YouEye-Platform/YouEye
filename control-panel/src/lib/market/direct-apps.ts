@@ -141,6 +141,8 @@ export async function fetchDirectMarketAppUpdate(sourceId: string): Promise<{ en
 export function directMarketAppToMarketApp(entry: DirectMarketApp): MarketApp {
   return {
     ...manifestToMarketApp(entry.manifest),
+    // Nobody checked its picture for dark mode.
+    iconDarkUrl: 'tile',
     catalogKey: `${entry.sourceId}:app:${entry.manifest.metadata.id}`,
     sourceId: entry.sourceId,
     sourceName: 'Added',

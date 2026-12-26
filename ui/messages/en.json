@@ -1,5 +1,7 @@
 {
   "walkthrough": {
+    "open": "Show me around",
+    "hide": "Hide this",
     "welcome": "Welcome, {name}",
     "intro": "A quick look at where things are, in {count} stops.",
     "introPending": "A quick look at where things are.",
@@ -10,7 +12,7 @@
     "next": "Next",
     "done": "Done",
     "progress": "Stop {n} of {count}",
-    "note": "Want it later? Your picture, then Show me around.",
+    "note": "Want it later? It is in Settings, Profile.",
     "ok": "OK",
     "drawerTitle": "Your apps",
     "appsTitle": "Your apps",
@@ -36,9 +38,9 @@
     "bellText": "The bell shows news from your apps.",
     "youTitle": "You",
     "pictureTitle": "You",
-    "pictureText": "Show me around is under your picture.",
-    "accountText": "The bell shows news from your apps. Show me around is under your picture.",
-    "youText": "Notifications, Settings and your account. Show me around is in here too."
+    "pictureText": "Your account. To see this again: Settings, Profile.",
+    "accountText": "The bell shows news from your apps. To see this again: Settings, Profile.",
+    "youText": "Notifications, Settings and your account. To see this again: Settings, Profile."
   },
   "common": {
     "save": "Save",
@@ -92,9 +94,6 @@
   },
   "widgets": {
     "searchPlaceholder": "Search the web...",
-    "serverName": "Server Name",
-    "clock": "Clock",
-    "greeting": "Greeting",
     "search": "Search",
     "timeline": "Timeline Preview",
     "app": "App",
@@ -105,6 +104,75 @@
       "usedOf": "{used} of {limit} used",
       "used": "{used} used",
       "off": "Drive isn't available on this server yet."
+    },
+    "appWidget": "App widget",
+    "catalog": {
+      "server-name": {
+        "name": "Server name",
+        "description": "Your server's name, in its own lettering."
+      },
+      "greeting": {
+        "name": "Greeting",
+        "description": "A greeting for the time of day, with your name.",
+        "settings": {
+          "displayName": {
+            "label": "Display name",
+            "description": "The name in the greeting. Leave it empty for the first name in your profile."
+          }
+        }
+      },
+      "clock": {
+        "name": "Clock",
+        "description": "The time and the date.",
+        "settings": {
+          "showSeconds": {
+            "label": "Show seconds"
+          },
+          "format24h": {
+            "label": "24-hour format"
+          }
+        }
+      },
+      "bookmarks": {
+        "name": "Bookmarks",
+        "description": "Links to the pages you open often, sorted as you like.",
+        "settings": {
+          "showLabels": {
+            "label": "Show labels",
+            "description": "The title of each bookmark, above its address."
+          }
+        }
+      },
+      "drive": {
+        "name": "Drive",
+        "description": "Your Home in Drive and the space it uses. Opens Drive."
+      }
+    },
+    "clockCategories": {
+      "classic": "Classic",
+      "minimal": "Minimal",
+      "decorative": "Decorative",
+      "animated": "Animated",
+      "fun": "Fun"
+    },
+    "clockThemes": {
+      "gradient": "Default",
+      "elegant": "Elegant",
+      "luxury": "Luxury",
+      "monochrome": "Monochrome",
+      "clean": "Clean",
+      "brutalist": "Brutalist",
+      "handwritten": "Handwritten",
+      "calligraphy": "Calligraphy",
+      "vaporwave": "Vaporwave",
+      "sunset": "Sunset",
+      "cyberpunk": "Cyberpunk",
+      "neon-pulse": "Neon pulse",
+      "shimmer": "Shimmer",
+      "terminal": "Terminal",
+      "playful": "Playful",
+      "retro": "Retro",
+      "dreamy": "Dreamy"
     }
   },
   "settings": {
@@ -463,14 +531,17 @@
     "pageOf": "Page {n} of {total}",
     "pageShort": "{n} of {total}",
     "addWidgetHere": "Add a widget",
-    "widgetKeys": "{name}. Arrows move it, Shift and arrows resize it."
+    "widgetKeys": "{name}. Arrows move it, Shift and arrows resize it.",
+    "usualSize": "Usual size"
   },
   "widgetSettings": {
-    "title": "Settings",
+    "titleNamed": "{name} settings",
     "background": "Background",
-    "default": "Default",
-    "transparent": "Glass",
-    "custom": "Custom"
+    "none": "None",
+    "card": "Card",
+    "color": "Colour",
+    "pickColor": "Background colour",
+    "close": "Close"
   },
   "permissions": {
     "title": "App Permissions",
@@ -1010,6 +1081,8 @@
       "waiting": "Asking the Weather app…",
       "getWeather": "Get Weather",
       "updateWeather": "Open the Market",
+      "askToAdd": "Ask your admin to add the Weather app.",
+      "askToUpdate": "Ask your admin to update the Weather app.",
       "openWeather": "Open Weather"
     },
     "weatherKinds": {
@@ -1058,7 +1131,7 @@
     "youeye": "YouEye",
     "noMatch": "No widget matches “{query}”.",
     "none": "No widgets here yet.",
-    "hint": "Each widget is drawn in proportion to its size on your home. Click to add it, or drag it where you want it.",
+    "hint": "Click a widget to add it, or drag it where you want it.",
     "added": "{name} added to your home.",
     "addNamed": "Add {name}",
     "add": "Add",

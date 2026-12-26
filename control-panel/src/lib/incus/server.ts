@@ -14,7 +14,7 @@ import type { Duplex } from 'stream';
 import { createIncusTransport, type IncusRequestOptions } from './http-transport';
 import { connectWebSocket, type WebSocketStream } from './websocket';
 import { stopConnectionDhcpClients } from './app-network-caddy-nic';
-import { announceIncusChange, networkChangedBy } from './network-changes';
+import { aclChangedBy, announceIncusChange, networkChangedBy } from './network-changes';
 
 // ─── Incus transport ────────────────────────────────────────
 // Default: Unix socket (forwarded into this container by the incus-socket proxy
@@ -380,7 +380,8 @@ export async function incusRequest<T = unknown>(
 ): Promise<IncusResponse<T>> {
   const changed = instanceChangedBy(method, path, body);
   const network = networkChangedBy(method, path, body);
-  if (changed === undefined && network === undefined) return transport.request<IncusResponse<T>>(method, path, body, options);
+  const acl = aclChangedBy(method, path, body);
+  if (changed === undefined && network === undefined && acl === undefined) return transport.request<IncusResponse<T>>(method, path, body, options);
   // Forget the exec PATH before and after: an exec that read the old instance meanwhile must not keep it.
   if (changed !== undefined) forgetExecPath(changed ?? undefined);
   try {
@@ -390,6 +391,7 @@ export async function incusRequest<T = unknown>(
     // Kept network reads and the sign-in peer roles read again (network-changes.ts), also after a refused change.
     announceIncusChange({
       ...(network !== undefined ? { network } : {}),
+      ...(acl !== undefined ? { acl } : {}),
       ...(changed !== undefined ? { instance: changed } : {}),
     });
   }

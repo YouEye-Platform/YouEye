@@ -22,7 +22,7 @@ const source = `
         {innerWidth <= 640 && <PhoneHome isAdmin widgets={defaults} initialLayout={null} renderWidgetGallery={() => null}
           onOpenWallpaper={() => {}} onOpenSettings={() => {}} />}
       </main>
-      <Walkthrough name="Sam" isAdmin unseen={false} />
+      <Walkthrough name="Sam" isAdmin unseen={false} unfinished={false} />
     </>;
   }
 `;

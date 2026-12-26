@@ -4,7 +4,8 @@
  * connections. The wait covers that window only: Pi-hole not started yet since the boot (Incus's
  * `volatile.last_state.power` still RUNNING on a stopped container, lib/incus/stopped-answer.ts), or
  * started moments ago and not answering yet. A Pi-hole stopped while the box runs, or running for minutes without
- * answering (asked again for a few seconds), fails the install and names it: waiting would not help.
+ * answering, is asked again for a few seconds (its container restarts, a busy moment), then fails the install and
+ * names it: waiting longer would not help.
  */
 import { PIHOLE_MANIFEST } from '@/lib/apps/manifest';
 import { stoppedAnswer, type StoppedCheckInstance } from '@/lib/incus/stopped-answer';
@@ -15,6 +16,8 @@ export const PIHOLE_READY_WAIT_MS = 90_000;
 export const PIHOLE_START_GRACE_MS = 120_000;
 /** A Pi-hole past its start that does not answer is asked again for this long (a busy moment) before the install fails. */
 export const PIHOLE_UNANSWERED_RETRY_MS = 15_000;
+/** A restart shows Pi-hole's container as stopped for about a second: still stopped after this long, it was stopped. */
+export const PIHOLE_STOPPED_RETRY_MS = 5_000;
 const RETRY_MS = 2_000;
 const PROBE_TIMEOUT_MS = 3_000;
 
@@ -31,7 +34,7 @@ export const PIHOLE_STOPPED_MESSAGE = 'The network shield (Pi-hole) is stopped, 
 export const PIHOLE_NOT_ANSWERING_MESSAGE = 'The network shield (Pi-hole) does not answer, and an install needs it. '
   + 'Restart it in Settings → System → Services, then try again.';
 
-/** Pi-hole was stopped while the box ran (not the start after a boot): nothing to wait for. */
+/** Pi-hole was stopped while the box ran (not the start after a boot, not a restart): nothing to wait for. */
 export class PiholeStoppedError extends Error {
   constructor() {
     super(PIHOLE_STOPPED_MESSAGE);
@@ -39,10 +42,13 @@ export class PiholeStoppedError extends Error {
   }
 }
 
-/** Pi-hole has been running for a while and its web does not answer: nothing to wait for. */
+/**
+ * Pi-hole has been running for a while and its web does not answer: nothing to wait for. Also what a question to its
+ * API ends with when its connection stays lost (pihole-api.ts, which leaves the install out of the words).
+ */
 export class PiholeNotAnsweringError extends Error {
-  constructor(readonly cause?: unknown) {
-    super(PIHOLE_NOT_ANSWERING_MESSAGE);
+  constructor(readonly cause?: unknown, message = PIHOLE_NOT_ANSWERING_MESSAGE) {
+    super(message);
     this.name = 'PiholeNotAnsweringError';
   }
 }
@@ -93,15 +99,16 @@ function runningFor(instance: PiholeInstance, now: number): number | null {
 
 /**
  * Wait until Pi-hole's web answers, while the box is starting it: up to `waitMs`, then `BoxStartingError`. A Pi-hole
- * stopped while the box ran throws `PiholeStoppedError` at once; one running past `PIHOLE_START_GRACE_MS` that does
+ * stopped while the box ran throws `PiholeStoppedError` once it stayed so for `PIHOLE_STOPPED_RETRY_MS`; one running past `PIHOLE_START_GRACE_MS` that does
  * not answer for `PIHOLE_UNANSWERED_RETRY_MS`, `PiholeNotAnsweringError`. `onWaiting` is called once, when the wait
- * begins (the app queue says why the install waits).
+ * begins (the app queue says why the install waits), not for a stopped one.
  */
 export async function waitForPiholeWeb(io: PiholeReadyIO = defaultIO, waitMs = PIHOLE_READY_WAIT_MS,
   onWaiting?: () => void): Promise<void> {
   const deadline = io.now() + waitMs;
   let waited = false;
   let unansweredSince: number | null = null;
+  let stoppedSince: number | null = null;
   for (;;) {
     let last: unknown;
     let instance: PiholeInstance | null = null;
@@ -111,7 +118,13 @@ export async function waitForPiholeWeb(io: PiholeReadyIO = defaultIO, waitMs = P
       last = error;
     }
     const stopped = instance ? stoppedAnswer(instance) : null;
-    if (stopped === 'stopped') throw new PiholeStoppedError();
+    if (stopped === 'stopped') {
+      stoppedSince ??= io.now();
+      if (io.now() - stoppedSince >= PIHOLE_STOPPED_RETRY_MS) throw new PiholeStoppedError();
+      await io.sleep(1_000);
+      continue;
+    }
+    stoppedSince = null;
     if (stopped === 'not-started') {
       last = new Error('Pi-hole is not started yet');
     } else if (instance || last === undefined) {

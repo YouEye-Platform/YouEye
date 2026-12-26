@@ -257,6 +257,10 @@ export async function GET(request: NextRequest) {
       filteredMarket.map((meta) => fetchManifest(meta.appId))
     );
 
+    // How each picture looks in dark mode (their markets' word for it; a light tile while nothing says so).
+    const { darkIconAddress, iconsOfInstalled } = await import('@/lib/market/app-icons-sync');
+    const icons = await iconsOfInstalled(filteredMarket).catch(() => new Map<string, never>());
+
     const marketApps = filteredMarket.map((meta, i) => {
       const dbEntry = dbAppsMap.get(meta.appId);
       const catV = dbEntry?.catalogVersion;
@@ -280,7 +284,9 @@ export async function GET(request: NextRequest) {
         description: manifest?.metadata.description || 'Market app',
         icon: manifest?.metadata.icon || 'Package',
         iconUrl: manifest?.metadata.iconUrl || undefined,
+        iconDark: darkIconAddress(icons.get(meta.appId)),
         category: 'user' as const,
+        marketCategory: manifest?.metadata.category,
         type: 'docker-lxd',
         containers,
         version: dbEntry?.installedVersion ?? undefined,

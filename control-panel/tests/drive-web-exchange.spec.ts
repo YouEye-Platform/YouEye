@@ -383,3 +383,139 @@ test('the person\'s own copy has what they did after saving stopped', async () =
   assert.equal(text(b.exchange.latest), 'mine, later');
   assert.equal(b.seen.writes.length, 1);
 });
+
+/** An editor that hands its file over a while after a change, and says so. */
+const telling: MessageContract = { ...contract, changed: { event: 'dirty' }, clean: { event: 'pristine' } };
+/** Going back as the page does it: ten seconds for what is not written yet, then the question. */
+async function goBack(b: ReturnType<typeof box>) {
+  const went = { closed: false, asked: false };
+  if (!b.exchange.unsaved) return { went: Object.assign(went, { closed: true }), late: async () => {} };
+  let slow = false;
+  const done = b.exchange.finish().then(() => { if (!slow) went[b.exchange.unsaved ? 'asked' : 'closed'] = true; });
+  await b.settle();
+  return { went, late: async () => { slow = true; if (!went.closed) went.asked = b.exchange.unsaved; await Promise.race([done, b.settle()]); } };
+}
+
+test('changes the app says it has are waited for on the way back, and written before it closes', async () => {
+  const b = box({ contract: telling });
+  await b.say({ event: 'init' });
+  assert.equal(b.exchange.unsaved, false);
+  await b.say({ event: 'dirty' });
+  assert.equal(b.exchange.unsaved, true);
+  const { went } = await goBack(b);
+  await b.pass(2000);
+  assert.deepEqual(went, { closed: false, asked: false });
+  await b.say({ event: 'save', xml: '<b/>' });
+  assert.equal(text(b.file.content), '<b/>');
+  assert.deepEqual(went, { closed: true, asked: false });
+  // Also right after another write, whose five seconds are not waited for.
+  await b.say({ event: 'dirty' });
+  const again = await goBack(b);
+  await b.say({ event: 'autosave', xml: '<c/>' });
+  assert.equal(text(b.file.content), '<c/>');
+  assert.equal(again.went.closed, true);
+});
+
+test('an app that says it has changes and never hands them over: the question comes, and nothing is written', async () => {
+  const b = box({ contract: telling });
+  await b.say({ event: 'init' });
+  await b.say({ event: 'dirty' });
+  const { went, late } = await goBack(b);
+  await b.pass(10_000);
+  await late();
+  assert.deepEqual(went, { closed: false, asked: true });
+  assert.deepEqual([b.seen.writes, b.exchange.unwritten], [[], false]);
+  // The page that goes sends only what the app handed over: nothing.
+  b.exchange.lastBreath();
+  assert.deepEqual(b.seen.writes, []);
+  // The person stayed: what comes later is written all the same.
+  await b.say({ event: 'save', xml: '<b/>' });
+  assert.equal(text(b.file.content), '<b/>');
+  assert.equal(b.exchange.unsaved, false);
+});
+
+test('an app that takes its changes back is left at once', async () => {
+  const b = box({ contract: telling });
+  await b.say({ event: 'init' });
+  await b.say({ event: 'dirty' });
+  const { went } = await goBack(b);
+  await b.say({ event: 'pristine' });
+  assert.deepEqual(went, { closed: true, asked: false });
+  await b.say({ event: 'dirty' });
+  await b.say({ event: 'pristine' });
+  assert.equal((await goBack(b)).went.closed, true);
+  // Ready again, it has the file as it was saved: what it did not hand over is gone from it.
+  await b.say({ event: 'dirty' });
+  await b.say({ event: 'init' });
+  assert.equal(b.exchange.unsaved, false);
+});
+
+test('changes after a save count until they are handed over too, and "saved" is not said of them', async () => {
+  const b = box({ contract: telling });
+  await b.say({ event: 'init' });
+  const free = b.hold();
+  await b.say({ event: 'save', xml: '1' });
+  await b.say({ event: 'dirty' });
+  free();
+  await b.settle();
+  assert.equal(text(b.file.content), '1');
+  assert.equal(b.exchange.unsaved, true);
+  assert.deepEqual(b.seen.states, ['saving', 'clean']);
+  // "clean" is the app's word on what it has, not on a write under way.
+  await b.pass(WRITE_EVERY_MS);
+  const slow = b.hold();
+  await b.say({ event: 'save', xml: '2' });
+  await b.say({ event: 'pristine' });
+  assert.equal(b.exchange.unsaved, true);
+  slow();
+  await b.settle();
+  assert.equal(b.exchange.unsaved, false);
+  // Saving that stopped (someone else changed the file) is not waited for.
+  b.file.version = 70;
+  await b.pass(WRITE_EVERY_MS);
+  await b.say({ event: 'save', xml: '3' });
+  await b.say({ event: 'dirty' });
+  const { went } = await goBack(b);
+  assert.deepEqual(went, { closed: false, asked: true });
+});
+
+test('to look at only, or without the two messages in the manifest, an app\'s "changed" is nothing', async () => {
+  for (const b of [box({ contract: telling, write: false }), box()]) {
+    await b.say({ event: 'init' });
+    await b.say({ event: 'dirty' });
+    assert.equal(b.exchange.unsaved, false);
+    assert.deepEqual(b.seen.states, []);
+  }
+});
+
+test('nobody is signed in any more: the app\'s changes wait, and are written once someone is', async () => {
+  const b = box();
+  await b.say({ event: 'init' });
+  b.trouble.push({ error: new DriveError('not_found', 404) }, { error: new DriveError('not_found', 404) });
+  b.revivals.push(new DriveError('sign_in', 401), true);
+  await b.say({ event: 'save', xml: '1' });
+  assert.equal(b.seen.states.at(-1), 'retrying');
+  assert.equal(b.exchange.unsaved, true);
+  await b.pass(WRITE_EVERY_MS);
+  assert.equal(text(b.file.content), '1');
+  assert.equal(b.seen.states.at(-1), 'saved');
+});
+
+test('the file is no longer open here: nothing more is written, and what the app has stays for the person\'s own copy', async () => {
+  const b = box();
+  await b.say({ event: 'init' });
+  await b.say({ event: 'save', xml: '1' });
+  await b.say({ event: 'save', xml: '2' });
+  const gone = new DriveError('not_found', 404);
+  b.exchange.halt(gone);
+  assert.equal(b.seen.states.at(-1), 'failed');
+  await b.pass(WRITE_EVERY_MS * 2);
+  await b.say({ event: 'save', xml: '3' });
+  await b.pass(WRITE_EVERY_MS * 2);
+  assert.deepEqual([b.seen.writes, text(b.exchange.latest), b.exchange.unsaved], [['1'], '3', true]);
+  // With nothing unwritten there is nothing to say.
+  const quiet = box();
+  await quiet.say({ event: 'init' });
+  quiet.exchange.halt(gone);
+  assert.deepEqual(quiet.seen.states, []);
+});

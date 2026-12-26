@@ -1,8 +1,5 @@
 'use client';
 
-
-
-
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { FormEvent, useEffect, useState } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
@@ -10,13 +7,13 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { askBox } from '@/lib/setup/ask-box';
 import { IDENTITY_PASSWORD_MAX_LENGTH, IDENTITY_PASSWORD_MIN_LENGTH } from '@/lib/identity/password-policy';
 import SetupSecureConnection from '@/components/setup/SetupSecureConnection';
 import { FirstRunActions, FirstRunFrame, FirstRunHeader, FirstRunLoading, SETUP_JOURNEY } from '@/components/first-run/first-run';
 
 type ClaimState = {
   claimed: boolean;
-  ownerUsername: string | null;
   operationActive: boolean;
   csrfToken: string;
 };
@@ -29,16 +26,19 @@ export function ApplianceClaim() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    fetch('/api/appliance/claim', { cache: 'no-store' })
+    askBox('/api/appliance/claim')
       .then(async response => {
         const body = await response.json();
         if (!response.ok) throw new Error(body.error || translateInterface("m781199706a50"));
         setState(body);
+        setError(null);
       })
       .catch(reason => setError(translateInterface("m781199706a50")))
       .finally(() => setLoading(false));
-  }, []);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- once per try; the words are read when it fails
+  }, [attempt]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -46,7 +46,7 @@ export function ApplianceClaim() {
     setError(null);
     setSubmitting(true);
     const form = new FormData(event.currentTarget);
-    const response = await fetch('/api/appliance/claim', {
+    const answer = await askBox('/api/appliance/claim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrfToken },
       body: JSON.stringify({
@@ -58,13 +58,17 @@ export function ApplianceClaim() {
         lastName: form.get('lastName'),
         email: form.get('email'),
       }),
-    }).catch(() => null);
-    if (!response) {
+    }, 60_000).then(async (response) => ({ response, body: await response.json() })).catch(() => null);
+    if (!answer) {
+      // The account may be there by now: then the next try signs in with it instead of asking for a new one.
+      const now = await askBox('/api/appliance/claim')
+        .then(async (response) => response.ok ? await response.json() as ClaimState : null).catch(() => null);
+      if (now) setState(now);
       setError(translateInterface("macb428772ef9"));
       setSubmitting(false);
       return;
     }
-    const body = await response.json();
+    const { response, body } = answer;
     if (!response.ok) {
       setError(body.error || translateInterface("mebd15d646165"));
       setSubmitting(false);
@@ -72,6 +76,21 @@ export function ApplianceClaim() {
       return;
     }
     window.location.assign(body.next || '/setup');
+  }
+
+  // Without the state there is nothing to fill in yet: only another try.
+  if (!loading && !state) {
+    return (
+      <main className="onboarding-shell first-run-page">
+        <FirstRunFrame journey={SETUP_JOURNEY} current="account">
+          <FirstRunHeader title={translateInterface("m522b1511b2bd")} />
+          <p role="alert" className="first-run-note" data-tone="danger">{error}</p>
+          <FirstRunActions>
+            <Button type="button" className="first-run-primary" onClick={() => { setLoading(true); setAttempt((value) => value + 1); }}>{translateInterface("m942087cc2d41")}</Button>
+          </FirstRunActions>
+        </FirstRunFrame>
+      </main>
+    );
   }
 
   if (loading) {
@@ -91,7 +110,7 @@ export function ApplianceClaim() {
           <FirstRunHeader
             title={state?.claimed ? translateInterface("m28e14d5f8603") : translateInterface("m299765892600")}
             lead={state?.claimed
-              ? translateInterface("m2187e7ff2743", { value0: String(state.ownerUsername || translateInterface("m3bdb6567b498")) })
+              ? translateInterface("applianceHasAdmin")
               : translateInterface("mc595401544ae")}
           />
 
@@ -123,7 +142,6 @@ export function ApplianceClaim() {
                 autoComplete="username"
                 autoCapitalize="none"
                 spellCheck={false}
-                defaultValue={state?.ownerUsername || ''}
                 pattern="[a-z][a-z0-9._-]{2,31}"
                 required
               />

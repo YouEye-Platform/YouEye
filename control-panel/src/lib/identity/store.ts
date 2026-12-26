@@ -99,9 +99,9 @@ export interface LogoutDelivery {
   issued_at: number | null;
 }
 
+/** Anyone on the home network may read it before setup is finished: never who the admin is. */
 export interface ApplianceClaimStatus {
   claimed: boolean;
-  ownerUsername: string | null;
   setupCompleted: boolean;
   operationActive: boolean;
 }
@@ -414,23 +414,19 @@ async function getApplianceClaimStatusHere(): Promise<ApplianceClaimStatus> {
   await ensureIdentitySchema();
   const rows = await queryRows<{
     claimed: boolean;
-    owner_username: string | null;
     setup_completed: boolean;
     operation_active: boolean;
   }>(`
     SELECT
       c.owner_user_id IS NOT NULL AS claimed,
-      u.username AS owner_username,
       c.setup_completed_at IS NOT NULL AS setup_completed,
       c.operation_session_id IS NOT NULL AND c.operation_expires_at > now() AS operation_active
     FROM identity_appliance_claim c
-    LEFT JOIN identity_users u ON u.id = c.owner_user_id
     WHERE c.singleton = true
   `);
   const status = rows[0];
   return {
     claimed: Boolean(status?.claimed),
-    ownerUsername: status?.owner_username || null,
     setupCompleted: Boolean(status?.setup_completed),
     operationActive: Boolean(status?.operation_active),
   };

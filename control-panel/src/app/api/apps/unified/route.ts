@@ -1,9 +1,9 @@
 /**
  * Unified Apps API
  *
- * GET /api/apps/unified
+ * GET /api/apps/unified[?app=<id or display name>]
  *
- * Returns every YouEye service in a single response with:
+ * Returns every YouEye service (with `app`, only that one, reading nothing about the others) in a single response with:
  *  - Static definition (from definitions.ts)
  *  - Live container status (from Incus)
  *  - Version info: Spine, the Control Panel and the UI show the installed System release's version; Incus as Spine
@@ -15,6 +15,7 @@
 import { NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
 import { incusRequest } from '@/lib/incus/server';
+import { runningInstanceAddress, type InstanceRecord } from '@/lib/incus/container-ip';
 import { spineClient } from '@/lib/spine/client';
 import { installedRelease, RELEASE_NUMBERED_PARTS, releasePartVersion } from '@/lib/releases/installed-release';
 import { APP_DEFINITIONS } from '@/lib/apps/definitions';
@@ -46,7 +47,11 @@ export interface UnifiedApp {
   displayName: string;
   description: string;
   icon: string;
+  /** Its picture for dark mode, or `tile` (`icon` on a light tile there); absent, `icon` as it is. */
+  iconDark?: string;
   category: 'system' | 'infrastructure' | 'user';
+  /** A Market app's category there: the colour of its tile. */
+  marketCategory?: string;
   type: string;
   containers: ContainerInfo[];
   updatedBy: 'control-panel' | 'spine';
@@ -118,52 +123,82 @@ function aggregateStatus(
   if (running === total) return 'running';
   if (running === 0) {
     if (containerStatuses.every((s) => s === 'not-found')) return 'not-installed';
+    // Incus did not say: the app may well be running, so it is not called stopped (Settings shows that as turned off).
+    if (containerStatuses.includes('unknown')) return 'unknown';
     return 'stopped';
   }
   return 'partial';
 }
 
-/** Get the global IPv4 address from container state network info */
-function extractIP(stateMetadata: Record<string, unknown>): string | undefined {
-  const network = stateMetadata.network as Record<string, unknown> | undefined;
-  if (!network) return undefined;
+type Instance = InstanceRecord & { name: string };
+interface ContainerState { status: string; ip?: string }
 
-  const eth0 = network.eth0 as {
-    addresses?: Array<{ family: string; address: string; scope: string }>;
-  } | undefined;
-  if (!eth0?.addresses) return undefined;
-
-  for (const addr of eth0.addresses) {
-    if (addr.family === 'inet' && addr.scope === 'global') return addr.address;
+/** The instance records of `names` (one read each), or of every container (one read for all). */
+async function readInstances(names?: string[]): Promise<Map<string, Instance>> {
+  if (!names) {
+    const listed = await incusRequest<Instance[]>('GET', '/1.0/instances?recursion=1');
+    if (listed.type === 'error' || !Array.isArray(listed.metadata)) throw new Error('Incus instances unreadable');
+    return new Map(listed.metadata.map((instance) => [instance.name, instance]));
   }
-  return undefined;
+  const records = await Promise.all(names.map(async (name) => {
+    const read = await incusRequest<Instance>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
+    if (read.type !== 'error' && read.metadata) return { ...read.metadata, name };
+    if (read.status_code === 404 || read.error_code === 404) return null;
+    throw new Error(`Incus instance ${name} unreadable`);
+  }));
+  return new Map(records.filter((record): record is Instance => !!record).map((record) => [record.name, record]));
+}
+
+/**
+ * Each container's state from its instance record, never from `/state` (Incus gathers that inside every container).
+ * Only a running one has an address: its fixed one, or its lease, which is remembered while it keeps running.
+ * `instances` is null when Incus could not be read.
+ */
+async function containerStates(names: string[], instances: Map<string, Instance> | null): Promise<Map<string, ContainerState>> {
+  return new Map(await Promise.all(names.map(async (name): Promise<[string, ContainerState]> => {
+    if (!instances) return [name, { status: 'unknown' }];
+    const instance = instances.get(name);
+    if (!instance) return [name, { status: 'not-found' }];
+    const status = (instance.status ?? 'unknown').toLowerCase();
+    if (status !== 'running') return [name, { status }];
+    const { address } = await runningInstanceAddress(instance).catch(() => ({ address: null }));
+    return [name, { status, ip: address ?? undefined }];
+  })));
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const session = await getSession();
     if (!session) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
+    const wanted = new URL(request.url).searchParams.get('app')?.trim().toLowerCase() || null;
+    const wantedDefinition = wanted
+      ? APP_DEFINITIONS.find((def) => def.id.toLowerCase() === wanted || def.displayName.toLowerCase() === wanted) : undefined;
+    const definitions = wantedDefinition ? [wantedDefinition] : wanted ? [] : APP_DEFINITIONS;
+
     // Parallel data fetches
-    const [instancesResp, spineStatus, marketInstalled, dbInstalledApps, systemPlansResult, releaseResult] = await Promise.allSettled([
-      incusRequest<string[]>('GET', '/1.0/instances'),
-      spineClient.status(),
-      listReadableInstalledApps(),
+    const [allInstances, spineStatus, marketInstalled, dbInstalledApps, systemPlansResult, releaseResult] = await Promise.allSettled([
+      wanted ? null : readInstances(),
+      definitions.some((def) => def.id === 'incus') ? spineClient.status() : null,
+      wantedDefinition ? [] : listReadableInstalledApps(),
       getAllInstalledApps(),
-      planSystemUpdates(),
+      definitions.some((def) => def.systemImageId) ? planSystemUpdates() : [],
       installedRelease(),
     ]);
     const release = releaseResult.status === 'fulfilled' ? releaseResult.value : null;
-
-    const instancePaths =
-      instancesResp.status === 'fulfilled' ? instancesResp.value.metadata ?? [] : [];
-    const existingNames = new Set(
-      instancePaths.map((p: string) => p.split('/').pop() ?? '')
-    );
+    if (allInstances.status === 'rejected') console.error('[/api/apps/unified] Incus could not be read:', allInstances.reason);
+    /** The states of `names`: from the list read above, or for one app from its own containers. */
+    const statesOf = async (names: string[]) => {
+      if (!wanted) return containerStates(names, allInstances.status === 'fulfilled' ? allInstances.value : null);
+      return containerStates(names, await readInstances(names).catch((error) => {
+        console.error('[/api/apps/unified] Incus could not be read:', error);
+        return null;
+      }));
+    };
 
     const status = spineStatus.status === 'fulfilled' ? spineStatus.value : null;
     const installed = marketInstalled.status === 'fulfilled' ? marketInstalled.value : [];
@@ -180,43 +215,10 @@ export async function GET() {
       console.error('[/api/apps/unified] system update plan failed (degrading):', systemPlansResult.reason);
     }
 
-    // Fetch state for every known container in parallel
-    const allContainerNames = APP_DEFINITIONS.flatMap((a) =>
-      a.containers.map((c) => c.name)
-    );
-
-    const stateResults = await Promise.allSettled(
-      allContainerNames.map(async (name) => {
-        if (!existingNames.has(name)) return { name, status: 'not-found' as const };
-        try {
-          const resp = await incusRequest<Record<string, unknown>>(
-            'GET',
-            `/1.0/instances/${name}/state`
-          );
-          const meta = resp.metadata ?? {};
-          return {
-            name,
-            status: ((meta.status as string) ?? 'unknown').toLowerCase(),
-            ip: extractIP(meta),
-          };
-        } catch {
-          return { name, status: 'unknown' as const };
-        }
-      })
-    );
-
-    const containerStateMap = new Map<
-      string,
-      { name: string; status: string; ip?: string }
-    >();
-    for (const r of stateResults) {
-      if (r.status === 'fulfilled') {
-        containerStateMap.set(r.value.name, r.value);
-      }
-    }
+    const definedStates = await statesOf(definitions.flatMap((def) => def.containers.map((c) => c.name)));
 
     // Fetch LXD app version + update info in parallel
-    const lxdApps = APP_DEFINITIONS.filter(
+    const lxdApps = definitions.filter(
       (d) => d.lxdConfig && d.containers.length > 0
     );
     const lxdResults = await Promise.allSettled(
@@ -230,11 +232,11 @@ export async function GET() {
     });
 
     // Build the unified list
-    const apps: UnifiedApp[] = APP_DEFINITIONS.map((def) => {
+    const apps: UnifiedApp[] = definitions.map((def) => {
       const installedApp = dbAppsMap.get(def.id);
       // Container info
       const containers: ContainerInfo[] = def.containers.map((c) => {
-        const state = containerStateMap.get(c.name);
+        const state = definedStates.get(c.name);
         return {
           name: c.name,
           status: state?.status ?? 'not-found',
@@ -314,49 +316,24 @@ export async function GET() {
 
     // ── Market-installed apps: merge installed apps not in APP_DEFINITIONS ──────
     const definedContainers = new Set(
-      apps.flatMap((a) => a.containers.map((c) => c.name))
+      APP_DEFINITIONS.flatMap((def) => def.containers.map((c) => c.name))
     );
 
-    const filteredMarket = installed.filter((meta) => {
+    let filteredMarket = wantedDefinition ? [] : installed.filter((meta) => {
       const names = meta.containers.map((c: any) =>
         c.containerName
       );
       return !names.some((n: string) => definedContainers.has(n));
     });
 
-    // Fetch container state for Market-installed containers (not yet in containerStateMap)
-    const marketContainerNames = filteredMarket.flatMap((meta) =>
-      meta.containers.map((c: any) => c.containerName)
-    );
-    const marketStateResults = await Promise.allSettled(
-      marketContainerNames.map(async (name) => {
-        if (!existingNames.has(name)) return { name, status: 'not-found' as const };
-        try {
-          const resp = await incusRequest<Record<string, unknown>>(
-            'GET',
-            `/1.0/instances/${name}/state`
-          );
-          const meta = resp.metadata ?? {};
-          return {
-            name,
-            status: ((meta.status as string) ?? 'unknown').toLowerCase(),
-            ip: extractIP(meta),
-          };
-        } catch {
-          return { name, status: 'unknown' as const };
-        }
-      })
-    );
-    for (const r of marketStateResults) {
-      if (r.status === 'fulfilled') {
-        containerStateMap.set(r.value.name, r.value);
-      }
-    }
+    // One app by its id; a display name is in the manifests, so then they are all read (nothing else of the others).
+    const byId = wanted ? filteredMarket.filter((meta) => meta.appId.toLowerCase() === wanted) : [];
+    if (byId.length) filteredMarket = byId;
 
     // Best-effort manifest lookup for display names / icons: the official Market's, else the installed copy (an app
     // installed from a file, an address or another market is in no official listing).
     const { readInstalledAppManifest } = await import('@/lib/market/frozen-manifest');
-    const manifestResults = await Promise.allSettled(
+    let manifestResults = await Promise.allSettled(
       filteredMarket.map(async (meta) => {
         // Turning an app off removes it from the drawer. Only its installed version
         // can tell us whether to keep its settings tab while it is off.
@@ -372,6 +349,13 @@ export async function GET() {
         return { manifest, hasSettingsPanel: false };
       })
     );
+    if (wanted && !byId.length) {
+      const named = manifestResults.findIndex((result) => result.status === 'fulfilled'
+        && result.value.manifest?.metadata.name.toLowerCase() === wanted);
+      filteredMarket = named < 0 ? [] : [filteredMarket[named]];
+      manifestResults = named < 0 ? [] : [manifestResults[named]];
+    }
+    const marketStates = await statesOf(filteredMarket.flatMap((meta) => meta.containers.map((c) => c.containerName)));
 
     // An app whose removal stopped after its credential was revoked: Settings offers to finish the removal.
     const { removalUnfinished } = await import('@/lib/apps/unfinished-removal');
@@ -381,6 +365,10 @@ export async function GET() {
     // The box's household folders record names each folder an app uses (an unreadable one: no lines, as before).
     const household = await import('@/lib/market/household-folders');
     const householdRecord = await household.readHouseholdRecord().catch(() => household.emptyHouseholdRecord());
+    // How each picture looks in dark mode (their markets' word for it; a light tile while nothing says so).
+    const { darkIconAddress, iconsOfInstalled } = await import('@/lib/market/app-icons-sync');
+    const icons = await iconsOfInstalled(filteredMarket).catch(() => new Map<string, never>());
+
     const marketApps: UnifiedApp[] = filteredMarket.map((meta, i) => {
       const dbEntry = dbAppsMap.get(meta.appId);
       const catV = dbEntry?.catalogVersion;
@@ -398,7 +386,7 @@ export async function GET() {
 
       const containers: ContainerInfo[] = meta.containers.map((c: any) => {
         const name = c.containerName;
-        const state = containerStateMap.get(name);
+        const state = marketStates.get(name);
         return {
           name,
           status: state?.status ?? 'not-found',
@@ -416,7 +404,9 @@ export async function GET() {
         displayName: manifest?.metadata.name || meta.appId,
         description: manifest?.metadata.description || 'Market app',
         icon: manifest?.metadata.iconUrl || manifest?.metadata.icon || 'Package',
+        iconDark: darkIconAddress(icons.get(meta.appId)),
         category: 'user' as const,
+        marketCategory: manifest?.metadata.category,
         type: 'docker-lxd',
         containers,
         updatedBy: 'control-panel' as const,

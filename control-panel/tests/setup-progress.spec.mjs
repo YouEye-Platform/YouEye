@@ -326,3 +326,13 @@ test('the wizard follows a setup run that is still executing instead of submitti
   const start = source.split('if (step === 4 && !provisioningStarted.current) {')[1].split('}, [step')[0];
   assert.match(start, /followRunningSetup\.current\)[\s\S]*handleFollowRunningSetup\(\)[\s\S]*handleRunSetup\(\)/);
 });
+
+test('a server busy with something else is told in the page\'s language, and not submitted again by itself', async () => {
+  const refusal = [{ code: 'busy', error: 'English', complete: false, hasErrors: true }];
+  const f = fixture([complete]);
+  await assert.rejects(followSetupProgress(f.submit(progressResponse(refusal)), { ...f.options, messages: { ...messages, busy: 'Occupé' } }),
+    error => error instanceof SetupProgressError && error.message === 'Occupé' && error.readOnly === false);
+  assert.equal(f.state.posts, 1);
+  assert.equal(f.state.reads, 0);
+  await assert.rejects(followSetupProgress(f.submit(progressResponse(refusal)), f.options), error => error.message === 'English');
+});

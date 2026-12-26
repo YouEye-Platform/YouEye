@@ -1,0 +1,15 @@
+[Unit]
+Description=Stop the containers the Incus daemon leaves running
+# Up before the daemon starts its first container, so its stop always runs, after the daemon's own: also when a
+# restart is asked for while the box is still starting.
+After=youeye-appliance-storage.service lxcfs.service
+Before=incus.service
+# Its stop stops every container: only a shutdown may ask for it.
+RefuseManualStop=yes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+ExecStop=/usr/local/libexec/youeye-incus-stop rest 40
+RemainAfterExit=yes
+TimeoutStopSec=50s

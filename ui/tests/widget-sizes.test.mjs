@@ -52,8 +52,9 @@ test('app widgets carry their declared bounds (min_size/max_size) into settings 
 
 test('app widget previews use app_url and embed_path from surfaces, not drawer lookup', () => {
   const dialog = read('src/components/dashboard/add-widget-dialog.tsx');
-  assert.match(dialog, /appUrl=\{widget\.appWidgetDef\.app_url\}/);
-  assert.match(dialog, /embedPath=\{widget\.appWidgetDef\.embed_path\}/);
-  assert.match(dialog, /surfaceEmbedUrl\(appUrl, embedPath\)/);
+  assert.match(dialog, /surfaceEmbedUrl\(def\.app_url, def\.embed_path\)/);
+  // The same sandboxed embed as on the home, with its time limit and fallback.
+  assert.match(dialog, /<UnifiedEmbed [^>]*kind="widget" fill/);
+  assert.doesNotMatch(dialog, /<iframe/);
   assert.doesNotMatch(dialog, /\/api\/v1\/apps\/drawer/);
 });

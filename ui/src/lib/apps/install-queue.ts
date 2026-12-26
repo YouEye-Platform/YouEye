@@ -14,6 +14,9 @@ export interface InstallQueueJob {
   name: string;
   /** The Market picture as a data URL; absent without one. */
   icon?: string;
+  /** Its picture for the dark theme (a data URL), or `tile` for a light tile behind the usual one. */
+  iconDark?: string;
+  category?: string;
   state: InstallQueueState;
   position?: number;
   queuedAt: string;
@@ -37,6 +40,7 @@ const MAX_JOBS = 100;
 const ICON_MAX = 64 * 1024;
 const ICON = /^data:image\/(png|jpeg|webp|gif|svg\+xml|avif);base64,[A-Za-z0-9+/]+=*$/;
 const ID = /^[A-Za-z0-9._-]{1,128}$/;
+const CATEGORY = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const APP_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const BOOT_ID = /^[A-Za-z0-9-]{8,64}$/;
 const STATES = new Set<InstallQueueState>(["waiting", "running", "done", "failed"]);
@@ -58,12 +62,15 @@ function parseJob(value: unknown): InstallQueueJob | null {
   const queuedAt = time(job.queuedAt);
   if (!id || !appId || !kind || !name || !state || !queuedAt) return null;
   const icon = typeof job.icon === "string" && job.icon.length <= ICON_MAX && ICON.test(job.icon) ? job.icon : undefined;
+  const iconDark = icon && typeof job.iconDark === "string" && job.iconDark.length <= ICON_MAX
+    && (job.iconDark === "tile" || ICON.test(job.iconDark)) ? job.iconDark : undefined;
+  const category = typeof job.category === "string" && CATEGORY.test(job.category) ? job.category : undefined;
   const position = Number.isInteger(job.position) && (job.position as number) > 0 ? job.position as number : undefined;
   const endedAt = time(job.endedAt) ?? undefined;
   const error = state === "failed" ? text(job.error, 300) ?? undefined : undefined;
   return {
     id, kind, appId, name, state, queuedAt,
-    ...(icon ? { icon } : {}), ...(position ? { position } : {}), ...(endedAt ? { endedAt } : {}), ...(error ? { error } : {}),
+    ...(icon ? { icon } : {}), ...(iconDark ? { iconDark } : {}), ...(category ? { category } : {}), ...(position ? { position } : {}), ...(endedAt ? { endedAt } : {}), ...(error ? { error } : {}),
   };
 }
 
@@ -121,6 +128,8 @@ export interface InstallRowTile {
   kind: "install" | "bundle";
   name: string;
   icon: string | null;
+  iconDark?: string;
+  category?: string;
   state: InstallQueueState;
 }
 
@@ -179,6 +188,7 @@ export function installRowView(snapshot: InstallQueueSnapshot | null, dismissed:
   const order: InstallQueueState[] = ["done", "running", "waiting", "failed"];
   const tiles = [...jobs].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state)
     || (a.state === "waiting" ? (a.position ?? 1e9) - (b.position ?? 1e9) : 0))
-    .map((job) => ({ id: job.id, appId: job.appId, kind: job.kind, name: job.name, icon: job.icon ?? null, state: job.state }));
+    .map((job) => ({ id: job.id, appId: job.appId, kind: job.kind, name: job.name, icon: job.icon ?? null,
+      ...(job.iconDark ? { iconDark: job.iconDark } : {}), ...(job.category ? { category: job.category } : {}), state: job.state }));
   return { show, tiles, line, failures };
 }

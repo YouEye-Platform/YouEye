@@ -33,6 +33,8 @@ interface CloudflareRecord {
 }
 
 const API_BASE = 'https://api.cloudflare.com/client/v4';
+/** How long one request may take: an address change asks before it starts, with a person waiting. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 export class CloudflareDnsProvider implements DnsProviderClient {
   constructor(private readonly token: string) {}
@@ -178,12 +180,16 @@ export class CloudflareDnsProvider implements DnsProviderClient {
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const res = await fetch(`${API_BASE}${path}`, {
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       ...init,
       headers: {
         Authorization: `Bearer ${this.token}`,
         'Content-Type': 'application/json',
         ...(init.headers || {}),
       },
+    }).catch(() => {
+      // Its own text is "fetch failed" or "The operation was aborted due to timeout".
+      throw new Error('Cloudflare could not be reached');
     });
     const body = await res.json().catch(() => null) as CloudflareResponse<T> | null;
     if (!res.ok || !body?.success) {

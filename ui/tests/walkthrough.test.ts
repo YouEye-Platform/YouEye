@@ -32,7 +32,7 @@ test("both layouts describe exactly the available apps and actions in order", ()
 });
 
 test("even individual missing controls have their own wording in all languages", () => {
-  const keys = new Set(["welcome", "intro", "introPending", "show", "later", "skip", "back", "next", "done", "progress", "note", "ok"]);
+  const keys = new Set(["welcome", "intro", "introPending", "show", "later", "skip", "back", "next", "done", "progress", "note", "ok", "open", "hide"]);
   const things: Thing[] = ["drawer", "search", "all", "drive", "market", "settings", "bell", "picture", "you"];
   for (const surface of ["phone", "desktop"] as const) {
     for (let mask = 0; mask < 1 << things.length; mask++) {

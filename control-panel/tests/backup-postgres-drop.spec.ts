@@ -33,6 +33,7 @@ function restoreModule(override?: Exec) {
   }).outputText, { exports, Buffer, require(name: string) {
     if (name === '@/lib/incus/server') return { execCommand, incusUploadFile: async () => undefined };
     if (name === '@/lib/market/ui-registrations-cache') return { forgetUIRegistrations() {} };
+    if (name === '@/lib/market/app-icons-sync') return { requestAppIconsSync() {} };
     if (name === './postgres-owner-policy') return { restoredAppOwnerSessionPolicy: () => '' };
     if (name.startsWith('node:')) return require(name);
     return {};

@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Installing, updating and removing apps: their saved tests (cases.md).
+# From the repository root:
+#   tests/saved/app-reinstall/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+bin=/usr/lib/postgresql/17/bin
+work=""
+
+stop() {
+  [ -n "$work" ] || return 0
+  as_postgres "$bin/pg_ctl" -D "$work/data" -m immediate stop >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+# PostgreSQL refuses to run as root.
+as_postgres() { if [ "$(id -u)" = 0 ]; then (cd / && runuser -u postgres -- "$@"); else "$@"; fi; }
+
+if [ -n "${YOUEYE_ADMISSION_TEST_DB_URL:-}" ]; then
+  echo "Database tests: on YOUEYE_ADMISSION_TEST_DB_URL"
+elif [ -x "$bin/initdb" ]; then
+  work=$(mktemp -d)
+  trap stop EXIT
+  [ "$(id -u)" != 0 ] || chown postgres "$work"
+  # A free port of this machine's loopback address; the database ends with this script.
+  port=$(node -e 'const s=require("node:net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')
+  as_postgres "$bin/initdb" -D "$work/data" -U postgres -A trust >/dev/null
+  as_postgres "$bin/pg_ctl" -D "$work/data" -l "$work/log" -w -o "-c listen_addresses=127.0.0.1 -c port=$port -c unix_socket_directories=$work -c fsync=off" start >/dev/null
+  as_postgres "$bin/createdb" -h 127.0.0.1 -p "$port" -U postgres youeye_admission_test_saved
+  export YOUEYE_ADMISSION_TEST_DB_URL="postgresql://postgres:unused@127.0.0.1:$port/youeye_admission_test_saved"
+else
+  echo "Database tests: SKIPPED, no PostgreSQL 17 in $bin"
+fi
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+# One file after another would take a minute; the database tests use a schema of their own each.
+node --import tsx --test --test-force-exit --test-concurrency=3 \
+  tests/admission-store.test.ts tests/admission-public-access-install.test.ts tests/admission-backup.test.ts \
+  tests/removal-finished-later.spec.ts tests/leftover-removal.spec.ts tests/retained-adoption.spec.ts \
+  tests/bundle-reinstall.spec.ts tests/pihole-ask-again.spec.ts tests/install-tracker-durable.spec.ts \
+  tests/market-installed-safety.spec.ts tests/app-network-noop.spec.ts

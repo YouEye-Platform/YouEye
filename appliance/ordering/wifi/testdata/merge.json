@@ -1,0 +1,50 @@
+[
+  {"name": "a known network keeps its row, whatever its signal", "steps": [
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA2", "signal": -40}, {"ssid": "B", "security": "WPA2", "signal": -60}]}, "shown": ["A/WPA2/-40", "B/WPA2/-60"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -30}, {"ssid": "A", "security": "WPA2", "signal": -70}]}, "shown": ["A/WPA2/-70", "B/WPA2/-30"]}
+  ]},
+  {"name": "new ones come below", "steps": [
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "C", "security": "WPA2", "signal": -20}, {"ssid": "A", "security": "WPA2", "signal": -50}, {"ssid": "B", "security": "WPA2", "signal": -80}]}, "shown": ["A/WPA2/-50", "C/WPA2/-20", "B/WPA2/-80"]}
+  ]},
+  {"name": "one that is gone leaves after three scans without it", "steps": [
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA2", "signal": -50}, {"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["B/WPA2/-50"]}
+  ]},
+  {"name": "one that comes back in time starts counting again", "steps": [
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA2", "signal": -50}, {"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}, {"ssid": "A", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]}
+  ]},
+  {"name": "the chosen one never leaves, and leaves once another is chosen", "steps": [
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA2", "signal": -50}, {"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "chosen": {"ssid": "A", "security": "WPA2", "signal": -50}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "chosen": {"ssid": "A", "security": "WPA2", "signal": -50}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "chosen": {"ssid": "A", "security": "WPA2", "signal": -50}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "chosen": {"ssid": "A", "security": "WPA2", "signal": -50}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "chosen": {"ssid": "B", "security": "WPA2", "signal": -50}, "shown": ["B/WPA2/-50"]}
+  ]},
+  {"name": "one that left before it was chosen comes back", "steps": [
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "chosen": {"ssid": "A", "security": "WPA2", "signal": -60}, "shown": ["B/WPA2/-50", "A/WPA2/-60"]}
+  ]},
+  {"name": "a scan that failed or found nothing changes nothing", "steps": [
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA2", "signal": -50}, {"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "B", "security": "WPA2", "signal": -50}]}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "scan-failed"}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "no-networks"}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "blocked"}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]},
+    {"scan": {"state": "ready", "networks": []}, "shown": ["A/WPA2/-50", "B/WPA2/-50"]}
+  ]},
+  {"name": "one name with two securities is two networks", "steps": [
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA2", "signal": -50}, {"ssid": "A", "security": "WPA3", "signal": -50}]}, "shown": ["A/WPA2/-50", "A/WPA3/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA3", "signal": -30}]}, "chosen": {"ssid": "A", "security": "WPA3", "signal": -50}, "shown": ["A/WPA2/-50", "A/WPA3/-30"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA3", "signal": -50}]}, "chosen": {"ssid": "A", "security": "WPA3", "signal": -50}, "shown": ["A/WPA2/-50", "A/WPA3/-50"]},
+    {"scan": {"state": "ready", "networks": [{"ssid": "A", "security": "WPA3", "signal": -50}]}, "chosen": {"ssid": "A", "security": "WPA3", "signal": -50}, "shown": ["A/WPA3/-50"]}
+  ]}
+]

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/youeye-platform/YouEye/releasecache"
 )
 
@@ -452,7 +453,15 @@ func TestOfflineWizardOffersNoReleaseChoice(t *testing.T) {
 	w.bundle, w.offline = media, offline
 	w.disks = []applianceDisk{{Path: "/dev/vda", Serial: "TARGET", SizeBytes: 128 << 30}}
 	w.targetCur = 0
-	view := strings.Join(strings.Fields(w.releaseView()), " ")
+	w, _ = w.openOptions()
+	if w.optionCur != 1 {
+		t.Fatalf("the cursor is on row %d", w.optionCur)
+	}
+	w, _ = w.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if w, _ = w.Update(tea.KeyMsg{Type: tea.KeyEnter}); w.stage != applianceWizardSSH {
+		t.Fatalf("Software can be opened: stage %v", w.stage)
+	}
+	view := strings.Join(strings.Fields(w.optionsView()), " ")
 	if !strings.Contains(view, "YouEye "+releasecache.DisplayVersion(testFixtureVersion)+" (Beta)") || !strings.Contains(view, "without the internet") {
 		t.Fatalf("release step shows %q", view)
 	}

@@ -316,11 +316,12 @@ async function postgresProvider(
       // is refused at install), so it is skipped instead of failing the observation (and stranding this update).
       if (app.databaseMode === 'none') continue;
       if (app.appId !== metadata.appId && app.lifecycleState === 'installing') continue;
-      // The dashboard row may already have gone in a previous attempt.
-      // This operation's digest-bound plan still names its original writers.
-      const manifest = removal && app.appId === metadata.appId ? removal.plan.manifest
-        : await readFrozenUpdateManifest(app.appId, app.installedVersion);
-      const declared = postgresScope(app, manifest);
+      // This app's own database is the one this operation is about, and an update never changes which it is
+      // (unsupported-database-topology-change). Its registration can't be asked: it holds the new manifest before the
+      // install record does, so after a power loss in between the two disagree, and after a removal's earlier try the
+      // row may be gone.
+      const declared = app.appId === metadata.appId ? scope
+        : postgresScope(app, await readFrozenUpdateManifest(app.appId, app.installedVersion));
       if (!declared) continue;
       const { engine, ownerRole: role, database } = declared;
       // Only uses of this database's owner role matter to the writer closure and the session check.
@@ -579,8 +580,16 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     const old = plan.manifest.containers.find(c => c.name === spec.name)!;
     // The app's env belongs to its own container; sidecars carry only their own env.
     const declared = { ...(spec.primary ? target.env_mapping : {}), ...spec.environment };
+    // Active connections override freshly rendered defaults only on the consumer's primary container.
+    const appId = plan.metadata.appId;
+    const overrides: ReadonlyMap<string, string> = spec.type === 'oci' && primaryConnectionContainer(plan.metadata)?.name === spec.name
+      ? activeConnectionEnvironment(await getBridgesForApp(appId), appId) : new Map();
+    // A system container's env file holds only the connection's value, with no record of the app's own under it: moved
+    // to an OCI container, the app starts without that value, so a disconnect never leaves it as the app's own.
+    const installed = old.type === 'oci' ? environments[spec.name]
+      : Object.fromEntries(Object.entries(environments[spec.name]).filter(([key]) => !overrides.has(key)));
     let env = updateEnvironment({ ...(old.primary ? plan.manifest.env_mapping : {}), ...old.environment },
-      declared, environments[spec.name], context);
+      declared, installed, context);
     // Rebuilt on a new image: its own variables replace the old image's (`withImageEnvironment`).
     if (imageEnv && spec.type === 'oci') {
       const { withImageEnvironment } = await import('@/lib/incus/oci-image-volumes');
@@ -590,10 +599,6 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     const current = await read<Instance>(`/1.0/instances/${e(metadata.containerName)}`);
     if (await containerState(metadata.containerName) !== 'Stopped') throw new Error('Configuration requires a stopped runtime');
     if (spec.type === 'oci') {
-      // Active connections override freshly rendered defaults only on the consumer's primary container.
-      const appId = plan.metadata.appId;
-      const overrides = primaryConnectionContainer(plan.metadata)?.name === spec.name
-        ? activeConnectionEnvironment(await getBridgesForApp(appId), appId) : new Map();
       const config = renderOCIConnectionEnvironment(current.config,
         withPlatformVariables(env, platform, Object.keys(declared)), overrides);
       if (spec.command) config['oci.entrypoint'] = resolveCommand(spec.command, (word) => resolveUpdateTemplate(word, context));

@@ -38,12 +38,12 @@ test("space reads in disk units", () => {
   assert.match(formatDriveBytes(1_450_000_000, "de"), /^1,5\sGB$/);
 });
 
-test("the widget is in the gallery, with phone sizes, and drawn from a sample there", () => {
+test("the widget is in the gallery, with phone sizes, drawn as the person's own Drive there", () => {
   const catalog = readFileSync(new URL("../src/components/widgets/index.ts", import.meta.url), "utf8");
   assert.match(catalog, /id: "drive",[\s\S]*component: DriveWidget/);
   assert.deepEqual(phoneWidgetSizes("drive"), ["2x2", "4x1", "4x2"]);
   const grid = readFileSync(new URL("../src/components/dashboard/widget-grid.tsx", import.meta.url), "utf8");
-  assert.match(grid, /drive: \{ sample: true \}/);
+  assert.doesNotMatch(grid, /sample: true/);
   const widget = readFileSync(new URL("../src/components/widgets/drive-widget.tsx", import.meta.url), "utf8");
   assert.match(widget, /credentials: "include"/, "Drive's own sign-in, never the dashboard's");
   assert.match(widget, /res\.status >= 500\) throw/, "Drive restarting or unable to check the sign-in is not signed out: the numbers stay");

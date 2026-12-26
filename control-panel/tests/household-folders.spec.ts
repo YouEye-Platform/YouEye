@@ -334,6 +334,10 @@ test('the start pass: places made again, an app whose place became a link is sto
   const started: string[] = [];
   const refused = { space: 'media', place: 'media/movies', kind: 'movies' };
   const folder = [{ kind: 'movies', container: 'main', access: 'read' as const, space: 'media', at: 'media/movies' }];
+  // The records as they are when the pass gets to them: two apps were turned off after it listed them.
+  const now: Record<string, unknown> = { 'turned-off': { desiredState: 'stopped', enabled: false }, 'broken-turned-off': { desiredState: 'stopped' },
+    'broken-off': { enabled: false, desiredState: 'stopped' } };
+  const held: string[] = [];
   const deps: HouseholdStartDeps = {
     apps: async () => [
       { appId: 'jellyfin', householdFolders: folder },
@@ -342,6 +346,9 @@ test('the start pass: places made again, an app whose place became a link is sto
       { appId: 'broken', householdFolders: folder },
       { appId: 'broken-off', householdFolders: folder, enabled: false, desiredState: 'stopped' },
       { appId: 'unreachable', householdFolders: folder },
+      { appId: 'turned-off', householdFolders: folder },
+      { appId: 'removed', householdFolders: folder },
+      { appId: 'broken-turned-off', householdFolders: folder },
       { appId: 'installing', householdFolders: folder, lifecycleState: 'installing' },
       { appId: 'memos' },
     ] as any,
@@ -350,18 +357,68 @@ test('the start pass: places made again, an app whose place became a link is sto
       if (app.appId.startsWith('broken')) throw new HouseholdPlaceRefusedError('movies in media/movies is a link, not a folder', refused);
       if (app.appId === 'unreachable') throw new Error('Spine did not answer');
     },
-    status: async (appId) => appId === 'radarr' ? 'stopped' : 'running',
+    current: async (appId) => {
+      assert.equal(held.at(-1), appId, 'read while the app is held');
+      return appId === 'removed' ? null : { appId, ...(now[appId] as object ?? {}) } as any;
+    },
+    hold: async (appId, work) => { held.push(appId); await work(); },
+    status: async (appId) => ['radarr', 'turned-off', 'removed'].includes(appId) ? 'stopped' : 'running',
     start: async (appId) => { started.push(appId); },
     stop: async (appId, place) => { stopped.push([appId, place]); },
     record: async () => { throw new Error('read-only file system'); },
+    boxReady: async () => true,
+    pendingStarts: async () => { throw new Error('never asked on a ready box'); },
+    sleep: async () => { throw new Error('never waits on a ready box'); },
     log: (line) => { lines.push(line); },
   };
   assert.deepEqual(await householdFoldersAtStart(deps), { jellyfin: 'made', radarr: 'started', sonarr: 'made', broken: 'stopped', 'broken-off': 'failed',
-    unreachable: 'failed' });
+    unreachable: 'failed', 'turned-off': 'made', removed: 'made', 'broken-turned-off': 'failed' });
   assert.deepEqual(started, ['radarr']);
   assert.deepEqual(stopped, [['broken', refused]], 'with the reason for Settings; one its owner turned off stays as it is');
   assert.ok(lines.some(line => /record could not be rebuilt: read-only/.test(line)));
   assert.ok(lines.some(line => /^broken stopped: movies in media\/movies is a link/.test(line)));
+});
+
+test('the start pass waits for the box before it starts or stops an app, not before it makes the places', async () => {
+  const refused = { space: 'media', place: 'media/movies', kind: 'movies' };
+  const run = async (box: { ready: (look: number) => boolean; pending?: (look: number) => string[]; none?: boolean }) => {
+    const did: string[] = [];
+    let looks = 0;
+    let incusStarted = false;
+    const result = await householdFoldersAtStart({
+      apps: async () => ['broken', 'radarr', 'memos'].map(appId => ({ appId, ...(appId === 'memos' || box.none ? {} : { householdFolders: [{}] }) })) as any,
+      places: async (app) => { did.push(`places ${app.appId}`); if (app.appId === 'broken') throw new HouseholdPlaceRefusedError('a link', refused); },
+      current: async (appId) => ({ appId }) as any,
+      hold: async (_appId, work) => { await work(); },
+      status: async () => incusStarted ? 'running' : 'stopped',
+      start: async (appId) => { did.push(`start ${appId}`); },
+      stop: async (appId) => { did.push(`stop ${appId}`); },
+      record: async () => { did.push('record'); },
+      boxReady: async () => { looks++; incusStarted = box.ready(looks) && !box.pending; if (looks === 1) throw new Error('Incus does not answer yet'); return box.ready(looks); },
+      pendingStarts: async () => box.pending?.(looks) ?? [],
+      sleep: async (ms) => { did.push(`wait ${ms}`); },
+      log: () => undefined,
+    });
+    return { result, did: did.filter(line => !line.startsWith('wait')), waited: did.filter(line => line.startsWith('wait')).length, order: did };
+  };
+  const made = ['record', 'places broken', 'places radarr'];
+
+  // Incus starts the app itself meanwhile: nothing is asked of it.
+  const booting = await run({ ready: look => look >= 4 });
+  assert.deepEqual(booting.did, [...made, 'stop broken']);
+  assert.deepEqual(booting.order.slice(0, 6), [...made, 'wait 5000', 'wait 5000', 'wait 5000']);
+
+  // The app itself is what Incus could not start: the wait ends a minute after Incus's last progress.
+  const failed = await run({ ready: () => false, pending: look => look < 10 ? [`app-${look}`, 'app-radarr'] : ['app-radarr'] });
+  assert.deepEqual(failed.did, [...made, 'stop broken', 'start radarr']);
+  assert.equal(failed.waited, 21);
+
+  // Another part never comes up: 15 minutes at most.
+  const never = await run({ ready: () => false });
+  assert.deepEqual(never.did, [...made, 'stop broken', 'start radarr']);
+  assert.equal(never.waited, 180);
+
+  assert.deepEqual((await run({ ready: () => false, none: true })).order, ['record'], 'no app to act on: no wait');
 });
 
 test('the storage plan: a path folder is its space\'s volume at its place; the first Personal folder makes Personal', async () => {

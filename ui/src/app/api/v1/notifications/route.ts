@@ -109,13 +109,13 @@ export async function GET(request: NextRequest) {
   });
 
   // Each group's name, icon and colour, keyed by group (an app's id without `ye-`; YouEye's own as "YouEye").
-  const appMeta: Record<string, { name: string; icon: string | null; accent_color: string | null }> = {
-    [YOUEYE_GROUP]: { name: "YouEye", icon: null, accent_color: null },
+  const appMeta: Record<string, { name: string; icon: string | null; icon_dark: string | null; category: string | null; accent_color: string | null }> = {
+    [YOUEYE_GROUP]: { name: "YouEye", icon: null, icon_dark: null, category: null, accent_color: null },
   };
   for (const [appId, meta] of Object.entries(appMetaById)) {
     const group = notificationGroup(appId);
     if (group === YOUEYE_GROUP || (appMeta[group] && appId !== group)) continue;
-    appMeta[group] = { name: meta.name, icon: meta.icon, accent_color: meta.accent_color };
+    appMeta[group] = { name: meta.name, icon: meta.icon, icon_dark: meta.icon_dark, category: meta.category, accent_color: meta.accent_color };
   }
 
   return NextResponse.json({

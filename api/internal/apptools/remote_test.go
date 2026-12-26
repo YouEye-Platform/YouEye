@@ -2,17 +2,20 @@ package apptools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/youeye-platform/YouEye/api/internal/auth"
+	"github.com/youeye-platform/YouEye/api/internal/mcp"
 )
 
 // fakeMCP is an app's own MCP server: JSON answers or an event stream, with a session id.
@@ -143,6 +146,23 @@ func TestAppMCPServer(t *testing.T) {
 			if got["notes__search"].Access != auth.AppRead || got["notes__search"].App != "notes" {
 				t.Fatalf("tool %+v", got["notes__search"])
 			}
+			offered, err := s.Tools(context.Background(), &mcp.Call{Caller: reader, Want: "notes__delete_all"})
+			if err != nil || len(offered) != 3 {
+				t.Fatalf("offered for the call: %v %v", offered, err)
+			}
+			r, err := offered[slices.IndexFunc(offered, func(tool mcp.Tool) bool { return tool.Name == "notes__delete_all" })].
+				Handler(context.Background(), &mcp.Call{Caller: reader}, json.RawMessage(`{}`))
+			if err != nil || !r.IsError || !r.Refused || !strings.Contains(textOf(r), "only read in Notes") || fake.lastCall != nil {
+				t.Fatalf("a change tool with read access: %+v", r)
+			}
+			// The manifest's change tool of the same name as one the server lets it read: the call it may make wins.
+			both := mcpApp(server.URL + "/mcp")
+			both.Tools = []ToolSpec{{Name: "search", Description: "Search.", Access: auth.AppChange, Method: "POST", Path: "/search"}}
+			catalog.apps = []App{both}
+			if offered, err = s.Tools(context.Background(), &mcp.Call{Caller: reader, Want: "notes__search"}); err != nil || offered[0].Name != "notes__search" || offered[0].Access != auth.AppRead {
+				t.Fatalf("a name used twice: %+v %v", offered, err)
+			}
+			catalog.apps = []App{mcpApp(server.URL + "/mcp")}
 			writer := person("alice1", "a", map[string]string{"notes": auth.AppChange})
 			got = listTools(t, s, writer)
 			if _, ok := got["notes__delete_all"]; !ok || len(got) != 3 || got["notes__delete_all"].Access != auth.AppChange {
@@ -157,7 +177,7 @@ func TestAppMCPServer(t *testing.T) {
 				t.Fatalf("listed %d pages after the cache time", fake.lists)
 			}
 
-			r := mustRun(t, s, writer, "notes__search", `{"q":"milk"}`)
+			r = mustRun(t, s, writer, "notes__search", `{"q":"milk"}`)
 			if r.IsError || len(r.Content) != 2 || r.Content[0].Type != "text" || r.Content[1].Type != "image" ||
 				!strings.Contains(string(r.Content[1].Raw), `"mimeType":"image/png"`) {
 				t.Fatalf("call %+v", r)

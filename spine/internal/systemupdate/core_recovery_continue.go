@@ -25,6 +25,9 @@ func (e NativeCoreExecutor) ContinueRecoveryHealth(ctx context.Context, j CoreJo
 	if s.Name == "recovery-paired-restore" {
 		unknown.Evidence = "paired restore remains incomplete; retain the same request and checkpoints"
 	}
+	if s.Name == "recovery-fence" {
+		unknown.Evidence = "recovery fence remains incomplete; retain the same request and checkpoints"
+	}
 	if err := validateRecoveryHealthContinuation(j, s); err != nil {
 		return unknown, err
 	}
@@ -34,6 +37,11 @@ func (e NativeCoreExecutor) ContinueRecoveryHealth(ctx context.Context, j CoreJo
 	}
 	defer unlock()
 	a, err := e.read(j, s)
+	if s.Name == "recovery-fence" && (errors.Is(err, os.ErrNotExist) || (err == nil && a.Result.State == "retryable")) {
+		// No child was ever launched: the receipt is written before the launch, and one that says "retryable" is the
+		// executor's own word that the admission ended first. The coordinator starts it like a new step.
+		return CoreActionObservation{State: "retryable", Stage: "admission", EffectState: "not-started", Evidence: coreAdmissionWords(s.Name).ended}, nil
+	}
 	if err != nil {
 		return unknown, err
 	}
@@ -105,8 +113,13 @@ func validateRecoveryHealthContinuation(j CoreJournal, s CoreStep) error {
 // own durable intent (a database's, a file set's, a root's RestoreState), so continuing it runs only what never began
 // and refuses one that may have begun; without this a refusal before any restore (a check that a newer Spine no
 // longer makes, a passing fault) held the box in needs-recovery for good.
+//
+// So does recovery-fence. It restores nothing: it settles children, gives the core parts their old containers back,
+// holds and stops the writers, and finds each of these done when it runs again. One that gave up (an Incus busy for a
+// quarter of an hour) or whose child was cut off half-way used to keep the box closed until someone repaired its
+// receipts by hand on the console.
 func coreRecoveryContinued(name string) bool {
-	return name == "recovery-health" || name == "recovery-paired-restore"
+	return name == "recovery-fence" || name == "recovery-health" || name == "recovery-paired-restore"
 }
 
 func (r NativeCoreRuntime) continueRecoveryHealth(ctx context.Context, j CoreJournal, s CoreStep) (CoreActionObservation, error) {
@@ -136,6 +149,11 @@ func (r NativeCoreRuntime) continueRecoveryHealth(ctx context.Context, j CoreJou
 	defer unlock()
 	if err := r.authorizeRecovery(ctx, current); err != nil {
 		return CoreActionObservation{}, err
+	}
+	if s.Name == "recovery-fence" {
+		// Before Incus is asked whether it settled: a container it is still stopping is what the fence is there to
+		// end, and it waits for Incus itself once its writers are closed.
+		return r.execute(ctx, current, s)
 	}
 	if err := r.Checkpoint.requireProviderSettled(ctx); err != nil {
 		return CoreActionObservation{}, err
@@ -186,21 +204,30 @@ func (r CoreSystemdRunner) lockSettledRecoveryHealth(ctx context.Context, j Core
 			unlock()
 		}
 	}()
+	// A fence is run again without its child's evidence too: one cut off before it wrote any, or never launched (the
+	// power went during its admission), has done nothing a new run does not find or do again. That it is gone is
+	// proven below all the same.
+	fence := s.Name == "recovery-fence"
 	launch, err := r.read(j, s)
+	launched := !errors.Is(err, os.ErrNotExist)
+	if !launched && fence {
+		launch, err = r.expected(j, s)
+	}
 	if err != nil {
 		return nil, err
 	}
 	result, err := r.readResult(j, s, launch)
-	if err != nil {
+	if err != nil && !(fence && errors.Is(err, os.ErrNotExist)) {
 		return nil, err // missing child evidence cannot authorize continuation
 	}
+	evidence := err == nil
 	unit, err := r.observeUnit(ctx, launch)
 	if err != nil {
 		return nil, err
 	}
 	if unit["LoadState"] != "not-found" {
 		boot, err := r.boot()
-		if err != nil || boot != launch.BootID || unit["InvocationID"] != result.InvocationID || (unit["ActiveState"] != "inactive" && unit["ActiveState"] != "failed") || unit["MainPID"] != "0" {
+		if err != nil || !launched || boot != launch.BootID || (evidence && unit["InvocationID"] != result.InvocationID) || (unit["ActiveState"] != "inactive" && unit["ActiveState"] != "failed") || unit["MainPID"] != "0" {
 			return nil, fmt.Errorf("original recovery child has not settled under its exact invocation")
 		}
 		if group := unit["ControlGroup"]; group != "" && group != "/system.slice/"+launch.Unit {

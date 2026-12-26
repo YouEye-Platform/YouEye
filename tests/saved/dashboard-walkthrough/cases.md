@@ -8,6 +8,13 @@
 - YouEye AI is a part of the System and has no tile. Only Drive leads the suggestions and has its own stop. An administrator reads that AI is set up in Settings; a member does not. An AI chat app from the Market is treated like any other app.
 - The rows of the drawer touch each other. The light on Drive stays clear of the heading above it and the next app's icon.
 - When the apps answer 1.85 to 2 seconds after Show me, just as the wait ends, the light still follows the drawer to its full size. It equals the drawer plus 8px on each side.
+- The welcome opens once by itself, before the button "Show me around" is there. After Not now, Skip, Esc or a reload in the middle the button stays; Done or putting it away takes it off for good, in the person's other tab too. The next visit shows neither.
+- People who had the welcome before the button came get no button; who never had it gets both.
+- Two tabs open a new person's home together: one welcome, and the button in the other tab.
+- 360x640, 390x844, 412x915, 430x932, 700x600 and 1280x800, full pages of apps, with and without the install row: the button's 44px cover no tile, widget, dot, bar or row. While the home is edited it is away.
+- The note after Not now on a phone stands above the button, not on it.
+- A long press offers "Hide this" and does not start the tour. Without a mouse there is no unseen × under a finger.
+- The account menus hold no tour. Settings, Profile opens it at `/?walkthrough=1`, also for people without the button, and leaves no button behind.
 
 | Round | Counterexample | Test |
 |---|---|---|

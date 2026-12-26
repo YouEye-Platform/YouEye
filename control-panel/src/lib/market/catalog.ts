@@ -23,7 +23,7 @@ import { AppFormatError, parseBundle } from './app-format/parse';
 import { minimumYouEye, youeyeRequirementProblem } from './app-format/requires';
 import { compareLines, displayRelease, parseReleaseVersion } from '../version';
 import { describeReleaseError } from '../releases/channel-index';
-import { isKnownAppKind, requiredYouEye, type MarketAppBundle, type MarketIndexEntry } from './market-format';
+import { darkIconOf, hasDarkIcons, isKnownAppKind, requiredYouEye, type MarketAppBundle, type MarketIndexEntry } from './market-format';
 import { popularityOf } from './popularity-view';
 import { currentMarket, requestMarketRefresh, type AcceptedMarket } from './market-store';
 import { nativePackageOf } from './native-artifact';
@@ -281,10 +281,11 @@ export async function readOfficialMarketApps(): Promise<{
   };
 }
 
-/** The picture the official Market names for an app (`h/files/<sha256>.<ext>`), or null (the dashboard's install row). */
-export async function officialMarketIconFile(appId: string): Promise<string | null> {
-  const accepted = await currentMarket(await officialSource());
-  return accepted.index.apps.find((entry) => entry.id === appId)?.icon ?? null;
+/** An app as the dashboard's install row draws it: the official Market's pictures (`h/files/…`) and its category. */
+export async function officialMarketIcon(appId: string): Promise<{ icon?: string; dark?: string; category?: string } | null> {
+  const { index } = await currentMarket(await officialSource());
+  const entry = index.apps.find((candidate) => candidate.id === appId);
+  return entry ? { icon: entry.icon, dark: darkIconOf(entry, hasDarkIcons(index)), category: entry.category } : null;
 }
 
 /** An app by id from the official Market (for display; installs and updates use `resolveCatalogApp`). */
@@ -515,6 +516,7 @@ export async function fetchAvailableApps(onWarning?: (warning: CatalogWarning) =
       console.warn(`[market] ${source.id}/${entry.id}: manifest unavailable`, error);
       onWarning?.({ sourceId: source.id, itemId: entry.id, message: `${source.name}: ${entry.id} could not be loaded: ${describeReleaseError(error)}` });
     };
+    const darkIcons = hasDarkIcons(accepted.index);
     const containers = accepted.index.apps.flatMap((entry): MarketApp[] => {
       try {
         // The market's popularity of the app (score, trend, public numbers), from its index entry.
@@ -530,7 +532,12 @@ export async function fetchAvailableApps(onWarning?: (warning: CatalogWarning) =
             throw error;
           }
         })();
-        return [popularity ? { ...app, popularity } : app];
+        const dark = app.iconUrl ? darkIconOf(entry, darkIcons) : undefined;
+        return [{
+          ...app,
+          ...(dark ? { iconDarkUrl: dark === 'tile' ? dark : marketImageURL(source.id, dark) } : {}),
+          ...(popularity ? { popularity } : {}),
+        }];
       } catch (error) {
         reportFailure(entry, error);
         return [];

@@ -262,6 +262,29 @@ test("a removal's last words are seen, whichever tab is open when it ends", { sk
   });
 });
 
+test("a removal whose connection drops is looked after until the app is gone", { skip, timeout: 60000 }, async () => {
+  await withAppSettings(async ({ box, open }) => {
+    const page = await open("jellyfin?tab=advanced");
+    let asked = 0;
+    page.on("request", (request) => { if (request.url().endsWith("/market/uninstall")) asked += 1; });
+    // (Chromium repeats a request by itself when its connection breaks: the page asks once.)
+    // The proxy gave up on the long request; the removal goes on and ends 10 s later.
+    box.hook = (method, path) => {
+      if (!path.endsWith("/market/uninstall")) return undefined;
+      setTimeout(() => { box.apps = box.apps.filter((one) => one.id !== "jellyfin"); }, 10_000);
+      return "drop";
+    };
+    await page.locator("#uninstall button").click();
+    await page.locator("[role=dialog] button").last().click();
+    await page.waitForTimeout(6000);
+    assert.equal(await page.locator("#uninstall [role=alert]").count(), 0, "no failure is said while it may still run");
+    assert.ok(await page.locator("#uninstall button").isDisabled());
+    await page.waitForFunction(() => window.pushed === "/settings/apps", null, { timeout: 20_000 });
+    assert.equal(asked, 1, "the removal is asked for once");
+    await page.close();
+  });
+});
+
 test("what the page says leads to the right tab", { skip, timeout: 60000 }, async () => {
   await withAppSettings(async ({ open }) => {
     // The Uninstall section is under Advanced, wherever the reader is, and again after they moved away.

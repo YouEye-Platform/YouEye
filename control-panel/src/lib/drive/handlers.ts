@@ -5,7 +5,7 @@
  */
 import { isIPv4 } from 'net';
 import type { AppManifest } from '@/lib/market/types';
-import { driveIcon, printableName } from './config';
+import { driveIcons, printableName } from './config';
 
 type ManifestFileHandler = NonNullable<NonNullable<AppManifest['opens']>['files']>[number];
 
@@ -25,6 +25,8 @@ export interface DriveHandler {
   app: string;
   name: string;
   icon?: string;
+  /** Its picture for dark mode, or `tile`: the light one on a light tile. */
+  icon_dark?: string;
   /** The app's own address (`https://office.example.com`). */
   origin: string;
   /** The people who may open the app now, among those in the config. */
@@ -82,7 +84,7 @@ export function sanitizeDriveHandlers(handlers: readonly DriveHandlerInput[], pe
       || out.some(other => other.app === handler.app)) continue;
     out.push({
       app: handler.app, name: printableName(handler.name, 64) || handler.app,
-      ...(driveIcon(handler.icon) ? { icon: handler.icon } : {}), origin: handler.origin,
+      ...driveIcons(handler), origin: handler.origin,
       people: [...new Set(handler.people)].filter(id => people.has(id)).sort(),
       ...(wopi ? { wopi } : {}), ...(files.length ? { files } : {}),
     });

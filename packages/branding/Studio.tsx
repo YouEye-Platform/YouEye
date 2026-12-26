@@ -1,11 +1,11 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ArrowLeft, Undo2 } from "lucide-react";
 import { defaultDesign, designSchema, fitDesign, type Design, type Theme } from "./lib/design";
 import TitleBuilder from "./creative/TitleBuilder";
-import IconStudio from "./creative/IconStudio";
-import { firstIcon } from "./creative/icon-options";
+import { IconPick } from "./creative/IconPick";
+import { firstIcon, renameDesign } from "./creative/icon-options";
 import { createStarter } from "./creative/starter";
 import type { Locks } from "./creative/data";
 import type { TitleSubject } from "./creative/shared";
@@ -13,23 +13,26 @@ import { useBrandingTranslations } from "./locale";
 import "./style.css";
 import "./creative/rows.css";
 
+type Stage = "title" | "icon";
+
 /** The editable v1 document is the only durable state. Locks/history stay local. */
-// Two steps in one place: the title, then the Icon studio. A caller that wants each step on its own page passes
-// onNext (title → its icon page) and initialStage="icon" there.
+// Two steps in one place: the title, then its icon. Setup gives the icon step its own page's heading and buttons
+// (iconPage) and is told which step is shown (onStage).
 export function TitleStudio({
-  design, onChange, onContinue, onNext, onBack, onNameTyped, initialStage = "title", subject = "setup", initialTheme = "light",
+  design, onChange, iconPage, onStage, onBack, onNameTyped, initialStage = "title", subject = "setup", initialTheme = "light",
 }: {
   design: Design;
   onChange: (design: Design) => void;
-  onContinue?: () => void;
-  onNext?: () => void;
+  iconPage?: (parts: { title: string; lead?: string; picker: ReactNode; back: () => void }) => ReactNode;
+  onStage?: (stage: Stage) => void;
   onBack?: () => void;
   onNameTyped?: () => void;
-  initialStage?: "title" | "icon";
+  initialStage?: Stage;
   subject?: TitleSubject;
   initialTheme?: Theme;
 }) {
   const t = useBrandingTranslations();
+  const pageTheme = usePageTheme();
   const [stage, setStage] = useState(initialStage);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [history, setHistory] = useState<Design[]>([]);
@@ -37,13 +40,20 @@ export function TitleStudio({
   current.current = design;
   const [titleLocks, setTitleLocks] = useState<Locks>({ identity: false, colour: false, finish: false });
 
-  function change(next: Design) {
+  function accept(next: Design) {
     const parsed = fitDesign(designSchema.parse(next));
-    if (JSON.stringify(parsed) === JSON.stringify(current.current)) return;
-    const previous = current.current;
-    setHistory((items) => [...items.slice(-19), previous]);
+    if (JSON.stringify(parsed) === JSON.stringify(current.current)) return false;
     current.current = parsed;
     onChange(parsed);
+    return true;
+  }
+  function change(next: Design) {
+    const previous = current.current;
+    if (accept(next)) setHistory((items) => [...items.slice(-19), previous]);
+  }
+  // Undo is the title page's own: a title it brings back keeps the icon picked since.
+  function changeIcon(next: Design) {
+    if (accept(next)) setHistory((items) => items.map((item) => ({ ...item, icon: renameDesign(current.current, item.name).icon })));
   }
   function undo() {
     const previous = history.at(-1);
@@ -52,33 +62,73 @@ export function TitleStudio({
     current.current = previous;
     onChange(previous);
   }
-  const props = {
-    d: design, theme, kind: stage, onChange: change,
-    onTheme: () => setTheme((value) => value === "light" ? "dark" : "light"),
-    onNext: onNext ?? (() => setStage("icon")), titleLocks, onTitleLocks: setTitleLocks, subject,
-  };
+  const root = useRef<HTMLDivElement>(null);
+  const moved = useRef(false);
+  function show(next: Stage) {
+    moved.current = true;
+    setStage(next);
+    onStage?.(next);
+  }
+  // The other step replaces what was pressed: its heading takes the focus and is said. Setup's page does its own.
+  const ownPage = !!iconPage;
+  useEffect(() => {
+    if (!moved.current || ownPage) return;
+    const heading = root.current?.querySelector("h2");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus();
+  }, [stage, ownPage]);
+
+  if (stage === "icon") {
+    const back = () => show("title");
+    const title = subject === "greeting" ? t("icon.pick") : t("icon.pickFor", { name: design.name });
+    const lead = subject === "setup" ? t("icon.leadSetup") : subject === "server" ? t("icon.lead") : undefined;
+    const pick = <IconPick d={design} theme={pageTheme} onChange={changeIcon} />;
+    if (iconPage) return iconPage({ title, lead, back, picker: <div className="mytitle-scope i-page"><div className="wild-studio">{pick}</div></div> });
+    return (
+      <div className="mytitle-scope i-page" ref={root}>
+        <div className="wild-studio">
+          <div className="studio-actions"><button type="button" onClick={back}><ArrowLeft size={16} />{t("studio.back")}</button></div>
+          <header><h2>{title}</h2>{lead && <p>{lead}</p>}</header>
+          {pick}
+        </div>
+      </div>
+    );
+  }
   return (
-    <div className="mytitle-scope">
-      <div className={`wild-studio${stage === "icon" ? " i-wide" : ""}`} data-artwork-theme={theme}>
+    <div className="mytitle-scope" ref={root}>
+      <div className="wild-studio" data-artwork-theme={theme}>
         <div className="studio-actions">
-          <button type="button" onClick={() => stage !== initialStage ? setStage(initialStage) : onBack?.()} disabled={stage === initialStage && !onBack}>
-            <ArrowLeft size={16} />{t("studio.back")}
-          </button>
+          <button type="button" onClick={onBack} disabled={!onBack}><ArrowLeft size={16} />{t("studio.back")}</button>
           <button type="button" onClick={undo} disabled={!history.length}><Undo2 size={16} />{t("studio.undo")}</button>
         </div>
-        {stage === "title" && <TitleBuilder {...props} kind="title" onNameTyped={onNameTyped} />}
-        {stage === "icon" && <IconStudio {...props} kind="icon" onContinue={onContinue} />}
+        <TitleBuilder
+          d={design} theme={theme} kind="title" onChange={change} onNameTyped={onNameTyped} subject={subject}
+          onTheme={() => setTheme((value) => value === "light" ? "dark" : "light")}
+          onNext={() => show("icon")} titleLocks={titleLocks} onTitleLocks={setTitleLocks}
+        />
       </div>
     </div>
   );
 }
 
+const watchTheme = (changed: () => void) => {
+  const observer = new MutationObserver(changed);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+  return () => observer.disconnect();
+};
+/** The page's own light or dark: the icons are seen as they will be on it. */
+const usePageTheme = () => useSyncExternalStore<Theme>(
+  watchTheme, () => document.documentElement.classList.contains("dark") ? "dark" : "light", () => "light",
+);
+
 export { renameDesign } from "./creative/icon-options";
 
-/** A new title to start from: a random curated name with a font that can draw it, a palette and a style, and the
- * first icon made from it (its initials on a tile in its colours). Setup opens on this when nothing was saved. */
-export function starterDesign(): Design {
-  return firstIcon(createStarter());
+/** A new title to start from: the given name or a random curated one, with a font that can draw it, a palette and a
+ * style, and the first icon made from it (its initials on a tile in its colours). Setup opens on this when nothing was
+ * saved. */
+export function starterDesign(name?: string): Design {
+  return firstIcon(createStarter(Math.random, name));
 }
 
 export function initialDesign(name: string): Design {

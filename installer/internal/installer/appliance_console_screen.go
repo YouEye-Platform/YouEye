@@ -15,6 +15,7 @@ import (
 // the kernel's blank timer: it knows it blanked, so it can swallow the key that
 // wakes the screen, keep the screen on while it matters (installing, needs
 // attention, an owner reset code), and never blank while another VT is shown.
+// The shut lid of a laptop turns it off whatever it shows (lidCheck).
 
 // consoleScreenOffDefault is the setting's value when the console-access record
 // has none (or one this console does not know).
@@ -149,8 +150,8 @@ func consoleScreenOffAfter(value *int) int {
 	return *value
 }
 
-// screenMayTurnOff says whether the off timer may run now: once set up and
-// claimed, with nothing the person at the box must see, while this console's
+// screenMayTurnOff says whether the off timer may run now: once setup is
+// finished, with nothing the person at the box must see, while this console's
 // VT is the one shown.
 func (model applianceConsoleModel) screenMayTurnOff() bool {
 	snapshot := model.snapshot
@@ -158,9 +159,9 @@ func (model applianceConsoleModel) screenMayTurnOff() bool {
 		!model.running && !snapshot.NetworkChangeWaiting() && model.activeVT == model.ownVT
 }
 
-// consoleReady is the "Ready" state: set up, claimed, nothing needs attention.
+// consoleReady is the "Ready" state: setup is finished, nothing needs attention.
 func consoleReady(snapshot applianceConsoleSnapshot) bool {
-	return snapshot.Complete && !snapshot.ConsoleUnclaimed && !consoleNeedsAttention(snapshot)
+	return snapshot.Complete && !snapshot.InSetup() && !consoleNeedsAttention(snapshot)
 }
 
 // screenTick runs only while the screen is off: it notices a switch to another VT soon.
@@ -199,6 +200,27 @@ func (model applianceConsoleModel) screenOn() applianceConsoleModel {
 	return model
 }
 
+// lidCheck keeps the screen off while a laptop is shut, and turns it on when the
+// lid is opened or an outside monitor comes. decided: the screen's other rules
+// do not count now.
+func (model applianceConsoleModel) lidCheck() (_ applianceConsoleModel, command tea.Cmd, decided bool) {
+	if model.lid == nil || !model.lid(model.blanked) {
+		if !model.lidDark {
+			return model, nil, false
+		}
+		model.lidDark = false
+		return model.screenOn(), nil, true
+	}
+	model.lidDark = true
+	if model.blanked {
+		// Something else may have turned it back on.
+		off, err := model.screen.Blanked()
+		model.blanked = off || err != nil
+	}
+	model, command = model.screenOff()
+	return model, command, true
+}
+
 // screenCheck runs on every tick: the visible VT, the off timer, and a screen
 // turned off that must come back (another VT shown, something to see).
 func (model applianceConsoleModel) screenCheck(previous applianceConsoleSnapshot) (applianceConsoleModel, tea.Cmd) {
@@ -207,6 +229,9 @@ func (model applianceConsoleModel) screenCheck(previous applianceConsoleSnapshot
 	}
 	if vt, err := model.screen.ActiveVT(); err == nil {
 		model.activeVT = vt
+	}
+	if model, command, decided := model.lidCheck(); decided {
+		return model, command
 	}
 	now := model.clock()
 	if model.blanked {
@@ -219,7 +244,8 @@ func (model applianceConsoleModel) screenCheck(previous applianceConsoleSnapshot
 		}
 		attention := (model.snapshot.OwnerResetCode != "" && previous.OwnerResetCode == "") ||
 			(!consoleNeedsAttention(previous) && consoleNeedsAttention(model.snapshot)) ||
-			(!previous.NetworkChangeWaiting() && model.snapshot.NetworkChangeWaiting())
+			(!previous.NetworkChangeWaiting() && model.snapshot.NetworkChangeWaiting()) ||
+			(!previous.InSetup() && model.snapshot.InSetup())
 		if model.activeVT != model.ownVT || attention {
 			return model.screenOn(), nil
 		}

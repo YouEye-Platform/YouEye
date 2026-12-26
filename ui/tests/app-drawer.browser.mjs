@@ -7,7 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { skip, withSurface, openPage } from "./browser/harness.mjs";
+import { skip, withSurface, openPage, iconLooks } from "./browser/harness.mjs";
 
 const SHOTS = "/tmp/ye538-drawer-shots";
 
@@ -106,10 +106,11 @@ const HOME_PINS = [
 ];
 const COUNT = APPS.filter((each) => each.url && !each.platform).length; // what All apps shows
 
-const box = { pins: [], prefs: { columns: 4, iconScale: 1, maxHeight: 400 }, conflictOnce: false, putDelay: 60, inflight: 0, maxInflight: 0 };
+const box = { extra: {}, pins: [], prefs: { columns: 4, iconScale: 1, maxHeight: 400 }, conflictOnce: false, putDelay: 60, inflight: 0, maxInflight: 0 };
 function reset(pins = HOME_PINS, prefs = {}) {
   box.pins = pins.map((pin) => ({ ...pin }));
   box.prefs = { columns: 4, iconScale: 1, maxHeight: 400, ...prefs };
+  box.extra = {};
   box.conflictOnce = false;
   box.putDelay = 60;
   box.inflight = 0;
@@ -118,7 +119,7 @@ function reset(pins = HOME_PINS, prefs = {}) {
 function drawerJson() {
   const pinned = new Set(box.pins.filter((pin) => pin.kind === "app").map((pin) => pin.id));
   return {
-    apps: APPS.map((each) => ({ ...each, pinned: pinned.has(each.id), visible: pinned.has(each.id) })),
+    apps: [...APPS, ...(box.extra.apps ?? [])].map((each) => ({ ...each, ...box.extra[each.id], pinned: pinned.has(each.id), visible: pinned.has(each.id) })),
     folders: FOLDERS.map((folder) => ({ ...folder, pinned: box.pins.some((pin) => pin.kind === "folder" && pin.id === folder.id) })),
     pins: box.pins,
     suggestions: box.pins.length ? [] : SUGGESTIONS,
@@ -175,8 +176,9 @@ const moving = (page, selector) => page.evaluate((s) => [...document.querySelect
 test("the app drawer", { skip, timeout: 240_000 }, async (t) => {
   mkdirSync(SHOTS, { recursive: true });
   await withSurface({ source, api }, async ({ browser, origin, calls }) => {
-    const fresh = async (options = {}, pins = HOME_PINS, prefs = {}) => {
+    const fresh = async (options = {}, pins = HOME_PINS, prefs = {}, extra = {}) => {
       reset(pins, prefs);
+      box.extra = extra;
       calls.length = 0;
       const opened = await openPage(browser, origin, options);
       await ready(opened.page);
@@ -560,6 +562,33 @@ test("the app drawer", { skip, timeout: 240_000 }, async (t) => {
       assert.ok(after < before - 40, `${before} → ${after}`);
       assert.deepEqual(errors, []);
       await page.context().close();
+    });
+
+    await t.test("one look for the icons: pictures stand bare, symbols on a filled tile, light and dark, phone and computer", async () => {
+      const drive = app("platform-drive", "Drive", 20, { icon: "HardDrive", platform: true, url: "https://drive.box.example.test/" });
+      const night = logo("#e5e7eb", disc);
+      for (const [width, height] of [[390, 844], [1280, 800]]) for (const dark of [false, true]) {
+        const opened = await fresh({ width, height, mobile: width === 390, path: dark ? "/?dark=1" : "/" }, [...HOME_PINS, { kind: "app", id: "platform-drive" }, { kind: "app", id: "platform-settings" }], {},
+          { apps: [drive], vaultwarden: { icon_dark: night }, actual: { icon_dark: "tile" } });
+        const { page } = opened;
+        const looks = await iconLooks(page, Object.fromEntries(["vaultwarden", "actual", "notes", "platform-drive", "platform-settings"]
+          .map((id) => [id, `[data-app-drawer] [data-flip-key="app:${id}"] [data-drawer-icon]`])));
+        const at = `${width} px, ${dark ? "dark" : "light"}`;
+        // Vaultwarden has a second picture for the dark; Drive is known by its id.
+        assert.deepEqual([looks.vaultwarden.boxed, looks.vaultwarden.fills, looks.vaultwarden.padding], [false, true, 0], `Vaultwarden is bare: ${at}`);
+        assert.deepEqual(looks.vaultwarden.pictures, [dark ? night : logo("#1f2937", disc)], `Vaultwarden's picture for the theme: ${at}`);
+        assert.deepEqual([looks["platform-drive"].boxed, looks["platform-drive"].fills, looks["platform-drive"].pictures.length], [false, true, 1], `Drive is bare: ${at}`);
+        // Nobody has checked Actual Budget's picture for the dark: a light tile there, bare in the light.
+        assert.equal(looks.actual.boxed, dark, `Actual Budget: ${at}`);
+        assert.ok(dark ? looks.actual.padding > 3 : looks.actual.padding === 0);
+        for (const id of ["notes", "platform-settings"]) {
+          assert.match(looks[id].tile, /^rgb\(/, `${id} has a filled tile: ${at}`);
+          assert.deepEqual([looks[id].boxed, looks[id].fills, looks[id].pictures.length], [false, true, 0], `${id}: only the tile: ${at}`);
+        }
+        await shot(page, `40-icons-${width}-${dark ? "dark" : "light"}`);
+        assert.deepEqual(opened.errors, []);
+        await page.context().close();
+      }
     });
 
     await t.test("dark", async () => {

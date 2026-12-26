@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The clean-up of a removal or an install that ended half-way, against an older commit's, over every mix of the access
+# record's state, what is left of the app, a step that fails once and how it is asked for: the same result and the same
+# access record for all that no restore started, and for a restore's only the access record may differ.
+#   tests/saved/app-reinstall/differential <base-sha>
+set -euo pipefail
+base=${1:?an older commit}
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+old=$(mktemp -d)
+trap 'rm -rf "$old"' EXIT
+mkdir -p "$old/src/lib/market"
+git -C "$top" show "$base:control-panel/src/lib/market/reconciler.ts" > "$old/src/lib/market/reconciler.ts"
+cd "$top/control-panel"
+matrix() { CONTROL_PANEL_ROOT=$1 node --import tsx tests/fixtures/scan-cleanup-matrix.ts; }
+matrix "$old" > "$old/base.txt" & basejob=$!
+matrix "$PWD" > "$old/head.txt"
+wait "$basejob"
+lines=$(grep -c . "$old/head.txt")
+[ "$lines" -gt 500 ] && [ "$lines" = "$(grep -c . "$old/base.txt")" ] || { echo "differential: the matrix did not run ($lines lines)"; exit 1; }
+# Not started by a restore: no difference at all.
+diff <(grep -v '^restore ' "$old/base.txt") <(grep -v '^restore ' "$old/head.txt") || { echo "differential: a clean-up no restore started changed"; exit 1; }
+# A restore's: only the access record (the last field, and the step that closed it) differs.
+other() { grep '^restore ' "$1" | sed -E 's/ access=[a-z]+$//; s/"access:[^"]*",?//g; s/,\]/]/g'; }
+diff <(other "$old/base.txt") <(other "$old/head.txt") || { echo "differential: more than the access record changed for a restore"; exit 1; }
+if grep '^restore ' "$old/head.txt" | grep -v '^restore [a-z]* deleted ' | grep -q ' access=deleted$'; then echo "differential: a restore's record was closed as deleted"; exit 1; fi
+echo "differential: $lines clean-ups compared with ${base:0:12}; only a restore's access record differs"

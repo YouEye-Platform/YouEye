@@ -22,8 +22,9 @@
     ui.customSource = custom;
     if (!offeredChannels().some((channel) => channel.id === ui.choices.channel)) ui.choices.channel = 'stable';
     render();
-    askRelease(0);
   };
+  // The pause between two looks for Wi-Fi networks, in milliseconds.
+  const SCAN_AGAIN = 10000;
   const ui = {
     server: null,
     screen: 'loading',
@@ -34,17 +35,23 @@
     },
     // The Wi-Fi page is one of this installation's steps (no cable, but a radio).
     wifiStep: false,
-    // Where the Wi-Fi page was opened from: 'disk' or 'advanced'.
+    // Where the Wi-Fi page was opened from: 'disk' or 'network'.
     wifiFrom: 'disk',
-    // The advanced network settings while they are being edited.
+    // The network page's settings while they are being edited.
     draft: null,
-    // What the chosen channel's release means for this installer.
-    release: { serial: 0, timer: 0, state: '', text: '' },
+    // What the open page of Advanced options changes in place, as it was before.
+    before: null,
+    // The row of Advanced options that was opened last.
+    optionFrom: '',
+    // What the release of the chosen source and channel (key) means for this
+    // installer. asking is the key of the question that is running; known keeps
+    // the last answer for each key.
+    release: { serial: 0, key: '', asking: '', state: '', text: '', channel: '', known: {} },
     customSource: false,
     sshPaste: false,
     rootPassword: false,
     passwordSSH: false,
-    consoleSummary: '',
+    rootPasswordSummary: '',
     progress: { stage: 'Starting the installation', detail: '', percent: 0 },
     busy: false,
     navigation: 0,
@@ -352,7 +359,7 @@
     const response = await fetch(path, { ...init, signal });
     let data = {};
     try { data = await response.json(); } catch (_) { /* empty */ }
-    if (!response.ok) throw new Error(data.error || `The installer answered ${response.status}.`);
+    if (!response.ok) throw Object.assign(new Error(data.error || `The installer answered ${response.status}.`), { release: data.release });
     return data;
   }
 
@@ -364,7 +371,11 @@
       return;
     }
     const state = ui.server;
-    ui.consoleSummary = state.console;
+    if (state.console) {
+      ui.rootPasswordSummary = state.console.summary;
+      ui.rootPassword = state.console.root_password;
+      ui.passwordSSH = state.console.password_ssh;
+    }
     if (Array.isArray(state.official_channels)) officialChannels = state.official_channels;
     if (state.phase === 'loading') {
       setTimeout(refresh, 500);
@@ -423,10 +434,10 @@
     if (ui.screen === 'wifi') {
       const intro = document.getElementById('wifi-intro');
       if (intro) intro.textContent = wifiIntro();
-    } else if (ui.screen === 'advanced') {
+    } else if (ui.screen === 'network') {
       const list = document.getElementById('port');
       if (list) list.replaceChildren(...portOptions());
-    } else if (ui.screen === 'disk' || ui.screen === 'review') render();
+    } else if (['disk', 'review', 'options'].includes(ui.screen)) render();
   }
 
   const cableIn = () => (ui.server.adapters || []).some((adapter) => adapter.cable);
@@ -469,45 +480,59 @@
   }
 
   // ---- The chosen channel's release ---------------------------------------------
-  // Asked in the background while the Software page is open. No answer changes nothing.
-  function askRelease(pause) {
+  // Asked in the background when the review opens and when another source or
+  // channel is saved. No answer changes nothing.
+  function askRelease() {
     const release = ui.release;
+    const c = choices();
+    const key = JSON.stringify([c.repository.trim(), c.channel]);
+    if (release.key !== key) Object.assign(release, { state: '', text: '', channel: '' }, release.known[key], { key });
+    if (ui.server.offline || release.asking === key) return;
     const serial = ++release.serial;
-    clearTimeout(release.timer);
-    release.state = '';
-    release.text = '';
-    showRelease();
-    if (ui.server.offline || (ui.customSource && !ui.choices.repository.trim())) return;
-    release.timer = setTimeout(async () => {
-      try {
-        const answer = await api('/api/release', choices());
-        if (serial !== release.serial) return;
-        release.state = answer.state;
-        release.text = answer.text || '';
-        showRelease();
-      } catch (_) { /* The first start asks again. */ }
-    }, pause || 0);
+    release.asking = key;
+    api('/api/release', c).then((answer) => {
+      if (serial !== release.serial) return;
+      release.asking = '';
+      released(answer);
+    }, () => { if (serial === release.serial) release.asking = ''; });
   }
 
-  function showRelease() {
-    if (ui.screen !== 'software') return;
-    const line = document.getElementById('release');
-    if (line) line.textContent = ui.release.state === 'downloads' ? ui.release.text : '';
-    if (ui.release.state === 'refused') {
-      ui.error = ui.release.text;
-      showError();
-    }
+  function keepVerdict({ state = '', text = '', channel = '' }) {
+    const { release } = ui;
+    release.known[release.key] = { state, text, channel };
+    Object.assign(release, release.known[release.key]);
   }
 
-  function refuseRelease() {
-    if (ui.release.state === 'refused') throw new Error(ui.release.text);
+  function released(answer) {
+    keepVerdict(answer);
+    if (ui.screen === 'review') render();
+    else if (ui.screen === 'erase' && refused() && !ui.busy) openReview();
+  }
+
+  const refused = () => ui.release.state === 'refused';
+  const channelTitle = (id) => (CHANNELS.find((channel) => channel.id === id) || { title: id }).title;
+
+  // The channel whose release takes this installer.
+  function useOffered() {
+    ui.choices.channel = ui.release.channel;
+    openReview();
+  }
+
+  function openReview() {
+    askRelease();
+    go('review');
   }
 
   // ---- Wi-Fi ---------------------------------------------------------------------
   // joined is the Wi-Fi the installer is on; ssid and security are the row being chosen.
-  const wifi = { serial: 0, networks: [], ssid: '', security: '', hidden: false, joined: null, phase: '', controller: null };
+  // look refreshes the list while the page is open; text is what is said about it.
+  const LOOKING = 'Looking for networks…';
+  const wifi = {
+    serial: 0, networks: [], text: LOOKING, ssid: '', security: '', hidden: false, joined: null, phase: '', controller: null,
+    look: { serial: 0, timer: 0, controller: null },
+  };
   const wifiSteps = {
-    scanning: 'Looking for Wi-Fi networks…', joining: 'Joining the Wi-Fi…', association: 'Joining the Wi-Fi…',
+    joining: 'Joining the Wi-Fi…', association: 'Joining the Wi-Fi…',
     dhcp: 'Getting an address from the router…', route: 'Getting an address from the router…',
     resetting: 'Leaving the Wi-Fi…',
   };
@@ -516,7 +541,7 @@
     const serial = ++wifi.serial;
     if (wifi.controller) wifi.controller.abort();
     wifi.controller = new AbortController();
-    wifi.phase = ({ scan: 'scanning', join: 'joining', ethernet: 'resetting' })[action];
+    wifi.phase = ({ join: 'joining', ethernet: 'resetting' })[action];
     ui.error = '';
     render();
     const timer = setInterval(async () => {
@@ -529,19 +554,8 @@
       } catch (_) { /* The operation itself reports failures. */ }
     }, 500);
     try {
-      const result = await api('/api/wifi', { action, ...data }, wifi.controller.signal);
+      await api('/api/wifi', { action, ...data }, wifi.controller.signal);
       if (serial !== wifi.serial) return false;
-      if (action === 'scan') {
-        wifi.networks = result.networks || [];
-        if (!wifi.hidden && !wifi.networks.some((n) => n.ssid === wifi.ssid && n.security === wifi.security)) {
-          const first = wifi.networks[0];
-          wifi.ssid = first ? first.ssid : '';
-          wifi.security = first ? first.security : '';
-          wifi.hidden = !first;
-        }
-        ui.error = ({ blocked: 'Wi-Fi is switched off on this machine. Check its wireless switch.', 'no-radio': 'No Wi-Fi adapter was found.',
-          'scan-failed': 'Looking for networks did not work. Try again.', 'no-networks': 'No Wi-Fi networks were found. Look again, or enter a hidden name.' })[result.state] || '';
-      }
       return true;
     } catch (error) {
       if (serial !== wifi.serial) return false;
@@ -558,32 +572,125 @@
     ui.busy = false;
   }
 
+  // ---- The list of networks refreshes itself while the page is open --------------
+  const sameNetwork = (a, b) => a.ssid === b.ssid && a.security === b.security;
+  const networkKey = (network) => `${network.security} ${network.ssid}`;
+  const networkDetail = (network) => `${network.security}, ${strength(network.signal)}`;
+  const networkChosen = () => !wifi.hidden && Boolean(wifi.ssid);
+  const chosenRow = () => (networkChosen() ? wifi.networks.find((network) => sameNetwork(network, wifi)) : undefined);
+
+  function lookForNetworks() {
+    stopLooking();
+    const { look } = wifi;
+    const { serial } = look;
+    const again = (pause) => { if (serial === look.serial) look.timer = setTimeout(round, pause); };
+    const round = async () => {
+      if (serial !== look.serial || wifi.joined) return;
+      if (wifi.phase || typingWiFi()) return again(1000);
+      look.controller = new AbortController();
+      try {
+        const kept = chosenRow();
+        const chosen = kept ? { chosen: { ssid: kept.ssid, security: kept.security, signal: kept.signal } } : {};
+        const found = await api('/api/wifi', { action: 'scan', ...chosen }, look.controller.signal);
+        if (serial !== look.serial) return;
+        again(showNetworks(found) ? SCAN_AGAIN : 1000);
+      } catch (_) {
+        again(1000);
+      }
+    };
+    return round();
+  }
+
+  function stopLooking() {
+    const { look } = wifi;
+    look.serial++;
+    clearTimeout(look.timer);
+    if (look.controller) look.controller.abort();
+    look.controller = null;
+  }
+
+  // A name or password that is being typed is not disturbed.
+  function typingWiFi() {
+    return ['wifi-name', 'wifi-password'].some((id) => {
+      const field = document.getElementById(id);
+      return Boolean(field) && (document.activeElement === field || Boolean(field.value));
+    });
+  }
+
+  // Takes a refreshed list. False when nothing was looked for.
+  function showNetworks(found) {
+    if (found.state === 'busy') return false;
+    const networks = [...(found.networks || [])];
+    // A look that began before this network was chosen may drop it: it stays.
+    const kept = chosenRow();
+    if (kept && !networks.some((network) => sameNetwork(network, kept))) networks.push(kept);
+    wifi.networks = networks;
+    wifi.text = found.text || '';
+    if (wifi.phase || wifi.joined) return true;
+    if (!wifi.hidden && !wifi.ssid && networks.length) {
+      // The first networks: the strongest is chosen, as long as nothing is.
+      wifi.ssid = networks[0].ssid;
+      wifi.security = networks[0].security;
+      if (document.activeElement && document.activeElement.name === 'wifi') ui.rendered = '';
+      render();
+      return true;
+    }
+    updateNetworks();
+    return true;
+  }
+
+  // Changes the shown list only: the choice, the focus and what is typed stay.
+  function updateNetworks() {
+    const list = document.getElementById('wifi-list');
+    const status = document.getElementById('wifi-status');
+    if (!list || !status) return;
+    if (status.textContent !== wifi.text) status.textContent = wifi.text;
+    const active = document.activeElement;
+    const rows = new Map([...list.children].map((row) => [row.querySelector('input').value, row]));
+    let at = list.firstElementChild;
+    for (const network of wifi.networks) {
+      const key = networkKey(network);
+      const row = rows.get(key) || networkRow(network);
+      rows.delete(key);
+      row.querySelector('.option-detail').textContent = networkDetail(network);
+      if (row === at) at = at.nextElementSibling;
+      else list.insertBefore(row, at);
+    }
+    rows.delete('hidden');
+    for (const row of rows.values()) row.remove();
+    if (active !== document.activeElement && list.contains(active)) active.focus();
+  }
+
   // openWiFi shows the page and looks for networks, unless one is joined.
   function openWiFi(from) {
     ui.wifiFrom = from;
     ui.error = '';
     go('wifi');
-    if (!wifi.joined) void wifiAction('scan');
+    if (!wifi.joined) void lookForNetworks();
   }
 
   function leaveWiFi() {
-    if (ui.wifiFrom === 'advanced') return go('review');
-    openSoftware();
+    if (ui.wifiFrom === 'network') return go('options');
+    openReview();
   }
 
-  function openSoftware() {
-    ui.error = '';
-    go('software');
-    askRelease(0);
-  }
-
+  // A joined network is done with, and the first one in the list is chosen again;
+  // one whose join is stopped or failed stays in the form.
   function forgetWiFi() {
+    if (wifi.joined) {
+      const [first] = wifi.networks;
+      Object.assign(wifi, { ssid: first ? first.ssid : '', security: first ? first.security : '', hidden: false });
+    }
     wifi.joined = null;
     if (ui.choices.network === 'wifi') ui.choices.network = 'dhcp';
   }
 
   async function joinWiFi() {
     if (wifi.joined) return leaveWiFi();
+    // Nothing chosen, as there is no network to choose: its name is asked for.
+    if (!wifi.hidden && !wifi.ssid) chooseNetwork(null, true);
+    const name = document.getElementById('wifi-name');
+    if (name && !name.value) return name.focus();
     const input = document.getElementById('wifi-password');
     if (!input) return;
     // Enter on a network goes on to its password.
@@ -601,27 +708,30 @@
     if (wifi.phase) return;
     forgetWiFi();
     if (await wifiAction('ethernet')) leaveWiFi();
+    else lookFurther();
   }
 
   async function anotherWiFi() {
     forgetWiFi();
-    if (await wifiAction('ethernet')) await wifiAction('scan');
+    await wifiAction('ethernet');
+    lookFurther();
+  }
+
+  // The list refreshes again once the Wi-Fi was left, also when that failed.
+  function lookFurther() {
+    if (ui.screen === 'wifi' && !wifi.joined) void lookForNetworks();
   }
 
   // Ends a running join and puts the ports back; the page stays. Anything
   // else on the page is left at once.
   function backFromWiFi() {
     if (wifi.phase === 'resetting') return;
-    if (wifi.phase && wifi.phase !== 'scanning') {
+    if (wifi.phase) {
       void anotherWiFi();
       return;
     }
-    wifi.serial++;
-    if (wifi.controller) wifi.controller.abort();
-    wifi.phase = '';
-    wifi.controller = null;
     ui.error = '';
-    go(ui.wifiFrom === 'advanced' ? 'review' : 'disk');
+    go(ui.wifiFrom);
   }
 
   // What the first start does; an offline installer has brought everything.
@@ -639,39 +749,92 @@
     return cableIn() ? 'A network cable is plugged in, so Wi-Fi is optional.' : 'No network cable is plugged in. Choose a Wi-Fi, or plug in a cable.';
   }
 
+  function chooseNetwork(network, hidden) {
+    wifi.ssid = network ? network.ssid : '';
+    wifi.security = network ? network.security : '';
+    wifi.hidden = hidden;
+    render();
+  }
+
+  function networkRow(network) {
+    return option('wifi', networkKey(network), networkChosen() && sameNetwork(network, wifi), network.ssid, [networkDetail(network)],
+      () => chooseNetwork(network, false));
+  }
+
+  function wifiStatus() {
+    return el('p', { class: 'status', role: 'status', text: wifiSteps[wifi.phase] || 'Joining the Wi-Fi…' });
+  }
+
   function wifiFields() {
-    if (wifi.phase) return el('p', { class: 'status', role: 'status', text: wifiSteps[wifi.phase] || 'Joining the Wi-Fi…' });
+    if (wifi.phase) return wifiStatus();
     if (wifi.joined) {
       return [
         el('p', { text: `The installer is on ${wifi.joined.ssid}. The box joins it at its first start.` }),
         el('button', { type: 'button', id: 'wifi-other', class: 'quiet', onclick: anotherWiFi, text: 'Choose another Wi-Fi' }),
       ];
     }
-    const choose = (network, hidden) => () => {
-      wifi.ssid = network ? network.ssid : '';
-      wifi.security = network ? network.security : '';
-      wifi.hidden = hidden;
-      render();
-    };
     return [
       el('p', { id: 'wifi-intro', class: 'intro', text: wifiIntro() }),
-      el('div', { class: 'options networks', role: 'radiogroup', 'aria-label': 'Wi-Fi networks' },
-        wifi.networks.map((n, index) => option('wifi', String(index), !wifi.hidden && n.ssid === wifi.ssid && n.security === wifi.security,
-          n.ssid, [`${n.security}, ${strength(n.signal)}`], choose(n, false))),
-        option('wifi', 'hidden', wifi.hidden, 'Another network', ['Enter its hidden name'], choose(null, true))),
-      el('div', { class: 'fields' },
+      el('p', { id: 'wifi-status', class: 'looking', role: 'status', text: wifi.text }),
+      el('div', { id: 'wifi-list', class: 'options networks', role: 'radiogroup', 'aria-label': 'Wi-Fi networks' },
+        wifi.networks.map(networkRow),
+        option('wifi', 'hidden', wifi.hidden, 'Another network', ['Enter its hidden name'], () => chooseNetwork(null, true))),
+      (wifi.hidden || wifi.ssid) && el('div', { class: 'fields' },
         wifi.hidden && textField('wifi-name', 'Network name', wifi.ssid, '', (value) => { wifi.ssid = value; }),
         textField('wifi-password', 'Password', '', '', () => {}, 'password')),
-      el('button', { type: 'button', id: 'wifi-again', class: 'quiet', onclick: () => wifiAction('scan'), text: 'Look for networks again' }),
     ];
   }
 
-  // ---- Advanced network settings --------------------------------------------------
-  function openAdvanced() {
+  // ---- Advanced options -----------------------------------------------------------
+  // A short list opened from the review, each row with its present value and
+  // its own page. There Save keeps the change and Back drops it.
+  const OPTIONS = [['software', 'Software'], ['ssh', 'SSH keys'], ['console', 'Root password'], ['network', 'Network']];
+
+  function sshKeySummary(key) {
+    const text = key.trim();
+    if (!text) return 'None';
+    return `Public key ${text.length > 32 ? `${text.slice(0, 32)}…` : text}`;
+  }
+
+  function softwareSummary(c) {
+    if (ui.server.offline) return `${ui.server.offline.release} · offline installer`;
+    return `${channelTitle(c.channel)} · ${ui.customSource ? 'Repository URL' : 'Official releases'}`;
+  }
+
+  function optionValue(screen) {
+    const c = choices();
+    return { software: softwareSummary(c), ssh: sshKeySummary(c.ssh_key), console: ui.rootPasswordSummary, network: networkSummary(c) }[screen];
+  }
+
+  function openOptions() {
+    ui.optionFrom = '';
+    ui.error = '';
+    go('options');
+  }
+
+  function openOption(screen) {
+    ui.optionFrom = screen;
+    ui.error = '';
+    if (screen === 'network') return openNetwork();
+    const { channel, repository, ssh_key } = ui.choices;
+    const { customSource, sshPaste, rootPassword, passwordSSH } = ui;
+    ui.before = { choices: { channel, repository, ssh_key }, page: { customSource, sshPaste, rootPassword, passwordSSH } };
+    go(screen);
+  }
+
+  function dropOption() {
+    if (ui.screen !== 'network') {
+      Object.assign(ui.choices, ui.before.choices);
+      Object.assign(ui, ui.before.page);
+    }
+    go('options');
+  }
+
+  // The network page works on a draft: it may open the Wi-Fi page and come back.
+  function openNetwork() {
     const c = ui.choices;
     ui.draft = { network: c.network, adapter_mac: c.adapter_mac, address: c.address, gateway: c.gateway, dns: c.dns };
-    ui.error = '';
-    go('advanced');
+    go('network');
   }
 
   function portOptions() {
@@ -679,9 +842,9 @@
     return entries.map(([value, text]) => el('option', { value, selected: value === ui.draft.adapter_mac, text }));
   }
 
-  async function saveAdvanced(current) {
+  async function saveNetwork(current) {
     const draft = { ...ui.draft };
-    if (draft.network === 'wifi') return openWiFi('advanced');
+    if (draft.network === 'wifi') return openWiFi('network');
     await api('/api/check', { ...choices(), wifi_ssid: '', wifi_security: '', ...draft });
     if (!current()) return;
     if (wifi.joined) {
@@ -689,21 +852,21 @@
       if (!await wifiAction('ethernet')) return;
     }
     Object.assign(ui.choices, draft);
-    go('review');
+    go('options');
   }
 
   // ---- Screens -----------------------------------------------------------------
   // Installing always erases the drive: there is no step to keep an existing YouEye.
   // Wi-Fi is a step only without a cable; the drive page still follows the cable.
-  // The pages where something is chosen. Two of them are not always a step:
-  // Wi-Fi may be opened from the advanced settings, with a cable in.
+  // The pages where something is chosen: the steps, Advanced options and its
+  // pages, and Wi-Fi opened from there with a cable in.
   function choosing() {
-    return order().includes(ui.screen) || ui.screen === 'advanced' || ui.screen === 'wifi';
+    return order().includes(ui.screen) || ['options', ...OPTIONS.map(([screen]) => screen), 'wifi'].includes(ui.screen);
   }
 
   function order() {
     const wifiStep = ui.screen === 'disk' ? needsWiFi() : ui.wifiStep;
-    return ['welcome', 'disk', ...(wifiStep ? ['wifi'] : []), 'software', 'ssh', 'console', 'review', 'erase'];
+    return ['welcome', 'disk', ...(wifiStep ? ['wifi'] : []), 'review', 'erase'];
   }
 
   function screenAfter(screen) {
@@ -722,6 +885,7 @@
   }
 
   function go(screen) {
+    if (screen !== 'wifi') stopLooking();
     ui.screen = screen;
     document.body.dataset.screen = screen;
     ui.rendered = '';
@@ -740,9 +904,10 @@
     if (ui.dialog) app.append(ui.dialog.node);
     ui.rendered = ui.screen;
     if (sameScreen && !ui.dialog && focusKey) {
-      const [name, value] = focusKey.split('=');
-      const again = value !== undefined
-        ? [...app.querySelectorAll(`input[name="${name}"]`)].find((input) => input.value === value)
+      // A Wi-Fi's name may hold any character, also the separator.
+      const at = focusKey.indexOf('=');
+      const again = at >= 0
+        ? [...app.querySelectorAll(`input[name="${focusKey.slice(0, at)}"]`)].find((input) => input.value === focusKey.slice(at + 1))
         : document.getElementById(focusKey);
       if (again) {
         again.focus();
@@ -814,7 +979,7 @@
 
     wifi: () => ({
       node: card(ui.wifiFrom === 'disk' && 'wifi', 'Wi-Fi', wifiFields(), [
-        el('button', { type: 'button', id: 'back', onclick: back, text: wifi.phase && wifi.phase !== 'scanning' ? 'Stop' : 'Back', disabled: wifi.phase === 'resetting' }),
+        el('button', { type: 'button', id: 'back', onclick: back, text: wifi.phase ? 'Stop' : 'Back', disabled: wifi.phase === 'resetting' }),
         el('div', { class: 'right' },
           el('button', { type: 'button', id: 'without', onclick: withoutWiFi, text: 'Continue without Wi-Fi', disabled: Boolean(wifi.phase) }),
           el('button', { type: 'button', id: 'next', class: 'primary', onclick: next, text: wifi.joined ? 'Continue' : 'Connect', disabled: Boolean(wifi.phase) })),
@@ -823,11 +988,24 @@
       focus: wifi.joined ? '#next' : undefined,
     }),
 
-    advanced: () => {
+    options: () => ({
+      node: card(0, 'Advanced options', [
+        el('p', { class: 'intro', text: 'Most people change nothing here.' }),
+        el('div', { class: 'rows' }, OPTIONS.map(([screen, title]) => (screen === 'software' && ui.server.offline
+          // An offline installer installs its own release: nothing to choose.
+          ? el('div', { class: 'row' }, el('span', { class: 'row-title', text: title }), el('span', { class: 'row-value', text: ui.server.offline.text }))
+          : el('button', { type: 'button', id: `option-${screen}`, class: 'row', onclick: () => openOption(screen) },
+            el('span', { class: 'row-title', text: title }), el('span', { class: 'row-value', text: optionValue(screen) }))))),
+      ], el('button', { type: 'button', id: 'back', onclick: back, text: 'Back' })),
+      hint: '↑/↓ select · Enter change · Esc back',
+      focus: ui.optionFrom ? `#option-${ui.optionFrom}` : 'button.row',
+    }),
+
+    network: () => {
       const draft = ui.draft;
       const choose = (value) => { draft.network = value; render(); };
       return {
-        node: card(0, 'Advanced network settings', [
+        node: card(0, 'Network', wifi.phase ? wifiStatus() : [
           el('div', { class: 'options pair', role: 'radiogroup', 'aria-label': 'Network' },
             option('network', 'dhcp', draft.network === 'dhcp', 'Network cable, automatic address', ['The router gives the box its address'], choose),
             option('network', 'static', draft.network === 'static', 'Network cable, fixed address', ['Set address, gateway and DNS yourself'], choose),
@@ -845,40 +1023,31 @@
       };
     },
 
-    // An offline installer installs its own release: nothing to choose.
-    software: () => (ui.server.offline ? {
-      node: card('software', 'Software', [
-        el('h2', { text: ui.server.offline.release }),
-        el('p', { text: ui.server.offline.text }),
-      ], navButtons('Back', 'Continue')),
-      hint: 'Enter continue · Esc back',
-    } : {
-      node: card('software', 'Software', [
+    software: () => ({
+      node: card(0, 'Software', [
         el('h2', { text: 'Release source' }),
         el('div', { class: 'options pair', role: 'radiogroup' },
           option('source', 'official', !ui.customSource, 'Official releases', ['The public YouEye repository'], () => { chooseSource(false); }),
           option('source', 'custom', ui.customSource, 'Repository URL', ['Follow releases from another repository'], () => { chooseSource(true); })),
         ui.customSource ? el('div', { class: 'fields' },
-          textField('repository', 'Repository URL', ui.choices.repository, 'https://forge.example/owner/YouEye', (value) => { ui.choices.repository = value; askRelease(700); })) : null,
+          textField('repository', 'Repository URL', ui.choices.repository, 'https://forge.example/owner/YouEye', (value) => { ui.choices.repository = value; })) : null,
         el('h2', { text: 'Channel' }),
         el('div', { class: 'options pair', role: 'radiogroup' },
-          offeredChannels().map((channel) => option('channel', channel.id, ui.choices.channel === channel.id, channel.title, [channel.detail], (value) => { ui.choices.channel = value; askRelease(0); }))),
+          offeredChannels().map((channel) => option('channel', channel.id, ui.choices.channel === channel.id, channel.title, [channel.detail], (value) => { ui.choices.channel = value; }))),
         ui.customSource ? null : el('p', { class: 'muted small', text: 'For Alpha or Dev builds, choose Repository URL as the source.' }),
-        el('p', { class: 'muted small', text: FIRST_START_INTERNET }),
-        el('p', { id: 'release', class: 'small', role: 'status', text: ui.release.state === 'downloads' ? ui.release.text : '' }),
-      ], navButtons('Back', 'Continue')),
-      hint: '↑/↓ select · Tab next group · Enter continue · Esc back',
+      ], navButtons('Back', 'Save')),
+      hint: '↑/↓ select · Tab next group · Enter save · Esc back',
     }),
 
     ssh: () => ({
-      node: card('ssh', 'SSH access', [
+      node: card(0, 'SSH keys', [
         el('div', { class: 'options', role: 'radiogroup' },
           option('ssh', 'none', !ui.sshPaste, 'No SSH key', ['Public-key SSH remains disabled unless added later'], () => { ui.sshPaste = false; render(); }),
           option('ssh', 'paste', ui.sshPaste, 'Paste public key', ['Authorize one public key for root SSH access'], () => { ui.sshPaste = true; render(); })),
         ui.sshPaste ? el('div', { class: 'fields' },
           textField('ssh-key', 'Public key', ui.choices.ssh_key, 'ssh-ed25519 AAAA...', (value) => { ui.choices.ssh_key = value; })) : null,
-      ], navButtons('Back', 'Continue')),
-      hint: '↑/↓ select · Tab key field · Enter continue · Esc back',
+      ], navButtons('Back', 'Save')),
+      hint: '↑/↓ select · Tab key field · Enter save · Esc back',
     }),
 
     console: () => {
@@ -899,24 +1068,23 @@
         rows.push(el('p', { class: 'muted small', text: 'Only a yescrypt hash of the root password is stored. Leave both fields empty to keep a password set before.' }));
       }
       return {
-        node: card('console', 'Console access', rows, navButtons('Back', 'Continue')),
-        hint: 'Tab move · Space toggle · Enter continue · Esc back',
-        // Like the text wizard, Continue is selected first: most people keep root locked.
-        focus: '#next',
+        node: card(0, 'Root password', rows, navButtons('Back', 'Save')),
+        hint: 'Tab move · Space toggle · Enter save · Esc back',
       };
     },
 
     review: () => {
       const disk = selectedDisk();
       const c = choices();
-      const channel = CHANNELS.find((entry) => entry.id === c.channel);
+      const offer = refused() && ui.release.channel;
       const rows = [
         ['Drive', [`${disk.model || 'Unknown model'} · ${friendlySize(disk.size)}`, el('span', { class: 'mono', text: disk.path })]],
         ['Network', networkSummary(c)],
-        ['Software', ui.server.offline ? `${ui.server.offline.release} · offline installer` : `${channel ? channel.title : c.channel} · ${ui.customSource ? 'Repository URL' : 'Official releases'}`],
-        ['SSH', c.ssh_key ? `Public key ${c.ssh_key.trim().slice(0, 32)}…` : 'No SSH key'],
-        ['Console', ui.consoleSummary],
-      ];
+        ['Software', softwareSummary(c)],
+        // What was set under Advanced options; the defaults are not worth a row.
+        c.ssh_key.trim() ? ['SSH keys', sshKeySummary(c.ssh_key)] : null,
+        ui.rootPassword ? ['Root password', ui.rootPasswordSummary] : null,
+      ].filter(Boolean);
       const technical = [
         ['Drive', `${disk.path} · ${disk.size} · serial ${disk.serial}`, 'mono'],
         c.adapter_mac && c.network !== 'wifi' ? ['Port', `${portLabel(c.adapter_mac)} (${c.adapter_mac})`, 'mono'] : null,
@@ -932,15 +1100,21 @@
         node: card('review', 'Review installation', [
           list(rows),
           details,
-          ui.server.offline ? null : el('p', { class: 'muted small', text: FIRST_START_INTERNET }),
-          el('p', { class: 'notice', text: eraseWarning(disk) }),
+          refused() ? [
+            el('p', { class: 'notice', role: 'alert', text: ui.release.text }),
+            offer ? el('button', { type: 'button', id: 'use-channel', onclick: useOffered, text: `Use ${channelTitle(offer)}` }) : null,
+          ] : [
+            ui.server.offline ? null : el('p', { class: 'muted small', text: [FIRST_START_INTERNET, ui.release.state === 'downloads' && ui.release.text].filter(Boolean).join(' ') }),
+            el('p', { class: 'notice', text: eraseWarning(disk) }),
+          ],
         ], [
           el('button', { type: 'button', id: 'back', onclick: back, text: 'Back' }),
           el('div', { class: 'right' },
-            el('button', { type: 'button', id: 'advanced', class: 'quiet', onclick: openAdvanced, text: 'Advanced network settings' }),
-            el('button', { type: 'button', id: 'next', class: 'primary', onclick: next, text: 'Continue' })),
+            el('button', { type: 'button', id: 'options', class: 'quiet', onclick: openOptions, text: 'Advanced options' }),
+            // It keeps the focus when a refusal arrives; pressed then, it leads to what helps.
+            el('button', { type: 'button', id: 'next', class: 'primary', onclick: next, text: 'Install', 'aria-disabled': refused() ? 'true' : null })),
         ]),
-        hint: 'Enter confirm this plan · Esc back',
+        hint: refused() ? 'Enter choose · Esc back' : 'Enter install · Esc back',
         focus: '#next',
       };
     },
@@ -997,6 +1171,12 @@
     await api('/api/check', choices());
   }
 
+  // Pages without the network leave it out: a fixed address may wait for its
+  // cable, which the review and the network page say.
+  async function checkPage() {
+    await api('/api/check', { ...choices(), network: 'dhcp', adapter_mac: '', address: '', gateway: '', dns: '', wifi_ssid: '', wifi_security: '' });
+  }
+
   async function next() {
     if (ui.busy || ui.dialog || wifi.phase) return;
     const ticket = ++ui.navigation;
@@ -1012,27 +1192,28 @@
           break;
         case 'disk':
           if (!ui.choices.disk) throw new Error('No disk is selected.');
-          await check();
+          await checkPage();
           if (!current()) return;
           ui.wifiStep = needsWiFi();
           if (ui.wifiStep) openWiFi('disk');
-          else openSoftware();
+          else openReview();
           return;
         case 'wifi':
           ui.busy = false;
           await joinWiFi();
           return;
-        case 'advanced':
-          await saveAdvanced(current);
+        case 'network':
+          await saveNetwork(current);
           return;
         case 'software':
           if (ui.customSource && !ui.choices.repository.trim()) throw new Error(CUSTOM_REPOSITORY_REQUIRED);
-          refuseRelease();
-          await check();
+          await checkPage();
+          if (!current()) return;
+          askRelease();
           break;
         case 'ssh':
           if (ui.sshPaste && !ui.choices.ssh_key.trim()) throw new Error('Paste a public SSH key, or select No SSH key.');
-          await check();
+          await checkPage();
           break;
         case 'console': {
           const password = document.getElementById('password');
@@ -1043,15 +1224,29 @@
           });
           if (password) password.value = '';
           if (confirm) confirm.value = '';
-          ui.consoleSummary = result.console;
+          ui.rootPasswordSummary = result.console.summary;
           break;
         }
         case 'review':
-          refuseRelease();
-          await check();
+          if (!refused()) await check();
+          if (!current()) return;
+          if (refused()) {
+            const helps = document.getElementById('use-channel') || document.getElementById('options');
+            if (helps) helps.focus();
+            return;
+          }
           break;
         case 'erase':
-          await api('/api/install', { choices: choices(), erase_confirmed: true });
+          try {
+            await api('/api/install', { choices: choices(), erase_confirmed: true });
+          } catch (error) {
+            // The release was refused meanwhile: the review says why.
+            if (error.release) keepVerdict(error.release);
+            if (!refused()) throw error;
+            ui.busy = false;
+            openReview();
+            return;
+          }
           ui.progress = { stage: 'Starting the installation', detail: '', percent: 0 };
           ui.busy = false;
           go('progress');
@@ -1060,7 +1255,7 @@
         default:
           return;
       }
-      if (current()) go(screenAfter(screen));
+      if (current()) go(order().includes(screen) ? screenAfter(screen) : 'options');
     } catch (error) {
       if (!current()) return;
       ui.error = error.message;
@@ -1074,18 +1269,20 @@
 
   function back() {
     if (ui.screen === 'wifi') return backFromWiFi();
-    if (ui.screen === 'software' || ui.screen === 'advanced') invalidateNavigation();
+    // Save is leaving the Wi-Fi; that cannot be stopped halfway.
+    if (ui.screen === 'network' && wifi.phase) return;
+    if (['software', 'ssh', 'network'].includes(ui.screen)) invalidateNavigation();
     if (ui.busy) return;
     ui.error = '';
     if (ui.screen === 'welcome') return askPowerOff();
-    if (ui.screen === 'advanced') return go('review');
+    if (ui.screen === 'options') return openReview();
+    if (OPTIONS.some(([screen]) => screen === ui.screen)) return dropOption();
     if (ui.screen === 'erase') {
       ui.error = 'Installation cancelled. No disks were changed.';
-      return go('review');
+      return openReview();
     }
     const previous = screenBefore(ui.screen);
     if (previous === 'wifi') return openWiFi('disk');
-    if (previous === 'software') return openSoftware();
     if (previous) go(previous);
   }
 

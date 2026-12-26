@@ -9,6 +9,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import * as incusUnanswered from '../src/lib/incus/unanswered';
 import * as inputRules from '../src/lib/market/app-format/inputs';
 import * as queue from '../src/lib/market/app-queue';
 import * as updateStages from '../src/lib/market/update-stages';
@@ -39,6 +40,7 @@ function load(path: string, dependencies: Record<string, unknown>, suffix = ''):
         return text.replace(/\{(\w+)\}/g, (_m: string, name: string) => String(values[name] ?? ''));
       }};
     }
+    if (/(^|\/)incus\/unanswered$/.test(name)) return incusUnanswered;
     if (!(name in dependencies)) throw new Error(`Unexpected test dependency: ${name}`);
     return dependencies[name];
   }, exports);
@@ -258,6 +260,7 @@ test('completed recovery clears only verified current health evidence without pr
   const operations = load('src/lib/market/update-operations.ts', {
     './startup-failure': { transient },
     './install-tracker': { logOperationFailure: () => {} },
+    './update-executor-lock': { isAppUpdateExecutorLockBusy: () => false },
     './update-admission': { appUpdateJournalStore: () => ({ read: () => record, list: () => records }),
       withAppLifecycle: () => { throw new Error('Completed recovery must not acquire a provider executor'); } },
     './update-transaction': {}, './update-provider': {},
@@ -553,6 +556,7 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     'next/link': { default: stub },
     'next/navigation': { useRouter: () => ({ push: stub, replace: stub }), useSearchParams: () => new URLSearchParams() },
     'lucide-react': new Proxy({}, { get: () => stub }),
+    '@youeye/branding/app-icon': { AppIcon: () => null },
     '@/components/ui/button': { Button: ({ children, ...props }: any) => React.createElement('button', props, children) },
     '@/components/ui/badge': { Badge: stub },
     '@/components/ui/alert': { Alert: stub },
@@ -579,7 +583,6 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     './app-tabs': {},
     './app-tab-navigation': { AppTabBar: stub, AppOverview: stub },
     './app-connections': { AppConnections: stub },
-    './shared-folders-section': { SharedFoldersSection: () => null },
     './app-connections-model': { approvableCount: () => 0 },
     // The Apps list's shared suggestion list: empty, never fetched here.
     './connection-suggestions-store': { connectionSuggestions: { current: () => null, refresh: async () => null, subscribe: () => () => {} } },

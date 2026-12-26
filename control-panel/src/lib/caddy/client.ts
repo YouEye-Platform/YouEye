@@ -1897,10 +1897,13 @@ function configurePointerInferenceRoutes(config: CaddyConfig, domain: string, up
   config.apps.http.servers[serverName].routes = replaceManagedRoutes(routes, [inferenceRoute]);
 }
 
-/** youeye-api's apex route: AI agents' /mcp and its OAuth protected-resource metadata (api/internal/server). */
+/**
+ * youeye-api's apex route: AI agents' /mcp, its OAuth protected-resource metadata, and /agents.md, which tells an agent
+ * how to connect itself (api/internal/server).
+ */
 export const AGENT_API_ROUTE_ID = 'youeye-api-route';
 export const AGENT_API_PORT = 3005;
-export const AGENT_API_PATHS = ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/*', '/mcp', '/mcp/*'];
+export const AGENT_API_PATHS = ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/*', '/mcp', '/mcp/*', '/agents.md'];
 
 /**
  * Route AI agents' paths at the apex to youeye-api when `upstreamDial` is given (a box with a YouEye Name), and take
@@ -2263,6 +2266,13 @@ function routeDial(config: CaddyConfig, id: string): string | null {
   return handler?.handler === 'reverse_proxy' ? (handler as ReverseProxyHandler).upstreams?.[0]?.dial ?? null : null;
 }
 
+/** Whether the main server's route `id` already sends exactly `paths` to `dial`. */
+function routeInPlace(config: CaddyConfig, id: string, dial: string, paths: string[]): boolean {
+  const routes = config.apps?.http?.servers?.[mainServerName(config)]?.routes ?? [];
+  const match = routes.find(route => route['@id'] === id)?.match;
+  return routeDial(config, id) === dial && match?.length === 1 && JSON.stringify(match[0].path) === JSON.stringify(paths);
+}
+
 /**
  * youeye-api's and youeye-drive's WebDAV dials, each null while it can't be given or its container isn't there.
  * When Incus can't say whether a container is there, it counts as there only if `config` already routes to it: a
@@ -2287,8 +2297,8 @@ async function coreContainerDials(domain: string, dependencies: Pick<ManagedRout
 /**
  * Put AI agents' /mcp and Drive's WebDAV routes in once youeye-api and youeye-drive are made (after an update
  * commits, or again after one is replaced), without waiting for the next start: the start's reconciliation left them
- * out while the container was not there. It reconciles only when one of the two routes is missing or has another
- * dial; that reconciliation is the whole one, so it also takes away a route whose container is gone. Takes the Caddy
+ * out while the container was not there. It reconciles only when one of the two routes is missing, has another dial or
+ * other paths (an older version's list); that reconciliation is the whole one, so it also takes away a route whose container is gone. Takes the Caddy
  * lock itself. True when it reconciled.
  */
 export async function ensureCoreContainerRoutes(domain: string, overrides: Partial<ManagedRouteDependencies> = {}): Promise<boolean> {
@@ -2296,8 +2306,8 @@ export async function ensureCoreContainerRoutes(domain: string, overrides: Parti
   return withCaddyMutation(async () => {
     const config = await dependencies.read();
     const wanted = await coreContainerDials(domain, dependencies, config);
-    const missing = (wanted.agentApi && routeDial(config, AGENT_API_ROUTE_ID) !== wanted.agentApi)
-      || (wanted.driveDav && routeDial(config, DRIVE_DAV_ROUTE_ID) !== wanted.driveDav);
+    const missing = (wanted.agentApi && !routeInPlace(config, AGENT_API_ROUTE_ID, wanted.agentApi, AGENT_API_PATHS))
+      || (wanted.driveDav && !routeInPlace(config, DRIVE_DAV_ROUTE_ID, wanted.driveDav, DRIVE_DAV_PATHS));
     if (!missing) return false;
     await reconcileManagedRoutes(domain, overrides);
     return true;
@@ -2661,6 +2671,34 @@ export async function ensureScopedAppGrantDenyRoute(): Promise<void> {
   }
 }
 
+/** The requests a scoped grant route takes: the target's host, the approved paths and methods, the caller's token. */
+function scopedAppGrantMatch(route: ScopedAppGrantRoute): Record<string, unknown> {
+  return {
+    host: [route.hostname],
+    path: route.paths,
+    method: route.methods?.length ? route.methods : ['GET'],
+    ...(route.appToken ? { header: { 'X-Youeye-App-Token': [route.appToken] } } : {}),
+  };
+}
+
+/** The live grant route `id` (one small read by its id, never the whole configuration), or null when there is none. */
+export async function readScopedAppGrantRoute(id: string): Promise<CaddyRoute | null> {
+  try {
+    return await caddyRequest<CaddyRoute>('GET', `/id/${encodeURIComponent(id)}`);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Caddy API error: 404')) return null;
+    throw error;
+  }
+}
+
+/** Whether the live grant route takes the same requests to the same address as `route` would. */
+export function scopedAppGrantRouteMatches(live: CaddyRoute | null, route: ScopedAppGrantRoute): boolean {
+  if (!live) return false;
+  const proxy = live.handle?.find((handler) => handler?.handler === 'reverse_proxy') as ReverseProxyHandler | undefined;
+  return canonicalJSON(live.match ?? []) === canonicalJSON([scopedAppGrantMatch(route)])
+    && canonicalJSON((proxy?.upstreams ?? []).map((upstream) => upstream.dial)) === canonicalJSON([route.upstreamDial]);
+}
+
 /**
  * Add a narrow app-to-app Caddy grant route.
  *
@@ -2681,18 +2719,9 @@ export async function addScopedAppGrantRoute(route: ScopedAppGrantRoute): Promis
 
   server.routes = server.routes.filter((candidate) => candidate['@id'] !== route.id);
 
-  const match: Record<string, unknown> = {
-    host: [route.hostname],
-    path: route.paths,
-    method: route.methods?.length ? route.methods : ['GET'],
-  };
-  if (route.appToken) {
-    match.header = { 'X-Youeye-App-Token': [route.appToken] };
-  }
-
   const grantRoute: CaddyRoute = {
     '@id': route.id,
-    match: [match],
+    match: [scopedAppGrantMatch(route)],
     handle: [{
       handler: 'reverse_proxy',
       upstreams: [{ dial: route.upstreamDial }],

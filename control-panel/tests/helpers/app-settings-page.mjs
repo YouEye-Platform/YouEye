@@ -77,7 +77,8 @@ export async function withAppSettings(run) {
     users: [{ id: "u1", label: "Anna", username: "anna", active: true }, { id: "u2", label: "Ben", username: "ben", active: true }],
     /** The answers the test holds back: the removal and the save. */
     uninstall: null, save: null,
-    /** A test's own answers: `(method, path, body) => [body, status]`, or nothing for the box's usual one. */
+    /** A test's own answers: `(method, path, body) => [body, status]`, "drop" (the connection
+     *  breaks without an answer), or nothing for the box's usual one. */
     hook: null,
   };
   const server = createServer(async (req, res) => {
@@ -99,6 +100,7 @@ export async function withAppSettings(run) {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
     box.calls.push(`${req.method} ${path}`);
     const own = await box.hook?.(req.method, path, body);
+    if (own === "drop") return res.destroy();
     if (own) return json(...own);
     if (path.endsWith("/apps/unified")) return json({ apps: box.apps });
     if (path.endsWith("/apps/drawer")) return json({ apps: box.apps.map(({ id, displayName, status, hasSettingsPanel }) => ({

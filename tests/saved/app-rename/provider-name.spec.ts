@@ -1,7 +1,8 @@
 /**
- * A name the box takes but a connected DNS provider does not (lib/dns-providers/domain.ts `normalizeDomainInput`: a
- * top label of letters only). The change's TLS step asks the provider past the change's first stage, so such a name
- * must be refused before anything moves, not left as a change every run fails the same way. The engine
+ * A name the box takes but a connected DNS provider does not: its form (lib/dns-providers/domain.ts
+ * `normalizeDomainInput`: a top label of letters only), or a zone the saved token cannot reach. The change's TLS step
+ * asks the provider past the change's first stage, so such a name must be refused before anything moves, not left as a
+ * change every run fails the same way. The engine
  * (control-panel/src/lib/reconfigure/index.ts) runs here against an in-memory box on `a.test` with a provider connected.
  */
 import assert from 'node:assert/strict';
@@ -26,13 +27,20 @@ const engineCode = ts.transpileModule(readFileSync(join(root, 'src/lib/reconfigu
 const SUBDOMAINS = { identity: 'id', control: 'control', ui: 'ui' };
 const clone = <T>(value: T): T => (value === undefined ? value : JSON.parse(JSON.stringify(value)));
 
-/** A box on a.test with a DNS provider connected for it; its provider step stops the test (`provider` counts the calls). */
-function boxWithProvider() {
+/**
+ * A box on a.test with a DNS provider connected for it. `provider` holds what it was asked, `caddy` Caddy's moves,
+ * `requests` the kept requests; `zones` are the zones its token reaches (null: it does not answer). Its TLS step's full
+ * check (with the write test) of a name it has stops the test.
+ */
+function boxWithProvider(zones: string[] | null = ['example.org', 'a.test'], { connected = true } = {}) {
   const box = {
     settings: { domain: 'a.test', subdomains: { ...SUBDOMAINS }, site_name: 'Home' } as Record<string, unknown>,
     journal: null as ReconfigureJournal | null,
     savedJournals: [] as ReconfigureJournal[],
     provider: [] as string[],
+    caddy: [] as string[],
+    requests: [] as unknown[],
+    events: [] as Array<{ step: string; status: string; message?: string }>,
   };
   const modules: Record<string, unknown> = {
     '@/lib/settings': { settingsService: {
@@ -44,14 +52,14 @@ function boxWithProvider() {
       readReconfigureJournal: async () => clone(box.journal),
       saveReconfigureJournal: async (journal: ReconfigureJournal) => { box.journal = clone(journal); box.savedJournals.push(clone(journal)); },
       clearReconfigureJournal: async () => { box.journal = null; },
-      saveReconfigureRequest: async () => undefined,
+      saveReconfigureRequest: async (request: unknown) => { box.requests.push(request); },
       readReconfigureRequest: async () => null,
       clearReconfigureRequest: async () => undefined,
     },
     './recovery': { ...recovery, scheduleRenameRecovery: () => undefined },
     '@/lib/health/box-ready': { waitForBoxReady: async () => undefined, boxWaitingMessage: () => '', namesChangeProbes: {} },
     '@/lib/caddy/client': {
-      getConfig: async () => ({}), setConfig: async () => undefined, setDomain: async () => undefined,
+      getConfig: async () => ({}), setConfig: async () => undefined, setDomain: async (name: string) => { box.caddy.push(name); },
       ensureIdentityRoute: async () => undefined, reconcileManagedRoutes: async () => undefined,
       movePageFrameDomain: () => undefined, dropRepeatedPolicySubjects: () => undefined,
     },
@@ -68,16 +76,23 @@ function boxWithProvider() {
     '@/lib/identity/store': { invalidatePublicOidcState: async () => undefined },
     '@/lib/market/metadata': { listInstalledApps: async () => [] },
     '@/lib/dns-providers/config': {
-      getByoDnsProviderConfig: async () => ({ mode: 'byo-provider', provider: 'cloudflare', connectionId: 'conn-1', domain: 'a.test',
-        targetIp: '192.0.2.10' }),
+      getByoDnsProviderConfig: async () => (connected
+        ? { mode: 'byo-provider', provider: 'cloudflare', connectionId: 'conn-1', domain: 'a.test', targetIp: '192.0.2.10' } : null),
     },
     '@/lib/dns-providers/domain': domain,
     '@/lib/dns-providers/secrets': { readProviderToken: async () => 'provider-token' },
-    // The provider's own check (validation.ts), then the test stops: a name it took is past the up-front check.
-    '@/lib/dns-providers/validation': { validateDnsProvider: async (input: { domain: string }) => {
-      box.provider.push(input.domain);
-      domain.normalizeDomainInput(input.domain);
-      throw new Error('test: stopped at the provider step');
+    // The provider's check as validation.ts answers it: it throws only for the name's form.
+    '@/lib/dns-providers/validation': { validateDnsProvider: async (input: { domain: string; token: string; writeTest?: boolean }) => {
+      assert.equal(input.token, 'provider-token');
+      const name = domain.normalizeDomainInput(input.domain);
+      box.provider.push(`${name}${input.writeTest === false ? '' : ' with a write'}`);
+      const zone = zones?.find((candidate) => name === candidate || name.endsWith(`.${candidate}`));
+      if (!zone) {
+        return { ok: false, zone: null, domain: name,
+          error: zones ? 'This token cannot access the DNS zone for that domain' : 'Cloudflare could not be reached' };
+      }
+      if (input.writeTest !== false) throw new Error('test: stopped at the provider step');
+      return { ok: true, zone: { id: 'z', name: zone }, domain: name };
     } },
     'node:dns/promises': { default: { resolve4: async () => [] } },
   };
@@ -114,11 +129,54 @@ test('0.11 range review: a name the connected DNS provider cannot take is refuse
   // A name the provider takes is not refused by the check: the change goes on to the provider's step.
   const { box, reconfigure } = boxWithProvider();
   await assert.rejects(reconfigure({ domain: 'home.example.org', resumable: true }, () => undefined), /stopped at the provider step/);
-  assert.deepEqual(box.provider, ['home.example.org']);
+  assert.deepEqual(box.provider, ['home.example.org', 'home.example.org with a write'], 'asked first, then the full check in its step');
   // A self-signed certificate does not ask the provider: the same IDN name passes the check.
   const selfSigned = boxWithProvider();
   const outcome = await selfSigned.reconfigure({ domain: 'home.xn--e1afmkfd.xn--p1ai', tls: 'selfsigned', resumable: true }, () => undefined)
     .then(() => null, (error: Error) => error);
   assert.doesNotMatch(outcome?.message ?? '', /did not start/);
   assert.equal(selfSigned.box.savedJournals[0]?.newDomain, 'home.xn--e1afmkfd.xn--p1ai');
+});
+
+test('a name in a zone the connected DNS provider does not have, or one it cannot be asked about, is refused before anything moves', async () => {
+  for (const [zones, reason] of [[['a.test'], /cannot access the DNS zone/], [null, /could not be reached/]] as const) {
+    for (const tls of [undefined, 'provider']) {
+      const { box, reconfigure } = boxWithProvider(zones && [...zones]);
+      const refusal = await reconfigure({ domain: 'home.example.org', ...(tls ? { tls } : {}), resumable: true },
+        (event) => { box.events.push(event as typeof box.events[number]); }).then(() => null, (error: Error) => error);
+      assert.match(refusal?.message ?? '', /^The address change did not start\. .*home\.example\.org/);
+      assert.match(refusal!.message, reason);
+      assert.match(refusal!.message, /self-signed certificate.*another name/, 'the way out');
+      assert.deepEqual(box.provider, ['home.example.org'], 'asked once, without writing a record there');
+      assert.deepEqual([box.settings.domain, box.journal, box.savedJournals, box.requests, box.caddy], ['a.test', null, [], [], []]);
+      assert.equal(box.events.at(-1)?.status, 'error', 'no step is left running');
+    }
+    // With a self-signed certificate the provider is not asked.
+    const { box, reconfigure } = boxWithProvider(zones && [...zones]);
+    await reconfigure({ domain: 'home.example.org', tls: 'selfsigned', resumable: true }, () => undefined).catch(() => undefined);
+    assert.deepEqual([box.provider, box.settings.domain], [[], 'home.example.org']);
+  }
+});
+
+test('asked for the DNS provider with none connected: the refusal says that, not that a provider cannot take the name', async () => {
+  const { box, reconfigure } = boxWithProvider(['example.org'], { connected: false });
+  const refusal = await reconfigure({ domain: 'home.example.org', tls: 'provider', resumable: true }, () => undefined)
+    .then(() => null, (error: Error) => error);
+  assert.match(refusal?.message ?? '', /^The address change did not start\. No DNS provider is connected/);
+  assert.doesNotMatch(refusal!.message, /cannot take|another name/);
+  assert.deepEqual([box.provider, box.settings.domain, box.journal], [[], 'a.test', null]);
+});
+
+test('an unfinished change is not refused up front: its provider step says the reason and how to finish it', async () => {
+  const { box, reconfigure } = boxWithProvider(['a.test']);
+  const settings = { domain: 'home.example.org', subdomains: { ...SUBDOMAINS } };
+  box.settings = { ...box.settings, ...settings };
+  box.journal = { oldDomain: 'a.test', oldSubdomains: { ...SUBDOMAINS }, newDomain: settings.domain, newSubdomains: settings.subdomains,
+    oldIdentityOrigin: 'https://id.a.test', stage: 'apps', phase: 'applying', processStartedAt: 1 } as ReconfigureJournal;
+  const error = await reconfigure({ domain: 'home.example.org', resumable: true }, () => undefined).then(() => null, (failure: Error) => failure);
+  assert.deepEqual(box.provider, ['home.example.org with a write'], 'only the full check of its own step');
+  assert.match(error?.message ?? '', /cannot access the DNS zone/);
+  assert.doesNotMatch(error!.message, /did not start/);
+  assert.match(error!.message, /same change again.*youeye domain set home\.example\.org --tls selfsigned/);
+  assert.equal(box.journal?.stage, 'apps', 'left to finish');
 });

@@ -31,6 +31,7 @@ import {
 import type { PointerLifecycleActor } from '@/lib/identity/tokens';
 import { getUserById } from '@/lib/identity/store';
 import { withAppLifecycle } from './update-admission';
+import { ownEnvironmentPatch } from '../bridges/environment-base';
 
 function managedAIIconUrl(manifest: AppManifest): string | undefined {
   const value = manifest.metadata.iconUrl;
@@ -176,7 +177,8 @@ async function applyAIEnvironment(
       const updated = await incusRequest(
         'PATCH',
         `/1.0/instances/${container.containerName}`,
-        { config: patch }
+        // The app's own values: one a connection sets keeps the connection's (bridges/environment-base.ts).
+        { config: ownEnvironmentPatch(response.metadata?.config ?? {}, patch) }
       );
       if (updated.type === 'error') throw new Error('The application AI environment could not be updated');
     }

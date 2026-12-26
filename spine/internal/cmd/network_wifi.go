@@ -203,57 +203,141 @@ func editEthernet(cmd *cobra.Command, ask func(string) string) error {
 // Wi-Fi is the longest one.
 const firstDeployLockWait = wifi.JoinLimit + 30*time.Second
 
-func startConsoleChange(cmd *cobra.Command, req networkchange.Request) error {
-	m := cliNetworkChangeManager()
-	var lock *os.File
-	if !deployed() {
-		// Never race a deployment. A retry after an exhausted attempt starts
-		// only once the replacement network has been checked and kept.
-		dir := filepath.Dir(systemupdate.FirstDeployCompletePath)
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
+// consoleChanges is what a network change asked for at the box itself needs,
+// for the text prompts (network console) and the box's drawn screen (network
+// screen). Tests replace its parts.
+type consoleChanges struct {
+	manager *networkchange.Manager
+	// firstDeploy is the first setup's folder, with its lock and its record.
+	firstDeploy string
+	lockWait    time.Duration
+	// retry starts the first setup again on the network that was kept.
+	retry func(context.Context) error
+	// poll is how often a running change's record is read.
+	poll time.Duration
+}
+
+// boxConsoleChanges are the box's own (a variable for tests).
+var boxConsoleChanges = func() consoleChanges {
+	return consoleChanges{
+		manager:     cliNetworkChangeManager(),
+		firstDeploy: filepath.Dir(systemupdate.FirstDeployCompletePath),
+		lockWait:    firstDeployLockWait,
+		retry:       retryFirstDeploy,
+		poll:        time.Second,
+	}
+}
+
+func (c consoleChanges) deployed() bool {
+	_, err := os.Stat(filepath.Join(c.firstDeploy, "complete"))
+	return err == nil
+}
+
+// errBeingSetUp refuses a change while the first setup installs things.
+var errBeingSetUp = errors.New("YouEye is being set up right now. Try again when it stops or waits.")
+
+// hold keeps the first setup from starting while the network changes: never
+// race a deployment. An installed box needs nothing. waiting is called once
+// when the box is just checking its connection: while it waits for its network
+// the lock is taken only for a look at a time.
+func (c consoleChanges) hold(ctx context.Context, waiting func()) (release func(), err error) {
+	if c.deployed() {
+		return func() {}, nil
+	}
+	if err := os.MkdirAll(c.firstDeploy, 0700); err != nil {
+		return nil, err
+	}
+	lock, err := os.OpenFile(filepath.Join(c.firstDeploy, "lock"), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for deadline, told := time.Now().Add(c.lockWait), false; syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil; {
+		if time.Now().After(deadline) || firstdeploy.Deploying(c.firstDeploy) {
+			lock.Close()
+			return nil, errBeingSetUp
 		}
-		var err error
-		lock, err = os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
+		if !told {
+			waiting()
+			told = true
+		}
+		select {
+		case <-ctx.Done():
+			lock.Close()
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return func() { lock.Close() }, nil
+}
+
+// follow calls show with each new phase of change id until show stops it, the
+// change ends or limit is over.
+func (c consoleChanges) follow(ctx context.Context, id string, limit time.Duration, show func(networkchange.Record) (stop bool, err error)) error {
+	shown := ""
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); {
+		record, err := networkchange.ReadRecord(c.manager.Root)
 		if err != nil {
 			return err
 		}
-		defer lock.Close()
-		// While the box waits for its network the lock is taken only for a
-		// look at a time.
-		for deadline, told := time.Now().Add(firstDeployLockWait), false; syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil; time.Sleep(200 * time.Millisecond) {
-			if time.Now().After(deadline) || firstdeploy.Deploying(dir) {
-				return errors.New("YouEye is being set up right now. Try again when it stops or waits.")
+		if record.ID != id {
+			return errors.New("another network change replaced this one")
+		}
+		if record.Phase != shown {
+			shown = record.Phase
+			if stop, err := show(record); stop || err != nil {
+				return err
 			}
-			if !told {
-				fmt.Fprintln(cmd.OutOrStdout(), "One moment: the box is checking its connection…")
-				told = true
+			if networkchange.Final(record.Phase) {
+				return nil
 			}
 		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(c.poll):
+		}
 	}
-	record, err := m.Start(req, "console")
+	return errors.New("the change is still running: see youeye network show")
+}
+
+// goOn starts the first setup again on the network that was just kept. An
+// attempt that ran out starts only once the new network has been checked and
+// kept. Release what hold holds first: the new attempt takes the same lock.
+func (c consoleChanges) goOn(ctx context.Context) error {
+	if c.deployed() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return c.retry(ctx)
+}
+
+func startConsoleChange(cmd *cobra.Command, req networkchange.Request) error {
+	changes := boxConsoleChanges()
+	release, err := changes.hold(cmd.Context(), func() {
+		fmt.Fprintln(cmd.OutOrStdout(), "One moment: the box is checking its connection…")
+	})
+	if err != nil {
+		return err
+	}
+	defer release()
+	record, err := changes.manager.Start(req, "console")
 	if err != nil {
 		return err
 	}
 	if err := followNetworkChange(cmd, record.ID); err != nil {
 		return err
 	}
-	if !deployed() {
-		latest, err := networkchange.ReadRecord(networkchange.DefaultRoot)
-		if err != nil {
-			return err
-		}
-		if latest.ID == record.ID && latest.Phase == networkchange.PhaseKept {
-			// The new attempt takes the same lock. Drop ours before starting it.
-			if lock != nil {
-				if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
-					return err
-				}
-			}
-			ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
-			defer cancel()
-			return retryFirstDeploy(ctx)
-		}
+	if changes.deployed() {
+		return nil
 	}
-	return nil
+	latest, err := networkchange.ReadRecord(changes.manager.Root)
+	if err != nil {
+		return err
+	}
+	if latest.ID != record.ID || latest.Phase != networkchange.PhaseKept {
+		return nil
+	}
+	release()
+	return changes.goOn(cmd.Context())
 }

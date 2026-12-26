@@ -277,6 +277,8 @@ type repositorySnapshot struct {
 	Time     time.Time
 	BackupID string
 	Reason   string
+	// Older are the IDs of earlier snapshots of the same set (one that was stored again).
+	Older []string
 }
 
 // repositorySnapshots lists the repository's YouEye recovery points, the newest snapshot of each backup ID.
@@ -285,6 +287,10 @@ func repositorySnapshots(ctx context.Context, repository, passphrase string) ([]
 	if err != nil {
 		if wrongRecoveryKey(err) {
 			return nil, ErrWrongRecoveryKey
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+			return nil, fmt.Errorf("list encrypted recovery points: %w: %s", err, lastWords(exit.Stderr))
 		}
 		return nil, fmt.Errorf("list encrypted recovery points: %w", err)
 	}
@@ -310,9 +316,13 @@ func repositorySnapshots(ctx context.Context, repository, passphrase string) ([]
 		if found.BackupID == "" || !resticSnapshotID(found.ID) {
 			continue
 		}
-		if existing, ok := newest[found.BackupID]; !ok || found.Time.After(existing.Time) {
-			newest[found.BackupID] = found
+		if existing, ok := newest[found.BackupID]; ok {
+			if !found.Time.After(existing.Time) {
+				found, existing = existing, found
+			}
+			found.Older = append(append(found.Older, existing.Older...), existing.ID)
 		}
+		newest[found.BackupID] = found
 	}
 	list := make([]repositorySnapshot, 0, len(newest))
 	for _, snapshot := range newest {
@@ -441,21 +451,24 @@ func alignCatalog(ctx context.Context, repository, passphrase string, catalog *r
 			if err != nil {
 				return fmt.Errorf("read recovery point %s back from the drive: %w", snapshot.BackupID, err)
 			}
-			if !again.RecordUnread {
+			switch {
+			case again.RecordUnread:
+			case point.Source != nil:
+				// Only its Homes were not known.
+				point.HomeFolders, point.RecordUnread = again.HomeFolders, false
+			default:
 				again.VerifiedAt = point.VerifiedAt
 				point = again
 			}
 		}
 		if !catalog.HomeFoldersListed && !point.RecordUnread && len(point.HomeFolders) == 0 && point.BackupID != skip {
-			// A list an older Spine wrote lost its points' Homes: read them back from the set (best effort; a read
-			// that fails leaves the point as it is).
+			// A list an older Spine wrote lost its points' Homes: read them back from the set. A read that fails
+			// leaves the point as it is, to be read again: until then nobody knows all it holds.
 			again, err := rebuildRecoveryPoint(ctx, repository, passphrase, snapshot, rebuiltAt)
 			if ended := stepEnded(ctx); ended != nil {
 				return ended
 			}
-			if err == nil && !again.RecordUnread {
-				point.HomeFolders = again.HomeFolders
-			}
+			point.HomeFolders, point.RecordUnread = again.HomeFolders, err != nil || again.RecordUnread
 		}
 		if point.RebuiltAt != "" && point.VerifiedAt == "" {
 			point.VerifiedAt = verifiedAt

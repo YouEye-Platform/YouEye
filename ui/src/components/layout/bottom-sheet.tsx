@@ -128,7 +128,7 @@ export function BottomSheet({
             </button>
           </div>
         </div>
-        <div ref={list} data-sheet-list="" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4">
+        <div ref={list} data-sheet-list="" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 last:rounded-b-[27px]">
           {content.children}
         </div>
         {content.footer ? <div className="shrink-0 border-t border-border px-4 pb-3 pt-2.5">{content.footer}</div> : null}

@@ -178,6 +178,7 @@ export async function GET(
         description: manifest.metadata.description,
         icon: manifest.metadata.icon,
         iconUrl: manifest.metadata.iconUrl,
+        iconDarkUrl: 'tile',
         category: manifest.metadata.category,
         integration: manifest.integration,
         version: manifest.version,

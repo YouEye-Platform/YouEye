@@ -3,6 +3,7 @@
  *
  * Central mapping from widget type strings to React components + metadata.
  * Supports built-in widgets and will extend to app-provided widgets.
+ * Their names, descriptions and setting labels are messages (`widgets.catalog`, read by widget-text.ts).
  */
 
 import { GreetingWidget } from "./greeting-widget";
@@ -12,18 +13,19 @@ import { ClockWidget } from "./clock-widget";
 import { AppWidget } from "./app-widget";
 import { DriveWidget } from "./drive-widget";
 import type { ComponentType } from "react";
+import type { ReportedSize } from "@/components/dashboard/widget-auto-size";
 
 export interface WidgetComponentProps {
   settings?: Record<string, unknown>;
-  /** Called by auto-fit widgets to report their ideal content height (px). */
-  onAutoSize?: (size: { height: number }) => void;
+  /** Called by auto-fit widgets to report the size their content needs (px). */
+  onAutoSize?: (size: ReportedSize) => void;
+  /** The size of the home the widget is on, or is previewed for (px); none on a phone. */
+  homeSize?: { width: number; height: number };
 }
 
 export interface SettingsField {
   key: string;
   type: "string" | "number" | "boolean" | "select";
-  label: string;
-  description?: string;
   default?: string | number | boolean;
   min?: number;
   max?: number;
@@ -32,8 +34,6 @@ export interface SettingsField {
 
 export interface WidgetMeta {
   id: string;
-  name: string;
-  description: string;
   category: "built-in" | "app" | "system";
   component: ComponentType<WidgetComponentProps>;
   defaultSize: { width: number; height: number };
@@ -46,9 +46,9 @@ export interface WidgetMeta {
   autoFit?: boolean;
   /** Allow widget content (e.g. text-shadow effects) to paint beyond the container bounds. */
   allowOverflow?: boolean;
-  /** The widget sizes itself in both directions (the home title): its box hugs it around the saved centre,
-   *  and Edit home moves it but shows no resize handles. Implies autoFit. */
-  fixedSize?: boolean;
+  /** "scale": the widget's box hugs its content both ways round the saved centre (the home's title), and Edit home
+   *  resizes it by its corners, in proportion (`settings.titleScale`). Implies autoFit. */
+  resize?: "scale";
 }
 
 /** The generic app widget component used for all app-provided widgets */
@@ -57,38 +57,29 @@ export { AppWidget };
 export const WIDGET_CATALOG: WidgetMeta[] = [
   {
     id: "server-name",
-    name: "Server Name",
-    description: "Instance name with WordArt styling — like a search engine logo",
     category: "built-in",
     component: ServerNameWidget,
     defaultSize: { width: 13, height: 4 },
-    minSize: { width: 4, height: 3 },
     autoFit: true,
-    fixedSize: true,
+    resize: "scale",
     allowOverflow: true,
   },
   {
     id: "greeting",
-    name: "Greeting",
-    description: "Personalized greeting with time-based message",
     category: "built-in",
     component: GreetingWidget,
     defaultSize: { width: 35, height: 8 },
     minSize: { width: 18, height: 5 },
     settingsSchema: [
       {
-        key: "name",
+        key: "displayName",
         type: "string",
-        label: "Display name",
-        description: "Name shown in the greeting",
         default: "",
       },
     ],
   },
   {
     id: "clock",
-    name: "Clock",
-    description: "Digital clock with date display",
     category: "built-in",
     component: ClockWidget,
     defaultSize: { width: 14, height: 6 },
@@ -98,21 +89,17 @@ export const WIDGET_CATALOG: WidgetMeta[] = [
       {
         key: "showSeconds",
         type: "boolean",
-        label: "Show seconds",
         default: true,
       },
       {
         key: "format24h",
         type: "boolean",
-        label: "24-hour format",
         default: true,
       },
     ],
   },
   {
     id: "bookmarks",
-    name: "Bookmarks",
-    description: "Quick-access bookmarks organized into pages",
     category: "built-in",
     component: BookmarksWidget,
     defaultSize: { width: 25, height: 14 },
@@ -121,16 +108,12 @@ export const WIDGET_CATALOG: WidgetMeta[] = [
       {
         key: "showLabels",
         type: "boolean",
-        label: "Show labels",
-        description: "Display bookmark titles",
         default: true,
       },
     ],
   },
   {
     id: "drive",
-    name: "Drive",
-    description: "Your Home in Drive and the space it uses; opens Drive",
     category: "built-in",
     component: DriveWidget,
     defaultSize: { width: 16, height: 8 },

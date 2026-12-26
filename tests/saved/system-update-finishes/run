@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# System updates always finish: the saved tests (cases.md). Spine's checkpoint, recovery fence and watchdog, and the
+# Control Panel specs of apps' unfinished starts and stops, of apps whose YouEye part is being replaced, and of the
+# sign-in gate in the minute after an update. From the repository root:
+#   tests/saved/system-update-finishes/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/spine"
+go test ./internal/systemupdate -count=1 -run 'CoreNICDhcp|EndsConnectionDhcpClients|WriterStop|IncusIsStillStopping|RecoveryFence|CoreRecover|FenceOfAnUpdateThatChangedNothing|CheckpointCommandFailure|CheckpointInventory|HealthPower|CoreHold'
+go test ./internal/api -count=1 -run 'CoreStatusShowsWhy'
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/spine-dhcp-stop-script.spec.ts tests/unfinished-start.spec.ts \
+  tests/household-folders.spec.ts tests/core-update-panel.spec.ts tests/auto-update-watch.spec.ts \
+  tests/app-network-noop.spec.ts tests/forward-auth-cache.spec.ts tests/access-withdrawn.spec.ts \
+  tests/identity-token-lookup.spec.ts

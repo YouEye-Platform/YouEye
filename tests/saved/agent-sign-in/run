@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Agent sign-in (youeye-api): its saved tests (cases.md). Spine's System update checkpoint beside a kept old
-# youeye-api, then the Control Panel specs of the /mcp route. From the repository root:
+# youeye-api, the page an agent sets itself up from and how the server introduces itself, then the Control Panel specs
+# of the agent route, the Connect dialog and the permission page (YOUEYE_BROWSER_TEST=1 also runs the dialog in a real
+# browser). From the repository root:
 #   tests/saved/agent-sign-in/run
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -11,8 +13,16 @@ top=$(git -C "$here" rev-parse --show-toplevel)
 
 # The box's CLI calls youeye-api and youeye-drive its own, not untracked containers.
 (cd "$top/spine" && go test ./internal/cmd -count=1 -run 'TestTrackedContainerNames|TestSystemContainers')
+# /agents.md, the introduction, and what an agent hears about apps it may not use.
+(cd "$top/api" && go test ./internal/server ./internal/mcp ./internal/tools ./internal/apptools -count=1)
+
 cd "$top/control-panel"
 export CONTROL_PANEL_ROOT=$PWD
 # /mcp is routed only once youeye-api exists, and put in without a restart once Spine has made it.
 node --import tsx --test \
-  --test-name-pattern "youeye-api and youeye-drive|core containers' routes back" tests/caddy-managed-reconciliation.spec.ts
+  --test-name-pattern "youeye-api and youeye-drive|core containers' routes back|an older version wrote gets" tests/caddy-managed-reconciliation.spec.ts
+node --import tsx --test tests/agent-connect.spec.ts tests/agent-consent-apps.spec.ts \
+  tests/agent-consent-timeline.spec.ts
+node --test tests/agent-connect.browser.mjs
+# What is ticked and what YouEye ID answers, on a real database: skipped without YOUEYE_IDENTITY_TEST_DB_URL.
+node --import tsx --test --test-concurrency=1 tests/identity-agents.test.ts tests/identity-agent-apps.test.ts

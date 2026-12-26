@@ -1,10 +1,10 @@
 import { incusRequest } from '@/lib/incus/server';
 import { waitForIncusOperation } from '@/lib/incus/operations';
 import {
-  awayPlaces, chosenPlace, forgetBackupDisk, noteFoundPlaces, readStoragePlaces, rememberBackupDisk, storagePlacesChanges, type HomePlace,
+  awayPlaces, chosenPlace, forgetBackupDisk, noteFoundPlaces, readStoragePlaces, rememberBackupDisk, type HomePlace,
 } from '@/lib/storage-places';
 import { PERSON_UID_MAX, PERSON_UID_MIN } from './constants';
-import { appStorageVolumes, HOME_KEYS, limitSize, parseIncusSize, type HomeVolume, type IncusVolume } from './homes';
+import { appStorageVolumes, HOME_KEYS, limitSize, parseIncusSize, type HomeVolume, type IncusVolume, type VolumeRound } from './homes';
 
 /**
  * Each person's Time Machine disk: an Incus custom volume `ye-timemachine-<person>`, made on the storage location their
@@ -48,9 +48,8 @@ export function diskFromVolume(pool: string, volume: IncusVolume): BackupDisk | 
 }
 
 /** Every Time Machine disk of the box, one a person, those on storage that isn't connected included. */
-export async function listBackupDisks(): Promise<BackupDisk[]> {
-  const changes = storagePlacesChanges();
-  const { volumes, readable, complete } = await appStorageVolumes();
+export async function listBackupDisks(round?: VolumeRound): Promise<BackupDisk[]> {
+  const { volumes, readable, complete, changes } = await appStorageVolumes(round);
   const found: Record<string, BackupDisk[]> = {};
   for (const { pool, volume } of volumes) {
     const disk = diskFromVolume(pool, volume);

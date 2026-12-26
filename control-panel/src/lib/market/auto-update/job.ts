@@ -227,6 +227,7 @@ const MESSAGES: Record<string, string> = {
   'web-page-changed': 'This version changes how the app is reached and needs you. Update it yourself.',
   'draft-needs-request': 'A newer draft of this app is installed only when its AI agent asks to update it and you allow that on the box.',
   'rolled-back': 'The update failed and the app was put back as it was. It is not tried again automatically.',
+  'runtime-busy': 'The update failed and was rolled back: the app runs its previous version. A part of the app was still in use on the box. Restart the box, then update the app again.',
   'recovery-required': 'The update failed and the app waits for recovery. Open the app in Settings → Apps.',
 };
 
@@ -419,10 +420,11 @@ async function tickOnce(deps: AutoUpdateDeps): Promise<string> {
       }
       case 'rolled-back':
       case 'recovery-required': {
-        const code = result.kind;
+        // A rollback for a part still in use says what helps: a restart of the box.
+        const code = result.kind === 'rolled-back' && result.code === 'runtime-busy' ? result.code : result.kind;
         const message = messageFor(code);
         state.apps[app.appId] = { outcome: 'failed', name, from, version, code, message, nights: 1, night, at };
-        await deps.recordHistory({ appId: app.appId, name, from, to: version, at, result: code === 'rolled-back' ? 'rolled-back' : 'failed', reason: message })
+        await deps.recordHistory({ appId: app.appId, name, from, to: version, at, result: result.kind === 'rolled-back' ? 'rolled-back' : 'failed', reason: message })
           .catch(error => deps.log(`[auto-update] History not written: ${String(error)}`));
         await tell(deps, state, app.appId, { kind: 'failed', appId: app.appId, name, from, version, code, message });
         break;

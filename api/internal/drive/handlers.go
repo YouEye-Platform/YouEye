@@ -23,6 +23,8 @@ type Handler struct {
 	App  string `json:"app"`
 	Name string `json:"name"`
 	Icon string `json:"icon,omitempty"`
+	// IconDark is its picture for dark mode, or "tile" (as AppFolders.IconDark).
+	IconDark string `json:"icon_dark,omitempty"`
 	// Origin is the app's own address (https://office.example.com).
 	Origin string `json:"origin"`
 	// People are the people (IDs) who may open the app now.
@@ -64,7 +66,7 @@ var (
 )
 
 func (h *Handler) validate(people map[string]bool) error {
-	if !groupPattern.MatchString(h.App) || h.Name == "" || !printable(h.Name, 64) || !validIcon(h.Icon) {
+	if !groupPattern.MatchString(h.App) || h.Name == "" || !printable(h.Name, 64) || !validIcon(h.Icon) || !validIconDark(h.IconDark) {
 		return errors.New("its id, name or icon is invalid")
 	}
 	if !originHTTPS(h.Origin) || !plainHost.MatchString(strings.TrimSuffix(strings.TrimPrefix(h.Origin, "https://"), "/")) {

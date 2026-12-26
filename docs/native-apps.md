@@ -152,7 +152,7 @@ Market's "Built for YouEye" row. What changes is only how it runs:
   /opt/app/server.js`: the package's own Node, one process, no NodeSource and no systemd. The manifest's env reaches
   it as the container's environment, as for a container app.
 - **The image.** The CP downloads `image_file` by the release-download rules (at most 1 GiB, exactly its size and
-  SHA-256) into `/var/lib/youeye/cache/app-images`, and Spine's image loader imports it only when its manifest digest
+  SHA-256; a download that breaks off is tried up to five times within its one time limit) into `/var/lib/youeye/cache/app-images`, and Spine's image loader imports it only when its manifest digest
   is the one `image:` names; the file is removed afterwards. No registry is read. An image the box already has (the
   same digest) is used as it is, and the box's image pruning removes it once nothing needs it
   (`src/lib/market/app-image-file.ts`).
@@ -366,6 +366,11 @@ A native app is a YouEye ID OAuth client like any Market app (client `youeye-app
   dashboard (a frame whose scheme differs from its page's gets an opaque light backdrop, a white box). So an embed
   page declares no `color-scheme` of its own (no `color-scheme: dark` and no `<meta name="color-scheme">`); it
   follows the dashboard's mode with its own colors.
+- **The card.** A widget draws its own: the dashboard puts nothing round it, on the home or in its widget gallery,
+  unless the person picks a background. Fill the frame's height with `h-screen` (nothing round the page has a height to
+  inherit) and draw one `rounded-xl` card on `bg-card/50` with a little room around it, in the empty and error states
+  too, as Weather and Wiki do. Cut text that has no room between two lines and keep the widget's link in view: a phone's
+  smallest tile is about 170 by 185 px.
 - **Protocol.** The embed page posts to its parent: `{type: "youeye:ready"}` once it paints,
   `{type: "youeye:resize", height}` when its height changes, `{type: "youeye:action", action, data?}`, and
   `{type: "youeye:open", url}` for a link. The UI accepts messages only from that iframe and from the app's own
@@ -452,7 +457,7 @@ uses to hide them; `header-shown.ts`). The Control Panel's header does the same.
 
 ## Building and releasing
 
-In an app repository (the exact Node its `.node-version` names, today Node 26.15.1, and pnpm 12.30.1, whose settings
+In an app repository (the exact Node its `.node-version` names, today Node 26.15.1, and pnpm 12.31.0, whose settings
 (`nodeLinker`, `allowBuilds`) are in `pnpm-workspace.yaml`):
 
 ```bash

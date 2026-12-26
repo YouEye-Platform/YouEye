@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/youeye-platform/YouEye/api/internal/auth"
@@ -114,6 +115,24 @@ func clip(text string, max int) string {
 	return text[:cut]
 }
 
+// Line is a name someone chose (a box's, a person's, an app's) as one printable line of at most max characters: line
+// breaks, control characters and the marks that turn the writing direction go, so it cannot pass for text of ours.
+func Line(text string, max int) string {
+	text = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return ' '
+		}
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(text, ""))), " ")
+	if runes := []rune(text); len(runes) > max {
+		return strings.TrimSpace(string(runes[:max-1])) + "…"
+	}
+	return text
+}
+
 // Content is one item of a tool result.
 type Content struct {
 	Type string `json:"type"`
@@ -197,9 +216,11 @@ func (s Static) Tools(context.Context, *Call) ([]Tool, error) { return s, nil }
 
 // Server answers MCP messages.
 type Server struct {
-	Name         string
-	Version      string
-	Instructions string
+	Name    string
+	Version string
+	// Instructions is the text initialize answers for this caller, how the server introduces itself (nil or "": none).
+	// It decides how long it may take: initialize waits for it.
+	Instructions func(ctx context.Context, call *Call) string
 	Log          *slog.Logger
 	sources      []Source
 }
@@ -294,7 +315,7 @@ func (s *Server) Handle(ctx context.Context, call *Call, raw []byte) *Response {
 	}
 	switch request.Method {
 	case "initialize":
-		return s.initialize(&request)
+		return s.initialize(ctx, call, &request)
 	case "ping":
 		return success(request.ID, struct{}{})
 	case "tools/list":
@@ -319,7 +340,7 @@ func Negotiate(asked string) string {
 	return Versions[0]
 }
 
-func (s *Server) initialize(request *Request) *Response {
+func (s *Server) initialize(ctx context.Context, call *Call, request *Request) *Response {
 	var params struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
@@ -333,8 +354,10 @@ func (s *Server) initialize(request *Request) *Response {
 		"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 		"serverInfo":      map[string]any{"name": s.Name, "version": s.Version},
 	}
-	if s.Instructions != "" {
-		result["instructions"] = s.Instructions
+	if s.Instructions != nil {
+		if text := s.Instructions(ctx, call); text != "" {
+			result["instructions"] = text
+		}
 	}
 	return success(request.ID, result)
 }

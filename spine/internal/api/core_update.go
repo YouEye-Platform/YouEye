@@ -172,6 +172,10 @@ func (s *Server) handleCoreUpdateStatus(w http.ResponseWriter, r *http.Request) 
 			// error text.
 			if evidence := coreStatusEvidence(runner, j, step, j.Phase == "needs-recovery"); evidence != "" {
 				item["evidence"] = evidence
+				// An app's last start or stop has not finished: Settings names the app.
+				if app, ok := systemupdate.AppUnsettled(evidence); ok {
+					item["code"], item["app"] = "app_unsettled", app
+				}
 			}
 			steps = append(steps, item)
 		}

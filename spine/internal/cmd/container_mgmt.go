@@ -53,12 +53,13 @@ var containerMgmtListCmd = &cobra.Command{
 			}
 		}
 		// The box's own containers that are not apps (youeye-api, youeye-drive), their state from Incus
-		for _, c := range systemContainers(getIncusContainers()) {
+		all := getIncusContainers()
+		for _, c := range withAddresses(systemContainers(all)) {
 			rows = append(rows, []string{c.Name, c.Status, c.IP, "system", "—"})
 		}
 		// Cross-reference with Incus to find untracked containers
 		tracked := trackedContainerNames(appsRaw)
-		untracked := untrackedContainers(tracked)
+		untracked := withAddresses(untrackedContainers(tracked, all))
 		for _, c := range untracked {
 			rows = append(rows, []string{c.Name, c.Status, c.IP, "untracked", "—"})
 		}

@@ -76,8 +76,10 @@ export class IncusOperationError extends Error {
     readonly reason?: string,
     /** The failed operation's own metadata (an exec's `return` code, for one). */
     readonly metadata?: Record<string, unknown>,
+    /** The request that got no answer, when that is why the operation could not be followed. */
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = 'IncusOperationError';
   }
 }
@@ -149,6 +151,7 @@ export async function waitForIncusOperation(
   let asked = 0;
   let failures = 0;
   let lastFailure = '';
+  let unanswered: unknown;
   for (;;) {
     const left = Math.min(Math.ceil((deadline - Date.now()) / 1000), bound - asked);
     if (left < 1) break;
@@ -159,6 +162,7 @@ export async function waitForIncusOperation(
       waited = await request('GET', `${path}/wait?timeout=${chunk}`, undefined, { timeout: (chunk + 10) * 1000 });
     } catch (error) {
       lastFailure = error instanceof Error ? error.message : String(error);
+      unanswered = error;
       if (++failures >= WAIT_REQUEST_FAILURES) break;
       await pauseMs(500);
       continue;
@@ -166,6 +170,7 @@ export async function waitForIncusOperation(
     if (waited.type === 'error') {
       if (isNotFound(waited)) return null;
       lastFailure = waited.error?.trim() || waited.status?.trim() || 'error';
+      unanswered = undefined;
       if (++failures >= WAIT_REQUEST_FAILURES) break;
       await pauseMs(500);
       continue;
@@ -188,7 +193,8 @@ export async function waitForIncusOperation(
     }
   }
   if (failures >= WAIT_REQUEST_FAILURES) {
-    throw new IncusOperationError(`${label} could not be followed: ${lastFailure}`, 'timeout', lastFailure);
+    throw new IncusOperationError(`${label} could not be followed: ${lastFailure}`, 'timeout', lastFailure, undefined,
+      { cause: unanswered });
   }
   throw new IncusOperationError(`${label} did not finish within ${bound} s`, 'timeout');
 }

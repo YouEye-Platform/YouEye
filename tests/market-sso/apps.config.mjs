@@ -32,10 +32,10 @@ export const apps = {
     sub: 'audiobookshelf',
     // Type follows YouEye ID through the per-app claim abs_roles ([admin] | [user]), read from userinfo.
     start: { path: '/', click: /^Login with /i },
-    // The callback lands on /audiobookshelf/login?setToken=<access token>; /api/me returns the user and its type
-    // (root | admin | user | guest).
+    // The callback lands on /audiobookshelf/login?accessToken=<access token> (3.x; 2.x also sent setToken);
+    // /api/me returns the user and its type (root | admin | user | guest).
     whoami: async ({ page, signin }) => {
-      const token = signin.urls.map((u) => new URL(u).searchParams.get('setToken')).find(Boolean);
+      const token = signin.urls.map((u) => new URL(u).searchParams.get('accessToken')).find(Boolean);
       const r = await pageFetch(page, '/audiobookshelf/api/me', { headers: { Authorization: `Bearer ${token}` } });
       return { username: r.body?.username, admin: ['root', 'admin'].includes(r.body?.type), type: r.body?.type, status: r.status };
     },
@@ -627,6 +627,20 @@ export const apps = {
       return { username: u.email, admin: u.role === 'admin', role: u.role, provider: u.provider, status: r.status };
     },
   },
+  hermes: {
+    sub: 'hermes',
+    // Hermes Agent's own OIDC provider (sso.public_issuer: it accepts only an https issuer), its only sign-in since
+    // 1.0.3.2, so it opens with YouEye ID by itself. No accounts or roles: everyone who gets in uses the same agent, so
+    // the standard user is an "admin" there too. A new install is "Only me": node set-access.mjs hermes all_users
+    // before the user's test.
+    expect: { user: { admin: true } },
+    start: { path: '/' },
+    whoami: async ({ page }) => {
+      const r = await pageFetch(page, '/api/auth/me');
+      const signedIn = r.status === 200 && r.body?.provider === 'self-hosted';
+      return { username: signedIn ? r.body.display_name : undefined, admin: signedIn, provider: r.body?.provider, status: r.status };
+    },
+  },
   siyuan: {
     sub: 'siyuan',
     // SiYuan's OIDC (custom provider, sso.public_issuer: it accepts only an https issuer). SiYuan has no accounts or
@@ -653,8 +667,14 @@ export const apps = {
   drawio: {
     skip: 'The editor uses the YouEye admission gate, with no app-level sign-in or user roles.',
   },
+  cliproxyapi: {
+    skip: 'The management page uses the YouEye admission gate and one management key, with no app-level sign-in or user roles.',
+  },
+  'stremio-jellyfin': {
+    skip: 'The page for making links uses the YouEye admission gate, with no accounts of its own; the private links work without a sign-in.',
+  },
   // Static editors that run in the browser.
-  ...Object.fromEntries(['pdfcraft', 'vectorcraft', 'wordcraft', 'gridcraft', 'deckcraft'].map((id) => [id, {
+  ...Object.fromEntries(['pdfcraft', 'vectorcraft', 'wordcraft', 'gridcraft', 'deckcraft', 'cadcraft', 'figcraft'].map((id) => [id, {
     skip: 'The editor uses the YouEye admission gate, with no app-level sign-in or user roles.',
   }])),
   // Native apps (YouEye-Canvas): opening the app without a session redirects to /api/auth/sso and YouEye ID.

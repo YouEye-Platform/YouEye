@@ -273,12 +273,15 @@ func (p NativeCoreCheckpoint) instanceStatus(ctx context.Context, name string) (
 	return instance.Status, nil
 }
 
-// stopWriter stops one fenced container: its app's own stop first (letAppFinish), then Incus's with the time that
-// is left. What decides is the container's state afterwards, not the command's acknowledgement: a stop that Incus
-// reports as failed while the container did stop (it was already on its way down) counts as stopped. The recovery
-// fence's last try (forceStop) stops a container that is still running after that by force, so that a box is never
-// left closed for a container that does not stop by itself; a forced stop is said in the journal.
+// stopWriter stops one fenced container: the DHCP clients of its app connections go first (endConnectionDhcpClients),
+// then its app's own stop (letAppFinish), then Incus's. What decides is the container's state afterwards, not the
+// command's acknowledgement: a stop that Incus reports as failed while the container did stop (it was already on its
+// way down) counts as stopped. An app's container that still runs after both is stopped by force, in the checkpoint
+// as in the recovery fence: one app that ignores its stop must not end an update, nor hold its undo up. A container of
+// YouEye's own is forced only on the recovery fence's last try (forceStop), so that a box is never left closed for a
+// container that does not stop by itself. A forced stop is said in the journal.
 func (p NativeCoreCheckpoint) stopWriter(ctx context.Context, name string) error {
+	p.endConnectionDhcpClients(ctx, name)
 	if p.letAppFinish(ctx, name, coreWriterStopSeconds) {
 		return nil
 	}
@@ -289,10 +292,15 @@ func (p NativeCoreCheckpoint) stopWriter(ctx context.Context, name string) error
 	if state, stateErr := p.instanceStatus(ctx, name); stateErr == nil && state == "Stopped" {
 		return nil
 	}
-	if !p.forceStop {
+	platform := strings.HasPrefix(name, "youeye-")
+	if platform && !p.forceStop {
 		return err
 	}
-	coreCheckpointNotice(slog.LevelWarn, fmt.Sprintf("%s did not stop (%v); stopping it by force, the recovery's last try", name, err))
+	line := fmt.Sprintf("%s did not stop (%v); stopping it by force", name, err)
+	if platform {
+		line += ", the recovery's last try"
+	}
+	coreCheckpointNotice(slog.LevelWarn, line)
 	if _, forceErr := p.capture(ctx, "incus", "stop", name, "--force"); forceErr != nil {
 		if state, stateErr := p.instanceStatus(ctx, name); stateErr == nil && state == "Stopped" {
 			return nil
@@ -378,6 +386,7 @@ func (p NativeCoreCheckpoint) LetRunningAppsFinish(ctx context.Context) (undo fu
 		if instance.Name == "youeye-postgres" {
 			seconds = 2 * coreWriterStopSeconds
 		}
+		p.endConnectionDhcpClients(ctx, instance.Name)
 		if p.letAppFinish(ctx, instance.Name, seconds) {
 			stopped = append(stopped, instance.Name)
 			continue

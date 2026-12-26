@@ -55,7 +55,7 @@ const shares: Shares = {
 };
 beforeEach(() => keepShares(shares));
 
-const props = (phone = false): ViewProps => ({ me, phone, go: () => {}, toast: () => {}, tick: 0, onConnect: () => {} });
+const props = (phone = false): ViewProps => ({ me, phone, go: () => {}, toast: () => {}, tick: 0, onConnect: () => {}, files: { openers: null, open: () => {}, openIn: () => {}, look: () => {}, edit: () => {}, created: () => {} } });
 const view = (tab: SharedTab, phone = false) => renderToStaticMarkup(h(SharedView, { ...props(phone), tab }));
 const row = (html: string, name: string) => html.match(/<(tr|li)[ >].*?<\/\1>/g)!.find(text => text.includes(`<span class="nm">${name}</span>`)) ?? '';
 const words = (html: string) => html.replace(/<[^>]*>/g, ' ').replace(/&#x27;/g, '\'').replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
@@ -191,7 +191,7 @@ test('a folder others share: under Shared with me, never its id; whose it is; no
     assert.match(html, /href="\/shared-with-me"[^>]*>Shared with me<\/a>.*Wedding/);
     assert.match(html, /Shared by Mia/);
     assert.doesNotMatch(words(html), /s2|with-me/);
-    assert.doesNotMatch(html, /<button[^>]*>(<svg.*?<\/svg>)?(Upload|New folder)<\/button>|Take a photo/);
+    assert.doesNotMatch(html, /<button[^>]*>(<svg.*?<\/svg>)?(Upload|New)(<svg.*?<\/svg>)?<\/button>|Take a photo/);
   }
   assert.match(words(renderToStaticMarkup(h(SharedNote, { owner: 'Mia', viewOnly: true }))), /Shared by Mia View only/);
 });

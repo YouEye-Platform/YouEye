@@ -1,7 +1,8 @@
 /**
  * Drive's door into the Control Panel (docs/drive.md, "Apps' own files"): how youeye-drive gets a person's own key for
- * an app whose files it shows (manifest `drive:`). Drive holds no vault and no key of its own; it may call only
- * `POST /api/internal/drive/key` and `POST /api/internal/drive/key-refused`, and every request must pass all of these:
+ * an app whose files it shows (manifest `drive:`), and learns when an office app was last started. Drive holds no vault
+ * and no key of its own; it may call only `POST /api/internal/drive/key`, `POST /api/internal/drive/key-refused` and
+ * `POST /api/internal/drive/app-started`, and every request must pass all of these:
  *
  * - it came straight over the container network, not through one of Caddy's routes;
  * - from youeye-drive's own address (the launcher's peer, never a header a client sets), the only container whose
@@ -9,7 +10,7 @@
  * - with Drive's key for this door (`drive-door-token`, made once by the keeper; the Control Panel's own copy is read
  *   at each call, Drive's copy is beside its config);
  * - for a person in the config the keeper last wrote, whom the app admits now, and an installed, settled app with a
- *   `drive:` this YouEye reads.
+ *   `drive:` this YouEye reads (`app-started`: for an office app in that config, and no person).
  *
  * Then the person's key (made on first need when `make` is set, as for a connection), the app's address on its own
  * network, the header the key goes in and the declaration with the person's values filled in. Never the vault entry.
@@ -23,7 +24,7 @@ import type { AppManifest, InstallMetadata } from '@/lib/market/types';
 import type { VaultEntry } from '@/lib/vault/store';
 import { admittedNow } from './admitted';
 import type { DriveConfig } from './config';
-import { driveAppTarget, renderDriveDeclaration, MissingDriveValueError } from './app-files';
+import { driveAppContainer, driveAppTarget, renderDriveDeclaration, MissingDriveValueError } from './app-files';
 import { readPrivateFile, writePrivateFile } from './client';
 import { DRIVE_CONTAINER, DRIVE_DOOR_TOKEN_FILE, DRIVE_DOOR_TOKEN_PATH, DRIVE_STATE_DIR } from './constants';
 
@@ -68,6 +69,8 @@ export interface DriveDoorDeps {
   identityDown(error: unknown): Promise<boolean>;
   entry(appId: string, personId: string): Promise<VaultEntry | null>;
   refused(appId: string, personId: string, key: string): Promise<string>;
+  /** When Incus last started the app's main container; null when that is not known. */
+  started(meta: InstallMetadata, manifest: AppManifest): Promise<string | null>;
 }
 
 export interface DoorRefusal { status: number; code: string; error: string }
@@ -124,6 +127,13 @@ export function readDoorRequest(body: unknown): { app: string; person: string; m
   if (make !== undefined && typeof make !== 'boolean') return null;
   if (keySha256 !== undefined && (typeof keySha256 !== 'string' || !/^[0-9a-f]{64}$/.test(keySha256))) return null;
   return { app, person, make: make === true, ...(typeof keySha256 === 'string' ? { keySha256 } : {}) };
+}
+
+/** What `app-started` names; null when it is not that. */
+export function readStartedRequest(body: unknown): { app: string } | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const { app } = body as Record<string, unknown>;
+  return typeof app === 'string' && APP_ID.test(app) ? { app } : null;
 }
 
 export const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -209,6 +219,24 @@ export async function driveKeyRefused(request: { app: string; person: string; ke
   return { outcome: await deps.refused(request.app, request.person, entry.key) };
 }
 
+/**
+ * `POST /api/internal/drive/app-started`: when an office app in Drive's config was last started, so that Drive knows a
+ * lock the app can't have any more (it forgets its locks when it stops). `started` is null while that is not known (the
+ * app is being changed, Incus does not answer): Drive then goes by what it knows itself. Undefined for any other app.
+ */
+export async function driveAppStarted(request: { app: string }, deps: DriveDoorDeps): Promise<{ started: string | null } | undefined> {
+  const config = deps.config();
+  if (!config) return { started: null };
+  if (!config.handlers?.some(handler => handler.app === request.app && handler.wopi)) return undefined;
+  try {
+    const app = await deps.app(request.app);
+    return { started: app ? await deps.started(app.meta, app.manifest) : null };
+  } catch (error) {
+    console.warn(`[drive] ${request.app}: when it was started could not be read: ${error instanceof Error ? error.message : error}`);
+    return { started: null };
+  }
+}
+
 /** Installed and settled: an install under way or a removal pending gives no key. */
 function settled(app: Pick<InstallMetadata, 'lifecycleState' | 'cleanupPending'>) {
   return (app.lifecycleState ?? 'active') === 'active' && !app.cleanupPending;
@@ -258,5 +286,9 @@ export const driveDoorDeps: DriveDoorDeps = {
   },
   async refused(appId, personId, key) {
     return (await import('@/lib/vault/keys')).personKeyRefused(appId, personId, key);
+  },
+  async started(meta, manifest) {
+    const main = await driveAppContainer(meta, manifest);
+    return main ? (await import('@/lib/incus/server')).instanceLastStart(main.container) : null;
   },
 };

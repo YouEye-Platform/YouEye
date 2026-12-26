@@ -25,7 +25,7 @@ export function OpenWithDialog({ name, apps, onPick, onClose }: {
       <ul className="picklist openlist">
         {apps.map((app, index) => (
           <li key={app.app}><button type="button" data-autofocus={index === 0 ? '' : undefined} onClick={() => onPick(app.app, always)}>
-            <AppIcon icon={app.icon} size={24} />
+            <AppIcon app={app} size={24} />
             <span>{app.name}{openerNote(app, type) && <span className="small muted mi-hint">{openerNote(app, type)}</span>}</span>
             <ChevronRight size={16} className="muted" aria-hidden="true" />
           </button></li>

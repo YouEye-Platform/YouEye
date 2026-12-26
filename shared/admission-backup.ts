@@ -47,16 +47,39 @@ export function readAdmissionBackup(value: unknown, appId: string): AdmissionBac
   return structuredClone(b);
 }
 
-/** Restore data only under the current immutable ownership bindings. */
+/** The app's own data (a volume, a container, its database) that belongs to the app's present owner after a restore. */
+export interface TakenOverResource { resourceId: string; from: string; to: string }
+
+/**
+ * Restore data only under the current immutable ownership bindings. One difference is accepted: the app was removed
+ * with its data after the backup and installed again by somebody else, so its own data (`app_global`), which was the
+ * app's owner's in the backup, is the present owner's (`policyOwnerId`) now. Returns those; the restore gives what it
+ * brings back to them. A part of the app the present records do not know at all is the app's own as well.
+ */
 export function validateResourceRestore(
   backup: AdmissionBackup, principals: AdmissionPrincipal[], current: ResourceOwnership[],
-  shares: AdmissionBackup['shares'],
-): void {
+  shares: AdmissionBackup['shares'], policyOwnerId: string,
+): TakenOverResource[] {
   const binding = (r: ResourceOwnership) => JSON.stringify([
     r.appId, r.installationId, r.resourceId, r.scope, r.enforcement, r.ownerId,
     r.identityUserId, r.uiUserId, r.shareId, [...r.consumerIds].sort(),
   ]);
+  const takenOver: TakenOverResource[] = [];
   if (backup.resources.some(r => {
+    if (r.scope === 'app_global' && r.ownerId === backup.policy.ownerId && r.ownerId !== policyOwnerId
+      && principals.some(p => p.id === policyOwnerId && !p.deleted)
+      && current.some(c => c.state !== 'deleted' && binding(c) === binding({ ...r, ownerId: policyOwnerId }))) {
+      takenOver.push({ resourceId: r.resourceId, from: r.ownerId, to: policyOwnerId });
+      return false;
+    }
+    // A part the app had at the backup and no longer had when it was removed with its data: the install after it wrote
+    // the records of its own parts only (startDeletedPolicyOverSql), so nothing here says it is somebody else's.
+    if (r.scope === 'app_global' && r.state === 'active' && r.ownerId === backup.policy.ownerId
+      && !current.some(c => c.resourceId === r.resourceId)
+      && principals.some(p => p.id === policyOwnerId && !p.deleted)) {
+      if (r.ownerId !== policyOwnerId) takenOver.push({ resourceId: r.resourceId, from: r.ownerId, to: policyOwnerId });
+      return false;
+    }
     const currentResource = current.find(c => binding(c) === binding(r));
     if (!currentResource || currentResource.state === 'deleted') return true;
     // A coherent historical backup can retain a deleted principal's quarantined
@@ -72,4 +95,5 @@ export function validateResourceRestore(
   })) {
     throw new Error('Restore contains unknown or foreign data ownership; quarantined disposition is required');
   }
+  return takenOver;
 }

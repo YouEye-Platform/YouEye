@@ -78,6 +78,20 @@ test('a language change reaches a setup file and values that mix it with the app
   }
 });
 
+test('a value a connection sets: the app keeps it, its own under it follows the language, and the same language again does nothing', async () => {
+  const b = await installed(withLanguage);
+  const config = b.incus.instances.get(b.primary())!.config;
+  config['user.youeye.bridge-env-base.LANG_MIX'] = JSON.stringify(config['environment.LANG_MIX']);
+  config['environment.LANG_MIX'] = 'http://10.20.2.2:8080';
+  assert.equal(await b.language('de'), true);
+  const now = () => b.incus.instances.get(b.primary())!.config;
+  assert.equal(now()['environment.LANG_MIX'], 'http://10.20.2.2:8080');
+  assert.equal(now()['user.youeye.bridge-env-base.LANG_MIX'], '"https://demo.first.test/?lang=de"');
+  b.restarts.length = 0;
+  assert.equal(await b.language('de'), false);
+  assert.deepEqual(b.restarts, []);
+});
+
 test('only the containers whose values or files changed are restarted', async () => {
   // The language only in the app's own container's setup file: its worker keeps running.
   const c = { ...base, file: ['default_lang: "${platform.locale}"'] };

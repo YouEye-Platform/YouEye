@@ -113,6 +113,7 @@ box does not know still parses:
 | `name` | 1–120 characters |
 | `version`, `tagline`, `description`, `category`, `tags`, `developer` | listing text (at most 80, 300, 2,000, 40 characters; 40 tags of 40; 200) |
 | `icon` | a picture path `h/files/<sha256>.<ext>` |
+| `icon_dark` | optional, 0.13.0 on: the icon for dark mode, a picture path like `icon`, for a logo too dark to see there. Older boxes ignore it; a box that cannot use its value drops the field and keeps the entry. In a market where at least one app has it, an app without it shows its `icon` as it is in dark mode; in a market where none has it, every icon stands on a light tile there ([home.md](home.md#app-icons)) |
 | `requires` | `{youeye: ">=X.Y.Z"}`, copied from the manifest. Read here so that a box that is too old never has to parse the manifest |
 | `runs_setup` | `true` when the app has setup files (they run inside its containers); shown before a market is added |
 | `popularity` | optional, 0.6.21 on: score, trend and public numbers from the catalog's `popularity.json` (see [Popularity](#popularity)). Older boxes ignore it; a box that cannot use its value drops the field and keeps the entry |
@@ -212,7 +213,8 @@ node --import tsx scripts/market-build.ts <market-repo> --out <dir> [--commit <s
 **What it reads.** `store.yaml` (`name` and `publisher`, 1–120 characters; optional `homepage`, an `https` URL),
 `catalog.yaml` (`youeye.catalog.v1`: `categories`, `curation`, and `spaces` and `folders`, see
 [Household folders](#household-folders); a `native:` list is refused since 0.6.20), `apps/<id>/youeye-app.yaml` with
-`setup/*.yaml` and the pictures the listing names, `bundles/<id>/bundle.yaml`, an optional `asset-provenance.json`,
+`setup/*.yaml` and the pictures the listing names, an app's icon for dark mode (`apps/<id>/icon-dark.svg`, `.png` or
+`.webp`; the manifest does not name it, so adding one is no new version of the app), `bundles/<id>/bundle.yaml`, an optional `asset-provenance.json`,
 an optional `popularity.json` (see [Popularity](#popularity)), and licence or notice files (names starting with `LICENSE`, `LICENCE`, `COPYING`, `NOTICE`, `NOTICES` or
 `ASSET-NOTICES`, see Notices below) at the root and in app folders. Dot files, `.git` and `node_modules` are
 skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link at the root or under `apps/` or
@@ -235,6 +237,8 @@ skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link 
   native app's `image_file` URL) with a HEAD request (200 and exactly that size).
 - `listing.category` is one of `catalog.yaml`'s categories; every picture the listing names exists, is one of the
   six types, is not empty and is at most 5 MiB.
+- An app has at most one icon for dark mode, one of its three types, not empty and at most 512 KiB (a box keeps the
+  icons of its installed apps), and only beside an icon of its own (`listing.icon_file`).
 - Bundles: `id` equals the folder, every member is in the market, every connection joins two members. Curation
   rows name only apps in the market.
 - The household folders of `catalog.yaml` and every app's `folders:` and `shared:` against them

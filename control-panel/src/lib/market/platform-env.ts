@@ -10,7 +10,7 @@ import { readSmtpPassword } from '@/lib/smtp/secrets';
 import { getIdentityProviderConfig } from '@/lib/identity/provider';
 import { getAppInternalIdentityBase } from '@/lib/identity/issuer';
 import { installedRelease } from '@/lib/releases/installed-release';
-import { getAppBridgeGatewayIP, getAppNetworkLease } from '@/lib/incus/app-network';
+import { getAppBridgeGatewayIP, recordedAppNetwork } from '@/lib/incus/app-network';
 import { APP_EXEC_PORT, CONTAINER_DOMAIN } from './constants';
 import { getContainerName } from './engine-helpers';
 import { routeVariables } from './app-routes';
@@ -182,7 +182,7 @@ export async function buildCanonicalContext(
     }
     // An installation keeps its lease; only a new installation (reinstall, restore) gets another, rendered afresh.
     // No lease: ${app.network_cidr} stays unset, and a template that uses it fails to render (never renders '').
-    networkCidr = (await getAppNetworkLease(config.appId))?.cidr || undefined;
+    networkCidr = (await recordedAppNetwork(config.appId))?.cidr || undefined;
   }
   const identityInternalUrl = useProxyDevices && ssoResult
     ? getAppInternalIdentityBase(ssoResult.slug) || `http://${systemProxyHost}:3002`

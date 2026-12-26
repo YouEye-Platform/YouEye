@@ -1,7 +1,7 @@
 // Run: node --import tsx --test tests/home-editing.spec.ts
 // Edit home: the toolbar's state (one gallery at a time, Esc, Done), the wallpaper gallery's state
 // (preview, cancel, one save, colours, Time of day as its own choice, React to mouse kept and saved),
-// and the widget gallery's arithmetic (one scale, the first free place, the phone's sizes).
+// and the widget gallery's arithmetic (each preview's scale and its half or whole row, the first free place, the phone's sizes).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -26,15 +26,18 @@ import {
 } from "../src/components/backgrounds/wallpaper-gallery-state";
 import { NEW_STYLES, CLASSIC_STYLES, normalizeBackground } from "../src/components/backgrounds/background-config";
 import {
-  MAX_GALLERY_SCALE,
+  MAX_PREVIEW_HEIGHT,
+  PREVIEW_GAP,
+  PREVIEW_MARGIN,
   dropPlace,
   firstFreePlace,
-  galleryScale,
   phoneGallerySizes,
   MIN_PHONE_SCREEN,
   phoneGalleryScreen,
   phoneHomeGrid,
   phoneTilePixels,
+  previewPlace,
+  previewScale,
 } from "../src/components/dashboard/widget-gallery-layout";
 
 const run = (actions: EditHomeAction[], from: EditHomeState = EDIT_HOME_IDLE) => actions.reduce(editHomeReducer, from);
@@ -191,14 +194,28 @@ test("plain colours and your own photo", () => {
   assert.deepEqual(wallpaperToSave(photo), photo.draft);
 });
 
-test("one scale for every widget: the widest fits the panel, never above 0.72", () => {
-  const sizes = [{ width: 14, height: 6 }, { width: 35, height: 8 }, { width: 25, height: 14 }];
-  const k = galleryScale(sizes, 1440, 300);
-  assert.ok(Math.abs(0.35 * 1440 * k - 300) < 1e-9);
-  assert.equal(galleryScale(sizes, 1440, 2000), MAX_GALLERY_SCALE);
-  assert.equal(galleryScale([], 1440, 380), MAX_GALLERY_SCALE);
-  // the same factor for all: a clock stays smaller than a greeting by the same ratio as on the home
-  assert.ok(Math.abs((14 * k) / (35 * k) - 14 / 35) < 1e-9);
+test("a preview is as large as fits its tile: never above its real size, at most 200 px high", () => {
+  // There is room: its real size.
+  assert.equal(previewScale({ width: 180, height: 60 }, 400), 1);
+  // Too wide: 12 px free on both sides.
+  assert.equal(previewScale({ width: 504, height: 80 }, 400), (400 - 2 * PREVIEW_MARGIN) / 504);
+  // Too high.
+  assert.equal(previewScale({ width: 300, height: 400 }, 400), MAX_PREVIEW_HEIGHT / 400);
+  // Not measured yet: nothing divides by nothing.
+  assert.equal(previewScale({ width: 0, height: 0 }, 400), 1);
+  assert.equal(previewScale({ width: 100, height: 50 }, 0), 0);
+});
+
+test("a preview takes half a row where it is drawn at 0.7 or more there, else a whole one", () => {
+  const panel = 400;
+  const inner = (panel - PREVIEW_GAP) / 2 - 2 * PREVIEW_MARGIN; // 170
+  assert.deepEqual(previewPlace({ width: 120, height: 60 }, panel), { half: true, scale: 1 });
+  assert.deepEqual(previewPlace({ width: inner / 0.7 - 0.01, height: 60 }, panel).half, true);
+  assert.deepEqual(previewPlace({ width: inner / 0.7 + 0.01, height: 60 }, panel).half, false);
+  // On a whole row it uses all of it.
+  assert.deepEqual(previewPlace({ width: 752, height: 90 }, panel), { half: false, scale: 0.5 });
+  // A high, narrow one is never helped by a whole row, only by its height.
+  assert.deepEqual(previewPlace({ width: 200, height: 400 }, panel), { half: false, scale: 0.5 });
 });
 
 test("a click adds at the first free place, reading from the top left", () => {
@@ -234,13 +251,13 @@ test("the phone gallery draws a tile as wide as the home does, from the home's o
   assert.match(home, /export const PHONE_GRID = \{ rowHeight: ROW, rowGap: ROW_GAP, columnGap: COL_GAP, side: SIDE, columns: COLS \}/);
   assert.match(home, /setGridW\(Math\.max\(0, el\.clientWidth - 2 \* SIDE\)\)/);
   const gallery = readFileSync(new URL("../src/components/dashboard/add-widget-dialog.tsx", import.meta.url), "utf8");
-  assert.match(gallery, /phoneHomeGrid\(phoneGalleryScreen\(screenWidth, gridWidth, PHONE_GRID\.side\), PHONE_GRID\)/);
+  assert.match(gallery, /phoneHomeGrid\(phoneGalleryScreen\(screenWidth, listWidth, PHONE_GRID\.side\), PHONE_GRID\)/);
   assert.doesNotMatch(gallery, /PHONE_GRID_GAP|PHONE_ROW/);
 });
 
 test("the phone offers each widget's own sizes, the starting one first", () => {
   assert.deepEqual(phoneGallerySizes("clock"), ["2x2", "4x1", "4x2"]);
-  assert.deepEqual(phoneGallerySizes("server-name"), ["4x1"]);
+  assert.deepEqual(phoneGallerySizes("server-name"), ["4x1", "4x2"]);
   assert.deepEqual(phoneGallerySizes("app-widget"), ["4x2", "2x2", "4x4"]);
   assert.deepEqual(phoneTilePixels("4x2", { columnWidth: 80, rowHeight: 86, columnGap: 10, rowGap: 14 }), { width: 350, height: 186 });
 });

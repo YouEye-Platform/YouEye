@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/youeye-platform/YouEye/spine/internal/corepart"
 )
@@ -121,9 +123,8 @@ func (p NativeCoreCheckpoint) Quiesce(ctx context.Context, j CoreJournal) (Nativ
 	if err := p.verifyContainerIdentities(ctx, record.Inventory, false); err != nil {
 		return record, unapplied(err)
 	}
-	_, inventoryDigest, err := p.installedOwners()
-	if err != nil || inventoryDigest != record.Inventory.AppInventorySHA256 {
-		return record, unapplied(fmt.Errorf("application ownership changed before checkpoint"))
+	if err := p.verifyAppInventory(record.Inventory, "application ownership changed before checkpoint"); err != nil {
+		return record, unapplied(err)
 	}
 	record.Phase = "quiescing"
 	if err := p.saveRecord(record); err != nil {
@@ -186,6 +187,9 @@ func (p NativeCoreCheckpoint) verifyReservation(j CoreJournal) error {
 	return nil
 }
 
+// errCoreContainerBetweenStates: the container is the recorded one, neither running nor stopped.
+var errCoreContainerBetweenStates = errors.New("core container identity or state changed")
+
 func (p NativeCoreCheckpoint) containerRunning(ctx context.Context, c CoreCheckpointContainer) (bool, error) {
 	raw, err := p.capture(ctx, "incus", "query", "/1.0/instances/"+c.Name)
 	if err != nil {
@@ -200,7 +204,7 @@ func (p NativeCoreCheckpoint) containerRunning(ctx context.Context, c CoreCheckp
 	}
 	if actual.Status != "Running" && actual.Status != "Stopped" {
 		if !p.fenceUnapplied || c.Name == "youeye-postgres" || isCorePart(c.Name) {
-			return false, fmt.Errorf("core container identity or state changed")
+			return false, errCoreContainerBetweenStates
 		}
 		// An app container an earlier try of this fence left between states (fenceUnapplied): stopped again.
 		return true, nil
@@ -349,8 +353,8 @@ func (p NativeCoreCheckpoint) CloseIngress(ctx context.Context, inventory CoreCh
 // coordinator authority, current identities and lifecycle exclusion first.
 // A kept container (see CoreCheckpointContainer.Kept) gets no label, no
 // autostart change, no hold and no stop; the ingress gate covers it as before.
-// coreWriterStopError: fenced containers that are held (labelled, autostart off) but did not stop, even by force.
-// Only the recovery fence's last try returns it (leaveWritersOpen), once every other container is held and stopped:
+// coreWriterStopError: fenced containers that did not stop, even by force, or that Incus would not let be held
+// (labelled, autostart off) even then. Only the recovery fence's last try returns it (leaveWritersOpen), once every other container is held and stopped:
 // Names lists each that did not stop, in the order tried; the error is the first one's.
 type coreWriterStopError struct {
 	Names []string
@@ -359,6 +363,72 @@ type coreWriterStopError struct {
 
 func (e *coreWriterStopError) Error() string { return e.err.Error() }
 func (e *coreWriterStopError) Unwrap() error { return e.err }
+
+// coreHoldTries and coreHoldPause: how often a container's hold is set again after its stop, and the pause between.
+// Incus may still be finishing the stop it was busy with.
+const coreHoldTries = 5
+
+var coreHoldPause = 2 * time.Second
+
+// holdWriter labels one fenced container for this request and turns its autostart off. Incus refuses both while it
+// still works on the container: a stop asked before that has not ended (an app that ignores its stop, a client that
+// went away) goes on in Incus. The container is then looked at and, when it still runs, stopped the way any writer is
+// (stopWriter: by force when it is an app's, or on the fence's last try), and both are set again. The first refusal
+// is the answer when nothing helps.
+func (p NativeCoreCheckpoint) holdWriter(ctx context.Context, j CoreJournal, c CoreCheckpointContainer) error {
+	hold := func() error {
+		if _, err := p.capture(ctx, "incus", "config", "set", c.Name, "user.youeye.core-request", j.RequestID); err != nil {
+			return err
+		}
+		_, err := p.capture(ctx, "incus", "config", "set", c.Name, "boot.autostart", "false")
+		return err
+	}
+	refused := hold()
+	if refused == nil || !errors.Is(refused, errCoreNativeCommand) {
+		return refused
+	}
+	running, err := p.containerRunning(ctx, c)
+	if errors.Is(err, errCoreContainerBetweenStates) {
+		return refused // Incus is still at it; its refusal is what the fence tries again
+	}
+	if err != nil {
+		return err
+	}
+	if running {
+		coreCheckpointNotice(slog.LevelWarn, fmt.Sprintf("%s could not be held (%v) and still runs; stopping it first", c.Name, refused))
+		if err := p.stopWriter(ctx, c.Name); err != nil {
+			return err
+		}
+	}
+	for try := 1; ; try++ {
+		if err := hold(); err == nil {
+			return nil
+		} else if !errors.Is(err, errCoreNativeCommand) {
+			return err
+		}
+		if try >= coreHoldTries {
+			return refused
+		}
+		timer := time.NewTimer(coreHoldPause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return refused
+		case <-timer.C:
+		}
+	}
+}
+
+// coreWriterHeld: the container carries this request's hold (its label, autostart off), as every fenced one does. A
+// container the recovery fence could neither stop nor hold (holdWriter) carries none, or only the label, while its
+// autostart is still its own; that is accepted only after a fence that left writers open (coreFenceLeftOpen).
+func coreWriterHeld(j CoreJournal, c CoreCheckpointContainer, config map[string]string) bool {
+	owner := config["user.youeye.core-request"]
+	if owner == j.RequestID && config["boot.autostart"] == "false" {
+		return true
+	}
+	return (owner == "" || owner == j.RequestID) && coreOriginalAutostart(config, c) && coreFenceLeftOpen(j)
+}
 
 func (p NativeCoreCheckpoint) closeCheckpointWriters(ctx context.Context, j CoreJournal, inventory CoreCheckpointInventory) error {
 	if err := p.CloseIngress(ctx, inventory); err != nil {
@@ -372,11 +442,15 @@ func (p NativeCoreCheckpoint) closeCheckpointWriters(ctx context.Context, j Core
 		if err := p.verifyReservation(j); err != nil {
 			return err
 		}
-		if _, err := p.capture(ctx, "incus", "config", "set", c.Name, "user.youeye.core-request", j.RequestID); err != nil {
-			return err
-		}
-		if _, err := p.capture(ctx, "incus", "config", "set", c.Name, "boot.autostart", "false"); err != nil {
-			return err
+		if err := p.holdWriter(ctx, j, c); err != nil {
+			if !p.leaveWritersOpen || !errors.Is(err, errCoreNativeCommand) {
+				return err
+			}
+			if stopErr == nil {
+				stopErr = &coreWriterStopError{err: err}
+			}
+			stopErr.Names = append(stopErr.Names, c.Name)
+			continue
 		}
 		running, err := p.containerRunning(ctx, c)
 		if err != nil {

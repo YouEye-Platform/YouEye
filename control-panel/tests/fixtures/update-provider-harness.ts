@@ -4,7 +4,10 @@ import zlib from 'node:zlib';
 import { join } from 'node:path';
 import ts from 'typescript';
 import * as updateStages from '../../src/lib/market/update-stages';
+import * as unanswered from '../../src/lib/incus/unanswered';
 import * as householdLines from '../../src/lib/market/household-lines';
+import * as environmentBase from '../../src/lib/bridges/environment-base';
+import * as deployError from '../../src/lib/infrastructure/deploy-error';
 
 const SRC = join(import.meta.dirname, '../../src');
 
@@ -33,7 +36,7 @@ function operationsFor(require: (name: string) => unknown, name: string): unknow
  * (unless it gives one with the wait), everything else as `require` says.
  */
 export function withRealOperations<R extends (name: string) => unknown>(require: R): R {
-  return ((name: string) => name === './operations' || /(^|\/)incus\/operations$/.test(name)
+  return ((name: string) => name.endsWith('/deploy-error') ? deployError : name === './operations' || /(^|\/)incus\/operations$/.test(name)
     ? operationsFor(require, name) : require(name)) as R;
 }
 
@@ -51,9 +54,13 @@ export function loadSource(file: string, require: (name: string) => unknown, glo
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const exports: any = {};
-  // The update stages' names and texts, and the household folder lines, are plain data: every loaded module gets the real ones.
+  // The update stages' names and texts, and the household folder lines, are plain data, and what an unanswered Incus
+  // request looks like, an app's own values under its connections' and the parts of a deployment are pure: every loaded module gets the real ones.
   const resolve = (name: string) => /(^|\/)update-stages$/.test(name) ? updateStages
     : /(^|\/)household-lines$/.test(name) ? householdLines
+    : /(^|\/)incus\/unanswered$/.test(name) ? unanswered
+    : /(^|\/)environment-base$/.test(name) ? environmentBase
+    : name.endsWith('/deploy-error') ? deployError
     : isOperations(file, name) ? operationsFor(require, name) : require(name);
   new Function('require', 'exports', ...Object.keys(globals), output)(resolve, exports, ...Object.values(globals));
   return exports;

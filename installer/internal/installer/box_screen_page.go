@@ -35,13 +35,16 @@ func boxPage(snapshot applianceConsoleSnapshot, logo image.Image, network bool, 
 	if snapshot.OverlayArtifact != "" {
 		page.Version += " (development)"
 	}
-	setUp := snapshot.Complete && !snapshot.ConsoleUnclaimed
+	setUp := snapshot.Complete && !snapshot.InSetup()
 	if !setUp {
-		// Nobody has named the box yet.
+		// The box has no name yet, or not for good.
 		page.Logo, page.Name = nil, ""
 		page.Title = "Setting up your server"
 		if snapshot.Complete {
-			page.Title = "Ready to set up"
+			page.Title = setupUnfinishedTitle
+			if snapshot.ConsoleUnclaimed {
+				page.Title = "Ready to set up"
+			}
 		}
 	}
 	local := "http://" + valueOr(snapshot.LocalName, "youeye.local")
@@ -109,6 +112,8 @@ func boxPage(snapshot applianceConsoleSnapshot, logo image.Image, network bool, 
 		if !snapshot.Complete {
 			page.Status, page.Tone = valueOr(snapshot.Detail, "Starting"), boxscreen.ToneWork
 			page.Body[1] = "Scan the code to follow along on your phone."
+		} else if !snapshot.ConsoleUnclaimed {
+			page.Body[1] = setupUnfinishedDetail
 		}
 		if len(snapshot.CAFingerprint) == 95 {
 			page.Fingerprint = []string{snapshot.CAFingerprint[:47], snapshot.CAFingerprint[48:]}
@@ -123,8 +128,10 @@ func boxPage(snapshot applianceConsoleSnapshot, logo image.Image, network bool, 
 		case snapshot.IPv4Address == "":
 			page.Note = boxScreenOffline
 		case snapshot.NetworkChangeWaiting():
-			left := max(0, snapshot.NetworkChangeKeepBy.Sub(now).Round(time.Second))
-			page.Note = fmt.Sprintf("New network setting: press Keep in Settings within %d:%02d, or the old one comes back.", int(left.Minutes()), int(left.Seconds())%60)
+			page.Note = "New network setting: press Keep in Settings within " + timeLeft(snapshot.NetworkChangeKeepBy, now) + ", or the old one comes back."
+			if network {
+				page.Note = "New network setting: press N, or Keep in Settings, within " + timeLeft(snapshot.NetworkChangeKeepBy, now) + ", or the old one comes back."
+			}
 		}
 		if page.Name == "" && page.Address == "" {
 			// Its settings can't be read (yet): the product's name, as on the
@@ -133,10 +140,20 @@ func boxPage(snapshot applianceConsoleSnapshot, logo image.Image, network bool, 
 		}
 		return page
 	}
-	if notice != "" {
+	switch {
+	case notice != "":
 		page.Body = append(page.Body, notice)
+	case network && snapshot.NetworkChangeWaiting() && snapshot.OwnerResetCode == "":
+		// Without a dashboard this is the only place that says it.
+		page.Body = append(page.Body, "New network setting: press N within "+timeLeft(snapshot.NetworkChangeKeepBy, now)+" to keep it, or the old one comes back.")
 	}
 	return page
+}
+
+// timeLeft is the time until end in minutes and seconds.
+func timeLeft(end, now time.Time) string {
+	left := max(0, end.Sub(now).Round(time.Second))
+	return fmt.Sprintf("%d:%02d", int(left.Minutes()), int(left.Seconds())%60)
 }
 
 // The server's logo is a picture the dashboard draws into its data folder. A

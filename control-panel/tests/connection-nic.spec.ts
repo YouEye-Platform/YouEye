@@ -8,6 +8,7 @@ import { connectionPort } from '../src/lib/market/connection-port';
 import * as caddy from '../src/lib/incus/app-network-caddy-nic';
 import * as connectionNic from '../src/lib/incus/connection-nic';
 import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
+import * as keptReads from '../src/lib/incus/kept-reads';
 import * as configEquality from '../src/lib/incus/config-equality';
 import { connectionInterface } from '../src/lib/incus/connection-nic';
 import * as ipam from '../src/lib/incus/app-network-ipam';
@@ -112,6 +113,7 @@ function fixture(options: {
     './nic-ipv6': { ...nicIpv6, nicIpv6Gate: async () => options.ipv6Gate ?? { allowed: false, noIpv6Networks: new Set() } },
     './connection-nic': connectionNic,
     './config-equality': configEquality,
+    './kept-reads': keptReads, './instance-round': { listInstancesByName: async () => null },
     './static-ips': {
       getSubnetBase: async () => '10.0.3',
       getSystemStaticIP: async (name: string) => ({ 'youeye-postgres': '10.0.3.10', 'youeye-caddy': '10.0.3.13', 'youeye-pihole': '10.0.3.14', 'youeye-ui': '10.0.3.15', 'youeye-control': '10.0.3.16', 'youeye-pointer': '10.0.3.17' } as Record<string, string>)[name] ?? null,

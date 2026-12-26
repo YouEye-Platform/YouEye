@@ -436,7 +436,7 @@ export async function makeHouseholdPlaces(installed: InstalledHouseholdFolder[],
   }
 }
 
-/** The record without a space and its folders (Settings → Apps → Shared folders deleted it). */
+/** The record without a space and its folders (Settings → Drive → Library deleted it). */
 export function forgetSpace(record: HouseholdRecord, space: string): HouseholdRecord {
   const next = structuredClone(record);
   delete next.spaces[space];

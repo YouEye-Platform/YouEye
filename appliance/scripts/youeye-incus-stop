@@ -1,0 +1,141 @@
+#!/bin/sh
+# Stop the box's containers when the box shuts down or restarts, also when it had not finished starting.
+#
+#   youeye-incus-stop ask
+#       incus-startup.service's stop: the daemon stops every instance it knows (each gets 30 s), then exits. Operations
+#       that still run (an exec, an export) get 20 s to end first; the daemon alone would wait five minutes for one.
+#       A daemon that is still starting instances is not asked, see below.
+#   youeye-incus-stop rest <seconds>
+#       youeye-incus-stop.service's stop, once the daemon is gone: every container still running is asked to stop as
+#       Incus asks it, all at once. An app that has not stopped 10 s before the limit is killed, so that its database,
+#       which waits for its clients, still ends cleanly; at the limit so is the rest.
+#
+# Until the daemon has started every autostart instance it cannot stop one: it learns that a container has ended only
+# after that, so each stop runs into its 30 s, and it goes on starting others meanwhile. Before incus-startup.service
+# is up nothing asks it at all. Containers ignore the SIGTERM the end of a shutdown sends to every process, so a
+# restart in the first minute waited 90 s more for them and then killed them.
+#
+# All limits together are the limit of the whole stop: 180 s (`ask`), 10 s (incus.service), 40 s (`rest`).
+set -eu
+
+socket=${YOUEYE_INCUS_SOCKET:-/var/lib/incus/unix.socket}
+incusd=${YOUEYE_INCUSD:-/usr/libexec/incus/incusd}
+proc=${YOUEYE_PROC:-/proc}
+interval=${YOUEYE_INCUS_STOP_INTERVAL:-1}
+
+usage() {
+    printf '%s\n' "usage: youeye-incus-stop ask | rest <seconds>" >&2
+    exit 2
+}
+
+now() {
+    read -r up _ < /proc/uptime
+    printf '%s\n' "${up%%.*}"
+}
+
+# Whether an operation runs. A daemon that does not answer within 2 s has none we could wait for.
+operations_run() {
+    curl --silent --fail --max-time 2 --unix-socket "$socket" http://incus/1.0/operations 2>/dev/null |
+        grep -q '"running":\["'
+}
+
+# The DHCP clients YouEye runs for an app's connections would keep a container whose first process is Incus's own init
+# running after its app has ended. Killed, not ended: the app keeps its address until it has stopped.
+end_connection_clients() {
+    pkill -KILL -f '^([^ ]*/)?(udhcpc -i eth-[^ ]+ -s [^ ]*/youeye-app-nic\.udhcpc|dhclient eth-[0-9a-f]{11})( |$)' || true
+}
+
+ask() {
+    systemctl -q is-active incus.service || return 0
+    if ! curl --silent --fail --max-time 5 --output /dev/null --unix-socket "$socket" http://incus/internal/ready; then
+        printf '%s\n' "youeye-incus-stop: Incus is still starting apps: they are stopped once its daemon is gone"
+        return 0
+    fi
+    end_connection_clients
+    start=$(now)
+    while [ $(($(now) - start)) -lt 20 ] && operations_run; do sleep "$interval"; done
+    exec "$incusd" shutdown --force
+}
+
+# The monitor process of each container that runs, and its first process, once it has one: "<monitor> <init>".
+containers() {
+    for monitor in $(pgrep -f '^\[lxc monitor\] ' || true); do
+        init=
+        for child in $(pgrep -P "$monitor" || true); do
+            # The first process of the container's own process namespace.
+            if grep -Eq '^NSpid:.*[[:space:]]1$' "$proc/$child/status" 2>/dev/null; then init=$child; fi
+        done
+        printf '%s %s\n' "$monitor" "${init:--}"
+    done
+}
+
+# What Incus sends: SIGRTMIN+3 (37) to an init that holds it back to read it itself (systemd), else SIGPWR.
+stop_signal() {
+    blocked=$(sed -n 's/^SigBlk:[[:space:]]*//p' "$proc/$1/status" 2>/dev/null) || blocked=
+    # Bit 36 is in the 10th digit from the right.
+    digit=$(printf '%s' "$blocked" | sed -n 's/.*\(.\).\{9\}$/\1/p')
+    case $digit in
+    [13579bdf]) printf '37\n' ;;
+    *) printf 'PWR\n' ;;
+    esac
+}
+
+# Whether a container runs a database: it stops once its clients are gone, and must not be cut short.
+is_database() {
+    pgrep --ns "$1" --nslist pid -x 'postgres|mariadbd|mysqld|mongod' >/dev/null
+}
+
+rest() {
+    start=$(now)
+    end_connection_clients
+    asked=
+    round=0
+    while :; do
+        running=$(containers)
+        if [ -z "$running" ] && ! pgrep -f '^[^ ]*incusd forklxc ' >/dev/null; then break; fi
+        if [ -z "$asked" ] && [ -n "$running" ]; then
+            asked=1
+            printf '%s\n' "youeye-incus-stop: stopping the containers Incus left running: $(printf '%s\n' "$running" | wc -l)"
+        fi
+        passed=$(($(now) - start))
+        late=
+        [ "$passed" -lt "$1" ] || late=1
+        printf '%s\n' "$running" | while read -r monitor init; do
+            [ -n "$monitor" ] || continue
+            if [ "$init" = - ]; then
+                # Its container has ended (or is not up yet): the monitor only waits for the daemon.
+                [ -z "$late" ] && [ "$round" -lt 5 ] || kill -KILL "$monitor" 2>/dev/null || true
+            elif [ -n "$late" ] || { [ "$passed" -ge $(($1 - 10)) ] && ! is_database "$init"; }; then
+                name=$(tr '\0' ' ' < "$proc/$monitor/cmdline" 2>/dev/null) || name=
+                name=${name% }
+                printf '%s\n' "youeye-incus-stop: did not stop within $passed s, killed: ${name##* }"
+                kill -KILL "$init" "$monitor" 2>/dev/null || true
+            elif [ $((round % 5)) -eq 0 ]; then
+                # Again every few rounds: an init that had only just started may have missed the first one.
+                kill -"$(stop_signal "$init")" "$init" 2>/dev/null || true
+            fi
+        done
+        if [ -n "$late" ]; then
+            pkill -KILL -f '^[^ ]*incusd forklxc ' || true
+            break
+        fi
+        round=$((round + 1))
+        sleep "$interval"
+    done
+    [ -z "$asked" ] || printf '%s\n' "youeye-incus-stop: done after $(($(now) - start)) s"
+}
+
+case "${1:-}" in
+ask)
+    [ "$#" -eq 1 ] || usage
+    ask
+    ;;
+rest)
+    [ "$#" -eq 2 ] || usage
+    case "$2" in '' | *[!0-9]*) usage ;; esac
+    rest "$2"
+    ;;
+*)
+    usage
+    ;;
+esac

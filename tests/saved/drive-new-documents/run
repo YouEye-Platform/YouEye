@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# New documents and the text editor in Drive: their saved tests (cases.md). The Go tests of the empty files, of making
+# one and of the editor's saves, the Control Panel specs of New and the editor, and both in a real browser (Playwright's
+# Chromium). From the repository root:
+#   tests/saved/drive-new-documents/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/api" && go test ./internal/blank -count=1 \
+  && go test ./internal/drive -count=1 -run 'TestNewDocument|TestBlankLeavesNoTrash|TestTextEditor')
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/drive-web-new.spec.ts tests/drive-web-textfile.spec.ts
+YOUEYE_BROWSER_TEST=1 node --test --test-name-pattern 'New |text|old Windows' tests/drive-new-sidebar.browser.mjs

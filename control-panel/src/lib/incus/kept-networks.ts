@@ -10,9 +10,13 @@
  *
  * Kept on `globalThis` (see `network-changes.ts`): every bundle in the process shares one store.
  */
+import { keptIncusRead } from './kept-reads';
 import { onIncusChange } from './network-changes';
 
-/** How long a network read is reused. Its config changes only through a change, which forgets it at once. */
+/**
+ * How long a network read is reused before it is asked for again. While Incus's events are watched that is answered from
+ * `kept-reads.ts`, so a network nobody touched is read from Incus every 20 to 40 minutes; a change forgets it at once.
+ */
 export const KEPT_NETWORK_MS = 10 * 60_000;
 const TIMEOUT_MS = 5_000;
 const CONCURRENCY = 4;
@@ -90,7 +94,8 @@ onIncusChange('kept-networks', (change) => {
 
 const defaultRequest: KeptNetworksRequest = async (path) => {
   const { incusRequest } = await import('./server');
-  return incusRequest('GET', path, undefined, { timeout: TIMEOUT_MS }) as never;
+  // One network's object may be kept from the network pass (kept-reads.ts, while Incus's events are watched).
+  return keptIncusRead(path, () => incusRequest('GET', path, undefined, { timeout: TIMEOUT_MS })) as never;
 };
 
 function notFound(answer: { error?: string; status_code?: number; error_code?: number } | null, error?: unknown): boolean {

@@ -9,24 +9,151 @@ import (
 	"github.com/youeye-platform/YouEye/installer/internal/installer/theme"
 )
 
-// The text installer's advanced network settings, opened from the review:
-// the port, an automatic or a fixed address, and Wi-Fi although a cable is in.
-// Nobody has to see it.
+// The text installer's Advanced options, opened from the review: a short list
+// of what most people never change, each row with its present value and its
+// own page. There Enter saves and Esc drops the change.
+
+var optionRows = []struct {
+	stage applianceWizardStage
+	title string
+}{
+	{applianceWizardRelease, "Software"},
+	{applianceWizardSSH, "SSH keys"},
+	{applianceWizardConsoleAccess, "Root password"},
+	{applianceWizardNetwork, "Network"},
+}
+
+// optionValues are what the Software, SSH and root password pages change in
+// place; Back puts them back. The network page works on a draft of its own.
+type optionValues struct {
+	releaseCur              int
+	releaseProvider         string
+	repository              string
+	sshCur                  int
+	sshKey                  string
+	consoleRoot, consoleSSH bool
+}
+
+func (w applianceWizardModel) optionValues() optionValues {
+	return optionValues{
+		releaseCur: w.releaseCur, releaseProvider: w.releaseProvider, repository: w.releaseInputs["api"].Value(),
+		sshCur: w.sshCur, sshKey: w.sshInput.Value(), consoleRoot: w.consoleRoot, consoleSSH: w.consoleSSH,
+	}
+}
+
+// firstOption is the first row with a page: an offline installer's Software
+// row only says what the installer carries.
+func (w applianceWizardModel) firstOption() int {
+	if w.offline != nil {
+		return 1
+	}
+	return 0
+}
+
+func (w applianceWizardModel) openOptions() (applianceWizardModel, tea.Cmd) {
+	w.stage, w.inputErr = applianceWizardOptions, ""
+	w.optionCur = w.firstOption()
+	return w, nil
+}
+
+func (w applianceWizardModel) handleOptionsKey(key string) (applianceWizardModel, tea.Cmd) {
+	switch key {
+	case "up", "k":
+		w.optionCur = max(w.firstOption(), w.optionCur-1)
+	case "down", "j":
+		w.optionCur = min(len(optionRows)-1, w.optionCur+1)
+	case "esc":
+		return w.openReview()
+	case "enter", " ":
+		stage := optionRows[w.optionCur].stage
+		if stage == applianceWizardNetwork {
+			return w.openNetwork()
+		}
+		w.before = w.optionValues()
+		w.stage, w.inputErr = stage, ""
+		switch {
+		case stage == applianceWizardSSH && w.sshCur == 1:
+			return w, w.sshInput.Focus()
+		case stage == applianceWizardConsoleAccess:
+			w.consoleCur = 0
+		}
+	}
+	return w, nil
+}
+
+// saveOption keeps the open page's change and returns to the list.
+func (w applianceWizardModel) saveOption() applianceWizardModel {
+	w.blurReleaseInputs()
+	w.sshInput.Blur()
+	w.blurConsoleInputs()
+	for index := range w.consoleInputs {
+		w.consoleInputs[index].SetValue("")
+	}
+	w.stage, w.inputErr = applianceWizardOptions, ""
+	return w
+}
+
+// dropOption returns to the list with what was there before.
+func (w applianceWizardModel) dropOption() (applianceWizardModel, tea.Cmd) {
+	was := w.before
+	w.releaseCur, w.releaseProvider = was.releaseCur, was.releaseProvider
+	repository := w.releaseInputs["api"]
+	repository.SetValue(was.repository)
+	w.releaseInputs["api"] = repository
+	w.sshCur = was.sshCur
+	w.sshInput.SetValue(was.sshKey)
+	w.consoleRoot, w.consoleSSH = was.consoleRoot, was.consoleSSH
+	return w.saveOption(), nil
+}
+
+func (w applianceWizardModel) optionsView() string {
+	values := map[applianceWizardStage]string{
+		applianceWizardRelease:       w.softwareSummary(),
+		applianceWizardSSH:           sshKeySummary(w.choices().SSHKey),
+		applianceWizardConsoleAccess: rootPasswordSummary(w.consolePolicy),
+		applianceWizardNetwork:       networkSummary(w.choices(), w.adapters, w.link != nil),
+	}
+	rows := []string{theme.Dim.Render("Most people change nothing here."), ""}
+	for index, option := range optionRows {
+		if index < w.firstOption() {
+			lines := wrapText(offlineReleaseText(w.offline), wizardWidth-18)
+			rows = append(rows, fmt.Sprintf("  %-14s  %s", option.title, strings.Join(lines, "\n"+strings.Repeat(" ", 18))), "")
+			continue
+		}
+		rows = append(rows, theme.Row(index == w.optionCur, fmt.Sprintf("%-14s  %s", option.title, values[option.stage])))
+	}
+	return strings.Join(rows, "\n")
+}
+
+// sshKeySummary is the SSH keys row, the same in both installers.
+func sshKeySummary(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "None"
+	}
+	if len(key) > 32 {
+		key = key[:32] + "…"
+	}
+	return "Public key " + key
+}
+
+// The network page: the port, an automatic or a fixed address, and Wi-Fi
+// although a cable is in.
 
 // networkModes are the rows of the page.
 var networkModes = []string{"dhcp", "static", "wifi"}
 
-type advancedForm struct {
+type portForm struct {
 	cur  int    // row in networkModes
 	port string // MAC, or "" for whichever port has the cable
 }
 
-func (w applianceWizardModel) openAdvanced() (applianceWizardModel, tea.Cmd) {
-	w.stage, w.inputErr = applianceWizardAdvanced, ""
-	w.advanced = advancedForm{port: w.port}
+func (w applianceWizardModel) openNetwork() (applianceWizardModel, tea.Cmd) {
+	w.stage, w.inputErr = applianceWizardNetwork, ""
+	w.ports = portForm{port: w.port}
 	for index, mode := range networkModes {
 		if mode == w.network {
-			w.advanced.cur = index
+			w.ports.cur = index
 		}
 	}
 	for index := range w.networkInputs {
@@ -38,28 +165,28 @@ func (w applianceWizardModel) openAdvanced() (applianceWizardModel, tea.Cmd) {
 	return w, nil
 }
 
-func (w applianceWizardModel) advancedModes() int {
+func (w applianceWizardModel) networkPageModes() int {
 	if w.link == nil {
 		return len(networkModes) - 1
 	}
 	return len(networkModes)
 }
 
-func (w applianceWizardModel) handleAdvancedKey(msg tea.KeyMsg) (applianceWizardModel, tea.Cmd) {
-	static := networkModes[w.advanced.cur] == "static"
+func (w applianceWizardModel) handleNetworkKey(msg tea.KeyMsg) (applianceWizardModel, tea.Cmd) {
+	static := networkModes[w.ports.cur] == "static"
 	switch key := msg.String(); key {
 	case "a":
 		// The next port, and after the last one whichever has the cable.
 		next := 0
 		for index, adapter := range w.adapters {
-			if adapter.MAC == w.advanced.port {
+			if adapter.MAC == w.ports.port {
 				next = index + 1
 			}
 		}
 		if next < len(w.adapters) {
-			w.advanced.port = w.adapters[next].MAC
+			w.ports.port = w.adapters[next].MAC
 		} else {
-			w.advanced.port = ""
+			w.ports.port = ""
 		}
 		w.inputErr = ""
 	case "up", "down":
@@ -67,10 +194,10 @@ func (w applianceWizardModel) handleAdvancedKey(msg tea.KeyMsg) (applianceWizard
 		if key == "up" {
 			step = -1
 		}
-		w.advanced.cur = max(0, min(w.advancedModes()-1, w.advanced.cur+step))
+		w.ports.cur = max(0, min(w.networkPageModes()-1, w.ports.cur+step))
 		w.inputErr = ""
 		w.blurNetworkInputs()
-		if networkModes[w.advanced.cur] == "static" {
+		if networkModes[w.ports.cur] == "static" {
 			return w, w.focusNetworkInput(0)
 		}
 	case "tab", "shift+tab":
@@ -83,9 +210,9 @@ func (w applianceWizardModel) handleAdvancedKey(msg tea.KeyMsg) (applianceWizard
 		}
 	case "esc":
 		w.blurNetworkInputs()
-		w.stage, w.inputErr = applianceWizardReview, ""
+		w.stage, w.inputErr = applianceWizardOptions, ""
 	case "enter":
-		return w.saveAdvanced()
+		return w.saveNetwork()
 	default:
 		if static {
 			w.inputErr = ""
@@ -97,13 +224,13 @@ func (w applianceWizardModel) handleAdvancedKey(msg tea.KeyMsg) (applianceWizard
 	return w, nil
 }
 
-func (w applianceWizardModel) saveAdvanced() (applianceWizardModel, tea.Cmd) {
-	mode := networkModes[w.advanced.cur]
+func (w applianceWizardModel) saveNetwork() (applianceWizardModel, tea.Cmd) {
+	mode := networkModes[w.ports.cur]
 	if mode == "wifi" {
-		return w.openWiFi(applianceWizardAdvanced)
+		return w.openWiFi(applianceWizardNetwork)
 	}
 	saved := w
-	saved.network, saved.port = mode, w.advanced.port
+	saved.network, saved.port = mode, w.ports.port
 	if mode == "static" {
 		for index := range saved.fixed {
 			saved.fixed[index] = strings.TrimSpace(w.networkInputs[index].Value())
@@ -114,10 +241,10 @@ func (w applianceWizardModel) saveAdvanced() (applianceWizardModel, tea.Cmd) {
 		return w, nil
 	}
 	saved.blurNetworkInputs()
-	saved.stage, saved.inputErr = applianceWizardReview, ""
+	saved.stage, saved.inputErr = applianceWizardOptions, ""
 	if w.network == "wifi" {
 		// Leaves the joined Wi-Fi, so the installer is on the cable again.
-		saved.stage, saved.wifiFrom, saved.wireless = applianceWizardWiFi, applianceWizardAdvanced, wifiForm{}
+		saved.stage, saved.wifiFrom, saved.wireless = applianceWizardWiFi, applianceWizardNetwork, w.newWiFiForm()
 		saved, cmd := saved.wifiStart(wifiAction{Action: "ethernet"})
 		saved.network, saved.wireless.leaving = mode, true
 		return saved, cmd
@@ -125,19 +252,19 @@ func (w applianceWizardModel) saveAdvanced() (applianceWizardModel, tea.Cmd) {
 	return saved, nil
 }
 
-func (w applianceWizardModel) advancedView() string {
+func (w applianceWizardModel) networkView() string {
 	rows := []string{
-		w.radioLine(0, w.advanced.cur, "Network cable, automatic address", "The router gives the box its address"),
-		w.radioLine(1, w.advanced.cur, "Network cable, fixed address", "Set address, gateway and DNS yourself"),
+		w.radioLine(0, w.ports.cur, "Network cable, automatic address", "The router gives the box its address"),
+		w.radioLine(1, w.ports.cur, "Network cable, fixed address", "Set address, gateway and DNS yourself"),
 	}
 	if w.link != nil {
-		rows = append(rows, w.radioLine(2, w.advanced.cur, "Wi-Fi", "WPA2 or WPA3 Personal"))
+		rows = append(rows, w.radioLine(2, w.ports.cur, "Wi-Fi", "WPA2 or WPA3 Personal"))
 	}
-	if networkModes[w.advanced.cur] == "wifi" {
+	if networkModes[w.ports.cur] == "wifi" {
 		return strings.Join(rows, "\n")
 	}
-	rows = append(rows, "", fmt.Sprintf("  Port  %s  %s", portLabel(w.adapters, w.advanced.port), theme.Dim.Render("(")+theme.Key.Render("A")+theme.Dim.Render(" to change)")))
-	if networkModes[w.advanced.cur] == "static" {
+	rows = append(rows, "", fmt.Sprintf("  Port  %s  %s", portLabel(w.adapters, w.ports.port), theme.Dim.Render("(")+theme.Key.Render("A")+theme.Dim.Render(" to change)")))
+	if networkModes[w.ports.cur] == "static" {
 		rows = append(rows, "")
 		for i, label := range []string{"Address/CIDR", "Gateway", "DNS"} {
 			rows = append(rows, "  "+fieldLine(label+":", 13, w.networkInputs[i]))
@@ -164,7 +291,8 @@ func portLabel(adapters []applianceNetworkAdapter, mac string) string {
 	return mac
 }
 
-// networkSummary is the review's Network row, the same in both installers.
+// networkSummary is the Network row of the review and of Advanced options, the
+// same in both installers.
 func networkSummary(c applianceChoices, adapters []applianceNetworkAdapter, radio bool) string {
 	switch c.Network {
 	case "wifi":

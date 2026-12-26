@@ -100,7 +100,7 @@ const ROLES_TTL_MS = 60_000;
 const ROLES_MISS_REFRESH_MS = 5_000;
 /** Roles older than this (the box was quiet) are not used before a refresh; a refresh reads little (see loadPeerRoles). */
 const ROLES_MAX_AGE_MS = 5 * 60_000;
-/** How long a load waits for the networks it has not read before (see loadPeerRoles). */
+/** How long a load waits for the networks it has not read before (see loadPeerRoles), and a sign-in for Spine (peerRoles). */
 const NETWORKS_WAIT_MS = 3_000;
 
 type IncusGet = <T>(path: string) => Promise<{ type?: string; error?: string; status_code?: number; metadata?: T }>;
@@ -149,7 +149,7 @@ export async function loadPeerRoles(get: IncusGet = incusGet): Promise<PeerRoles
 interface RolesState {
   /** `generation`: the change generation the load started at; older than `RolesState.generation` means stale. */
   cache: { roles: PeerRoles; at: number; generation: number } | null;
-  loading: { promise: Promise<PeerRoles | null>; generation: number } | null;
+  loading: { promise: Promise<PeerRoles | null>; generation: number; bounded?: Promise<void> } | null;
   /** A change came while a load ran: one more load follows it. */
   again: boolean;
   /** Bumped by a change to a network or Caddy: roles read before it are refreshed. */
@@ -200,12 +200,31 @@ function refreshPeerRoles(load: () => Promise<PeerRoles | null>, state = rolesSt
 }
 
 /**
+ * Wait for the roles to be refreshed, at most NETWORKS_WAIT_MS from the first request that waits for that load: every
+ * later one shares its wait, so a Spine that does not answer holds each request once and briefly.
+ */
+function refreshedSoon(load: () => Promise<PeerRoles | null>, state: RolesState): Promise<void> {
+  const refreshed = refreshPeerRoles(load, state);
+  const loading = state.loading;
+  if (!loading) return refreshed.then(() => undefined);
+  return loading.bounded ??= new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, NETWORKS_WAIT_MS);
+    timer.unref?.();
+    void refreshed.finally(() => { clearTimeout(timer); resolve(); });
+  });
+}
+
+/**
  * The roles for a request from `peer`. Kept roles answer at once, and a refresh runs in the background when they
  * are older than ROLES_TTL_MS. A request waits for a load only when there are no roles yet (the first after a
  * start, or after Incus could not be read), when a network or Caddy changed since the roles were read (an app
  * install or removal: the load reads Caddy, the list of names and the changed network), when the roles are older
  * than ROLES_MAX_AGE_MS (a quiet box), or for a peer no role knows while they are older than ROLES_MISS_REFRESH_MS.
  * None of these loads reads every network: kept networks past their time are read again behind it.
+ *
+ * YouEye ID in its own container hears of no change, so there a peer kept as Caddy may be an app that got Caddy's old
+ * address since: past ROLES_TTL_MS such a request waits for the refresh too, briefly (refreshedSoon), and uses the
+ * kept roles when Spine does not answer.
  */
 export async function peerRoles(
   peer: string,
@@ -226,7 +245,13 @@ export async function peerRoles(
     }
     return roles ?? state.cache?.roles ?? cached?.roles ?? null;
   }
-  if (age >= ROLES_TTL_MS) void refreshPeerRoles(load, state);
+  if (age >= ROLES_TTL_MS) {
+    if (identityStandalone() && cached.roles.caddy.has(peer)) {
+      await refreshedSoon(load, state);
+      return state.cache?.roles ?? cached.roles;
+    }
+    void refreshPeerRoles(load, state);
+  }
   return cached.roles;
 }
 

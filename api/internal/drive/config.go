@@ -110,6 +110,8 @@ type AppFolders struct {
 	// Icon is the app's icon as the dashboard shows it: a picture (a data: URL), an icon name (Lucide's), or an https
 	// address.
 	Icon string `json:"icon,omitempty"`
+	// IconDark is its picture for dark mode, or "tile": the light one stands on a light tile there.
+	IconDark string `json:"icon_dark,omitempty"`
 	// URL is the app's own address, where an app that keeps each person's files apart opens them.
 	URL string `json:"url,omitempty"`
 	// Files are the app's own files (its manifest's `drive:`), shown under Drive's apps folder to the people who may
@@ -207,7 +209,7 @@ type Config struct {
 	Keep []string `json:"keep,omitempty"`
 	// Web is what Drive's own pages need (their address, YouEye ID, the dashboard); none: the pages are off.
 	Web *WebConfig `json:"web,omitempty"`
-	// Door is the Control Panel's door for apps' own files (http://<address>:<port>), when an app has files.
+	// Door is the Control Panel's door (http://<address>:<port>), when an app has files or is an office app.
 	Door string `json:"door,omitempty"`
 }
 
@@ -328,7 +330,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	for _, a := range c.Apps {
-		if !groupPattern.MatchString(a.ID) || !printable(a.Name, 64) || !validIcon(a.Icon) || !optionalHTTPS(a.URL) {
+		if !groupPattern.MatchString(a.ID) || !printable(a.Name, 64) || !validIcon(a.Icon) || !validIconDark(a.IconDark) || !optionalHTTPS(a.URL) {
 			return fmt.Errorf("app %q is invalid", a.ID)
 		}
 		for _, f := range a.Folders {
@@ -509,6 +511,11 @@ func validIcon(s string) bool {
 		return len(s) <= MaxIconData && iconDataPattern.MatchString(s)
 	}
 	return optionalHTTPS(s)
+}
+
+// validIconDark is nothing, "tile" or a picture.
+func validIconDark(s string) bool {
+	return s == "tile" || (validIcon(s) && !iconNamePattern.MatchString(s))
 }
 
 // originHTTPS is an https origin (no path beyond "/", no user, query or fragment).

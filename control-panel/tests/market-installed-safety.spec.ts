@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import * as missingData from '../src/lib/market/missing-data';
 import * as retainedAnswer from '../src/lib/admission/retained-answer';
 import * as platformAutorestart from '../src/lib/incus/platform-autorestart';
+import * as deployErrorModule from '../src/lib/infrastructure/deploy-error';
 import { mkdir, mkdtemp, rm, stat, writeFile, chmod, readdir } from 'node:fs/promises';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -50,6 +51,7 @@ function loadModule(file: string, mocks: Record<string, unknown>, globals: Recor
     if (name === './ui-registrations-cache') return { forgetUIRegistrations() {} };
     // The deployer's platform check is the real one: an app never gets Incus's automatic restart.
     if (name === '../incus/platform-autorestart') return platformAutorestart;
+    if (name.endsWith('/deploy-error')) return deployErrorModule;
     if (name.startsWith('node:') || ['path', 'crypto'].includes(name)) return require(name);
     return new Proxy({}, { get: (_target, property) => {
       if (property === '__esModule') return true;
@@ -308,7 +310,7 @@ function uninstallFixture(options: {
       },
     },
     '../apps/pihole-ready': { waitForPiholeWeb: async () => undefined },
-    '../apps/pihole-api': { getCNAMERecords: async () => [], getDNSRecords: async () => [] },
+    '../apps/app-dns': { removeAppDNSRecords: async () => {}, hasAppDNSRecords: async () => false },
     '../incus/container-ip': { getContainerIP: async () => '192.0.2.1' },
     '@/lib/identity/store': { getClient: async () => null },
     ...options.recoveryModules,
@@ -366,6 +368,20 @@ test('a restore replacing the app runs no remove: steps; its connections are sti
     'delete-bridge:foo-to-sonarr:unwired:0',
     'delete-bridge:lidarr-to-foo:unwired:0',
   ]);
+});
+
+test("a restore's removal says so in the install record before anything goes; the owner's own removal clears it", async () => {
+  // Read by the clean-up that finishes a removal which failed half-way (removal-finished-later.spec.ts).
+  const restore = uninstallFixture({ bridges: [], revokeFails: true });
+  await assert.rejects(restore.uninstaller.uninstallApp('foo', { keepData: false, preserveAdmission: true }), /YouEye ID unreachable/);
+  assert.equal(restore.incus.effects.length, 0, 'nothing was deleted yet');
+  assert.equal(restore.saved.at(-1).removalForRestore, true);
+  for (const keepData of [false, true]) {
+    const owner = uninstallFixture({ bridges: [], revokeFails: true });
+    owner.metadata().removalForRestore = true;
+    await assert.rejects(owner.uninstaller.uninstallApp('foo', { keepData }), /YouEye ID unreachable/);
+    assert.equal('removalForRestore' in owner.saved.at(-1), false);
+  }
 });
 
 test('a failing remove: step never blocks the uninstall: it is reported in warnings', async () => {
@@ -1423,6 +1439,10 @@ test(`failed recovery removal through the route, restart and whole-box restore: 
     containers: [{ name: 'main', type: 'oci' }], database: dbApp ? { mode: 'shared', name: 'foo', user: 'foo' } : undefined },
   { adoptRetainedData: true, admissionActorId: FOREIGN });
   if (!lost) {
+    // An install that cannot take the data back says who can, or what to choose (sensitivitySafeInstallError).
+    const install = (config: object) => data.prepareRetainedAdoption({ metadata: { id: 'foo' } }, config);
+    await assert.rejects(install({ admissionActorId: '10000000-0000-4000-8000-0000000000ff' }), { name: 'KeptDataOwnerError' });
+    await assert.rejects(install({ admissionActorId: FOREIGN }), { name: 'KeptDataChoiceError' });
     assert.equal((await adopt()).retainedRuntimes['app-foo'].name, copy);
   } else {
     assert.match(result.message, dbApp ? /missing: database/ : /missing: volume first/);

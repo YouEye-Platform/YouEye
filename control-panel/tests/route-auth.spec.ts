@@ -45,6 +45,7 @@ const PUBLIC_HANDLERS: Record<string, string> = {
   'GET /api/deploy/infrastructure/jobs/[id]': 'Spine first deploy: X-Deploy-Secret',
   'POST /api/deploy/infrastructure/reconcile': 'Spine: X-Deploy-Secret',
   'POST /api/host-ip/migrate': 'Spine host IP change: X-Deploy-Secret',
+  'POST /api/internal/drive/app-started': 'Drive\'s door: only youeye-drive\'s address with its key, never through Caddy; only when an office app in Drive\'s config was last started (openDriveDoor, driveAppStarted)',
   'POST /api/internal/drive/key': 'Drive\'s door: only youeye-drive\'s address with its key, never through Caddy; then a person in Drive\'s config the app admits now (openDriveDoor, driveKey)',
   'POST /api/internal/drive/key-refused': 'Drive\'s door: only youeye-drive\'s address with its key, never through Caddy; only the key the person has now (openDriveDoor, driveKeyRefused)',
   'POST /api/internal/agent-admin/[action]': 'the agent door for an admin\'s AI agent: only youeye-api\'s address with its key, never through Caddy; the agent\'s credential is checked at YouEye ID, then admin, agent and box:manage (openAgentDoor)',
@@ -376,12 +377,13 @@ test('standard users read the Market; every Market change is an admin\'s', () =>
   assert.deepEqual(market.filter(key => !key.startsWith('GET ')), []);
 });
 
-test('the apps picked during setup: every handler takes only the claimed owner\'s setup session', () => {
+test('the apps picked during setup and the owner\'s name: every handler takes only the claimed owner\'s setup session', () => {
   const setupOnly = /\brequireSetupSession\s*\(/;
   const routes: Record<string, string[]> = {
     '/api/setup/app-picks': ['GET', 'PUT'],
     '/api/setup/app-picks/icon/[id]': ['GET'],
     '/api/setup/app-picks/confirm': ['POST'],
+    '/api/setup/owner-name': ['GET'],
   };
   for (const [url, handlers] of Object.entries(routes)) {
     const file = path.join(root, 'app', ...url.split('/').filter(Boolean), 'route.ts');

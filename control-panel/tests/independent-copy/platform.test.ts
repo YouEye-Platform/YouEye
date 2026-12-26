@@ -22,7 +22,8 @@ mock.module('../../src/lib/youeye-names/bundle',()=>({parseNamesBundle:(value:an
 mock.module('../../src/lib/youeye-names/identity',()=>({validateStoredIdentity:(identity:any)=>({identity}),getStoredInstallIdentity:async()=>({fingerprint:namesFingerprint})}));
 mock.module('../../src/lib/youeye-names/state',()=>({NAMES_LIFECYCLE_FILE_PATH:'/fixture/lifecycle',writeNamesLifecycleState:async()=>{}}));
 mock.module('../../src/lib/youeye-names/certificate',()=>({validateCertificateMaterial:()=>({fingerprint:'new-certificate',issuedAt:'fixture',expiresAt:'fixture'})}));
-mock.module('../../src/lib/identity/store',()=>({identityRows:async()=>identityReceipt?[{fingerprint:identityReceipt}]:[],identitySql:(value:any)=>String(value)}));
+mock.module('../../src/lib/admission/lookups',()=>({copyPreparations:async()=>identityReceipt?[identityReceipt]:[]}));
+mock.module('../../src/lib/youeye-names/fallback',()=>({NAMES_FALLBACK_FILE_PATH:'/fixture/fallback'}));
 mock.module('../../src/lib/reconfigure/journal',()=>({readReconfigureJournal:async()=>pending}));
 mock.module('../../src/lib/reconfigure',()=>({reconfigure:async(request:any)=>{
  reconfigurations++;domain=request.domain;pending={phase:'applying'};
@@ -39,9 +40,9 @@ test('platform copy retains its domain disposition across interruption and waits
  await expect(prepareIndependentPlatform(request,inventory,bundle,'apps')).rejects.toThrow('first');
  expect((await prepareIndependentPlatform(request,inventory,bundle,'identity')).phase).toBe('identity-prepared');
  await expect(prepareIndependentPlatform(request,inventory,bundle,'domain')).rejects.toThrow('lost native acknowledgement');
- expect(clearCalls).toBe(1);expect(removed).toBe(5);
+ expect(clearCalls).toBe(1);expect(removed).toBe(9);
  expect((await prepareIndependentPlatform(request,inventory,bundle,'domain')).phase).toBe('domain-restart-pending');
- expect(clearCalls).toBe(1);expect(removed).toBe(5);
+ expect(clearCalls).toBe(1);expect(removed).toBe(9);
  await expect(prepareIndependentPlatform(request,inventory,{...bundle,fqdn:'different.example.test'},'domain')).rejects.toThrow('differs');
  await expect(prepareIndependentPlatform(request,inventory,bundle,'apps')).rejects.toThrow('restart');
  pending=null;

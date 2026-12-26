@@ -8,7 +8,7 @@
  * runs as the owner once the box is ready (`app-picks.ts`). `installQuestion` says why an app can't be offered;
  * `tests/setup-starter-apps.test.ts` and `scripts/check-starter-apps.ts` keep the list to such apps.
  */
-import type { MarketIndexEntry } from '@/lib/market/market-format';
+import { darkIconOf, hasDarkIcons, type MarketIndexEntry } from '@/lib/market/market-format';
 import type { HouseholdFolderView } from '@/lib/market/household-lines';
 import type { AppManifest } from '@/lib/market/types';
 import { starterAppMessageKey } from './app-picks-view';
@@ -60,7 +60,7 @@ export function installQuestion(manifest: Pick<AppManifest, 'credentials' | 'inp
 /** The parts of the box's copy of the official Market the list needs (`readStarterMarket`). */
 export interface StarterMarket {
   /** The index's apps. */
-  apps: readonly Pick<MarketIndexEntry, 'id' | 'name' | 'icon'>[];
+  apps: readonly Pick<MarketIndexEntry, 'id' | 'name' | 'icon' | 'icon_dark'>[];
   /** The ids of the Market's bundles (install-and-wire recipes; never offered here). */
   bundles: readonly string[];
   /** An app's manifest as an install reads it; throws when this box can't use it (too new, broken). */
@@ -82,6 +82,8 @@ export interface StarterApp {
   name: string;
   /** Its picture in the Market (`h/files/…`), when it has one. */
   icon?: string;
+  /** The same for dark mode, or `tile` (the picture on a light tile there); absent, the picture as it is. */
+  iconDark?: string;
   /** What it will see of the household folders; missing when it uses none. */
   folders?: StarterFolders;
 }
@@ -130,8 +132,9 @@ export async function starterApps(read: () => Promise<StarterMarket>, onSkip: (s
       return skip(`its household folders could not be read: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
     if (folders?.problems.length) return skip(folders.problems.join(' '));
+    const dark = darkIconOf(entry, hasDarkIcons(market));
     return {
-      id: appId, name: entry.name, ...(entry.icon ? { icon: entry.icon } : {}),
+      id: appId, name: entry.name, ...(entry.icon ? { icon: entry.icon, ...(dark ? { iconDark: dark } : {}) } : {}),
       ...(folders ? { folders: { view: folders.view, internet: folders.internet } } : {}),
     };
   }));

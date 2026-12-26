@@ -9,6 +9,11 @@ function useLatest<T>(value: T) {
   return ref;
 }
 
+/** A link that opens its place in this page (a plain click), or as a link (a new tab, a copied address). */
+export function plainClick(event: React.MouseEvent) {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+}
+
 /** A dialog: modal, Escape and the scrim close it, the focus starts inside and goes back after. */
 export function Dialog({ title, onClose, children, className = '', footer }: {
   title: string; onClose: () => void; children: ReactNode; className?: string; footer?: ReactNode;
@@ -41,7 +46,8 @@ export function Dialog({ title, onClose, children, className = '', footer }: {
   }, [close]);
   return (
     <div className="layer">
-      <div className="scrim" onClick={onClose} />
+      {/* (The second click of a double click on what opened this is not one beside it.) */}
+      <div className="scrim" onClick={event => { if (event.detail < 2) onClose(); }} />
       <div ref={box} className={`dialog ${className}`} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
         <div className="dlg-h">
           <h2 className="h">{title}</h2>
@@ -107,12 +113,15 @@ export function Menu({ anchor, items, onClose, label }: {
   }, [anchor, within, shown.length]);
   const close = useLatest(onClose);
   const insideNow = useLatest(within);
+  // (A row can take the focus only once the menu has its place: it is hidden until then.)
+  const placed = !!place;
   useEffect(() => {
+    if (!placed) return;
     const at = within ? null : from.current;
     from.current = null;
     const rows = box.current?.querySelectorAll<HTMLElement>('[role=menuitem]');
     ((at === null ? undefined : box.current?.querySelector<HTMLElement>(`[data-at="${at}"]`)) ?? rows?.[within ? 1 : 0] ?? rows?.[0])?.focus();
-  }, [within]);
+  }, [within, placed]);
   useEffect(() => {
     const onClose = () => close.current();
     const onDown = (event: PointerEvent) => {

@@ -9,7 +9,8 @@
 import { useCallback, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useTranslations as useInterfaceTranslations } from 'next-intl';
-import { AlertCircle, FileUp, Loader2, Package, ShieldOff, X } from 'lucide-react';
+import { AlertCircle, FileUp, Loader2, ShieldOff, X } from 'lucide-react';
+import { AppIcon } from '@youeye/branding/app-icon';
 import { Button } from '@/components/ui/button';
 import { authenticatedFetch } from '@/lib/api-client';
 import { displayAppVersion } from '@/lib/version';
@@ -19,7 +20,7 @@ interface FilePreview {
   fileName: string;
   mode: 'install' | 'update';
   installedVersion: string | null;
-  app: { id: string; name: string; description?: string; iconUrl?: string; version: string; integration: string; developer?: string; images: string[] };
+  app: { id: string; name: string; description?: string; icon?: string; iconUrl?: string; category?: string; version: string; integration: string; developer?: string; images: string[] };
   setups: Array<{ name: string; for: string }>;
 }
 
@@ -167,12 +168,7 @@ export function InstallFromFileDialog({ onClose }: { onClose: () => void }) {
           {(phase === 'review' || phase === 'adding') && preview && (
             <>
               <div className="flex items-start gap-3">
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border">
-                  {preview.app.iconUrl?.startsWith('data:image/')
-                    // eslint-disable-next-line @next/next/no-img-element
-                    ? <img src={preview.app.iconUrl} alt="" className="h-9 w-9 object-contain" />
-                    : <Package className="h-7 w-7 text-muted-foreground" />}
-                </div>
+                <AppIcon id={preview.app.id} icon={preview.app.iconUrl || preview.app.icon} iconDark="tile" category={preview.app.category} size={48} />
                 <div className="min-w-0 flex-1">
                   <p className="font-semibold">{preview.app.name}
                     <span className="ml-2 text-sm font-normal text-muted-foreground tabular-nums">

@@ -24,6 +24,10 @@ export function loadBranding() {
         export * from "./creative/starter";
         export * from "./creative/shared";
         export * from "./components";
+        export * from "./app-icon";
+        export * from "./lib/app-icon";
+        export * from "./lib/drive-icon";
+        export * from "./youeye-symbol";
         export * from "./Studio";
         export { default as icons } from "./lib/icons.json";
       `,

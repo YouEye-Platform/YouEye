@@ -265,6 +265,7 @@ func TestBoxScreenLeavesTheEye(t *testing.T) {
 	for name, snapshot := range map[string]applianceConsoleSnapshot{
 		"installing":              with(func(s *applianceConsoleSnapshot) { s.Complete = false }),
 		"unclaimed":               with(func(s *applianceConsoleSnapshot) { s.ConsoleUnclaimed = true }),
+		"setup not finished":      with(func(s *applianceConsoleSnapshot) { s.SetupUnfinished = true }),
 		"network needs attention": with(func(s *applianceConsoleSnapshot) { s.NetworkPhase = "needs_attention" }),
 		"reset code":              with(func(s *applianceConsoleSnapshot) { s.OwnerResetCode = "ABCDE-FGHJK" }),
 		"network change": with(func(s *applianceConsoleSnapshot) {
@@ -370,6 +371,17 @@ func TestBoxScreenSaysThatTheDashboardIsDown(t *testing.T) {
 	if heading() != "http://youeye.local" {
 		t.Fatalf("while installing: %q", heading())
 	}
+	// Nor between the first account and the end of setup.
+	unfinished := boxReady()
+	unfinished.SetupUnfinished = true
+	wait(unfinished, 20*time.Minute)
+	if heading() != "http://youeye.local" {
+		t.Fatalf("setup is not finished: %q", heading())
+	}
+	wait(boxReady(), 9*time.Minute)
+	if heading() != "" {
+		t.Fatalf("the ten minutes start after setup: %q", heading())
+	}
 
 	test = startBoxScreen(t)
 	test.screen.state(boxState{snapshot: boxReady(), stopped: true})
@@ -451,8 +463,14 @@ func TestBoxScreenKeys(t *testing.T) {
 	protected := boxReady()
 	protected.ConsoleRootPassword = true
 	test.state(protected)
-	if action := test.screen.key("N"); action != consoleNetworkWithPassword {
-		t.Fatalf("N with a root password: %v", action)
+	// N opens the drawn page; its last choice is the text prompts.
+	spine := test.spine()
+	test.keys("N")
+	test.keys("secret\r")
+	spine.root()
+	spine.hello(false)
+	if action := test.keys("\x1b[A\r"); action != consoleNetworkWithPassword || test.screen.network != nil {
+		t.Fatalf("the terminal with a root password: %v", action)
 	}
 	// The network setup has the terminal: nothing is painted, no key taken.
 	test.display.spoil()
@@ -475,8 +493,10 @@ func TestBoxScreenKeys(t *testing.T) {
 	unclaimed := boxReady()
 	unclaimed.ConsoleUnclaimed = true
 	test.state(unclaimed)
-	if action := test.screen.key("n"); action != consoleNetworkFree {
-		t.Fatalf("N before the first admin: %v", action)
+	test.keys("n")
+	spine.hello(false)
+	if action := test.keys("\x1b[A\r"); action != consoleNetworkFree {
+		t.Fatalf("the terminal before the first admin: %v", action)
 	}
 	test.screen.finished(nil)
 	if test.screen.notice != "" && test.clock.now.Before(test.screen.noticeUntil) {
@@ -634,6 +654,11 @@ func TestBoxPages(t *testing.T) {
 		}), logo: true, has: []string{"https://box.example.test", "No network. Check the cable or the Wi-Fi."}, hasNot: []string{"Keep"}},
 		"network change": {snapshot: with(func(s *applianceConsoleSnapshot) { s.NetworkChangeKeepBy = now.Add(4*time.Minute + 12*time.Second) }), logo: true,
 			has: []string{"press Keep in Settings within 4:12"}},
+		"network change, with N": {snapshot: with(func(s *applianceConsoleSnapshot) { s.NetworkChangeKeepBy = now.Add(4*time.Minute + 12*time.Second) }), network: true, logo: true,
+			has: []string{"press N, or Keep in Settings, within 4:12"}},
+		"network change before setup": {snapshot: setUp(func(s *applianceConsoleSnapshot) {
+			s.Complete, s.NetworkChangeKeepBy = true, now.Add(4*time.Minute+12*time.Second)
+		}), network: true, qr: "http://192.168.1.24", has: []string{"Ready to set up", "press N within 4:12 to keep it"}, hasNot: []string{"Settings"}},
 		"network change over": {snapshot: with(func(s *applianceConsoleSnapshot) { s.NetworkChangeKeepBy = now.Add(-time.Minute) }), logo: true, has: []string{"within 0:00"}},
 		"installing": {snapshot: setUp(func(*applianceConsoleSnapshot) {}), network: true, qr: "http://192.168.1.24",
 			has: []string{"Setting up your server", "Installing the dashboard", "http://youeye-2.local", "or http://192.168.1.24", "network", fingerprint[:47]}, hasNot: []string{"YouEye"}},
@@ -652,6 +677,18 @@ func TestBoxPages(t *testing.T) {
 			has: []string{"Needs attention", "The installation stopped", "http://192.168.1.24 and press Try again"}},
 		"ready to set up": {snapshot: setUp(func(s *applianceConsoleSnapshot) { s.Complete = true }), network: true, qr: "http://192.168.1.24",
 			has: []string{"Ready to set up", "http://youeye-2.local", fingerprint[48:]}, hasNot: []string{"Installing"}},
+		"claimed, setup not finished": {snapshot: setUp(func(s *applianceConsoleSnapshot) {
+			s.Complete, s.ConsoleUnclaimed, s.SetupUnfinished, s.Domain, s.SiteName = true, false, true, "box.example.test", "The Millers"
+		}), qr: "http://192.168.1.24", has: []string{"Setup is not finished", "http://youeye-2.local", "or http://192.168.1.24", "Scan the code, or open the address, and sign in to go on.", fingerprint[:47], fingerprint[48:]},
+			hasNot: []string{"Ready to set up", "https://box.example.test", "The Millers", "network"}},
+		"claimed, setup not finished, no network": {snapshot: setUp(func(s *applianceConsoleSnapshot) {
+			s.Complete, s.ConsoleUnclaimed, s.SetupUnfinished, s.IPv4Address = true, false, true, ""
+		}), has: []string{"Setup is not finished", "Waiting for the network", "Check the cable."}, hasNot: []string{"press N", "http://"}},
+		"claimed, setup not finished, network failed": {snapshot: setUp(func(s *applianceConsoleSnapshot) {
+			s.Complete, s.ConsoleUnclaimed, s.SetupUnfinished, s.NetworkPhase = true, false, true, "needs_attention"
+		}), has: []string{"Setup is not finished", "The network needs attention", "sudo youeye-installer network"}, hasNot: []string{"Press N"}},
+		"not claimed, setup not finished": {snapshot: setUp(func(s *applianceConsoleSnapshot) { s.Complete, s.SetupUnfinished = true, true }), network: true, qr: "http://192.168.1.24",
+			has: []string{"Ready to set up"}, hasNot: []string{"sign in to go on"}},
 		"network needs attention": {snapshot: with(func(s *applianceConsoleSnapshot) {
 			s.NetworkPhase, s.NetworkDetail = "needs_attention", "Wi-Fi (Mill) The router did not give Wi-Fi an IPv4 address."
 		}), network: true, logo: true, has: []string{"The network needs attention", "Wi-Fi (Mill)", "Press N"}},

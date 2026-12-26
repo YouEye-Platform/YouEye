@@ -104,6 +104,18 @@ func wipeBytes(value []byte) {
 	}
 }
 
+// rootPasswordSummary is the Root password row of the review and of Advanced
+// options, in both installers.
+func rootPasswordSummary(policy consoleAccessPolicy) string {
+	switch {
+	case policy.RootPasswordHash == "":
+		return "Not set"
+	case policy.PasswordSSH:
+		return "Set, also for SSH on the local network"
+	}
+	return "Set"
+}
+
 // consoleAccessSummary is the one-line review of a console access record.
 func consoleAccessSummary(policy consoleAccessPolicy) string {
 	if policy.RootPasswordHash == "" {

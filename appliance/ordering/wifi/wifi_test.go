@@ -117,3 +117,69 @@ func TestRuntimeModesWithChangeServiceUmask(t *testing.T) {
 		}
 	}
 }
+
+type exitStatus int
+
+func (status exitStatus) Error() string { return "exit status" }
+func (status exitStatus) ExitCode() int { return int(status) }
+
+func TestAScanWaitsForABusyRadio(t *testing.T) {
+	calls := 0
+	out, err := scanWhenFree(context.Background(), "wlan0", func(context.Context, ...string) (string, error) {
+		if calls++; calls < 3 {
+			return "", exitStatus(240)
+		}
+		return "BSS", nil
+	}, time.Millisecond)
+	if out != "BSS" || err != nil || calls != 3 {
+		t.Fatalf("%q %v after %d scans", out, err, calls)
+	}
+	calls = 0
+	if _, err = scanWhenFree(context.Background(), "wlan0", func(context.Context, ...string) (string, error) {
+		calls++
+		return "", exitStatus(1)
+	}, time.Millisecond); err == nil || calls != 1 {
+		t.Fatalf("another failure: %v after %d scans", err, calls)
+	}
+}
+
+func TestAnEndedScanIsStoppedInTheKernel(t *testing.T) {
+	ctx, end := context.WithCancel(context.Background())
+	var commands []string
+	_, err := scanWhenFree(ctx, "wlan0", func(ctx context.Context, args ...string) (string, error) {
+		commands = append(commands, strings.Join(args, " "))
+		if len(commands) == 1 {
+			end()
+			return "", exitStatus(-1)
+		}
+		return "", ctx.Err()
+	}, time.Millisecond)
+	if err != context.Canceled || strings.Join(commands, ", ") != "iw dev wlan0 scan, iw dev wlan0 scan abort" {
+		t.Fatalf("%v: %v", commands, err)
+	}
+}
+
+func TestAScanCutOffByTheLimitKeepsWhatItFound(t *testing.T) {
+	for _, c := range []struct {
+		dump string
+		err  error
+	}{{"BSS 02:00:00:00:00:01(on wlan0)", nil}, {"", context.DeadlineExceeded}} {
+		ctx, end := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		var commands []string
+		out, err := scanWhenFree(ctx, "wlan0", func(ctx context.Context, args ...string) (string, error) {
+			commands = append(commands, strings.Join(args[3:], " "))
+			switch len(commands) {
+			case 1:
+				<-ctx.Done()
+				return "", exitStatus(-1)
+			case 3:
+				return c.dump, ctx.Err()
+			}
+			return "", ctx.Err()
+		}, time.Millisecond)
+		end()
+		if out != c.dump || err != c.err || strings.Join(commands, ", ") != "scan, scan abort, scan dump" {
+			t.Fatalf("%v: %q %v", commands, out, err)
+		}
+	}
+}

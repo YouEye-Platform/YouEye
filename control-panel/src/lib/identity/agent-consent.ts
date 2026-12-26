@@ -33,9 +33,10 @@ export interface ConsentTimeline {
 
 /**
  * YouEye ID's consent page for an AI agent (Settings design "Keys and access", option A): the YouEye ID card with a
- * tick box per thing the agent may do. What the agent asked for is ticked; what only an admin may grant sits apart,
- * explained and unticked. Below them, the apps it may use as the person (lib/identity/agent-apps.ts): a tick per app
- * (search and read), and "also make changes" where the app offers it; none is ticked unless the person gave it before.
+ * tick box per thing the agent may do; what only an admin may grant sits apart, explained and unticked. Below them,
+ * the apps it may use as the person (lib/identity/agent-apps.ts): a tick per app (search and read), and "also make
+ * changes" where the app offers it. The route says what is ticked when the page opens (what the agent asked for and
+ * every app to read, without the timeline and without changes; what it holds already on a repeat).
  * Under the timeline, "also read the entries": the person's timeline PIN, typed once, and for how long (one read, a
  * set time, until they take it back), with plain words that the agent's AI service sees what it reads
  * (lib/identity/agent-timeline.ts). The agent's name is its own claim, and the page says so.
@@ -73,6 +74,17 @@ function initials(label: string): string {
   return ((parts[0]?.[0] ?? '') + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase() || '?';
 }
 
+/** "Untick all apps": the button shows only where this script runs. */
+const untickAppsScript = `(() => {
+  const button = document.getElementById('untick-apps');
+  const apps = document.getElementById('agent-apps');
+  if (!button || !apps) return;
+  button.hidden = false;
+  button.addEventListener('click', () => {
+    for (const tick of apps.querySelectorAll('input[type=checkbox]')) tick.checked = false;
+  });
+})();`;
+
 export async function agentConsentPage(params: {
   agentName: string;
   user: { id: string; name?: string | null; username: string; email?: string | null };
@@ -80,7 +92,7 @@ export async function agentConsentPage(params: {
   offered: string[];
   /** Offered to admins only, apart; ticked only on the page that comes back after they ticked it (`ticked`). */
   powerful: string[];
-  /** Ticked when the page opens (never one of `powerful`), or as the person left them after a refused answer. */
+  /** Ticked when the page opens (never one of `powerful` then), or as the person left them after a refused answer. */
   ticked: string[];
   /** The form's action (this route with the agent's query). */
   action: string;
@@ -89,13 +101,14 @@ export async function agentConsentPage(params: {
   siteName: string;
   /** The apps the person may let the agent use as them (`change`: the app offers changes too). */
   apps?: { id: string; name: string; change: boolean }[];
-  /** What the agent was given in each app before (a repeat consent): ticked when the page opens. */
+  /** What is ticked per app when the page opens. */
   appsTicked?: Record<string, 'read' | 'change'>;
   timeline?: ConsentTimeline;
   /** 400 when the page comes back after a refused answer. */
   status?: number;
 }): Promise<Response> {
   const { locale, t } = await agentAccessTranslator(params.user.id);
+  const site = params.siteName;
   const agent = params.agentName;
   const label = params.user.name || params.user.username;
   const timeline = params.timeline ?? { pinSet: null, current: null };
@@ -121,7 +134,7 @@ export async function agentConsentPage(params: {
       <label class="scope">
         <input type="checkbox" name="app" value="${id}"${given[app.id] ? ' checked' : ''} />
         <span class="box" aria-hidden="true"></span>
-        <span><strong>${escapeHtml(app.name)}</strong><small>${escapeHtml(t('consentAppRead'))}</small></span>
+        <span class="app-name"><strong>${escapeHtml(app.name)}</strong> <small>${escapeHtml(t('consentAppRead'))}</small></span>
       </label>${app.change ? `
       <label class="scope change">
         <input type="checkbox" name="app-change" value="${id}"${given[app.id] === 'change' ? ' checked' : ''} />
@@ -132,8 +145,10 @@ export async function agentConsentPage(params: {
   };
   const apps = params.apps?.length
     ? `<p class="may">${escapeHtml(t('consentApps', { agent }))}</p>
-      <p class="claim apps-detail">${escapeHtml(t('consentAppsDetail', { agent }))}</p>
-      <div class="scopes">${params.apps.map(appRow).join('')}</div>`
+      <p class="claim apps-detail">${escapeHtml(t('consentAppsDetail', { agent }))}</p>${params.apps.some(app => app.change) ? `
+      <p class="claim apps-detail">${escapeHtml(t('consentAppsDelete'))}</p>` : ''}${params.apps.length > 1 ? `
+      <button class="untick" type="button" id="untick-apps" hidden>${escapeHtml(t('consentUntickApps'))}</button>` : ''}
+      <div class="scopes apps" id="agent-apps">${params.apps.map(appRow).join('')}</div>`
     : '';
   const powerful = params.powerful.length
     ? `<section class="powerful"><p class="tag">${escapeHtml(t('consentPowerful'))}</p>${params.powerful.map(scope => row(scope, ticked.has(scope))).join('')}</section>`
@@ -145,7 +160,7 @@ export async function agentConsentPage(params: {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="referrer" content="same-origin" />
   ${identityFaviconLinks()}
-  <title>${escapeHtml(t('consentTitle', { agent }))}</title>
+  <title>${escapeHtml(t('consentTitle', { agent, site }))}</title>
   <style>
 @font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-Regular.woff2") format("woff2");font-weight:400 500;font-display:swap}@font-face{font-family:"YouEye Plex Sans";src:url("/onboarding-fonts/IBMPlexSans-SemiBold.woff2") format("woff2");font-weight:600 900;font-display:swap}
     :root {
@@ -166,7 +181,7 @@ export async function agentConsentPage(params: {
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; color: var(--text); background: var(--bg); }
     main { width: min(520px, 100%); border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 28px; }
     .site { text-align: center; font-size: 15px; font-weight: 600; margin-bottom: 14px; }
-    h1 { margin: 0 0 8px; font-size: 19px; font-weight: 600; line-height: 1.2; text-align: center; }
+    h1 { margin: 0 0 8px; font-size: 19px; font-weight: 600; line-height: 1.2; text-align: center; overflow-wrap: anywhere; }
     p { margin: 0; color: var(--muted); line-height: 1.45; font-size: 14px; }
     .lead { text-align: center; margin-bottom: 18px; }
     .account { display: flex; align-items: center; gap: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 18px; }
@@ -184,9 +199,17 @@ export async function agentConsentPage(params: {
     .scope input:focus-visible + .box { outline: 2px solid var(--accent); outline-offset: 2px; }
     .scope strong { display: block; font-size: 14px; font-weight: 600; }
     .scope small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; line-height: 1.35; }
-    .app { display: grid; gap: 6px; }
-    .app .change { margin-left: 28px; }
-    .app:has(input[name="app"]:not(:checked)) .change { display: none; }
+    .apps { gap: 6px; }
+    .app { border: 1px solid var(--border); border-radius: 8px; }
+    .app .scope { border: 0; padding: 10px 12px; }
+    .app .app-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; min-width: 0; }
+    .app .app-name small { margin-top: 0; }
+    .app strong { overflow-wrap: anywhere; }
+    .app .change { padding: 0 12px 10px 40px; }
+    .app .change strong { font-size: 13px; font-weight: 500; }
+    .app .change:has(input:not(:checked)) small, .app:has(input[name="app"]:not(:checked)) .change { display: none; }
+    .untick { height: 36px; margin: 0 0 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font-size: 13px; padding: 0 12px; }
+    .untick[hidden] { display: none; }
     .timeline { display: grid; gap: 6px; }
     .timeline .entries { margin-left: 28px; display: grid; gap: 6px; }
     .timeline:has(input[name="scope"]:not(:checked)) .entries { display: none; }
@@ -223,8 +246,8 @@ export async function agentConsentPage(params: {
 </head>
 <body>
   <main>
-    <div class="site">${escapeHtml(params.siteName)}</div>
-    <h1>${escapeHtml(t('consentTitle', { agent }))}</h1>
+    <div class="site">${escapeHtml(site)}</div>
+    <h1>${escapeHtml(t('consentTitle', { agent, site }))}</h1>
     <p class="lead">${escapeHtml(t('consentUntick'))}</p>
     <div class="account">
       <div class="avatar">${escapeHtml(initials(label))}</div>
@@ -245,6 +268,7 @@ export async function agentConsentPage(params: {
     </form>
   </main>
   <script>${submitOnceScript('agent-consent')}</script>
+  <script>${untickAppsScript}</script>
 </body>
 </html>`, {
     status: params.status ?? 200,

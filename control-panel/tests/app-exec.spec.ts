@@ -218,7 +218,7 @@ test('uninstall removes the stand-in before the containers; reconcile and the up
   assert.ok(uninstaller.indexOf('removeAppExec(appId)') < uninstaller.indexOf('// 1b. Stop and delete the recorded containers'));
   const network = source('src/lib/incus/app-network.ts');
   const reconcile = network.slice(network.indexOf('async function reconcileActiveAppNetwork('));
-  assert.match(reconcile.slice(0, 1800), /if \(metadata\.execSidecars\?\.length\) \{[\s\S]*reconcileAppExec\(metadata, lease\.bridgeName, \{ audit: Boolean\(readOnlyAudit\.getStore\(\)\) \}\)/);
+  assert.match(reconcile.slice(0, reconcile.indexOf('\n}\n')), /if \(metadata\.execSidecars\?\.length\) \{[\s\S]*reconcileAppExec\(metadata, lease\.bridgeName, \{ audit: Boolean\(readOnlyAudit\.getStore\(\)\) \}\)/);
   const updater = source('src/lib/market/updater.ts');
   assert.match(updater, /installMeta\.execSidecars = manifest\.exec\?\.length \? \[\.\.\.manifest\.exec\] : undefined;/);
   const provider = source('src/lib/market/update-provider.ts');

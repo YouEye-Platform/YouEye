@@ -21,7 +21,7 @@ test("an update exempts existing people once and a welcome belongs to the signed
   t.after(() => sql.end());
   await sql.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
   await ensureSchema();
-  await sql`ALTER TABLE users DROP COLUMN walkthrough_seen_at`;
+  await sql`ALTER TABLE users DROP COLUMN walkthrough_seen_at, DROP COLUMN walkthrough_done_at`;
   await sql`INSERT INTO users (username) VALUES ('one'), ('two')`;
   function restart() {
     execFileSync(process.execPath, ["--import", "tsx", "-e",
@@ -29,10 +29,11 @@ test("an update exempts existing people once and a welcome belongs to the signed
     { cwd: root, stdio: "pipe" });
   }
   restart();
-  const snapshot = async () => JSON.stringify(await sql`SELECT username, walkthrough_seen_at::text AS seen FROM users ORDER BY username`);
+  const snapshot = async () => JSON.stringify(await sql`SELECT username, walkthrough_seen_at::text AS seen, walkthrough_done_at::text AS done FROM users ORDER BY username`);
   const existing = JSON.parse(await snapshot());
   assert.equal(existing.length, 2);
   assert.ok(existing[0].seen && existing[1].seen);
+  assert.ok(existing[0].done && existing[1].done, "nor does the button come to people who were here before");
   const [person] = await sql`INSERT INTO users (username) VALUES ('three') RETURNING id`;
   const before = await snapshot();
   restart();
@@ -46,19 +47,41 @@ test("an update exempts existing people once and a welcome belongs to the signed
     "@/lib/db/queries/users": queries,
     "../../../../../../../shared/same-origin": sameOrigin,
   };
-  const route = {} as { POST(request: NextRequest): Promise<Response> };
-  const source = readFileSync(join(root, "src/app/api/v1/me/walkthrough-seen/route.ts"), "utf8");
-  runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
-    { exports: route, require: (key: string) => dependencies[key] });
-  const post = (origin = "https://example.test") => route.POST(new NextRequest("https://example.test/api/v1/me/walkthrough-seen",
-    { method: "POST", headers: { host: "example.test", origin } }));
+  function poster(name: string) {
+    const route = {} as { POST(request: NextRequest): Promise<Response> };
+    const source = readFileSync(join(root, `src/app/api/v1/me/${name}/route.ts`), "utf8");
+    runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
+      { exports: route, require: (key: string) => dependencies[key] });
+    return (origin = "https://example.test") => route.POST(new NextRequest(`https://example.test/api/v1/me/${name}`,
+      { method: "POST", headers: { host: "example.test", origin } }));
+  }
+  const post = poster("walkthrough-seen"), finish = poster("walkthrough-done");
   assert.equal((await post()).status, 401);
+  assert.equal((await finish()).status, 401);
   session = { userId: person.id };
   assert.equal((await post("https://app.example.test")).status, 403);
+  assert.equal((await finish("https://app.example.test")).status, 403);
   assert.equal(await snapshot(), before);
   assert.deepEqual(await (await post()).json(), { first: true });
   assert.equal(await queries.walkthroughSeen(person.id), true);
   const after = await snapshot();
   assert.deepEqual(await (await post()).json(), { first: false });
   assert.equal(await snapshot(), after);
+
+  // The welcome opening is not the end of the tour: that is a mark of its own, set once, for this person alone.
+  const mine = async () => JSON.parse(await snapshot()).find((row: { username: string }) => row.username === "three");
+  assert.equal((await mine()).done, null);
+  await sql`INSERT INTO users (username) VALUES ('four')`;
+  assert.deepEqual(await (await finish()).json(), { done: true });
+  const { done } = await mine();
+  assert.ok(done);
+  await finish();
+  assert.equal((await mine()).done, done);
+  assert.equal(JSON.parse(await snapshot()).find((row: { username: string }) => row.username === "four").done, null);
+
+  // An update from the release that had the welcome but no button: only who never had the welcome can still get it.
+  await sql`ALTER TABLE users DROP COLUMN walkthrough_done_at`;
+  restart();
+  assert.deepEqual((await sql`SELECT username, walkthrough_done_at IS NULL AS open FROM users ORDER BY username`).map((row) => [row.username, row.open]),
+    [["four", true], ["one", false], ["three", false], ["two", false]]);
 });

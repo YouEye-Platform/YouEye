@@ -12,13 +12,14 @@ import {
   getBridgesForApp, getPendingBridgesForTarget, loadBridges,
 } from './store';
 import {
-  appContainerAddress,
+  appContainerAddress, appContainerAddressIfLeased,
   grantBridgeAccess, refreshBridgeAccess, revokeBridgeAccess, waitForConnectionAddress, type TargetAddressWaits,
   SYSTEM_APP_IDS,
   withAppNetworkOperationLock,
 } from '../incus/app-network';
 import { isAppHeld, outsideOperation, withAppLifecycle } from '../market/update-admission';
-import { getContainerIP as getIncusContainerIP, runningInstanceAddress, type InstanceRecord } from '../incus/container-ip';
+import { getContainerIP as getIncusContainerIP, runningInstanceAddress } from '../incus/container-ip';
+import { instanceInRound, INSTANCE_ROUND_FRESH_MS, type InstanceRound } from '../incus/instance-round';
 import { incusRequest } from '../incus/server';
 import { restartContainer, startContainer } from '../incus/snapshot';
 import { CONTAINER_DOMAIN } from '../market/constants';
@@ -30,8 +31,10 @@ import { injectCaddyRootCA } from '../market/caddy-ca';
 import { readCaddyRootCertificate } from '../caddy/root-ca';
 import { readFile } from 'fs/promises';
 import { listInternetGrants } from './internet-store';
-import { addScopedAppGrantRoute, removeScopedAppGrantRoute } from '../caddy/client';
-import type { InstallMetadata } from '../market/types';
+import {
+  addScopedAppGrantRoute, readScopedAppGrantRoute, removeScopedAppGrantRoute, scopedAppGrantRouteMatches, type ScopedAppGrantRoute,
+} from '../caddy/client';
+import type { AppManifest, InstallMetadata } from '../market/types';
 import { managedProxyTransport } from '../../../../shared/managed-proxy';
 import { sameConnectionProjection } from './connection-projection';
 import { describeErrorChainForLog } from '../market/install-tracker';
@@ -57,11 +60,12 @@ function withBridgeLifecycleLock<T>(operation: string, work: () => Promise<T>): 
   return withAppNetworkOperationLock('bridge-lifecycle', operation, work, { waitMs: 30_000 });
 }
 
-function withBridgeAppLocks<T>(from: string, to: string, work: () => Promise<T>): Promise<T> {
+/** `noWait`: a busy app refuses at once, also inside a person's operation. */
+function withBridgeAppLocks<T>(from: string, to: string, work: () => Promise<T>, options: { noWait?: boolean } = {}): Promise<T> {
   const appIds = [...new Set([from, to])].sort();
   const admit = (index: number): Promise<T> => index === appIds.length
     ? work()
-    : withAppLifecycle(appIds[index], () => admit(index + 1));
+    : withAppLifecycle(appIds[index], () => admit(index + 1), options);
   return admit(0);
 }
 
@@ -70,6 +74,7 @@ async function withBridgeAdmission<T>(
   operation: string,
   absent: T,
   work: () => Promise<T>,
+  options: { noWait?: boolean } = {},
 ): Promise<T> {
   const bridge = await getBridge(bridgeId);
   if (!bridge) return absent;
@@ -80,7 +85,7 @@ async function withBridgeAdmission<T>(
       throw new Error('Bridge ownership changed during lifecycle admission');
     }
     return work();
-  }));
+  }), options);
 }
 
 async function restartInstanceExact(containerName: string): Promise<void> {
@@ -118,11 +123,11 @@ async function restoreRunningInstance(container: string): Promise<void> {
  * from its installed manifest (its record's `provides` when that cannot be read). Undefined when it serves none;
  * never a guessed default.
  */
-async function installedConnectionPort(meta: InstallMetadata | null | undefined, types: readonly string[] = []): Promise<number | undefined> {
+async function installedConnectionPort(meta: InstallMetadata | null | undefined, types: readonly string[] = [], round?: AddressRound): Promise<number | undefined> {
   const port = primaryContainer(meta)?.port;
   if (port || !meta) return port;
   try {
-    const manifest = await readInstalledAppManifest(meta.appId);
+    const manifest = await manifestInRound(meta.appId, round);
     const primary = manifest.containers.find((spec) => spec.primary) ?? manifest.containers[0];
     return connectionPort({ port: primary?.port, provides: manifest.provides, ports: primary?.ports }, types);
   } catch {
@@ -148,18 +153,18 @@ async function computeAvailableBackends(appId: string, round?: AddressRound): Pr
     const host = containerName ? await containerAddress(containerName, round) : undefined;
     return {
       host: host || containerName,
-      port: (await installedConnectionPort(meta, type ? [type] : [])) || fallbackPort,
+      port: (await installedConnectionPort(meta, type ? [type] : [], round)) || fallbackPort,
     };
   }
   try {
-    const manifest = await readInstalledAppManifest(appId);
-    const wants = manifest.wants ?? [];
-    const allMeta = await listInstalledApps();
+    const manifest = await manifestInRound(appId, round);
+    // A link has no network path: no backend to call. Without another want no app is looked up at all.
+    const wants = (manifest.wants ?? []).filter((want) => !want.link);
+    if (wants.length === 0) return available;
+    const allMeta = await installedInRound(round);
     const installedById = new Map(allMeta.map(m => [m.appId, m]));
 
     for (const want of wants) {
-      // A link has no network path: no backend to call.
-      if (want.link) continue;
       if (want.appId) {
         const meta = installedById.get(want.appId);
         const installed = !!meta;
@@ -183,7 +188,7 @@ async function computeAvailableBackends(appId: string, round?: AddressRound): Pr
           let providesType = meta.provides?.some(p => p.type === want.type) ?? false;
           if (!providesType) {
             try {
-              const m = await readInstalledAppManifest(meta.appId);
+              const m = await manifestInRound(meta.appId, round);
               providesType = m.provides?.some((provider) => provider.type === want.type) ?? false;
               name = m.metadata.name;
             } catch {
@@ -210,10 +215,10 @@ async function computeAvailableBackends(appId: string, round?: AddressRound): Pr
   return available;
 }
 
-async function computeInternetProxyScopes(appId: string): Promise<Array<Record<string, unknown>>> {
+async function computeInternetProxyScopes(appId: string, round?: AddressRound): Promise<Array<Record<string, unknown>>> {
   try {
     // `proxy:` scopes are the only per-host internet mechanism (`internet:` is NAT on/off).
-    const manifest = await readInstalledAppManifest(appId);
+    const manifest = await manifestInRound(appId, round);
     return (manifest.internet?.proxy ?? []).map((scope) => ({
       host: scope.host,
       paths: scope.paths,
@@ -248,39 +253,48 @@ export function projectedBridgesFor(appId: string, bridges: Bridge[]): Bridge[] 
 
 /**
  * One reconcile pass's view of the instances, for the addresses its connection audits list: every instance at once
- * (`GET /1.0/instances?recursion=1`) when the first address is asked, again when the list is older than
- * ADDRESS_ROUND_FRESH_MS, and a running container's lease kept for its start (`runningInstanceAddress`). No instance
+ * (incus/instance-round.ts) when the first address is asked, and a running container's lease kept for its start (`runningInstanceAddress`). No instance
  * read per connection or per wanted provider: an idle box with many installed apps asks Incus once per pass. A container
  * the list does not show, or a list Incus could not give, is read on its own as before. Only the read-only audit uses
  * it: a projection that differs is repaired with fresh reads.
+ * The same for the installed apps' records and manifests, which an app that wants connections goes through to find who
+ * provides them: read once per pass (again after INSTANCE_ROUND_FRESH_MS), not once per app that asks.
  */
-export interface AddressRound {
-  at?: number;
-  list?: Promise<Map<string, InstanceRecord & { name: string }> | null>;
+export interface AddressRound extends InstanceRound {
+  readAt?: number;
+  installed?: Promise<InstallMetadata[]>;
+  manifests?: Map<string, Promise<AppManifest>>;
 }
-export const ADDRESS_ROUND_FRESH_MS = 5_000;
 
-async function listInstancesByName(): Promise<Map<string, InstanceRecord & { name: string }> | null> {
-  try {
-    const listed = await incusRequest<Array<InstanceRecord & { name: string }>>('GET', '/1.0/instances?recursion=1');
-    if (listed.type === 'error' || !Array.isArray(listed.metadata)) return null;
-    return new Map(listed.metadata
-      .filter((record) => record && typeof record.name === 'string')
-      .map((record) => [record.name, record]));
-  } catch {
-    return null;
+/** The round with what it read, emptied when that is older than INSTANCE_ROUND_FRESH_MS (a slow app in between). */
+function freshRound(round: AddressRound): AddressRound & { manifests: Map<string, Promise<AppManifest>> } {
+  const age = Date.now() - (round.readAt ?? 0);
+  if (!round.manifests || age < 0 || age > INSTANCE_ROUND_FRESH_MS) {
+    round.readAt = Date.now();
+    round.installed = undefined;
+    round.manifests = new Map();
   }
+  return round as AddressRound & { manifests: Map<string, Promise<AppManifest>> };
+}
+
+function installedInRound(round?: AddressRound): Promise<InstallMetadata[]> {
+  if (!round) return listInstalledApps();
+  const current = freshRound(round);
+  return current.installed ??= listInstalledApps();
+}
+
+function manifestInRound(appId: string, round?: AddressRound): Promise<AppManifest> {
+  if (!round) return readInstalledAppManifest(appId);
+  const { manifests } = freshRound(round);
+  let manifest = manifests.get(appId);
+  if (!manifest) manifests.set(appId, manifest = readInstalledAppManifest(appId));
+  return manifest;
 }
 
 async function containerAddress(name: string, round?: AddressRound): Promise<string | null> {
   if (!round) return await getIncusContainerIP(name);
-  const now = Date.now();
-  if (!round.list || round.at === undefined || now - round.at > ADDRESS_ROUND_FRESH_MS || now < round.at) {
-    round.at = now;
-    round.list = listInstancesByName();
-  }
   // No list (Incus could not give it), or a container it does not show: read on its own, as before.
-  const record = (await round.list)?.get(name);
+  const record = await instanceInRound(round, name);
   if (!record) return await getIncusContainerIP(name);
   return (await runningInstanceAddress(record)).address;
 }
@@ -316,7 +330,7 @@ export async function pushConnectionsToUI(
         const primary = primaryContainer(meta);
         const containerName = primary?.containerName || `app-${targetId}`;
         const ip = await containerAddress(containerName, options.round);
-        const port = await installedConnectionPort(meta, types);
+        const port = await installedConnectionPort(meta, types, options.round);
         let transport;
         if (b.url && (b.accessMode === 'proxy' || b.accessMode === 'caddy')) {
           const hostname = meta?.subdomain && meta.domain ? `${meta.subdomain}.${meta.domain}` : '';
@@ -351,7 +365,7 @@ export async function pushConnectionsToUI(
     // Get internet grants for this app
     const grants = await listInternetGrants();
     const grant = grants.find(g => g.appId === appId);
-    const internetScopes = await computeInternetProxyScopes(appId);
+    const internetScopes = await computeInternetProxyScopes(appId, options.round);
 
     // Build available backends list from the app's wants
     const available = await computeAvailableBackends(appId, options.round);
@@ -561,20 +575,27 @@ async function getProxyScopeSpec(from: string, to: string): Promise<{ paths: str
   return null;
 }
 
-async function createScopedProxyGrant(bridge: Bridge, fromContainer: string, toContainer: string): Promise<{ url: string; paths: string[]; methods: string[] } | null> {
+/** What a scoped connection may reach: the target's web address, and the paths and methods of the consumer's manifest. */
+interface ScopedGrant { hostname: string; url: string; paths: string[]; methods: string[] }
+
+/** Null when the consumer's manifest declares no proxy for the target. */
+async function scopedProxyGrant(bridge: Bridge): Promise<ScopedGrant | null> {
   const grantSpec = await getProxyScopeSpec(bridge.from, bridge.to);
   if (!grantSpec) return null;
-  const { paths, methods } = grantSpec;
-
-  const oci = primaryContainer(await readInstallMetadata(bridge.from))?.type === 'oci';
-  const appToken = await readConnectionAppToken(fromContainer, oci);
-
   const targetMeta = await readInstallMetadata(bridge.to);
   if (!targetMeta?.subdomain || !targetMeta.domain) {
     throw new Error(`Could not resolve target hostname for ${bridge.to}`);
   }
+  const hostname = `${targetMeta.subdomain}.${targetMeta.domain}`;
+  return { hostname, url: `https://${hostname}`, ...grantSpec };
+}
 
-  const targetPrimary = primaryContainer(targetMeta);
+/** The Caddy route of a scoped connection as its two apps stand now: the consumer's token, the target's address. */
+async function scopedProxyRoute(bridge: Bridge, grant: ScopedGrant, fromContainer: string, toContainer: string): Promise<ScopedAppGrantRoute> {
+  const oci = primaryContainer(await readInstallMetadata(bridge.from))?.type === 'oci';
+  const appToken = await readConnectionAppToken(fromContainer, oci);
+
+  const targetPrimary = primaryContainer(await readInstallMetadata(bridge.to));
   const targetContainer = targetPrimary?.containerName || toContainer;
   // The route goes to the app's address now: a stopped app has none to give (409, never a 500).
   if ((await instanceRunning(targetContainer)) === false) {
@@ -586,17 +607,23 @@ async function createScopedProxyGrant(bridge: Bridge, fromContainer: string, toC
   // A scoped connection reaches the app's web page: an app without one has nothing to proxy.
   const targetPort = targetPrimary?.port;
   if (!targetPort) throw new Error(`${bridge.to} has no web page for a scoped connection`);
-  const hostname = `${targetMeta.subdomain}.${targetMeta.domain}`;
+  return {
+    id: getScopedGrantRouteId(bridge.from, bridge.to),
+    hostname: grant.hostname,
+    upstreamDial: `${targetIp}:${targetPort}`,
+    paths: grant.paths,
+    methods: grant.methods,
+    appToken,
+  };
+}
+
+async function createScopedProxyGrant(bridge: Bridge, fromContainer: string, toContainer: string): Promise<ScopedGrant | null> {
+  const grant = await scopedProxyGrant(bridge);
+  if (!grant) return null;
+  const route = await scopedProxyRoute(bridge, grant, fromContainer, toContainer);
 
   try {
-    await addScopedAppGrantRoute({
-      id: getScopedGrantRouteId(bridge.from, bridge.to),
-      hostname,
-      upstreamDial: `${targetIp}:${targetPort}`,
-      paths,
-      methods,
-      appToken,
-    });
+    await addScopedAppGrantRoute(route);
   } catch {
     try {
       await removeScopedProxyGrant(bridge);
@@ -606,11 +633,125 @@ async function createScopedProxyGrant(bridge: Bridge, fromContainer: string, toC
     throw new Error('Scoped proxy activation failed; route rollback verified');
   }
 
-  return {
-    url: `https://${hostname}`,
-    paths,
-    methods,
-  };
+  return grant;
+}
+
+/**
+ * Whether the app's service token is revoked. Its record says so once a revocation is complete; while the record is
+ * `pending` (a revocation or a removal that stopped halfway), the credential store does.
+ */
+async function appTokenRevoked(appId: string): Promise<boolean> {
+  const state = (await readInstallMetadata(appId))?.serviceCredentialState;
+  if (state !== 'pending') return state === 'revoked';
+  const { appServiceCredentials } = await import('../apps/service-credential-store');
+  return (await appServiceCredentials.projection(appId))?.status === 'revoked';
+}
+
+/** What a scoped connection's route and record lack now: a route to write, or to remove (null), and the new record. */
+interface ScopedRepair { route?: ScopedAppGrantRoute | null; record?: Partial<Bridge> }
+
+/** Null when nothing has to change, or nothing can be known yet. */
+async function scopedRepair(bridge: Bridge): Promise<ScopedRepair | null> {
+  let live: Awaited<ReturnType<typeof readScopedAppGrantRoute>>;
+  try {
+    live = await readScopedAppGrantRoute(getScopedGrantRouteId(bridge.from, bridge.to));
+  } catch {
+    // Caddy errors can contain parts of the configuration, including the app token.
+    throw new Error(`Could not read the scoped route for ${bridge.id}`);
+  }
+  // A revoked token gets no route; the connection stays, and a new token brings its route back.
+  const revoked = await appTokenRevoked(bridge.from);
+  const grant = await scopedProxyGrant(bridge);
+  const repair: ScopedRepair = {};
+  if (grant && (bridge.url !== grant.url || JSON.stringify(bridge.allowedPaths) !== JSON.stringify(grant.paths)
+    || JSON.stringify(bridge.allowedMethods) !== JSON.stringify(grant.methods))) {
+    repair.record = { url: grant.url, allowedPaths: grant.paths, allowedMethods: grant.methods };
+  }
+  if (revoked) {
+    if (live) repair.route = null;
+  } else if (grant) {
+    const route = await currentScopedRoute(bridge, grant);
+    if (route && !scopedAppGrantRouteMatches(live, route)) repair.route = route;
+  }
+  return Object.keys(repair).length > 0 ? repair : null;
+}
+
+/** The route as it should be now, or null while an app of it has to start first: that start brings it up to date. */
+async function currentScopedRoute(bridge: Bridge, grant: ScopedGrant): Promise<ScopedAppGrantRoute | null> {
+  const [from, to] = await Promise.all([resolveContainerName(bridge.from), resolveContainerName(bridge.to)]);
+  // A stopped system container's token is in a file inside it: not worth mounting it at every pass.
+  if (primaryContainer(await readInstallMetadata(bridge.from))?.type !== 'oci' && (await instanceRunning(from)) === false) return null;
+  try {
+    return await scopedProxyRoute(bridge, grant, from, to);
+  } catch (error) {
+    // A target that is stopped, or has just started and has no address yet.
+    if (isConnectionTargetStopped(error)
+      || (await appContainerAddressIfLeased(to, bridge.to).catch(() => undefined)) === null) return null;
+    // An app without its container has nothing to send: that is the app's own problem, not one of its connection.
+    if (await instanceMissing(from)) return null;
+    throw error;
+  }
+}
+
+/** `refreshScopedGrant` with the connection's admission held: read again, then written. */
+async function refreshScopedGrantLocked(bridgeId: string): Promise<void> {
+  const bridge = await getBridge(bridgeId);
+  if (!bridge?.active || isNetworkConnection(bridge)) return;
+  const repair = await scopedRepair(bridge);
+  if (!repair) return;
+  if (repair.route === null) {
+    await removeScopedProxyGrant(bridge);
+    console.log(`[bridges] Connection ${bridgeId}: its route is removed, the service token of ${bridge.from} is revoked`);
+  } else if (repair.route) {
+    try {
+      await addScopedAppGrantRoute(repair.route);
+    } catch {
+      throw new Error(`Could not update the scoped route for ${bridgeId}`);
+    }
+    console.log(`[bridges] Connection ${bridgeId}: its route follows ${bridge.from} and ${bridge.to} as they are now`);
+  }
+  if (repair.record) {
+    await updateBridge(bridgeId, repair.record);
+    console.log(`[bridges] Connection ${bridgeId} now reaches ${repair.record.url}`);
+    pushConnectionsToUI(bridge.from).catch(() => {});
+  }
+}
+
+/**
+ * An active scoped connection (through Caddy) follows its two apps: the target's host name, address and port, the
+ * paths and methods of the consumer's manifest, and the consumer's current token, in Caddy's route and in the record.
+ * Compared without a lock, and written only on a difference, under the connection's admission. An app that is busy is
+ * left to the next pass, quietly, and the route of a stopped target to its start.
+ */
+async function refreshScopedGrant(bridge: Bridge): Promise<void> {
+  try {
+    if (!(await scopedRepair(bridge))) return;
+    await withBridgeAdmission(bridge.id, 'bridge-scoped-refresh', undefined, () => refreshScopedGrantLocked(bridge.id), { noWait: true });
+  } catch (error) {
+    if (!appBusy(error)) throw error;
+  }
+}
+
+/**
+ * Bring the scoped connections (those `appId` makes, or all of them) up to date now, without waiting for the next
+ * pass: after a change of the app's service token and after an address change. Never throws; the pass retries.
+ */
+export async function refreshScopedConnections(appId?: string): Promise<void> {
+  let bridges: Bridge[];
+  try {
+    bridges = await loadBridges();
+  } catch (error) {
+    console.error(`[bridges] The connections could not be read to refresh their routes: ${describeErrorChainForLog(error)}`);
+    return;
+  }
+  for (const bridge of bridges) {
+    if (!bridge.active || isNetworkConnection(bridge) || (appId && bridge.from !== appId)) continue;
+    try {
+      await refreshScopedGrant(bridge);
+    } catch (error) {
+      console.error(`[bridges] Refreshing connection ${bridge.id} failed: ${describeErrorChainForLog(error)}`);
+    }
+  }
 }
 
 /** A connection through a NIC on the peer's network (not a scoped UI-gateway grant). */
@@ -719,18 +860,43 @@ async function wireActivated(bridge: Bridge | null): Promise<{ bridge: Bridge | 
     } };
   }
   try {
-    const current = await getBridge(bridge.id);
-    // Waiting for a start is not a failure: an earlier result no longer applies.
-    const marked = current?.rewirePending
-      ? current.lastWiring ? await updateBridge(bridge.id, { lastWiring: undefined }) : current
-      : await updateBridge(bridge.id, { rewirePending: true, wiringDeferred: true, lastWiring: undefined });
-    if (!marked) return { bridge, wiring: { state: 'waiting-start', waitingFor } };
+    const marked = await markForStart(bridge.id);
+    if (!marked?.active) return { bridge, wiring: { state: 'waiting-start', waitingFor } };
     console.warn(`[bridges] Connection ${bridge.id} is approved; ${waitingFor} is stopped, so it is wired when ${waitingFor} starts`);
     return { bridge: marked, waitingFor, wiring: { state: 'waiting-start', waitingFor } };
   } catch (error) {
     console.error(`[bridges] Connection ${bridge.id} could not be marked for wiring when ${waitingFor} starts: ${describeErrorChainForLog(error)}`);
     return { bridge, wiring: { state: 'waiting-start', waitingFor } };
   }
+}
+
+/**
+ * Mark an active connection to be wired when its stopped app starts (`rewirePendingConnections`). Waiting for a start is
+ * not a failure: an earlier result no longer applies. One an uninstall marked keeps that mark. Returns the record as it
+ * is now, null when it is gone.
+ */
+async function markForStart(bridgeId: string): Promise<Bridge | null> {
+  const marked = await updateBridgeIf(bridgeId, (current) => {
+    if (!current.active) return null;
+    if (current.rewirePending) return current.lastWiring ? { lastWiring: undefined } : null;
+    return { rewirePending: true, wiringDeferred: true, lastWiring: undefined };
+  });
+  return marked ?? getBridge(bridgeId);
+}
+
+/**
+ * A connection whose file has to run again, for a caller with nothing else to change on it (a person's new key): with
+ * an app of it stopped the file cannot run, so it is only marked for that app's start, without either app's lifecycle
+ * lock. An activation takes both apps' locks first, so the running one would answer busy for a run that cannot happen.
+ * Returns the app it waits for; undefined when both run, or Incus could not say: activate it.
+ */
+export async function deferWhileStopped(bridgeId: string): Promise<string | undefined> {
+  const bridge = await getBridge(bridgeId);
+  if (!bridge?.active || !isNetworkConnection(bridge)) return undefined;
+  const waitingFor = await stoppedAppOf(bridge);
+  if (!waitingFor || !(await markForStart(bridgeId))?.rewirePending) return undefined;
+  console.log(`[bridges] Connection ${bridgeId}: ${waitingFor} is stopped, so its setup runs again when ${waitingFor} starts`);
+  return waitingFor;
 }
 
 /** The app of a connection whose primary container is stopped (the target first), if Incus says one is. */
@@ -1266,6 +1432,12 @@ async function instanceStart(name: string): Promise<{ running: boolean | null; p
   }
 }
 
+/** Whether Incus says there is no such instance (false when it could not say). */
+async function instanceMissing(name: string): Promise<boolean> {
+  const answer = await incusRequest('GET', `/1.0/instances/${encodeURIComponent(name)}`).catch(() => null);
+  return answer?.type === 'error' && (answer.error_code === 404 || answer.status_code === 404);
+}
+
 /** Whether an instance runs now (null when Incus could not say). */
 async function instanceRunning(name: string): Promise<boolean | null> {
   try {
@@ -1302,10 +1474,12 @@ async function rewireBridgeLocked(bridgeId: string): Promise<'wired' | 'failed' 
 
 /**
  * Point an active network connection's ACLs (both ways if it has two) at the peers' current addresses. A consumer whose
- * DNS rule this adds (it started before 0.6.21) is restarted once, in the background (`dns-repair.ts`).
+ * DNS rule this adds (it started before 0.6.21) is restarted once, in the background (`dns-repair.ts`). A scoped
+ * connection's route and record follow its apps instead (`refreshScopedGrant`).
  */
 async function refreshBridgeGrants(bridge: Bridge, addressWaits?: TargetAddressWaits): Promise<void> {
-  if (!bridge.active || !isNetworkConnection(bridge)) return;
+  if (!bridge.active) return;
+  if (!isNetworkConnection(bridge)) return refreshScopedGrant(bridge);
   const fromContainer = await resolveContainerName(bridge.from);
   const toContainer = await resolveContainerName(bridge.to);
   if ((await refreshBridgeAccess(fromContainer, bridge.to, toContainer, addressWaits)).dnsRuleAdded) {
@@ -1318,24 +1492,27 @@ async function refreshBridgeGrants(bridge: Bridge, addressWaits?: TargetAddressW
 }
 
 /**
- * Refresh the ACLs of every active network connection (of `appId` only, when given). Run after an
- * app starts and on every reconcile pass, so a recreated peer's new address is picked up. Takes no
- * locks: `refreshBridgeAccess` only replaces ACLs that exist. Returns the bridges it could not check.
+ * Refresh the ACLs of every active network connection, and the route and record of every scoped one (of `appId` only,
+ * when given). Run after an app starts and on every reconcile pass, so a recreated peer's new address is picked up.
+ * Takes no locks for an ACL (`refreshBridgeAccess` only replaces ones that exist); a scoped connection that has to
+ * change takes its admission (`refreshScopedGrant`). Returns the bridges it could not check.
  */
 export async function refreshConnectionGrants(appId?: string): Promise<string[]> {
   const failed: string[] = [];
-  // The periodic pass skips connections with a stopped side: nothing flows, and starting an app refreshes its own
-  // connections (apps/lifecycle.ts). One instance listing per pass; if it fails, every connection is checked.
+  // The periodic pass skips network connections with a stopped side: nothing flows, and starting an app refreshes its
+  // own connections (apps/lifecycle.ts). A scoped one is always looked at: its record names an address the dashboard's
+  // connection list is checked against, and a revoked consumer (stopped) must lose its route. One instance listing per
+  // pass; if it fails, every connection is checked.
   const running = appId ? null : await runningInstances();
   // A started target with no lease yet is waited for once in this pass, however many connections wait for it.
   const addressWaits: TargetAddressWaits = new Map();
   for (const bridge of await loadBridges()) {
     if (appId && bridge.from !== appId && bridge.to !== appId) continue;
-    if (running && bridge.active && isNetworkConnection(bridge)) {
-      const [from, to] = await Promise.all([resolveContainerName(bridge.from), resolveContainerName(bridge.to)]);
-      if (!running.has(from) || !running.has(to)) continue;
-    }
     try {
+      if (running && bridge.active && isNetworkConnection(bridge)) {
+        const [from, to] = await Promise.all([resolveContainerName(bridge.from), resolveContainerName(bridge.to)]);
+        if (!running.has(from) || !running.has(to)) continue;
+      }
       await refreshBridgeGrants(bridge, addressWaits);
     } catch (error) {
       failed.push(bridge.id);
@@ -1358,9 +1535,13 @@ async function activateBridgeLocked(bridgeId: string): Promise<{ bridge: Bridge 
   const bridge = await getBridge(bridgeId);
   if (!bridge) return { bridge, restarted: [] };
   if (bridge.active) {
-    // Re-activation: the peer may have a new address since the grant.
-    await refreshBridgeGrants(bridge);
-    return { bridge, restarted: [] };
+    // Re-activation: the peer may have a new address since the grant (a scoped connection: a new name or token too).
+    if (isNetworkConnection(bridge)) {
+      await refreshBridgeGrants(bridge);
+      return { bridge, restarted: [] };
+    }
+    await refreshScopedGrantLocked(bridgeId);
+    return { bridge: await getBridge(bridgeId), restarted: [] };
   }
 
   // Resolve actual container names (handles multi-container apps)

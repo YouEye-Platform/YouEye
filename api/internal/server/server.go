@@ -1,9 +1,11 @@
-// Package server is youeye-api's HTTP side: /mcp, and the OAuth protected-resource metadata that tells an agent
-// where to sign in. Caddy sends these paths of the box's apex here, and only on a box with a YouEye Name.
+// Package server is youeye-api's HTTP side: /mcp, the OAuth protected-resource metadata that tells an agent where to
+// sign in, and /agents.md, which tells an agent how to connect itself. Caddy sends these paths of the box's apex here,
+// and only on a box with a YouEye Name.
 package server
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,10 +28,20 @@ const (
 	MCPPath      = "/mcp"
 	MetadataBase = "/.well-known/oauth-protected-resource"
 	MetadataPath = MetadataBase + MCPPath
-	maxBody      = 1 << 20
+	// AgentsPath is the page an agent reads to connect itself.
+	AgentsPath = "/agents.md"
+	maxBody    = 1 << 20
 	// maxManageBody is the most a box:manage caller may send: a draft app's manifest and setup files at their limits.
 	maxManageBody = 8 << 20
 )
+
+// agentsPage is AgentsPath's text; addressPlace stands for the box's /mcp address, the only thing filled in: anyone on
+// the home network can read the page, so it says nothing of the box, its people or its apps.
+//
+//go:embed agents.md
+var agentsPage string
+
+const addressPlace = "{{ADDRESS}}"
 
 // Site is the box's addresses as YouEye ID knows them.
 type Site struct {
@@ -61,6 +73,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveMCP(w, r)
 	case MetadataBase, MetadataPath:
 		h.serveMetadata(w, r)
+	case AgentsPath:
+		h.serveAgents(w, r)
 	case "/healthz":
 		w.WriteHeader(http.StatusNoContent)
 	default:
@@ -83,15 +97,33 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func (h *Handler) serveMetadata(w http.ResponseWriter, r *http.Request) {
+// readSite is the box's addresses for a page anyone may read (GET and HEAD only); false when it is answered already.
+func (h *Handler) readSite(w http.ResponseWriter, r *http.Request) (Site, bool) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+		return Site{}, false
 	}
 	site, ok := h.site(r.Context())
 	if !ok {
 		http.Error(w, "YouEye ID is not reachable", http.StatusServiceUnavailable)
+		return Site{}, false
+	}
+	return site, true
+}
+
+func (h *Handler) serveAgents(w http.ResponseWriter, r *http.Request) {
+	site, ok := h.readSite(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	_, _ = io.WriteString(w, strings.ReplaceAll(agentsPage, addressPlace, site.Resource))
+}
+
+func (h *Handler) serveMetadata(w http.ResponseWriter, r *http.Request) {
+	site, ok := h.readSite(w, r)
+	if !ok {
 		return
 	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")

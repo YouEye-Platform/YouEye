@@ -9,6 +9,7 @@ import { NO_NETWORKD_EXIT, nativeConnectionNetworkScript } from '../incus/connec
 import type { LXDContainerSpec } from './types';
 import { appExecStart, verifyBundledNode } from './node-unit';
 import { containerExists, waitOutEarlierOperations } from './oci-deployer';
+import { imageOrCreate, inDeployPhase, markDeployPhase } from './deploy-error';
 import { waitForIncusOperation } from '../incus/operations';
 import { autostartPriorityConfig, platformAutostartPriority } from '../apps/autostart-order';
 import {
@@ -82,12 +83,13 @@ export async function deployMarketLXDContainer(
   assertMarketNativeSpec(spec);
   const tags = ownershipConfig(owner);
   // A create of the same name still running (an install cut by a Control Panel restart) is waited out first.
-  await waitOutEarlierOperations(spec.containerName);
+  await inDeployPhase('create', () => waitOutEarlierOperations(spec.containerName));
   // Never adopt or replace a same-name instance: it may belong to something else.
   if (await containerExists(spec.containerName)) {
-    throw new Error(`An Incus instance named ${spec.containerName} already exists; refusing to reuse it`);
+    throw markDeployPhase('create', new Error(`An Incus instance named ${spec.containerName} already exists; refusing to reuse it`));
   }
-  return deployLXDContainerInternal(spec, nicDevices, artifact, tags);
+  // Its parts mark themselves; whatever else fails here is the create's (deploy-error.ts), or its image's unpacking.
+  return inDeployPhase(imageOrCreate(Boolean(spec.imageServer)), () => deployLXDContainerInternal(spec, nicDevices, artifact, tags));
 }
 
 async function deployLXDContainerInternal(
@@ -136,18 +138,20 @@ async function deployLXDContainerInternal(
   await waitForIncusOperation(result, 300, 'Operation');
 
   // Start the container
-  const startResult = await incusRequest<Record<string, unknown>>(
-    'PUT',
-    `/1.0/instances/${spec.containerName}/state`,
-    { action: 'start' }
-  );
-  if (startResult.type === 'error' || startResult.error) {
-    throw new Error(`Failed to start ${spec.containerName}: ${startResult.error}`);
-  }
-  await waitForIncusOperation(startResult, 60, 'Operation');
+  await inDeployPhase('start', async () => {
+    const startResult = await incusRequest<Record<string, unknown>>(
+      'PUT',
+      `/1.0/instances/${spec.containerName}/state`,
+      { action: 'start' }
+    );
+    if (startResult.type === 'error' || startResult.error) {
+      throw new Error(`Failed to start ${spec.containerName}: ${startResult.error}`);
+    }
+    await waitForIncusOperation(startResult, 60, 'Operation');
 
-  // Wait for container to be running and network ready
-  await waitForContainerReady(spec.containerName);
+    // Wait for container to be running and network ready
+    await waitForContainerReady(spec.containerName);
+  });
 
   // Disable IPv6 on ALL interfaces immediately after container start (BUG-LISA-001).
   // Node.js v22 undici/fetch uses happy-eyeballs and races IPv4 + IPv6. Incus containers
@@ -189,14 +193,17 @@ async function deployLXDContainerInternal(
   // network, never on a port of every address of the box.
 
   // Install Node.js and deploy the application
-  const artifactSHA256 = await installNodeAndApp(spec, release, marketArtifact);
-  const enabled = await incusRequest('PATCH', `/1.0/instances/${spec.containerName}`, {
-    config: { 'boot.autostart': 'true' },
+  const artifactSHA256 = await inDeployPhase('configure', async () => {
+    const digest = await installNodeAndApp(spec, release, marketArtifact);
+    const enabled = await incusRequest('PATCH', `/1.0/instances/${spec.containerName}`, {
+      config: { 'boot.autostart': 'true' },
+    });
+    if (enabled.type === 'error' || enabled.error) {
+      throw new Error(`Failed to enable ${spec.containerName}: ${enabled.error}`);
+    }
+    await waitForIncusOperation(enabled, 60, 'Operation');
+    return digest;
   });
-  if (enabled.type === 'error' || enabled.error) {
-    throw new Error(`Failed to enable ${spec.containerName}: ${enabled.error}`);
-  }
-  await waitForIncusOperation(enabled, 60, 'Operation');
   return { ...release, artifactSHA256 };
 }
 
@@ -208,9 +215,11 @@ export async function adoptRestoredLXDContainer(
   spec: LXDContainerSpec,
   nicDevices: Record<string, Record<string, string>> | undefined,
   owner: InstanceOwner,
+  /** Restored for the app's present owner: the archive carries a former one (validateResourceRestore decided it). */
+  dataOwnerId?: string,
 ): Promise<void> {
   assertMarketNativeSpec(spec);
-  const tags = ownershipConfig(owner);
+  const tags: Record<string, string> = { ...ownershipConfig(owner), ...(dataOwnerId ? { 'user.youeye.data_owner_id': dataOwnerId } : {}) };
   const current = await incusRequest<{
     architecture?: string;
     config?: Record<string, string>;
@@ -255,14 +264,16 @@ export async function adoptRestoredLXDContainer(
   );
   if (update.type === 'error') throw new Error('Imported application runtime could not be reconciled');
   await waitForIncusOperation(update, 60, 'Operation');
-  const started = await incusRequest<Record<string, unknown>>(
-    'PUT',
-    `/1.0/instances/${encodeURIComponent(spec.containerName)}/state`,
-    { action: 'start' },
-  );
-  if (started.type === 'error') throw new Error('Imported application runtime could not start');
-  await waitForIncusOperation(started, 60, 'Operation');
-  await waitForContainerReady(spec.containerName);
+  await inDeployPhase('start', async () => {
+    const started = await incusRequest<Record<string, unknown>>(
+      'PUT',
+      `/1.0/instances/${encodeURIComponent(spec.containerName)}/state`,
+      { action: 'start' },
+    );
+    if (started.type === 'error') throw new Error('Imported application runtime could not start');
+    await waitForIncusOperation(started, 60, 'Operation');
+    await waitForContainerReady(spec.containerName);
+  });
 }
 
 /** Wait for container to be running and exec-ready. */
@@ -388,13 +399,15 @@ WantedBy=multi-user.target
   await execShell(cn, 'systemctl daemon-reload', { timeout: 10_000 });
   await execShell(cn, `systemctl enable --now ${serviceName}`, { timeout: 15_000 });
 
-  const digestResult = await execShell(cn, `cat ${shellQuote(digestPath)}`, { timeout: 10_000, wholeStdout: true });
-  const verifiedDigest = digestResult.stdout.trim().toLowerCase();
-  if (digestResult.exitCode !== 0 || !/^[0-9a-f]{64}$/.test(verifiedDigest)) {
-    throw new Error(`Verified artifact digest was not retained for ${cn}`);
-  }
-  if (artifactSHA256 && verifiedDigest !== artifactSHA256.toLowerCase()) {
-    throw new Error(`Retained artifact digest does not match the exact channel for ${cn}`);
-  }
-  return verifiedDigest;
+  return inDeployPhase('read-back', async () => {
+    const digestResult = await execShell(cn, `cat ${shellQuote(digestPath)}`, { timeout: 10_000, wholeStdout: true });
+    const verifiedDigest = digestResult.stdout.trim().toLowerCase();
+    if (digestResult.exitCode !== 0 || !/^[0-9a-f]{64}$/.test(verifiedDigest)) {
+      throw new Error(`Verified artifact digest was not retained for ${cn}`);
+    }
+    if (artifactSHA256 && verifiedDigest !== artifactSHA256.toLowerCase()) {
+      throw new Error(`Retained artifact digest does not match the exact channel for ${cn}`);
+    }
+    return verifiedDigest;
+  });
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -371,7 +372,7 @@ func TestSearchBegunBeforeASave(t *testing.T) {
 	if got := markOf(HomePath(annaID) + "/Old/Budget.docx"); got != "" {
 		t.Fatalf("the old one has the mark %q", got)
 	}
-	if len(h.d.shares.stale) != 0 {
+	if share, _ := h.d.shares.get(h.id); share.Stale != nil {
 		t.Fatal("the old one is looked for on")
 	}
 }
@@ -478,7 +479,7 @@ func TestShareWatchFollowsTheShares(t *testing.T) {
 	share(t, h.anna, "/home/Papers/More/Three.docx", "view", nil)
 	share(t, h.anna, "/home/Papers/More", "view", nil)
 	h.w.sync()
-	if len(h.w.dirs) != 2 || len(h.w.places) != 3 {
+	if len(h.w.dirs) != 3 || len(h.w.places) != 3 { // (Papers, More and the Home above them)
 		t.Fatalf("%d folders, %d files", len(h.w.dirs), len(h.w.places))
 	}
 	// Its folder renamed over SMB: found again, and a save there is one.
@@ -509,7 +510,7 @@ func TestShareWatchFollowsTheShares(t *testing.T) {
 		}
 	}
 	h.w.sync()
-	if len(h.w.dirs) != 1 || len(h.w.places) != 1 {
+	if len(h.w.dirs) != 2 || len(h.w.places) != 1 {
 		t.Fatalf("after the shares ended: %d folders, %d files", len(h.w.dirs), len(h.w.places))
 	}
 	// A Home that is not there now.
@@ -551,4 +552,381 @@ func TestShareWatchRuns(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the watch goes on")
 	}
+}
+
+// watched starts the watch as Drive runs it, and waits until it watches. h.dir is then a folder of its own with the
+// shared file, "Budget.docx", in it.
+func (h *watchedDoc) watched(dir string) {
+	h.t.Helper()
+	h.anna.json("DELETE", "/api/shares/"+h.id, nil) // (Bob has one "Budget.docx")
+	h.dir = filepath.Join(HomePath(annaID), dir)
+	h.do("mkdir .", "new Budget.docx old")
+	h.id = share(h.t, h.anna, "/home/"+dir+"/Budget.docx", "none", map[string]string{bobID: "edit"})
+	h.w.file.Close()
+	ctx, stop := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() { defer close(ended); h.d.watchShares(ctx) }()
+	h.t.Cleanup(func() { stop(); <-ended })
+	eventually(h.t, "the watch to begin", func() bool {
+		if err := unix.Setxattr(h.dir+"/Budget.docx", shareMark, []byte(h.id), 0); err != nil { // (a save it missed)
+			h.t.Fatal(err)
+		}
+		h.d.shares.tell()
+		time.Sleep(10 * time.Millisecond)
+		h.do("new n.tmp old", "mv n.tmp Budget.docx")
+		time.Sleep(10 * time.Millisecond)
+		return markOf(h.dir+"/Budget.docx") == h.id
+	})
+}
+
+// hasNew waits until Bob reads the text, from the one file with the mark.
+func (h *watchedDoc) hasNew(text string) {
+	h.t.Helper()
+	eventually(h.t, "Bob to have "+text, func() bool {
+		if h.marked() != "Budget.docx" {
+			return false
+		}
+		_, with := sharesOf(h.t, h.bob)
+		if with["Budget.docx"] == nil {
+			return false
+		}
+		rec := h.bob.do("GET", "/api/download?path="+url.QueryEscape(with["Budget.docx"]["path"].(string)), nil)
+		return rec.Code == 200 && rec.Body.String() == text
+	})
+}
+
+// The two ways of a program's save: a new file renamed over the old one's name, and the old one deleted first.
+var twoSaves = map[string][]string{
+	"by rename":            {"new n.tmp two", "mv Budget.docx old.tmp", "mv n.tmp Budget.docx", "rm old.tmp"},
+	"by delete and create": {"rm Budget.docx", "new Budget.docx two"},
+}
+
+// The owner renames the folder of a shared file on their computer and saves at once, before Drive has looked again.
+func TestShareFollowsARenamedFolder(t *testing.T) {
+	for saves, steps := range twoSaves {
+		for name, tc := range map[string]struct{ dir, end string }{
+			"its own folder": {"Papers", "Papers 2026"},
+			"two levels up":  {"Work/Year/Papers", "Work 2026/Year/Papers"},
+			"twice":          {"Papers", "Papers 2027"},
+			"in between":     {"Papers", "Papers 2028"},
+		} {
+			t.Run(name+", "+saves, func(t *testing.T) {
+				h := watchDoc(t)
+				h.watched(tc.dir)
+				home := HomePath(annaID)
+				top, _, _ := strings.Cut(tc.dir, "/")
+				last, _, _ := strings.Cut(tc.end, "/")
+				rename := func(from, to string) {
+					if err := os.Rename(home+"/"+from, home+"/"+to); err != nil {
+						t.Fatal(err)
+					}
+					h.dir = home + "/" + to + strings.TrimPrefix(tc.dir, top)
+				}
+				switch name {
+				case "twice":
+					rename(top, "Papers 2026")
+					rename("Papers 2026", last)
+					h.do(steps...)
+				case "in between": // of the steps of the save
+					h.do(steps[0])
+					rename(top, "Papers 2026")
+					h.do(steps[1:]...)
+					rename("Papers 2026", last)
+				default:
+					rename(top, last)
+					h.do(steps...)
+				}
+				h.hasNew("two")
+				if got := h.d.shares.of(annaID); !slices.ContainsFunc(got, func(s Share) bool { return s.ID == h.id && s.Path == tc.end+"/Budget.docx" }) {
+					t.Fatalf("the records: %+v", got)
+				}
+				// Later, one more.
+				h.do("new n.tmp three", "mv n.tmp Budget.docx")
+				h.hasNew("three")
+			})
+		}
+	}
+}
+
+// What is not the owner's next version stays theirs alone, also in a folder that was renamed.
+func TestRenamedFolderGivesNothingAway(t *testing.T) {
+	never := func(h *watchedDoc, files ...string) {
+		h.t.Helper()
+		for range 12 {
+			time.Sleep(10 * time.Millisecond)
+			for _, file := range files {
+				if got := markOf(file); got != "" {
+					h.t.Fatalf("%s has the mark %q", file, got)
+				}
+			}
+		}
+		if _, with := sharesOf(h.t, h.bob); with["Budget.docx"] != nil {
+			h.t.Fatalf("Bob has %v", with["Budget.docx"])
+		}
+	}
+	start := func(t *testing.T) (*watchedDoc, string) {
+		h := watchDoc(t)
+		h.watched("Work")
+		return h, HomePath(annaID)
+	}
+	t.Run("another person's file", func(t *testing.T) {
+		h, home := start(t)
+		h.do("mv . ../Work_2", "rm ../Work_2/Budget.docx")
+		file := home + "/Work 2/Budget.docx"
+		if err := os.WriteFile(file, []byte("bob's"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		never(h, file)
+	})
+	t.Run("a new folder of the old name", func(t *testing.T) {
+		h, home := start(t)
+		h.do("mv . ../Work_2", "mkdir .", "new Budget.docx other", "rm ../Work_2/Budget.docx")
+		never(h, home+"/Work/Budget.docx")
+	})
+	t.Run("moved out of the Home", func(t *testing.T) {
+		h, home := start(t)
+		out := filepath.Dir(home) + "/out-" + filepath.Base(home)
+		t.Cleanup(func() { _ = os.RemoveAll(out) })
+		if err := os.Rename(h.dir, out); err != nil {
+			t.Fatal(err)
+		}
+		h.do("mkdir .", "new Budget.docx other")
+		h.dir = out
+		h.do("rm Budget.docx", "new Budget.docx two")
+		never(h, out+"/Budget.docx", home+"/Work/Budget.docx")
+	})
+}
+
+// With more folders than can be watched, those with shared files are, and a new one takes the place of one above others.
+func TestWatchedFoldersHaveTheSharedFilesFirst(t *testing.T) {
+	h := watchDoc(t)
+	many := func(from, n int) {
+		var more []Share
+		for i := from; i < from+n; i++ {
+			at := fmt.Sprintf("Deep/%d/%d/a.docx", i%40, i)
+			put(t, HomePath(annaID)+"/"+at, "a")
+			s := Share{ID: newID(), Owner: annaID, Path: at, Kind: "file", Everyone: "view", People: map[string]string{}}
+			if err := unix.Setxattr(HomePath(annaID)+"/"+at, shareMark, []byte(s.ID), 0); err != nil {
+				t.Fatal(err)
+			}
+			more = append(more, s)
+		}
+		if err := h.d.shares.change(func(all []Share) []Share { return append(all, more...) }); err != nil {
+			t.Fatal(err)
+		}
+		h.w.sync()
+	}
+	counts := func() (own, above int) {
+		for _, dir := range h.w.dirs {
+			if dir.files {
+				own++
+			} else {
+				above++
+			}
+		}
+		return own, above
+	}
+	many(0, 979)
+	if own, above := counts(); own != 980 || above != 20 {
+		t.Fatalf("%d with shared files, %d above", own, above)
+	}
+	many(979, 20)
+	if own, above := counts(); own != 1000 || above != 0 || len(h.w.places) != 1000 {
+		t.Fatalf("%d with shared files, %d above, %d places", own, above, len(h.w.places))
+	}
+	h.do("new n.tmp two", "mv n.tmp Budget.docx")
+	h.goesOn("two")
+}
+
+// searched sets when Anna's Home was searched last.
+func (h *watchedDoc) searched(ago time.Duration) {
+	searchNow(h.d)
+	h.d.shares.search(h.c.People[0])
+	h.d.shares.mu.Lock()
+	defer h.d.shares.mu.Unlock()
+	h.d.shares.walks[annaID].at = time.Now().Add(-ago)
+}
+
+// A folder moved to a place Drive doesn't watch is found by which folder it is: its new file has no mark to find it by.
+func TestShareFollowsAFolderOutOfSight(t *testing.T) {
+	for saves, steps := range twoSaves {
+		for _, refused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, searched a moment ago %v", saves, refused), func(t *testing.T) {
+				h := watchDoc(t)
+				h.do("mkdir ../Archive/2026")
+				h.searched(61 * time.Second)
+				if refused {
+					h.searched(time.Second)
+				}
+				h.do("mv . ../Archive/2026/Papers")
+				h.dir = HomePath(annaID) + "/Archive/2026/Papers"
+				h.w.drain()
+				h.do(steps...)
+				h.lookForLost()
+				if refused {
+					if got := markOf(h.dir + "/Budget.docx"); got != "" || !h.w.looks() {
+						t.Fatalf("searched again already (%q), or no longer looked for", got)
+					}
+					h.d.shares.mu.Lock()
+					h.d.shares.walks[annaID].at = time.Now().Add(-lostEvery)
+					h.d.shares.mu.Unlock()
+					h.now = h.now.Add(saveWithin + time.Second) // (what came in time counts when it is looked at later)
+					h.lookForLost()
+				}
+				h.goesOn("two")
+				if h.w.looks() {
+					t.Fatal("it is looked for on")
+				}
+				h.do("new n.tmp three", "mv n.tmp Budget.docx")
+				h.goesOn("three")
+			})
+		}
+	}
+	t.Run("on its own", func(t *testing.T) {
+		h := watchDoc(t)
+		h.watched("Work")
+		h.do("mkdir ../Archive", "mv . ../Archive/Work")
+		h.dir = HomePath(annaID) + "/Archive/Work"
+		h.do(twoSaves["by delete and create"]...)
+		h.hasNew("two")
+	})
+	t.Run("deleted with its folder", func(t *testing.T) {
+		h := watchDoc(t)
+		h.searched(61 * time.Second)
+		h.do("rm .")
+		h.lookForLost()
+		h.lookForLost()
+		if h.w.looks() || len(h.w.dirs) != 0 {
+			t.Fatalf("still looked for: %v, %d folders", h.w.lost, len(h.w.dirs))
+		}
+		h.do("mkdir .", "new Budget.docx other")
+		h.w.drain()
+		h.ended()
+	})
+	t.Run("deleted on the pages", func(t *testing.T) {
+		h := watchDoc(t)
+		searchNow(h.d)
+		postOK(t, h.anna, "delete", map[string]any{"paths": []string{"/home/Papers"}})
+		h.lookForLost()
+		h.lookForLost()
+		if len(h.d.shares.walks) != 0 {
+			t.Fatal("what Drive took itself was searched for")
+		}
+	})
+}
+
+// Drive starts again after a save whose old file went where nobody saw it, and before the search for that one.
+func TestOldVersionIsFoundAfterARestart(t *testing.T) {
+	h := watchDoc(t)
+	h.do("mkdir ../Old", "mv Budget.docx ../Old/Budget.docx", "new Budget.docx two")
+	h.w.drain()
+	old := HomePath(annaID) + "/Old/Budget.docx"
+	if markOf(old) != h.id || markOf(h.dir+"/Budget.docx") != h.id {
+		t.Fatal("not two files with the mark")
+	}
+	h.d.shares = openShares(h.d.shares.path, discardLogger())
+	w, err := newShareWatch(h.d.shares, h.d.currentConfig, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.file.Close()
+	h.w = w
+	w.sync()
+	h.goesOn("two")
+	if markOf(old) != "" {
+		t.Fatal("the old one has the mark")
+	}
+	if share, _ := h.d.shares.get(h.id); share.Stale != nil || share.Twice {
+		t.Fatalf("%+v", share)
+	}
+}
+
+// A share that did end after its folder was renamed says so by its present name.
+func TestShareReplacedInARenamedFolder(t *testing.T) {
+	h := watchDoc(t)
+	h.do("mv . ../Papers_2")
+	h.dir += " 2"
+	h.do("rm Budget.docx", "wait 2m", "new Budget.docx other")
+	h.ended()
+	mine, _ := sharesOf(t, h.anna)
+	if got := mine["Budget.docx"]; got == nil || got["state"] != "not_found" || got["replaced"] != true || got["path"] != "/home/Papers 2/Budget.docx" {
+		t.Fatalf("by me: %v", mine)
+	}
+}
+
+// A folder moved to a place Drive doesn't watch, saved in there, and moved back before it was found.
+func TestShareFollowsAFolderMovedAndBack(t *testing.T) {
+	start := func(t *testing.T, saves string) *watchedDoc {
+		h := watchDoc(t)
+		h.do("mkdir ../Archive/2026")
+		h.searched(time.Second)
+		home := h.dir
+		h.do("mv . ../Archive/2026/Papers")
+		h.dir = HomePath(annaID) + "/Archive/2026/Papers"
+		h.w.drain()
+		h.do(twoSaves[saves]...)
+		h.w.drain()
+		h.do("mv . ../../../Papers")
+		h.dir = home
+		h.w.drain()
+		return h
+	}
+	for saves := range twoSaves {
+		t.Run(saves, func(t *testing.T) {
+			h := start(t, saves)
+			h.goesOn("two")
+			h.lookForLost()
+			if h.w.looks() {
+				t.Fatal("it is looked for on")
+			}
+		})
+		// What came there in time is judged once: a new file days later is the owner's alone, wherever its folder goes.
+		t.Run(saves+", then deleted", func(t *testing.T) {
+			h := start(t, saves)
+			h.do("rm Budget.docx", "wait 48h", "new Budget.docx private")
+			h.w.drain()
+			h.do("mv . ../Papers_2")
+			h.dir += " 2"
+			h.w.drain()
+			if got := markOf(h.dir + "/Budget.docx"); got != "" {
+				t.Fatalf("the new file has the mark %q", got)
+			}
+			h.ended()
+		})
+	}
+}
+
+// Two saves in a folder that is still looked for, the second more than a minute after the first.
+func TestShareSavedTwiceOutOfSight(t *testing.T) {
+	for saves, steps := range twoSaves {
+		t.Run(saves, func(t *testing.T) {
+			h := watchDoc(t)
+			h.do("mkdir ../Archive/2026")
+			h.searched(61 * time.Second)
+			h.do("mv . ../Archive/2026/Papers")
+			h.dir = HomePath(annaID) + "/Archive/2026/Papers"
+			h.w.drain()
+			h.do(steps...)
+			h.do("wait 61s")
+			h.do("rm old.tmp")
+			h.do(steps...)
+			h.w.drain()
+			h.lookForLost()
+			h.goesOn("two")
+		})
+	}
+	t.Run("deleted long before", func(t *testing.T) {
+		h := watchDoc(t)
+		h.do("mkdir ../Archive/2026")
+		h.searched(61 * time.Second)
+		h.do("mv . ../Archive/2026/Papers")
+		h.dir = HomePath(annaID) + "/Archive/2026/Papers"
+		h.w.drain()
+		h.do(twoSaves["by delete and create"]...)
+		h.do("wait 1s", "rm Budget.docx", "wait 61s", "new Budget.docx private")
+		h.lookForLost()
+		if got := markOf(h.dir + "/Budget.docx"); got != "" {
+			t.Fatalf("the new file has the mark %q", got)
+		}
+	})
 }

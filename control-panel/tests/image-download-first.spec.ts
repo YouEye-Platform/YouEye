@@ -21,10 +21,13 @@ const STORED = { fingerprint: FINGERPRINT, cached: false,
   properties: { type: 'oci', id: `home-assistant/home-assistant@sha256:${DIGEST}`, description: 'ghcr.io/home-assistant/home-assistant (OCI)' } };
 
 type Answer = Record<string, unknown>;
+const ON_POOL = { expanded_devices: { eth0: { type: 'nic' }, data: { type: 'disk', path: '/data', pool: 'other', source: 'v' },
+  root: { type: 'disk', path: '/', pool: 'tank' } } };
 
 /** snapshot.ts over a scripted Incus: `store` is the image list; `operation` answers each read of the download. */
 function snapshotWith(options: { store?: unknown[] | (() => unknown[]); operation?: (reads: number) => Answer; post?: Answer;
-  rebuild?: (count: number) => Answer; present?: (asked: number) => boolean; rebuildOperation?: (count: number) => Answer } = {}) {
+  rebuild?: (count: number) => Answer; present?: (asked: number) => boolean; rebuildOperation?: (count: number) => Answer;
+  instance?: Answer | Error; release?: () => Promise<unknown> } = {}) {
   const calls: Array<{ method: string; path: string; body?: any }> = [];
   let reads = 0;
   let rebuilds = 0;
@@ -40,6 +43,10 @@ function snapshotWith(options: { store?: unknown[] | (() => unknown[]); operatio
       return (options.present?.(++asked) ?? true) ? { type: 'sync', status_code: 200, metadata: STORED }
         : { type: 'error', error_code: 404, status_code: 404, error: 'Image not found' };
     }
+    if (method === 'GET' && path === '/1.0/instances/app-home-assistant') {
+      if (options.instance instanceof Error) throw options.instance;
+      return { type: 'sync', status_code: 200, metadata: options.instance ?? ON_POOL };
+    }
     if (method === 'GET' && path.startsWith('/1.0/operations/rebuild-')) {
       return options.rebuildOperation?.(rebuilds) ?? { type: 'sync', status_code: 200, metadata: { status: 'Success' } };
     }
@@ -47,6 +54,10 @@ function snapshotWith(options: { store?: unknown[] | (() => unknown[]); operatio
   };
   const snapshot = loadSource('lib/incus/snapshot.ts', (name) => name === './server'
     ? { incusRequest, execShell: async () => ({ exitCode: 0, stdout: '' }), forgetExecPath: () => {} }
+    : name === '../spine/client' ? { spineClient: { releaseStoppedInstanceRoot: async (pool: string, container: string) => {
+      calls.push({ method: 'SPINE', path: `${pool}/${container}`, body: undefined });
+      return options.release ? options.release() : { state: 'clean' };
+    } } }
     : name === '../infrastructure/image-fetch-retry' ? { retryImageFetch: (run: () => Promise<unknown>) => run() } : {});
   return { snapshot, calls };
 }
@@ -110,8 +121,34 @@ test('a failed or overdue download fails, and an overdue one is cancelled', asyn
 test('the rebuild takes the local image by fingerprint: no registry while the app is down', async () => {
   const { snapshot, calls } = snapshotWith();
   await snapshot.rebuildContainer('app-home-assistant', { fingerprint: FINGERPRINT, reference: IMAGE });
+  // Spine is asked last, right before the rebuild: a root Incus left mounted would make it fail.
   assert.deepEqual(calls, [{ method: 'GET', path: `/1.0/images/${FINGERPRINT}`, body: undefined },
+    { method: 'GET', path: '/1.0/instances/app-home-assistant', body: undefined },
+    { method: 'SPINE', path: 'tank/app-home-assistant', body: undefined },
     { method: 'POST', path: '/1.0/instances/app-home-assistant/rebuild', body: { source: { type: 'image', fingerprint: FINGERPRINT } } }]);
+});
+
+test('a rebuild goes on whatever Spine says about the old root, and a root it unmounted is in the log', async (t) => {
+  const warned: string[] = [];
+  t.mock.method(console, 'warn', (line: string) => warned.push(line));
+  const refusal = (statusCode: number, message: string, code?: string) => async () => { throw Object.assign(new Error(message), { statusCode, code }); };
+  const cases: { options: Parameters<typeof snapshotWith>[0]; says?: RegExp; asked?: number }[] = [
+    { options: { release: async () => ({ state: 'released', unmounted: 1 }) }, says: /root of app-home-assistant was still mounted .* unmounted it \(1\)/ },
+    // An older Spine, and a box that is not a sealed appliance: as before this call, without a word.
+    { options: { release: refusal(404, '404 page not found') } },
+    { options: { release: refusal(409, 'only on a sealed appliance', 'appliance_required') } },
+    { options: { release: refusal(409, 'something still reads it', 'leftover_refused') }, says: /could not be checked before its rebuild: something still reads it/ },
+    { options: { instance: new Error('socket closed') }, says: /socket closed/, asked: 0 },
+    { options: { instance: { expanded_devices: {} } }, asked: 0 },
+  ];
+  for (const { options, says, asked = 1 } of cases) {
+    warned.length = 0;
+    const { snapshot, calls } = snapshotWith(options);
+    await snapshot.rebuildContainer('app-home-assistant', { fingerprint: FINGERPRINT, reference: IMAGE });
+    assert.equal(calls.filter(c => c.method === 'SPINE').length, asked);
+    assert.equal(calls.filter(c => c.path.endsWith('/rebuild')).length, 1);
+    if (says) assert.match(warned.join('\n'), says); else assert.deepEqual(warned, []);
+  }
 });
 
 const asyncRebuild = (count: number): Answer => ({ type: 'async', status_code: 100, operation: `/1.0/operations/rebuild-${count}` });
@@ -150,6 +187,15 @@ test('an image that left the store before its rebuild is downloaded again, then 
   const refused = snapshotWith({ rebuild: () => ({ type: 'error', error_code: 400, status_code: 400, error: 'Instance must be stopped' }) });
   await assert.rejects(refused.snapshot.rebuildContainer('app-home-assistant', { fingerprint: FINGERPRINT, reference: IMAGE }), /Rebuild failed: Instance must be stopped/);
   assert.equal(refused.calls.filter(c => c.method === 'POST').length, 1);
+  // The box still holds the old root filesystem: no second try, and a code the update turns into words that help.
+  const err = "Error deleting storage volume: Failed to remove '/var/lib/incus/storage-pools/default/containers/app-home-assistant': "
+    + 'remove /var/lib/incus/storage-pools/default/containers/app-home-assistant: device or resource busy';
+  const held = snapshotWith({ rebuild: asyncRebuild, rebuildOperation: () => ({ type: 'sync', status_code: 200, metadata: { status: 'Failure', err } }) });
+  await assert.rejects(held.snapshot.rebuildContainer('app-home-assistant', { fingerprint: FINGERPRINT, reference: IMAGE }),
+    (error: Error & { code?: string }) => error.code === 'runtime-busy' && error.message.includes('device or resource busy'));
+  assert.equal(held.calls.filter(c => c.method === 'POST').length, 1);
+  await assert.rejects(kept.snapshot.rebuildContainer('app-home-assistant', { fingerprint: FINGERPRINT, reference: IMAGE }),
+    (error: Error & { code?: string }) => error.code === undefined);
   // A store that cannot be read fails the rebuild before it starts.
   const broken = snapshotWith({ present: () => { throw new Error('socket closed'); } });
   await assert.rejects(broken.snapshot.rebuildContainer('app-home-assistant', { fingerprint: FINGERPRINT, reference: IMAGE }), /socket closed/);

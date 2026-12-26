@@ -43,8 +43,8 @@ func (p NativeCoreCheckpoint) Fence(ctx context.Context, request string, runner 
 	}
 	// If checkpoint admission itself failed, reacquire the ordinary lifecycle
 	// lease through its normal admission path. Never bypass unfinished app work.
-	// The locks are waited for (bounded): a fence that fails here stays uncertain
-	// and is never run again, which would hold the box in recovery.
+	// The locks are waited for (bounded): a fence that fails here leaves the
+	// box closed until recover or the watchdog runs it again.
 	barrier := CoreLifecycleBarrier{Root: filepath.Join(p.DataRoot, "state", "app-updates")}
 	if err = barrier.BeginAdmitted(ctx, j); err != nil {
 		return "", err
@@ -84,9 +84,8 @@ func (p NativeCoreCheckpoint) Fence(ctx context.Context, request string, runner 
 	if err = p.verifyContainerIdentitiesWith(ctx, record.Inventory, false, postgresMove); err != nil {
 		return "", err
 	}
-	_, digest, err := p.installedOwners()
-	if err != nil || digest != record.Inventory.AppInventorySHA256 {
-		return "", fmt.Errorf("recovery application inventory changed")
+	if err = p.verifyAppInventory(record.Inventory, "recovery application inventory changed"); err != nil {
+		return "", err
 	}
 	if err = p.fenceWriters(ctx, j, record.Inventory, postgresMove); err != nil {
 		var stuck *coreWriterStopError

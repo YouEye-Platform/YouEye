@@ -134,6 +134,22 @@ export type InstalledAppUpdateState = Pick<InstalledApp,
 
 // ─── Store Management ─────────────────────────────────────────
 
+/** The store as last read by `peekStore`, and which file that was. */
+let peeked: { file: string; store: InstalledAppsStore } | null = null;
+
+/**
+ * The store for a look that changes nothing: the last one read while the file is still the same (every write makes a
+ * new file). The app checks ask twice per running app every 30 seconds, and reading it costs more with every app.
+ * Never hand it out or change it: `loadStore` is for that.
+ */
+async function peekStore(): Promise<Readonly<InstalledAppsStore>> {
+  const now = lstatSync(STORE_PATH, { bigint: true, throwIfNoEntry: false });
+  if (!now?.isFile()) return loadStore();
+  const file = [now.dev, now.ino, now.size, now.mtimeNs, now.ctimeNs, now.mode, now.uid].join(':');
+  if (peeked?.file !== file) peeked = { file, store: await loadStore() };
+  return peeked.store;
+}
+
 async function loadStore(): Promise<InstalledAppsStore> {
   let fd: number;
   try { fd = openSync(STORE_PATH, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
@@ -703,7 +719,7 @@ export async function updateHealthStatus(
 ): Promise<void> {
   healthCheckTimes().set(appId, new Date().toISOString());
   // An unchanged result costs no write (the 46 KB store with two fsyncs and a lock, per app, every 30 s before).
-  const current = (await loadStore()).apps[appId];
+  const current = (await peekStore()).apps[appId];
   if (!current || (current.healthStatus === status
     && current.appHealthState === (probe?.appHealthState ?? 'unknown')
     && current.failingLevel === probe?.failingLevel
@@ -724,7 +740,7 @@ export async function updateHealthProbeState(
   probeState: NonNullable<InstalledApp['healthProbeState']>,
 ): Promise<void> {
   // A healthy app's state stays the same round after round: no write (and two fsyncs) per running app every 30 s.
-  const app = (await loadStore()).apps[appId];
+  const app = (await peekStore()).apps[appId];
   if (!app) return;
   const current = app.healthProbeState;
   if (current && (Object.keys(probeState) as Array<keyof typeof probeState>)

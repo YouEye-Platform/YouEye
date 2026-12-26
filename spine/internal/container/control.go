@@ -15,6 +15,7 @@ import (
 	"github.com/youeye-platform/YouEye/spine/internal/apihost"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/identityhost"
+	"github.com/youeye-platform/YouEye/spine/internal/incus"
 	"github.com/youeye-platform/YouEye/spine/internal/releases"
 	"github.com/youeye-platform/YouEye/spine/internal/update"
 	"github.com/youeye-platform/YouEye/spine/internal/util"
@@ -23,10 +24,13 @@ import (
 // incusGatewayIP returns the incusbr0 gateway address the Control Panel uses to
 // reach the Incus HTTPS API.
 func incusGatewayIP() string {
-	out, err := util.RunCmdCapture("incus", "network", "get", "incusbr0", "ipv4.address")
-	addr := strings.TrimSpace(out)
-	if err != nil || addr == "" {
-		return "10.87.209.1"
+	addr := incus.BridgeAddress()
+	if addr == "" {
+		out, err := util.RunCmdCapture("incus", "network", "get", "incusbr0", "ipv4.address")
+		addr = strings.TrimSpace(out)
+		if err != nil || addr == "" {
+			return "10.87.209.1"
+		}
 	}
 	if i := strings.Index(addr, "/"); i > 0 {
 		addr = addr[:i]

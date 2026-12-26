@@ -70,12 +70,20 @@ type applianceConsoleSnapshot struct {
 	NetworkChangeKeepBy time.Time
 	// SiteName is the box's own name, as the household gave it.
 	SiteName string
+	// SetupUnfinished: the settings say that setup is not finished. It stays
+	// so after the first account exists, until the last step.
+	SetupUnfinished bool
 	// AtWork: a System update, a backup or a restore is at work, which may stop
 	// the dashboard.
 	AtWork bool
 	// Attention is what the box's screen itself found wrong (consoleStart…);
 	// this text console leaves it empty.
 	Attention string
+}
+
+// InSetup says that the box still waits for someone to finish its setup.
+func (snapshot applianceConsoleSnapshot) InSetup() bool {
+	return snapshot.ConsoleUnclaimed || snapshot.SetupUnfinished
 }
 
 // NetworkChangeWaiting says a network change waits for the person to keep it.
@@ -98,6 +106,10 @@ type applianceConsoleModel struct {
 	blanks          int
 	idleSince       time.Time
 	activeVT, ownVT int
+	// lid says whether this is a shut laptop whose own screen is the only one
+	// (nil: no lid); lidDark: that turned the screen off.
+	lid     func(off bool) bool
+	lidDark bool
 	// running: a console command (network setup) has the terminal.
 	running bool
 	now     func() time.Time
@@ -110,12 +122,20 @@ func newApplianceConsoleModel(kind string, screen consoleScreen, ownVT int) appl
 		// A console that stopped while the screen was off (a crash, a
 		// restart) must not leave it off: systemd restarts it in 2 s.
 		_ = screen.Unblank()
+		model.lid = newLaptopLid().dark
+		model, _, _ = model.lidCheck()
 	}
 	model.idleSince = model.clock()
 	return model
 }
 
-func (model applianceConsoleModel) Init() tea.Cmd { return applianceConsoleTick() }
+func (model applianceConsoleModel) Init() tea.Cmd {
+	if model.blanked {
+		// A shut lid: its opening is seen soon, too.
+		return tea.Batch(applianceConsoleTick(), consoleScreenTick(model.blanks))
+	}
+	return applianceConsoleTick()
+}
 
 func applianceConsoleTick() tea.Cmd {
 	return tea.Tick(2*time.Second, func(value time.Time) tea.Msg { return consoleTick(value) })
@@ -192,6 +212,10 @@ func (model applianceConsoleModel) networkSetup() consoleAction {
 // pressed handles one key, the same on the text console and on the drawn
 // screen. The command only matters to the text console's own loop.
 func (model applianceConsoleModel) pressed(key string) (applianceConsoleModel, consoleAction, tea.Cmd) {
+	if model.lidDark {
+		// Only the lid turns the screen on, and nobody sees what a key does.
+		return model, consoleNothing, nil
+	}
 	if model.blanked {
 		// The key that wakes the screen does nothing else: a wake on N
 		// never opens network setup.
@@ -261,6 +285,13 @@ func applianceConsoleSUCommand(rootCommand string, uid, gid uint32) *exec.Cmd {
 	return cmd
 }
 
+// What both of the box's screens say between the first account and the end of
+// setup.
+const (
+	setupUnfinishedTitle  = "Setup is not finished"
+	setupUnfinishedDetail = "Scan the code, or open the address, and sign in to go on."
+)
+
 // consoleQRGap is the space between the QR code and the text beside it.
 const consoleQRGap = "   "
 
@@ -304,10 +335,10 @@ func (model applianceConsoleModel) View() string {
 }
 
 // consoleQR is the QR code of the box's address while someone has to open it
-// (installing or not yet claimed), else "".
+// (until setup is finished), else "".
 func (model applianceConsoleModel) consoleQR() string {
 	snapshot := model.snapshot
-	if snapshot.IPv4Address != "" && (!snapshot.Complete || snapshot.ConsoleUnclaimed) {
+	if snapshot.IPv4Address != "" && (!snapshot.Complete || snapshot.InSetup()) {
 		// The IP always works on phones (.local often doesn't on Android).
 		return consoleQRCode("http://" + snapshot.IPv4Address)
 	}
@@ -325,6 +356,8 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 		if !snapshot.Complete && snapshot.Stage == "needs_attention" && snapshot.Title != "" {
 			status = snapshot.Title
 		}
+	} else if snapshot.Complete && snapshot.SetupUnfinished && !snapshot.ConsoleUnclaimed {
+		status = setupUnfinishedTitle
 	} else if snapshot.Complete {
 		status, statusStyle = "Ready", theme.Done
 	}
@@ -339,7 +372,7 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 		setup = "Setup       waiting for IPv4"
 	case !snapshot.Complete:
 		setup = fmt.Sprintf("Watch at    http://%s or http://%s", localName, snapshot.IPv4Address)
-	case snapshot.ConsoleUnclaimed:
+	case snapshot.InSetup():
 		setup = fmt.Sprintf("Set up at   http://%s or http://%s", localName, snapshot.IPv4Address)
 	default:
 		setup = fmt.Sprintf("Setup       https://%s", address)
@@ -347,7 +380,7 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 	// The box CA's fingerprint, to compare with what the setup page offers:
 	// two lines in the full layout, four of eight bytes beside the QR code.
 	var fingerprint []string
-	if snapshot.CAFingerprint != "" && (!snapshot.Complete || snapshot.ConsoleUnclaimed) && len(snapshot.CAFingerprint) == 95 {
+	if snapshot.CAFingerprint != "" && (!snapshot.Complete || snapshot.InSetup()) && len(snapshot.CAFingerprint) == 95 {
 		fingerprint = []string{snapshot.CAFingerprint[:47], snapshot.CAFingerprint[48:]}
 	}
 	code := model.consoleQR()
@@ -364,6 +397,9 @@ func (model applianceConsoleModel) render(layout consoleLayout) string {
 	head = append(head, statusStyle.Render(status))
 	if !snapshot.Complete && snapshot.Detail != "" && (snapshot.Stage != "needs_attention" || snapshot.Title != "") {
 		head = append(head, wrapText(snapshot.Detail, 72)...)
+	}
+	if status == setupUnfinishedTitle && snapshot.IPv4Address != "" {
+		head = append(head, setupUnfinishedDetail)
 	}
 	head = append(head, "", setup)
 
@@ -650,7 +686,7 @@ func readApplianceConsoleSnapshot() applianceConsoleSnapshot {
 			snapshot.OverlayCommit = safeConsoleText(overlay.SourceCommit, 40)
 		}
 	})
-	snapshot.Domain, snapshot.SiteName = readConsoleSettings(envOrDefault("YOUEYE_CONSOLE_SETTINGS", "/var/lib/youeye/config/youeye.yaml"))
+	snapshot.Domain, snapshot.SiteName, snapshot.SetupUnfinished = readConsoleSettings(envOrDefault("YOUEYE_CONSOLE_SETTINGS", "/var/lib/youeye/config/youeye.yaml"))
 	readConsoleJSON(filepath.Join(root, "core-update/journal.json"), func(raw []byte) {
 		var journal struct {
 			Phase     string    `json:"phase"`
@@ -710,23 +746,28 @@ func lockHeld(path string) bool {
 }
 
 // readConsoleSettings returns the box's domain and its own name from the
-// settings file, "" for what is not set yet or not usable.
-func readConsoleSettings(path string) (domain, siteName string) {
+// settings file, "" for what is not set yet or not usable, and whether the file
+// says that setup is not finished. Only a plain false says so: a box whose file
+// is missing, damaged or older counts as set up.
+func readConsoleSettings(path string) (domain, siteName string, setupUnfinished bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) > 1<<20 {
-		return "", ""
+		return "", "", false
 	}
 	var settings struct {
-		Domain   string `yaml:"domain"`
-		SiteName string `yaml:"site_name"`
+		Domain         string    `yaml:"domain"`
+		SiteName       string    `yaml:"site_name"`
+		SetupCompleted yaml.Node `yaml:"setup_completed"`
 	}
-	// An entry of another kind elsewhere in the file leaves these two as read.
+	// An entry of another kind elsewhere in the file leaves these as read.
 	_ = yaml.Unmarshal(raw, &settings)
+	completed := settings.SetupCompleted
+	setupUnfinished = completed.ShortTag() == "!!bool" && strings.EqualFold(completed.Value, "false")
 	domain = strings.TrimSpace(settings.Domain)
 	if len(domain) > 253 || strings.ContainsAny(domain, "/\\:@ \t\r\n") {
 		domain = ""
 	}
-	return safeConsoleText(domain, 253), safeConsoleText(settings.SiteName, 200)
+	return safeConsoleText(domain, 253), safeConsoleText(settings.SiteName, 200), setupUnfinished
 }
 
 var ownerResetCodePattern = regexp.MustCompile(`^[A-Z0-9]{5}-[A-Z0-9]{5}$`)

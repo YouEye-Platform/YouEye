@@ -15,6 +15,7 @@
  */
 
 import { Agent } from 'node:https';
+import { transientConnectionError } from '../releases/transient-error';
 import { MARKET_LIMITS, MARKET_POINTER_FILE, marketFileURL, normalizeMarketAddress } from './market-format';
 import {
   addressPolicy, pinnedHttpsRequest, resolveAllowedHost, systemResolver, validateAppUrl,
@@ -36,27 +37,6 @@ const USER_AGENT = 'YouEye-Market/1.0';
  * hiccup should not fail a whole refresh. The reader's deadline still bounds it all: a closed session tries no more.
  */
 export const MARKET_RETRY_DELAYS_MS = [1_000, 3_000] as const;
-
-/** Connection failures worth another try. A certificate that does not match or is not trusted is never one. */
-const TRANSIENT_CONNECTION_CODES = new Set(['ECONNRESET', 'ECONNABORTED', 'EPIPE']);
-
-function errorCode(error: unknown): string {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === 'string' ? code : '';
-}
-
-/**
- * Whether a failed GET broke off on the way (reset, or a TLS handshake that failed: `ERR_SSL_…`, such as an
- * "unrecognized name" alert) and may answer on another try. Certificate checks (`ERR_TLS_CERT_…`, `CERT_…`,
- * `UNABLE_TO_VERIFY_…`, self-signed), timeouts, size limits and HTTP answers are final.
- */
-export function transientConnectionError(error: unknown): boolean {
-  for (let current = error, depth = 0; current && depth < 3; current = (current as { cause?: unknown }).cause, depth++) {
-    const code = errorCode(current);
-    if (TRANSIENT_CONNECTION_CODES.has(code) || code.startsWith('ERR_SSL_')) return true;
-  }
-  return false;
-}
 
 /** A market file could not be fetched (address refused, network, HTTP status, size). The message is safe to show. */
 export class MarketFetchError extends Error {

@@ -1,5 +1,7 @@
 {
   "walkthrough": {
+    "open": "Mostrar el recorrido",
+    "hide": "Ocultar",
     "welcome": "Te damos la bienvenida, {name}",
     "intro": "Descubre dónde está todo en {count} pasos.",
     "introPending": "Descubre dónde está todo.",
@@ -10,7 +12,7 @@
     "next": "Siguiente",
     "done": "Listo",
     "progress": "Paso {n} de {count}",
-    "note": "¿Más tarde? Pulsa tu foto y luego «Mostrar el recorrido».",
+    "note": "¿Más tarde? Está en Ajustes, Perfil.",
     "ok": "Vale",
     "drawerTitle": "Tus aplicaciones",
     "appsTitle": "Tus aplicaciones",
@@ -36,9 +38,9 @@
     "bellText": "La campana muestra novedades de tus aplicaciones.",
     "youTitle": "Tú",
     "pictureTitle": "Tú",
-    "pictureText": "«Mostrar el recorrido» está bajo tu foto.",
-    "accountText": "La campana muestra novedades de tus aplicaciones. «Mostrar el recorrido» está bajo tu foto.",
-    "youText": "Notificaciones, ajustes y tu cuenta. Aquí también está «Mostrar el recorrido»."
+    "pictureText": "Tu cuenta. Para verlo otra vez: Ajustes, Perfil.",
+    "accountText": "La campana muestra novedades de tus aplicaciones. Para verlo otra vez: Ajustes, Perfil.",
+    "youText": "Notificaciones, ajustes y tu cuenta. Para verlo otra vez: Ajustes, Perfil."
   },
   "common": {
     "save": "Guardar",
@@ -92,9 +94,6 @@
   },
   "widgets": {
     "searchPlaceholder": "Buscar en la web...",
-    "serverName": "Nombre del servidor",
-    "clock": "Reloj",
-    "greeting": "Saludo",
     "search": "Búsqueda",
     "timeline": "Vista previa",
     "app": "App",
@@ -105,6 +104,75 @@
       "usedOf": "{used} de {limit} en uso",
       "used": "{used} en uso",
       "off": "Drive aún no está disponible en este servidor."
+    },
+    "appWidget": "Widget de app",
+    "catalog": {
+      "server-name": {
+        "name": "Nombre del servidor",
+        "description": "El nombre de tu servidor, con sus propias letras."
+      },
+      "greeting": {
+        "name": "Saludo",
+        "description": "Un saludo según la hora del día, con tu nombre.",
+        "settings": {
+          "displayName": {
+            "label": "Nombre visible",
+            "description": "El nombre del saludo. Si lo dejas vacío, se usa el nombre de tu perfil."
+          }
+        }
+      },
+      "clock": {
+        "name": "Reloj",
+        "description": "La hora y la fecha.",
+        "settings": {
+          "showSeconds": {
+            "label": "Mostrar los segundos"
+          },
+          "format24h": {
+            "label": "Formato de 24 horas"
+          }
+        }
+      },
+      "bookmarks": {
+        "name": "Marcadores",
+        "description": "Enlaces a las páginas que abres a menudo, ordenados a tu gusto.",
+        "settings": {
+          "showLabels": {
+            "label": "Mostrar las etiquetas",
+            "description": "El título de cada marcador, encima de su dirección."
+          }
+        }
+      },
+      "drive": {
+        "name": "Drive",
+        "description": "Tu Home en Drive y el espacio que ocupa. Abre Drive."
+      }
+    },
+    "clockCategories": {
+      "classic": "Clásico",
+      "minimal": "Minimalista",
+      "decorative": "Decorativo",
+      "animated": "Animado",
+      "fun": "Divertido"
+    },
+    "clockThemes": {
+      "gradient": "Predeterminado",
+      "elegant": "Elegante",
+      "luxury": "Lujo",
+      "monochrome": "Monocromo",
+      "clean": "Limpio",
+      "brutalist": "Brutalista",
+      "handwritten": "Manuscrito",
+      "calligraphy": "Caligrafía",
+      "vaporwave": "Vaporwave",
+      "sunset": "Atardecer",
+      "cyberpunk": "Ciberpunk",
+      "neon-pulse": "Pulso de neón",
+      "shimmer": "Destello",
+      "terminal": "Terminal",
+      "playful": "Juguetón",
+      "retro": "Retro",
+      "dreamy": "Soñador"
     }
   },
   "settings": {
@@ -463,14 +531,17 @@
     "pageOf": "Página {n} de {total}",
     "pageShort": "{n} de {total}",
     "addWidgetHere": "Añadir un widget",
-    "widgetKeys": "{name}. Las flechas lo mueven; Mayús y las flechas cambian su tamaño."
+    "widgetKeys": "{name}. Las flechas lo mueven; Mayús y las flechas cambian su tamaño.",
+    "usualSize": "Tamaño habitual"
   },
   "widgetSettings": {
-    "title": "Configuración",
+    "titleNamed": "Configuración: {name}",
     "background": "Fondo",
-    "default": "Predeterminado",
-    "transparent": "Cristal",
-    "custom": "Personalizado"
+    "none": "Ninguno",
+    "card": "Tarjeta",
+    "color": "Color",
+    "pickColor": "Color de fondo",
+    "close": "Cerrar"
   },
   "permissions": {
     "title": "Permisos de apps",
@@ -1010,6 +1081,8 @@
       "waiting": "Preguntando a la app Tiempo…",
       "getWeather": "Obtener Tiempo",
       "updateWeather": "Abrir el Market",
+      "askToAdd": "Pide a tu administrador que añada la app Tiempo.",
+      "askToUpdate": "Pide a tu administrador que actualice la app Tiempo.",
       "openWeather": "Abrir Tiempo"
     },
     "weatherKinds": {
@@ -1058,7 +1131,7 @@
     "youeye": "YouEye",
     "noMatch": "Ningún widget coincide con «{query}».",
     "none": "Aún no hay widgets aquí.",
-    "hint": "Cada widget se dibuja en proporción a su tamaño en tu inicio. Haz clic para añadirlo o arrástralo donde lo quieras.",
+    "hint": "Haz clic en un widget para añadirlo o arrástralo donde lo quieras.",
     "added": "{name} se añadió a tu inicio.",
     "addNamed": "Añadir {name}",
     "add": "Añadir",

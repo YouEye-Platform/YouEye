@@ -1,23 +1,25 @@
 /**
  * Widget Container — shadcn/ui styled
  *
- * Wraps widgets with optional glass-morphism card styling, and in edit mode a
+ * Places a widget's body (widget-body.tsx: its background and the widget itself), and in edit mode adds a
  * drag surface, resize handles (edges + corners) and the widget's controls.
  * Moving and resizing are the desktop home's (desktop-home.tsx): a press on the
  * surface or a handle goes to `onEditPointerDown`, which snaps the widget with
- * smart guides. Supports per-widget background styles: transparent (default), glass, custom.
+ * smart guides.
  *
  * Auto-fit widgets (autoFit: true in WidgetMeta) have height managed by the
  * widget component itself — only width resize handles are shown in edit mode,
- * and the widget reports its ideal height via onAutoSize. Fixed-size widgets
- * (fixedSize: true, the home title) report width too and have no handles.
+ * and the widget reports its ideal height via onAutoSize. The home's title
+ * (resize: "scale") reports width too and is resized by its four corners, in proportion.
  */
 "use client";
 
-import { useRef, useCallback } from "react";
+import { useRef, useCallback, useLayoutEffect } from "react";
 import { X, Settings2 } from "lucide-react";
-import { WidgetCard } from "./widget-card";
+import { WidgetBody } from "./widget-body";
+import { fitReported, shownBox, type ReportedSize } from "./widget-auto-size";
 import { getWidgetMeta } from "@/components/widgets";
+import { titleScale } from "@/components/widgets/title-size";
 import { cn } from "@/lib/utils";
 import { useTranslations } from "next-intl";
 import type { ResizeSide } from "@/lib/hooks/widget-guides.mjs";
@@ -49,6 +51,8 @@ export interface WidgetPosition {
 
 interface WidgetContainerProps {
   widget: WidgetPosition;
+  /** What the widget is called (its edit controls say it). */
+  name?: string;
   isEditMode: boolean;
   containerSize: { width: number; height: number };
   onPositionChange: (id: string, x: number, y: number) => void;
@@ -59,7 +63,11 @@ interface WidgetContainerProps {
   onEditPointerDown?: (e: React.PointerEvent<HTMLElement>, id: string, side: ResizeSide | null) => void;
   /** Picked up (being moved or resized): drawn above the others. */
   active?: boolean;
-  /** While resizing: its size, shown under it (W × H). */
+  /** One of its handles is held: its size is the pointer's, whatever the widget reports. */
+  resizing?: boolean;
+  /** The title's usual size (px), each time the widget says it. */
+  onUsualSize?: (id: string, usual: { width: number; height: number }) => void;
+  /** While resizing: its size, shown under it (W × H, or that it is the usual one). */
   sizeTag?: string | null;
   /** Where its page starts in the pages' track (px), added to its own place. */
   offset?: { x: number; y: number };
@@ -75,6 +83,7 @@ interface WidgetContainerProps {
 
 export function WidgetContainer({
   widget,
+  name = widget.widgetType,
   isEditMode,
   containerSize,
   onPositionChange,
@@ -83,6 +92,8 @@ export function WidgetContainer({
   onSettingsOpen,
   onEditPointerDown,
   active = false,
+  resizing = false,
+  onUsualSize,
   sizeTag = null,
   offset,
   inert = false,
@@ -94,82 +105,52 @@ export function WidgetContainer({
 
   const meta = getWidgetMeta(widget.widgetType);
   const isAutoFit = meta?.autoFit ?? false;
-  const isFixedSize = meta?.fixedSize ?? false;
-  const allowOverflow = meta?.allowOverflow ?? false;
+  const inProportion = meta?.resize === "scale";
 
-  const pxX = (widget.positionX / 100) * containerSize.width;
-  const pxY = (widget.positionY / 100) * containerSize.height;
+  const shown = shownBox(widget, titleScale(widget.settings) !== 1);
+  const pxX = (shown.positionX / 100) * containerSize.width;
+  const pxY = (shown.positionY / 100) * containerSize.height;
   const pxW = (widget.width / 100) * containerSize.width;
   const pxH = (widget.height / 100) * containerSize.height;
 
-  const toPercent = useCallback(
-    (px: number, dimension: "x" | "y") => {
-      const total = dimension === "x" ? containerSize.width : containerSize.height;
-      if (total === 0) return 0;
-      return Math.max(0, Math.min(100, (px / total) * 100));
+  // Auto-fit: the widget reports the size its content needs. While the title's corner is held the pointer
+  // sets its size, and the last report counts once it is let go; a widget with a side held goes on fitting its height.
+  const lastReport = useRef<ReportedSize | null>(null);
+  const applyReport = useCallback(
+    (size: ReportedSize) => {
+      if (!isAutoFit) return;
+      const box = { positionX: widget.positionX, positionY: widget.positionY, width: widget.width, height: widget.height };
+      const next = fitReported(box, size, containerSize, { hugs: inProportion, scaled: titleScale(widget.settings) !== 1 });
+      if (!next) return;
+      if (next.positionX !== box.positionX || next.positionY !== box.positionY) onPositionChange(widget.id, next.positionX, next.positionY);
+      onSizeChange(widget.id, next.width, next.height);
     },
-    [containerSize]
+    [isAutoFit, inProportion, containerSize, widget.id, widget.width, widget.height, widget.positionX, widget.positionY, widget.settings, onSizeChange, onPositionChange]
   );
-
-  // Auto-fit: widget reports its ideal content height in pixels
   const handleAutoSize = useCallback(
-    (size: { height: number; width?: number }) => {
-      if (!isAutoFit || containerSize.height <= 0) return;
-      const heightPct = toPercent(size.height, "y");
-      if (isFixedSize && size.width !== undefined && containerSize.width > 0) {
-        // The box hugs the widget in both directions and keeps its centre where it was saved.
-        const widthPct = toPercent(size.width, "x");
-        if (Math.abs(widthPct - widget.width) > 0.5 || Math.abs(heightPct - widget.height) > 0.5) {
-          const cx = widget.positionX + widget.width / 2;
-          const x = Math.max(0, Math.min(100 - widthPct, cx - widthPct / 2));
-          onPositionChange(widget.id, x, widget.positionY);
-          onSizeChange(widget.id, widthPct, heightPct);
-        }
-        return;
-      }
-      // Only adjust if meaningfully different to avoid save loops
-      if (Math.abs(heightPct - widget.height) > 0.5) {
-        onSizeChange(widget.id, widget.width, heightPct);
-      }
+    (size: ReportedSize) => {
+      if (size.usual) onUsualSize?.(widget.id, size.usual);
+      lastReport.current = size;
+      if (!(resizing && inProportion)) applyReport(size);
     },
-    [isAutoFit, isFixedSize, containerSize.height, containerSize.width, widget.id, widget.width, widget.height, widget.positionX, widget.positionY, toPercent, onSizeChange, onPositionChange]
+    [applyReport, resizing, inProportion, onUsualSize, widget.id]
   );
-
-  const bgStyle = (widget.settings?.backgroundStyle as string) ?? "transparent";
-  const customBgColor = (widget.settings?.customBackgroundColor as string) ?? undefined;
-
-  const isTransparent = bgStyle === "transparent";
-  const bgClasses = (() => {
-    switch (bgStyle) {
-      case "transparent":
-        return "bg-transparent border-transparent shadow-none";
-      case "custom":
-        return "backdrop-blur-xl border-border/40";
-      case "default":
-      case "glass":
-        return "bg-card/70 backdrop-blur-xl border-border/40";
-      default:
-        return "bg-transparent border-transparent shadow-none";
-    }
-  })();
-
-  // AutoFit widgets get minimal padding (p-1) even with non-transparent backgrounds
-  const paddingClass = isAutoFit ? "p-1" : "p-4";
+  const wasResizing = useRef(false);
+  useLayoutEffect(() => {
+    if (wasResizing.current && !resizing && lastReport.current) applyReport(lastReport.current);
+    wasResizing.current = resizing;
+  }, [resizing, applyReport]);
 
   const inlineStyle: React.CSSProperties = flow ? {
     width: "100%",
     height: `${flowHeight}px`,
-    ...(bgStyle === "custom" && customBgColor ? { backgroundColor: customBgColor } : {}),
   } : {
     left: `${pxX + (offset?.x ?? 0)}px`,
     top: `${pxY + (offset?.y ?? 0)}px`,
     width: `${pxW}px`,
     height: `${pxH}px`,
-    transition: active ? "none" : "box-shadow 0.2s",
-    ...(bgStyle === "custom" && customBgColor ? { backgroundColor: customBgColor } : {}),
   };
   const editable = isEditMode && !flow;
-  const name = meta?.name ?? widget.widgetType;
   const press = (side: ResizeSide | null) => (e: React.PointerEvent<HTMLElement>) => onEditPointerDown?.(e, widget.id, side);
 
   return (
@@ -180,11 +161,9 @@ export function WidgetContainer({
       aria-label={editable ? t("widgetKeys", { name }) : undefined}
       inert={inert || undefined}
       className={cn(
-        flow ? "relative group shrink-0" : "absolute group",
-        !isTransparent && "rounded-xl border shadow-lg",
-        bgClasses,
+        flow ? "relative group shrink-0" : "absolute group rounded-xl",
         editable && "outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
-        active ? "z-50 shadow-xl" : "z-10",
+        active ? "z-50" : "z-10",
       )}
       style={inlineStyle}
     >
@@ -234,18 +213,13 @@ export function WidgetContainer({
         </button>
       )}
 
-      {/* Widget content — container-type: size enables cqw/cqh units inside widgets */}
-      <div
-        data-widget-body
-        className={cn("w-full h-full", allowOverflow ? "overflow-visible" : "overflow-hidden", !isTransparent && `rounded-xl ${paddingClass}`)}
-        style={{ containerType: "size" }}
-      >
-        <WidgetCard
-          widgetType={widget.widgetType}
-          settings={widget.settings}
-          onAutoSize={isAutoFit && !flow ? handleAutoSize : undefined}
-        />
-      </div>
+      <WidgetBody
+        widgetType={widget.widgetType}
+        settings={widget.settings}
+        onAutoSize={isAutoFit && !flow ? handleAutoSize : undefined}
+        homeSize={flow ? undefined : containerSize}
+        lifted={active}
+      />
 
       {/* Edit-mode overlay — blocks iframe mouse capture during drag/resize.
           Without this, iframes inside app widgets steal mousemove events,
@@ -260,9 +234,9 @@ export function WidgetContainer({
         />
       )}
 
-      {/* Resize handles: the sides and corners (none for widgets that size themselves; only across for those
-          whose height is their own). Bigger on touch screens. */}
-      {editable && !isFixedSize && (
+      {/* Resize handles: the sides and corners (only the corners for a title, which keeps its shape; only across for
+          widgets whose height is their own). Bigger on touch screens. */}
+      {editable && !inProportion && (
         <>
           <div
             className="absolute top-2 bottom-2 -right-1.5 z-30 w-4 cursor-e-resize touch-none pointer-coarse:-right-3 pointer-coarse:w-6"
@@ -289,18 +263,18 @@ export function WidgetContainer({
               <div className="pointer-events-none absolute -top-1 left-1/2 z-30 size-2 -translate-x-1/2 rounded-full bg-primary/50 transition-colors group-hover:bg-primary" />
             </>
           )}
-
-          {(isAutoFit ? ACROSS_HANDLES : CORNER_HANDLES).map((handle, i) => (
-            <div
-              key={i}
-              className={cn("absolute z-40 flex size-5 touch-none items-center justify-center pointer-coarse:size-7", handle.className)}
-              onPointerDown={press(handle.side)}
-            >
-              <div className="size-2.5 rounded-full bg-primary/50 transition-colors group-hover:bg-primary" />
-            </div>
-          ))}
         </>
       )}
+      {editable && (isAutoFit && !inProportion ? ACROSS_HANDLES : CORNER_HANDLES).map((handle, i) => (
+        <div
+          key={i}
+          data-resize-handle={handle.side}
+          className={cn("absolute z-40 flex size-5 touch-none items-center justify-center pointer-coarse:size-7", handle.className)}
+          onPointerDown={press(handle.side)}
+        >
+          <div className="size-2.5 rounded-full bg-primary/50 transition-colors group-hover:bg-primary" />
+        </div>
+      ))}
 
       {/* While resizing: the size it has (px). */}
       {editable && sizeTag && (

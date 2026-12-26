@@ -26,11 +26,11 @@ import { Label } from '@/components/ui/label';
 import {
   Loader2, ExternalLink, AlertCircle, Shield, Globe, HardDrive,
   CheckCircle2, X, Tag, ChevronLeft, ChevronRight,
-  Package,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { authenticatedFetch } from '@/lib/api-client';
 import type { MarketApp, InstallEvent } from '@/lib/market/types';
+import { MarketIcon } from '@/components/market/market-parts';
 import { useHomeNetworkError } from '@/components/market/app-devices';
 import { displayAppVersion } from '@/lib/version';
 
@@ -301,21 +301,7 @@ export function InstallFromUrlDialog({
               {/* Header card — mirrors the detail page layout */}
               <section>
                 <div className="flex items-start gap-4">
-                  {/* App icon */}
-                  <div className="p-3 rounded-xl flex items-center justify-center shrink-0">
-                    {preview.iconUrl ? (
-                      <Image
-                        src={preview.iconUrl}
-                        alt={preview.name}
-                        width={40}
-                        height={40}
-                        className="h-10 w-10 object-contain"
-                        unoptimized
-                      />
-                    ) : (
-                      <span className="text-3xl">{preview.icon || <Package className="h-10 w-10 text-muted-foreground" />}</span>
-                    )}
-                  </div>
+                  <MarketIcon app={preview} size={56} />
 
                   {/* App info */}
                   <div className="flex-1 min-w-0">

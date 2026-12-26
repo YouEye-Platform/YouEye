@@ -10,6 +10,7 @@ import { applyStaticIP } from '../incus/static-ips';
 import type { OCIManifest } from './types';
 import { ownershipConfig, type InstanceOwner } from '../market/instance-ownership';
 import { retryImageFetch } from './image-fetch-retry';
+import { EarlierOperationError, imageOrCreate, inDeployPhase, markDeployPhase } from './deploy-error';
 import { AUTOSTART_PRIORITY_KEY, autostartPriorityConfig, platformAutostartPriority } from '../apps/autostart-order';
 import { autorestartConfig } from '../incus/platform-autorestart';
 
@@ -139,16 +140,18 @@ export async function restartContainerAndWait(
 }
 
 export async function startOCIContainer(containerName: string, timeoutSeconds = 60, reason = 'start'): Promise<void> {
-  const startResult = await incusRequest<Record<string, unknown>>(
-    'PUT',
-    `/1.0/instances/${containerName}/state`,
-    { action: 'start' }
-  );
-  if (startResult.type === 'error') throw new Error(`Container ${containerName} could not start: ${startResult.error || startResult.status}`);
+  await inDeployPhase('start', async () => {
+    const startResult = await incusRequest<Record<string, unknown>>(
+      'PUT',
+      `/1.0/instances/${containerName}/state`,
+      { action: 'start' }
+    );
+    if (startResult.type === 'error') throw new Error(`Container ${containerName} could not start: ${startResult.error || startResult.status}`);
 
-  await waitForIncusOperation(startResult, timeoutSeconds, `Starting ${containerName}`);
+    await waitForIncusOperation(startResult, timeoutSeconds, `Starting ${containerName}`);
 
-  await waitForContainerRunning(containerName, timeoutSeconds);
+    await waitForContainerRunning(containerName, timeoutSeconds);
+  });
   await repairRouteAfterStart(containerName, reason);
 }
 
@@ -170,7 +173,7 @@ export async function waitOutEarlierOperations(name: string): Promise<void> {
   } catch (error) {
     console.warn(`[oci-deployer] ${name}: Incus operations could not be checked before its create: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (remaining.length) throw new Error(`An earlier Incus operation on ${name} is still running; try the install again once it ended`);
+  if (remaining.length) throw new EarlierOperationError(name);
 }
 
 /** The default route after a start, as `lib/incus/snapshot.ts` does after its own starts. */
@@ -190,7 +193,12 @@ async function repairRouteAfterStart(name: string, reason: string): Promise<void
  * replace an existing instance: a same-name instance is refused and left untouched. Only the
  * platform's own `youeye-*` system containers are replaced (stopped and deleted) on redeploy.
  */
-export async function deployOCIContainer(
+export async function deployOCIContainer(...args: Parameters<typeof deployContainer>): Promise<void> {
+  // Its parts mark themselves; whatever else fails here is the create's.
+  await inDeployPhase('create', () => deployContainer(...args));
+}
+
+async function deployContainer(
   manifest: OCIManifest,
   hostIP: string,
   nicDevices?: Record<string, Record<string, string>>,
@@ -315,7 +323,7 @@ export async function deployOCIContainer(
     const { diskMountPaths, imageVolumeDevicesFor, localImageVolumes } = await import('@/lib/incus/oci-image-volumes');
     const mountPaths = diskMountPaths(devices);
     if (remoteImage) {
-      Object.assign(devices, await imageVolumeDevicesFor(manifest.image, mountPaths));
+      Object.assign(devices, await inDeployPhase('image', () => imageVolumeDevicesFor(manifest.image, mountPaths)));
     } else if (manifest.imageFingerprint) {
       const fingerprint = manifest.imageFingerprint;
       let wanted: Record<string, Record<string, string>>;
@@ -327,8 +335,8 @@ export async function deployOCIContainer(
         try {
           wanted = await imageVolumeDevicesFor(manifest.image, mountPaths);
         } catch (registryError) {
-          throw new Error(`The image volumes of ${manifest.containerName} could not be read: `
-            + `${(localError as Error).message}; ${(registryError as Error).message}`);
+          throw markDeployPhase('image', new Error(`The image volumes of ${manifest.containerName} could not be read: `
+            + `${(localError as Error).message}; ${(registryError as Error).message}`));
         }
       }
       Object.assign(devices, wanted);
@@ -351,7 +359,7 @@ export async function deployOCIContainer(
       await waitForIncusOperation(boot, 60, 'Adopted runtime boot policy');
       const applied = await incusRequest<{ config: Record<string, string> }>('GET', `/1.0/instances/${manifest.containerName}`);
       if (applied.type === 'error' || applied.metadata?.config?.['boot.autostart'] !== config['boot.autostart']) {
-        throw new Error('Adopted runtime boot policy did not read back');
+        throw markDeployPhase('read-back', new Error('Adopted runtime boot policy did not read back'));
       }
     }
     await applyStaticIP(manifest.containerName, { oci: true });
@@ -379,24 +387,26 @@ export async function deployOCIContainer(
   // A remote image fetch fails on brief DNS/registry hiccups; retry those. Incus
   // fetches the image before it records the instance, so a failed fetch leaves
   // nothing behind. If an instance does appear, never retry over it.
-  await retryImageFetch(async () => {
-    const result = await incusRequest<Record<string, unknown>>(
-      'POST',
-      '/1.0/instances',
-      createPayload,
-      { timeout: 660_000 } // 11 min — image downloads can be slow
-    );
+  await inDeployPhase(imageOrCreate(Boolean(remoteImage)), async () => {
+    await retryImageFetch(async () => {
+      const result = await incusRequest<Record<string, unknown>>(
+        'POST',
+        '/1.0/instances',
+        createPayload,
+        { timeout: 660_000 } // 11 min — image downloads can be slow
+      );
 
-    if (result.error && result.error !== '') {
-      throw new Error(`Incus API error: ${result.error}`);
-    }
+      if (result.error && result.error !== '') {
+        throw new Error(`Incus API error: ${result.error}`);
+      }
 
-    // Wait for async operation (image download + container creation): up to 30 minutes for a large image.
-    await waitForIncusOperation(result, 1800, 'Operation');
-  }, {
-    signal: options?.signal,
-    label: `Image fetch for ${manifest.containerName}`,
-    beforeRetry: async () => !remoteImage ? false : !(await containerExists(manifest.containerName)),
+      // Wait for async operation (image download + container creation): up to 30 minutes for a large image.
+      await waitForIncusOperation(result, 1800, 'Operation');
+    }, {
+      signal: options?.signal,
+      label: `Image fetch for ${manifest.containerName}`,
+      beforeRetry: async () => !remoteImage ? false : !(await containerExists(manifest.containerName)),
+    });
   });
 
   // Set static IP for system containers before starting (so first DHCP gives the right IP)
@@ -410,7 +420,7 @@ export async function deployOCIContainer(
   // first start. The platform's own images have regular files.
   if (options?.owner) {
     const { replaceSymlinkedNetworkFiles } = await import('./oci-network-files');
-    await replaceSymlinkedNetworkFiles(manifest.containerName);
+    await inDeployPhase('configure', () => replaceSymlinkedNetworkFiles(manifest.containerName));
   }
 
   if (options?.start === false) return;

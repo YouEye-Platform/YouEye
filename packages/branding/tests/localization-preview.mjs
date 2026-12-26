@@ -29,7 +29,7 @@ const { outputFiles } = buildSync({
             <BrandingLocaleProvider locale="ru"><IndependentAccount /></BrandingLocaleProvider>
           </nav>
           <BrandingLocaleProvider locale={locale}>
-            <TitleStudio design={design} onChange={setDesign} onContinue={() => {}} onBack={() => {}} />
+            <TitleStudio design={design} onChange={setDesign} onBack={() => {}} />
           </BrandingLocaleProvider>
         </>;
       }

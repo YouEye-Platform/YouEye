@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import {
-  BoxStartingError, PIHOLE_NOT_ANSWERING_MESSAGE, PIHOLE_READY_WAIT_MS, PIHOLE_START_GRACE_MS, PIHOLE_STOPPED_MESSAGE,
+  BoxStartingError, PIHOLE_NOT_ANSWERING_MESSAGE, PIHOLE_READY_WAIT_MS, PIHOLE_START_GRACE_MS, PIHOLE_STOPPED_MESSAGE, PIHOLE_STOPPED_RETRY_MS,
   PiholeNotAnsweringError, PiholeStoppedError, PIHOLE_UNANSWERED_RETRY_MS, probePiholeWeb, waitForPiholeWeb,
 } from '../src/lib/apps/pihole-ready';
 import { sensitivitySafeInstallError } from '../src/lib/market/install-tracker';
@@ -75,15 +75,23 @@ test('Pi-hole starting and never answering: after 90 s the plain message, shown 
   assert.equal(stopped.probes.length, 0);
 });
 
-test('Pi-hole stopped while the box runs: no wait, the install fails at once and names it', async () => {
+test('Pi-hole stopped while the box runs: looked at again for 5 s only, then the install fails and names it', async () => {
   const fake = box({ stoppedWhileRunning: true });
   const error = await waitForPiholeWeb(fake.io).then(() => null, (e: unknown) => e);
   assert.ok(error instanceof PiholeStoppedError);
-  assert.equal(fake.elapsed(), 0);
+  assert.equal(fake.elapsed(), PIHOLE_STOPPED_RETRY_MS);
   assert.equal(fake.probes.length, 0);
   assert.equal(sensitivitySafeInstallError(error), PIHOLE_STOPPED_MESSAGE);
   assert.match(PIHOLE_STOPPED_MESSAGE, /Pi-hole\) is stopped.*Settings → System → Services/);
   assert.doesNotMatch(PIHOLE_STOPPED_MESSAGE, /still starting/);
+});
+
+test('Pi-hole\'s container restarting (stopped for a moment, then starting): the install goes on', async () => {
+  const fake = box({ answersAt: 4_000, startedAgo: 0 });
+  const running = fake.io.instance;
+  fake.io.instance = async () => fake.elapsed() < 1_500 ? { status: 'Stopped', config: { 'volatile.last_state.power': 'STOPPED' } } : running();
+  await waitForPiholeWeb(fake.io);
+  assert.ok(fake.elapsed() >= 4_000 && fake.elapsed() <= 6_000, `went on at ${fake.elapsed()} ms`);
 });
 
 test('the app queue hears once when the wait begins, and not at all for a Pi-hole that answers or was stopped', async () => {

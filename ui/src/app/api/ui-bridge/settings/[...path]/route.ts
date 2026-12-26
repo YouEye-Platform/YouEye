@@ -18,6 +18,7 @@ import { getAppPermissions, revokePermission } from "@/lib/db/queries/permission
 import { describePermission } from "@/lib/permissions/descriptors";
 import { hasPIN, hasActivePINSession, createPIN, changePIN, endPINSession } from "@/lib/crypto/pin-session";
 import { resolveTitle } from "@youeye/branding/appearance";
+import { drawnHeaderTitle } from "@/lib/drawn-title";
 
 import { locales as SUPPORTED_LOCALES, resolvePreferredLocale } from "@/i18n/config";
 import { shownAction } from "@/lib/notifications/action-url";
@@ -137,6 +138,21 @@ export async function GET(request: NextRequest, context: RouteContext) {
     });
   }
 
+  // Only what the header's title is, for the first paint of Settings and the Market (`page`: what the page is, shown on
+  // a box nobody named).
+  if (path === "header/title") {
+    const [branding, wordartOverride] = await Promise.all([getBranding(), getUserWordartOverride(user.id)]);
+    const title = resolveTitle(branding, wordartOverride);
+    return NextResponse.json({
+      branding: {
+        site_name: title.name,
+        site_name_style: title.style,
+        site_name_drawn: await drawnHeaderTitle(title, (request.nextUrl.searchParams.get("page") ?? "").slice(0, 64)),
+        logo_url: branding.site_name_style?.showHeaderLogo === true ? branding.logo_url : null,
+      },
+    });
+  }
+
   if (path === "header/config") {
     const host = getPublicHost(request);
     const proto = getPublicProto(request);
@@ -157,6 +173,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       branding: {
         site_name: title.name,
         site_name_style: title.style,
+        site_name_drawn: await drawnHeaderTitle(title, ""),
         logo_url: branding.site_name_style?.showHeaderLogo === true ? branding.logo_url : null,
         favicon_url: branding.favicon_url,
         accent_color: branding.accent_color,

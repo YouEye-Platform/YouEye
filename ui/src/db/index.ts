@@ -121,6 +121,14 @@ async function initSchema() {
           ALTER TABLE users ADD COLUMN walkthrough_seen_at TIMESTAMPTZ;
           UPDATE users SET walkthrough_seen_at = now();
         END IF;
+        -- The button that opens the tour again is for new people: whoever had the welcome before it came gets none.
+        IF NOT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'walkthrough_done_at'
+        ) THEN
+          ALTER TABLE users ADD COLUMN walkthrough_done_at TIMESTAMPTZ;
+          UPDATE users SET walkthrough_done_at = walkthrough_seen_at;
+        END IF;
       END $$`;
 
     await queryClient`
@@ -179,6 +187,10 @@ async function initSchema() {
 
     // Bridge/connection state (pushed from the Control Panel)
     await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS connections JSONB`;
+
+    // The app's picture for the dark theme (sent by the Control Panel with its usual one). Apps from before this
+    // column get the light tile until then: a dark logo must not vanish on the dark theme.
+    await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS icon_dark TEXT DEFAULT 'tile'`;
 
     // The bundle that installed the app, and whether a fresh install still has to be placed for each person
     await queryClient`ALTER TABLE apps ADD COLUMN IF NOT EXISTS bundle_id TEXT`;

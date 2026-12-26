@@ -24,8 +24,9 @@ var (
 	digits      = regexp.MustCompile(`^-?[0-9]+$`)
 )
 
-// builtinTools are the tools of app's manifest the caller's access allows.
-func (s *Source) builtinTools(app App) []mcp.Tool {
+// builtinTools are the tools of app's manifest the caller's access allows. want is the tool a call names ("" for a
+// list): one that needs more access is there too then, and says so.
+func (s *Source) builtinTools(app App, want string) []mcp.Tool {
 	if len(app.Tools) == 0 {
 		return nil
 	}
@@ -45,10 +46,13 @@ func (s *Source) builtinTools(app App) []mcp.Tool {
 			s.warn(app.ID, "app tool skipped: a read tool with a method that changes things", "tool", spec.Name, "method", spec.Method)
 			continue
 		}
+		name := app.ID + "__" + spec.Name
 		if spec.Access == auth.AppChange && app.Access != auth.AppChange {
+			if name == want {
+				out = append(out, readOnlyTool(name, app))
+			}
 			continue
 		}
-		name := app.ID + "__" + spec.Name
 		if len(name) > maxToolName || !toolName.MatchString(name) {
 			s.warn(app.ID, "app tool skipped: its name is over 64 characters or not plain", "tool", spec.Name)
 			continue

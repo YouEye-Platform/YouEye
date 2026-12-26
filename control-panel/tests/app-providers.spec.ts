@@ -134,12 +134,15 @@ test('the icon URL serves the same image to an admitted person, including when t
   assert.equal((await get()).status, 404);
   assert.equal(reads, 1);
   identityId = OWNER;
-  for (const [name, className] of [['bot', 'lucide-bot'], ['home', 'lucide-house']]) {
+  // A symbol comes as the tile every other screen draws: white on the app's colour.
+  for (const [name, line] of [['bot', 'M12 8V4H8'], ['home', 'M15 21v-8']]) {
     icon = name;
     const named = await get();
     assert.equal(named.status, 200);
     assert.equal(named.headers.get('content-type'), 'image/svg+xml');
-    assert.match(await named.text(), new RegExp(className));
+    const tile = await named.text();
+    assert.match(tile, /<rect width="100" height="100" rx="24" fill="#[0-9a-f]{6}"\/>/);
+    assert.ok(tile.includes(line), name);
   }
   icon = 'made-up-lucide-icon';
   assert.equal((await get()).status, 404);

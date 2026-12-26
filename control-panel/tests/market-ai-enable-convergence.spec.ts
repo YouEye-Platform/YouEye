@@ -5,6 +5,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import * as containerOrder from '../src/lib/apps/container-order';
+import * as environmentBase from '../src/lib/bridges/environment-base';
 
 function fixture(credential: string | null = 'protected-existing-key', failEnvironment = false) {
   const effects: Array<{ name: string; value?: any }> = [];
@@ -45,7 +46,9 @@ function fixture(credential: string | null = 'protected-existing-key', failEnvir
   const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(), 'src/lib/market/managed-ai.ts'), 'utf8');
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
-  } }).outputText, { exports, require(name: string) { return mocks[name] ?? {}; } });
+  } }).outputText, { exports, require(name: string) {
+    return name === '../bridges/environment-base' ? environmentBase : mocks[name] ?? {};
+  } });
   return { effects, run: () => exports.enableManagedAI('fixture', actor, 'original-group') };
 }
 test('existing enable reapplies utility mapping before activation and preserves installation/instance', async () => {

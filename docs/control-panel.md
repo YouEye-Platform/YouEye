@@ -104,7 +104,10 @@ every write to them (a registration, a connection, a restore of the dashboard's 
 of each app's connection list (`pushConnectionsToUI` with `auditOnly`) takes the addresses the list shows from one
 instance list per pass and the lease kept for each running container's start (`AddressRound` in
 `lib/bridges/manager.ts`), not one instance read per app and wanted provider; a list that differs is repaired with
-fresh reads. The Control Panel's and YouEye ID's database connections (`lib/postgres/platform-transport.ts`) turn
+fresh reads. Drive's pass (every 5 minutes) reads the names and icons of all apps from the dashboard's database with one
+command (`dashboardAppRegistrationsOnce` in `lib/market/app-icon.ts`), not one per app. Whether an app is
+reserved by an update is looked up for every app in every round: the update receipts are read again only when a file
+changed (`AppUpdateJournalStore.look`). The Control Panel's and YouEye ID's database connections (`lib/postgres/platform-transport.ts`) turn
 PostgreSQL's JIT off: compiling a statement whose estimate is high took longer than running it on these small tables.
 
 ## App health and automatic restarts
@@ -123,7 +126,11 @@ owner (since 0.6.14):
   that is not stopped on purpose, and again when that list is more than 5 seconds old, so a box whose apps are all
   stopped asks Incus nothing; a container the list does not show Running is read on its own
   (`GET /1.0/instances/<name>`) before it counts as down, as is every container of a probe outside a round (a
-  restore's check). A running container's address comes from its listed record and its bridge's lease, kept while
+  restore's check). The storage locations are looked at once per round too, however many apps use them: each pool once,
+  and one list of its volumes (`StorageRound` in `lib/market/storage.ts`, also used by the watchdog), so an unplugged
+  drive shows within a round. The round waits at most 10 seconds for one app: a check that takes longer (an app that takes the
+  connection and never answers) goes on by itself to the health check's own limit and counts then, the app keeping its
+  last result meanwhile. A running container's address comes from its listed record and its bridge's lease, kept while
   the container keeps the same start, network and MAC address, for at most 10 minutes (`runningInstanceAddress` in
   `lib/incus/container-ip.ts`); a check that fails on a kept address reads the lease again and checks the new one
   once. A healthy app's probe state is written only when it changes. The dashboard's drawer gets a status when it
@@ -134,6 +141,11 @@ owner (since 0.6.14):
   with `systemctl is-active` (an exec), whose answer is kept for 5 minutes while the container has not started again,
   and asked afresh at once after a failure. The outcome order is
   unchanged: an inactive service is L2 before a waiting dependency, and a failing check with an active service is L3. A failure seen while the app was taken by an operation counts as busy.
+  **A start gets its time:** a running container whose app has not answered since the container last started
+  (`last_used_at`) is `starting`, and its L2 and L3 failures do not count, until the health check's `timeout` (120
+  seconds when the install record has none) has passed since that start: after an install, an update, a restart of
+  the box and a start by hand alike. Once the app answered in this start, when its container does not run (L1), or
+  when the start time cannot be read, every failure counts at once.
   After `retries` failures in a row (default 3) and with auto-restart on, it asks the app's queue for a restart,
   with a backoff from 10 s doubling to 5 minutes; after two rounds at 5 minutes the app is `crash-looping` and an
   issue is raised. Ten healthy minutes reset the backoff.
@@ -191,7 +203,9 @@ owner (since 0.6.14):
 
 **Crash loops.** Three automatic starts of one app container within 5 minutes pause its automatic starts and raise
 the issue `container.<name>.crash-loop` ("`<name>` keeps crashing", "Automatic starts are paused; one more try 10
-minutes after the last start."). A restart the prober asked for is an automatic start: it counts (for the main
+minutes after the last start."). The prober gives every start its time to answer (the health check's `timeout`,
+[app-manifest.md](app-manifest.md)), so for its restarts of an app that has not answered in between, two such start
+times come on top of the 5 minutes. A restart the prober asked for is an automatic start: it counts (for the main
 container and for each dependency it had to start), and while a container is paused neither the watchdog's start nor
 the prober's restart touches it. Ten minutes after the last start one more round is allowed. The record and the
 issue clear when the container has run for 10 minutes after its last automatic start, if that was a start of a
@@ -212,16 +226,29 @@ long. The memory throttle check runs every 15 s on a plain interval.
 **Memory throttle** (`lib/health/memory-throttle.ts`): when the host's available memory and free swap together fall
 under 1 GB, each running app container (`app-*`, `ye-app-*`) gets a soft memory limit at its current use (`limits.memory` with
 `limits.memory.enforce=soft`, the cgroup's `memory.high`: the kernel reclaims from it first), never under 256 MiB, and
-the notice "Server memory is low". Over 2 GB the limits go again ("Memory recovered"). It skips the containers of an
-app an operation holds (an install, an update, a restore: a container that has just started would be starved at its
-first few MiB), and lifts the limit of an app an operation takes while the box is throttled; a hard limit someone set
-by hand is left alone. Each limit it sets carries `user.youeye.memory_throttle`, and the release clears every
-container with the mark, read from Incus, whatever its name (an update's rollback copy keeps its app's config). Its
-first check after each Control Panel start clears the marked limits and the unmarked soft limits on app containers
-that versions before 0.6.22 left (a container Incus refused is tried again at the next three checks, that one only,
-so a limit the throttle has set since stays; they
-kept their list in memory only, so a Control Panel restart left the limits on; a freshly installed app could keep
-64 MiB), one `[throttle] lifted the memory limit of …` line per container.
+the admins the notice "Server memory is low". Over 2 GB the limits go again ("Memory recovered").
+
+- **Never limited:** an app that serves AI models (its install record provides `ai-models`): a model that loads would be
+  pushed into swap, which keeps memory low and the limit on, and the model never answers. Nor the containers of an app
+  an operation holds (an install, an update, a restore: a container that has just started would be starved at its first
+  few MiB), and a hard limit someone set by hand is left alone. While the install records cannot be read nobody is
+  limited; the next check, 15 s later, tries again.
+- **Lifted while memory is still low:** the limit of an app an operation takes, of a stopped container, one that was not
+  set in this spell (it came with a container an update gave back), and that of a container whose memory and swap
+  together have grown by a quarter, and by at least 256 MiB, since it was limited. That one stays free until the box has
+  recovered.
+- **The notice** names the app that uses the most memory and swap, its containers added up, by its name on this box
+  ("Ollama uses the most: 3.2 GB."), also when that app is not limited or no app is. Without a readable name it is left out.
+- **The mark:** each limit carries `user.youeye.memory_throttle`, and the release clears every container with the mark,
+  read from Incus, whatever its name (an update's rollback copy keeps its app's config). A container Incus refuses (one
+  that is stopping) is tried again at every check until its limit is gone, with one line for the first refusal and one
+  for the success.
+- **At a Control Panel start** the first check clears the marked limits and the unmarked soft limits on app containers
+  that versions before 0.6.22 left (a container Incus refused is tried again at the next three checks, that one only, so
+  a limit the throttle has set since stays, and one with the mark at every check after them; those versions kept their list in memory only, so a Control Panel restart left the
+  limits on; a freshly installed app could keep 64 MiB).
+
+Each lift is one `[throttle] lifted the memory limit of …` line per container.
 
 The queue logs every action as `[app-reconciler] <app>: …`: "started `<container>` (`<reason>`)", "restarted
 (`<reason>`)", "busy, retrying in N s", "a user operation goes first, retrying in N s", "automatic recovery
@@ -506,8 +533,8 @@ domain in the same write as the routes (`movePageFrameDomain`, from `updateCaddy
 ## Apps picked during setup
 
 While the box sets itself up ("Setting up your home", step 8 of [install.md](install.md#setup-wizard)), the owner can pick
-popular apps by what they do: six groups ("Photos and memories", "Watch, listen and read", …), each app a checkbox
-with its Market picture, one plain line of what it does and its name. The picks are installed one at a time once the
+popular apps by what they do: six groups ("Photos and memories", "Watch, listen and read", …), each app a card
+with its Market picture, one plain line of what it does, its name and a round tick; the whole card is one checkbox. The picks are installed one at a time once the
 server is ready, and the admin's home shows them installing ([home.md](home.md#your-apps-installing)).
 
 - **The list** is the Control Panel's own (`lib/setup/starter-apps.ts`: 17 apps, their lines in the interface
@@ -519,7 +546,7 @@ server is ready, and the admin's home shows them installing ([home.md](home.md#y
   <AppMarket checkout>` checks the Market, its dictionary of household folders (`catalog.yaml` `spaces` and
   `folders`) included. No Market answer: one line says the list can't be loaded, and setup goes
   on as before.
-- **Household folders:** a ticked app says under its row what it will see of the household folders ("Jellyfin will see
+- **Household folders:** a picked app says on its card what it will see of the household folders ("Jellyfin will see
   Movies and TV shows (can't change them)", and the warning when it can see a private folder and reach the internet),
   in the install dialog's own lines ([market.md](market.md#household-folders)); the checkbox is linked to them. An
   app without household folders says nothing.
@@ -534,8 +561,15 @@ server is ready, and the admin's home shows them installing ([home.md](home.md#y
   box then has the backup's apps and no others. A restore refused before it starts keeps them; a file that can't be
   removed stops the restore. A setup session from before the restore is nobody's on the restored box, so the
   hand-off below answers the dashboard's address for it.
-- **Ready:** the bar says "Your server is ready." and the picker stays; the actions show what is picked ("2 picked:
-  Immich and Vaultwarden") and a **Continue** button instead of the automatic jump to `/setup-complete`. A reload
+- **In view:** the page is as high as the window. The step, count and bar are at the top, the picked apps' icons (five at
+  most), their count and the actions at the bottom, and only the list between them scrolls. Where that leaves the list
+  less than 200 px, or the window is under 480 px high (a phone on its side, a page zoomed in, large text), the page
+  scrolls as a whole instead (`components/setup/use-window-fit.ts` measures it) and keeps the person's place.
+  **Continue** is there from the start, off, with "You can continue when your server is ready." beside it. After a
+  failed step the top names the step and its error, its list of steps opens, and **Try again** takes Continue's place
+  (right below the error where the page scrolls as a whole).
+- **Ready:** the bar says "Your server is ready." and the picker stays; the actions show what is picked ("2 apps
+  picked.", with the names for a screen reader) and **Continue** works, instead of an automatic jump to `/setup-complete`. A reload
   of a finished setup with unconfirmed picks opens this ready screen again (`/setup` stays open to the setup session
   after setup, for a `GET` only; anyone else goes to `/setup-complete`).
 - **Confirming:** Continue saves what is left and posts `/api/setup/app-picks/confirm`: each pick in list order is
@@ -558,6 +592,19 @@ server is ready, and the admin's home shows them installing ([home.md](home.md#y
   on your home screen as each one is ready."), one line per skipped pick with its reason, or "No apps picked. Add
   them from the Market on your home screen." (`components/setup/SetupInstallNext.tsx`). It reads the picks with the
   setup session, so another browser shows only the page as before.
+
+## A person's picture
+
+The first visit (`/onboarding`) and Settings → Profile (**Change picture**) use one picker
+(`components/settings-shell/profile-icon-picker.tsx`): the picture large, twelve side by side from the 96 the Control
+Panel draws (`lib/picture-choices.ts` has the rules), **Show others**, **See all** by category, and **Upload a photo**.
+
+- The current picture is `avatarUrl` of `GET /api/user/profile`, else the dashboard profile's `image`; it is the first of
+  the twelve, also when it is a photo. On the first visit someone without one starts with a random one picked; Settings
+  starts with none.
+- Nothing is sent while picking. **Continue** or **Use this picture** saves once (`POST /api/user/avatar`), and only a
+  picture that differs from the current one. A current picture that can't be read leaves nothing picked, so going on
+  never replaces a photo by accident. A failed save stays on the page with its reason and keeps the pick.
 
 ## Settings
 
@@ -596,6 +643,12 @@ They hold the values of the install, the last update or the last settings propag
 `YOUEYE_LOCALE` only into an OCI container it writes or restarts anyway (an app whose manifest uses
 `${platform.locale}`, [app environment](app-environment.md)); every other container keeps the language it had until
 the next update, site name change or address change writes the platform variables (and restarts the app) again.
+
+A value from the language that an older release cut down to the bare language (`en` for FreshRSS's
+`--user … --language en`) is put right in the background at the Control Panel's start (`startLocaleRepair`). One made of
+box settings alone is written there, its restart owed; one that also holds the app's own values (a password) and lost
+its fixed text is rendered whole as a language change does it, and an app it had stopped is started, unless its owner
+turned it off. A whole value is left alone, and only names of values are logged.
 
 Changed settings reach installed apps through their containers' environment (`lib/market/propagation.ts`): saving
 SMTP settings writes `SMTP_*` to every app whose manifest declares `capabilities.smtp`, and a reconfigure writes
@@ -727,7 +780,12 @@ stored trimmed, lower-cased and without trailing dots (`home.my-site.com`, `a1.b
 or `auto` with one connected) is also checked, before anything moves, as the provider takes names
 (`lib/dns-providers/domain.ts`: a top label of 2 to 63 letters, so no IDN top label such as `xn--p1ai` and no digits):
 a name it cannot take is refused with "The address change did not start. The connected DNS provider cannot take …",
-and nothing is written; a self-signed certificate takes it. Pi-hole's local DNS and CNAME records (Settings → Network and the DNS page) are
+and nothing is written; a self-signed certificate takes it. The saved connection is then asked about the name, still
+before anything moves and without a test record (`validateDnsProvider`, `writeTest: false`): a name in a zone its
+token cannot reach, one with a record in the way, or a provider that does not answer refuses the change the same way,
+with the provider's reason. A change already past its first stage is not refused there: the certificate step's own check
+(with the test record) fails it, and its error says how to finish it without the provider (the same change again with
+`--tls selfsigned`). Pi-hole's local DNS and CNAME records (Settings → Network and the DNS page) are
 stored the same way and use the same label rules, with one label allowed (a LAN host such as `nas` is a record name
 too) and 253 characters at most.
 
@@ -775,7 +833,7 @@ the journal. The journal also keeps YouEye ID's settings from before the change,
 ### Settings pages
 
 `app/settings/(shell)/` and `components/settings-shell/`. The menu has two groups: **You** (Profile,
-Appearance, Language, Privacy, Apps, AI, Keys and access; every user) and **This server** (General, Users, Network, Backup, Updates,
+Appearance, Language, Privacy, Apps, AI, Keys and access; every user) and **This server** (General, Users, Drive, Network, Backup, Updates,
 System; admins). On a phone it is a list of sections, each page with a back link, moving like a phone's own
 settings (`settings-stack.ts` for the rules, `settings-slide.ts` for the motion): going deeper slides the new screen
 in from the right with the push spring over an `inert`, `aria-hidden` copy of the screen before (taken on the
@@ -803,10 +861,14 @@ and Sign out. Native apps show the same menu as a frame of the dashboard (`docs/
   (each person's own key in each app) is described in [app-manifest.md](app-manifest.md#app-keys). **AI agents**
   lists the agents connected with their account (name, what each may do, last used; Details shows the software,
   the ticks to change, the apps it may use as the person with "Also make changes" where an app offers it, the latest
-  activity and Remove, which refuses its next call; a row names the apps it uses) and Connect an agent (the `/mcp`
-  address and what to paste: Claude Code's command for all the person's projects (`--scope user`), Claude Desktop's
+  activity and Remove, which refuses its next call; a row names the apps it uses) and Connect an agent
+  (`connect-agent-dialog.tsx`): one prompt to copy, in the person's language, with the box's name, its address and
+  `/agents.md` ([youeye-api.md](youeye-api.md#agentsmd)), enough to connect also when the agent cannot read that page. The dialog then waits:
+  while it is open and the tab is seen it reads the list again 3 seconds after each answer, and an agent that signed in since the page's own list was read
+  (`signedInAt`) shows as connected, with Details. "Set it up by hand", folded, has the `/mcp`
+  address and what to paste: Claude Code's commands for all the person's projects (`--scope user`), Codex's, Claude Desktop's
   `claude_desktop_config.json` entry with a local bridge (`npx mcp-remote`, pinned; Claude's own connectors run in
-  the cloud and cannot reach a box on a home network), Cursor's `mcp.json`, or the address for another client). **Personal keys** makes a key with a name, ticks
+  the cloud and cannot reach a box on a home network), Cursor's `mcp.json`, or the address for another client. **Personal keys** makes a key with a name, ticks
   (scopes and apps; at least one) and a lifetime, shows it once, and lists the person's keys (`yek_…` and its last four, expiry, last use) with
   Revoke. A box without a YouEye Name says agents need one, and where to get it (Settings → Network for an admin, the
   box's admin for anyone else); a box whose agent server is not running says so. The 51st working key is refused
@@ -838,6 +900,12 @@ and Sign out. Native apps show the same menu as a frame of the dashboard (`docs/
   saying whether updates install automatically (linking to Updates), one list of the platform's services and their
   updates (`system/services`), grouped health (`system/health`), this machine's disk, network adapter and console access
   (`system/machine`), AI and SSH keys.
+  - **Host network** (`components/settings-shell/host-network-card.tsx`): **Join Wi-Fi** looks for networks as soon as
+    its sheet opens and again 10 seconds after each scan (`lib/host-network/wifi-look.ts`). It pauses while a name or
+    password is typed, while the change is being sent and while the tab is hidden, and ends with the sheet or after
+    five minutes; a click in the sheet starts it again. The list follows the installers' rule
+    (`lib/host-network/wifi-list.ts`): rows keep their place, the choice stays on its network, and one that is gone
+    leaves after three scans.
 - **Network** (`/settings/network`): among its sections, Open ports lists every port apps hold on the box's address,
   each linking to its app's Ports section ([app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)).
 - **Apps** (`/settings/apps`): every user's apps in one grouped list; for admins also the waiting updates, said once.
@@ -866,6 +934,11 @@ and Sign out. Native apps show the same menu as a frame of the dashboard (`docs/
     on both the tab and the Overview row.
   - **Advanced** holds Keys and values, Default look for everyone, Diagnostics and Uninstall. The title studio
     (`apps/<id>/title`) edits your title, or the default with `?scope=server`.
+- **Drive** (`/settings/drive`, `components/settings-shell/drive-client.tsx`): each person's space, the Library, older
+  versions, Time Machine and Open with ([drive.md](drive.md)). Its Library section (`drive-library-section.tsx`) lists every
+  [shared folder](market.md#shared-folders) with who may use it and by what it is used or why it is kept, says when apps don't have their
+  [household access](market.md#household-access) and why, and deletes one nothing uses. That part comes from
+  `GET /api/shared-folders`, so while Drive's settings can't be read, or take longer than 6 seconds, the folders are listed from it alone, still with Delete.
 - **Appearance** has your own title studio (`appearance/title`).
 
 Admin pages redirect a standard user to `/settings` on the server (`getSession()`, `session.isAdmin`), and admin APIs
@@ -874,7 +947,7 @@ check `session.isAdmin`; changes also need a CSRF token (`X-CSRF-Token`).
 **Old addresses keep working** (redirects in their old `page.tsx`, checked by `tests/settings-old-links.spec.ts`):
 `/settings/about` → `general`, `about/licenses` → `general/licenses`, `branding` → `general/title`, `containers` →
 `system`, `dns` → `network?tab=dns`, `remote-access` → `network?tab=remote` (Away from home; console access is in System → SSH), `apps-list` and `app-management` → `apps`, `accounts` → `/settings`, `market` →
-`/market`. On `/settings/apps/<id>`, choosing a tab replaces `?tab=` without adding a history entry.
+`/market`. `/settings/apps#shared-folders` leads to `/settings/drive#shared-folders` (in the page: a server never sees the fragment). On `/settings/apps/<id>`, choosing a tab replaces `?tab=` without adding a history entry.
 The first tab needs no parameter. A native app’s `app_settings_url` with `?tab=app-settings` opens its own
 settings, or Overview if it has none. The other tab values are `overview`, `access`, `connections`, `updates` and
 `advanced`. Old `manage` and `permissions` links open Access, `branding` opens Name and icon on Overview,
@@ -1110,7 +1183,11 @@ still written next to them until the Release cleanup. A backup shows the YouEye 
 
 **Schedule.** `POST /api/backup/media` with `action: schedule`: daily or weekly at a time (default 03:00), each app
 daily or weekly. The CP checks every minute whether a backup is due. `action: schedule, enabled: false` turns it
-off. A manual backup: `POST /api/backup/core` with the key, the drive and the app IDs.
+off. A manual backup: `POST /api/backup/core` with the key, the drive and the app IDs. The drive
+keeps the automatic backups of the last 7 days, 4 weeks and 6 months; Spine removes the older ones before it writes a new
+one, and never a manual one ([spine.md](spine.md), "Which automatic recovery points stay on the drive"). When it could
+not remove them, the backup still counts as done and the schedule's `lastError`, which Settings → Backup shows, says why until a later
+automatic backup succeeds.
 
 **The Shared folders choice** (Settings → Backup, under the apps; `POST /api/backup/media` with `action:
 shared-folders, enabled`) is `sharedFolders` in Spine's backup config (`youeye.yaml` `backup.shared_folders`). The

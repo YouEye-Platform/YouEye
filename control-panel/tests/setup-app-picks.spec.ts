@@ -118,8 +118,8 @@ test('GET answers the starter list with icon addresses, and no picks on a box wi
   assert.deepEqual(body.apps, []);
   assert.equal(body.confirmed, false);
   // An app with household folders carries what it will see of them; the others say nothing.
-  assert.deepEqual(body.groups[0], { id: 'photos', apps: [{ id: 'immich', name: 'IMMICH', icon: '/api/setup/app-picks/icon/immich', folders: PHOTOS }] });
-  assert.deepEqual(body.groups[1].apps[0], { id: 'jellyfin', name: 'JELLYFIN', icon: '/api/setup/app-picks/icon/jellyfin' });
+  assert.deepEqual(body.groups[0], { id: 'photos', apps: [{ id: 'immich', name: 'IMMICH', icon: '/api/setup/app-picks/icon/immich', iconDark: 'tile', folders: PHOTOS }] });
+  assert.deepEqual(body.groups[1].apps[0], { id: 'jellyfin', name: 'JELLYFIN', icon: '/api/setup/app-picks/icon/jellyfin', iconDark: 'tile' });
   const only = await (await r.picks.GET(r.request('GET', undefined, 'csrf-ok', '?list=0'))).json();
   assert.equal(only.groups, undefined);
 });

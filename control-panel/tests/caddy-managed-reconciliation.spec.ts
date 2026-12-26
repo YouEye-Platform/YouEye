@@ -251,7 +251,7 @@ test("AI agents' apex route follows the YouEye Name: added with youeye-api's add
   let routes = fixture.read().apps!.http!.servers!.srv0.routes!;
   const agents = routes.find((route) => route['@id'] === 'youeye-api-route')!;
   assert.deepEqual(agents.match, [{ host: ['example.test'], path: ['/.well-known/oauth-protected-resource',
-    '/.well-known/oauth-protected-resource/*', '/mcp', '/mcp/*'] }]);
+    '/.well-known/oauth-protected-resource/*', '/mcp', '/mcp/*', '/agents.md'] }]);
   assert.equal(agents.handle[0].upstreams?.[0].dial, '10.45.18.19:3005');
   assert.equal(JSON.stringify(agents).includes('load_balancing'), false, 'not the Control Panel\'s retry');
   const catchAll = routes.findIndex((route) => route['@id'] === 'owner-ordered-app');
@@ -371,6 +371,31 @@ test("once youeye-api and youeye-drive are made, /mcp and /dav are routed withou
   const deps = { ...noName.dependencies, ...coreDials, agentApi: async () => null, driveDav: async () => null };
   await reconcileManagedRoutes('example.test', deps);
   assert.equal(await ensureCoreContainerRoutes('example.test', deps), false);
+});
+
+test("a route an older version wrote gets today's paths: at the start, and at the health monitor's pass", async () => {
+  const { AGENT_API_PATHS, ensureCoreContainerRoutes } = await import('../src/lib/caddy/client');
+  const older = ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/*', '/mcp', '/mcp/*'];
+  const paths = (config: CaddyConfig) => config.apps!.http!.servers!.srv0.routes!
+    .find((route) => route['@id'] === 'youeye-api-route')?.match?.[0].path;
+  for (const way of ['start', 'pass'] as const) {
+    const fixture = routeFixture();
+    const dependencies = { ...fixture.dependencies, ...coreDials };
+    await reconcileManagedRoutes('example.test', dependencies);
+    // The same dial with the older version's path list.
+    const old = structuredClone(fixture.read());
+    old.apps!.http!.servers!.srv0.routes!.find((route) => route['@id'] === 'youeye-api-route')!.match![0].path = older;
+    await fixture.dependencies.write(old, fixture.read());
+    assert.deepEqual(paths(fixture.read()), older);
+    const run = async () => way === 'start' ? void await reconcileManagedRoutes('example.test', dependencies)
+      : ensureCoreContainerRoutes('example.test', dependencies);
+    assert.notEqual(await run(), false, way);
+    assert.deepEqual(paths(fixture.read()), AGENT_API_PATHS, way);
+    assert.ok(AGENT_API_PATHS.includes('/agents.md'));
+    const settled = fixture.writes.length;
+    await run();
+    assert.equal(fixture.writes.length, settled, `${way}: a second time writes nothing`);
+  }
 });
 
 test("the health monitor's pass puts the core containers' routes back once they are made", () => {

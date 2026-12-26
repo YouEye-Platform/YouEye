@@ -9,5 +9,6 @@ top=$(git -C "$here" rev-parse --show-toplevel)
 
 cd "$top/control-panel"
 export CONTROL_PANEL_ROOT=$PWD
-exec node --import tsx --test tests/pihole-first-gravity.spec.ts tests/pihole-update-check.spec.ts \
+exec node --import tsx --test tests/pihole-first-gravity.spec.ts tests/pihole-ask-again.spec.ts \
+  tests/pihole-update-check.spec.ts \
   tests/pihole-dnsmasq-lines.spec.ts tests/pihole-ready.spec.ts tests/pihole-timezone.spec.ts

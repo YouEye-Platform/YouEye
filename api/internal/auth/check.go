@@ -202,6 +202,8 @@ type Site struct {
 	Issuer string `json:"issuer"`
 	// Host is the box's domain.
 	Host string `json:"host"`
+	// Name is the box's own name, one line; empty when YouEye ID does not say.
+	Name string `json:"name"`
 }
 
 // Site asks YouEye ID for the box's addresses.

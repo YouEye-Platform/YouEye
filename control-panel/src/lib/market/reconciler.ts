@@ -29,6 +29,7 @@ import { AppLifecycleAdmissionError, withAppInventory, withAppLifecycle } from '
 import { pushConnectionsToUI, refreshConnectionGrants, startRewirePass, UIProjectionDriftError, type AddressRound } from '../bridges/manager';
 import { uiRegistrationExtras } from './ui-registration';
 import { forgetUIRegistrations, uiRegistrationsFor } from './ui-registrations-cache';
+import { requestAppIconsSync } from './app-icons-sync';
 import { getIdentityProviderConfig, removeForwardAuth, removeOAuthClient } from '@/lib/identity/provider';
 import { appContainerAddress, hasActiveAppNetwork, listAppNetworks, reconcileAppNetworks } from '@/lib/incus/app-network';
 import {
@@ -449,8 +450,9 @@ async function instanceRunning(name: string): Promise<boolean> {
 export async function cleanupAppByScan(
   appId: string,
   /** force: skip the data-ownership check (youeye app remove --force); resources are still matched by this app's id
-   * and recorded installation id, and volumes by their ownership tags. */
-  options: { keepData?: boolean; force?: boolean } = {},
+   * and recorded installation id, and volumes by their ownership tags. forRestore: what is cleaned up is a restore's
+   * install that was cut, so the access record stays for the same restore again. */
+  options: { keepData?: boolean; force?: boolean; forRestore?: boolean } = {},
   /** When the removal was asked (ms): the reconcile pass gives the time it read the mode; else now, before the
    * lock wait, so a keep asked after this request (even while it waits) stops its container and data steps. */
   requestedAt = Date.now(),
@@ -476,7 +478,7 @@ export async function cleanupAppByScan(
 
 async function cleanupAppByScanUnderLifecycle(
   appId: string,
-  options: { keepData?: boolean; force?: boolean },
+  options: { keepData?: boolean; force?: boolean; forRestore?: boolean },
   requestedAt: number,
 ): Promise<ReconcileResult> {
   if (!/^[a-z0-9-]+$/.test(appId)) {
@@ -512,6 +514,8 @@ async function cleanupAppByScanUnderLifecycle(
   const repaired: string[] = [];
   const unresolved: string[] = [];
   let recoveryMetadata = await readInstallMetadata(appId);
+  /** --force without an install record, and nothing in Incus carries the app's tags. */
+  let nothingLeft = false;
   if (!recoveryMetadata) {
     if (!options.force) {
       return { repaired: [], unresolved: [`ownership:${appId}:install metadata is required before cleanup`] };
@@ -524,6 +528,7 @@ async function cleanupAppByScanUnderLifecycle(
     const rebuilt = await leftoverRecoveryMap(appId);
     if ('refused' in rebuilt) return { repaired: [], unresolved: [rebuilt.refused] };
     recoveryMetadata = rebuilt.metadata;
+    nothingLeft = !recoveryMetadata.containers.length && !recoveryMetadata.storageVolumes?.length;
     console.warn(`[cleanup] Forced removal of ${appId} without an install record: ${recoveryMetadata.containers.length} `
       + `instance(s) and ${recoveryMetadata.storageVolumes?.length ?? 0} volume(s) carry its tags`);
   }
@@ -652,7 +657,9 @@ async function cleanupAppByScanUnderLifecycle(
     }
   }
 
-  if (interruptedInstall && (recoveryMetadata.ssoClientId || recoveryMetadata.ssoSlug)) {
+  // The sign-in client, forward-auth and the DNS records, as in a normal removal: one that failed at a step of its own
+  // is finished here, and leaves none of them. A map rebuilt without an install record names none.
+  if (recoveryMetadata.ssoClientId || recoveryMetadata.ssoSlug) {
     try {
       const clientId = recoveryMetadata.ssoClientId || recoveryMetadata.ssoSlug!;
       await removeOAuthClient(clientId);
@@ -664,30 +671,19 @@ async function cleanupAppByScanUnderLifecycle(
     }
   }
 
-  if (interruptedInstall && recoveryMetadata.forwardAuthEnabled) {
+  if (hostname && recoveryMetadata.forwardAuthEnabled) {
     try {
-      await removeForwardAuth({ hostname: `${recoveryMetadata.subdomain}.${recoveryMetadata.domain}` });
+      await removeForwardAuth({ hostname });
       repaired.push(`forward-auth:${appId}`);
     } catch (error) {
       unresolved.push(failed(`forward-auth:${appId}`, error));
     }
   }
 
-  if (interruptedInstall) {
+  if (hostname) {
     try {
-      const { getCNAMERecords, getDNSRecords, removeCNAMERecord, removeDNSRecord } = await import('../apps/pihole-api');
-      const hostname = `${recoveryMetadata.subdomain}.${recoveryMetadata.domain}`;
-      for (const record of await getCNAMERecords()) {
-        if (record.domain === hostname) await removeCNAMERecord(record.domain, record.target);
-      }
-      for (const record of await getDNSRecords()) {
-        if (record.domain === hostname) await removeDNSRecord(record.ip, record.domain);
-      }
-      const [remainingCNAMEs, remainingRecords] = await Promise.all([getCNAMERecords(), getDNSRecords()]);
-      if (remainingCNAMEs.some((record) => record.domain === hostname)
-        || remainingRecords.some((record) => record.domain === hostname)) {
-        throw new Error('app DNS records remain');
-      }
+      const { removeAppDNSRecords } = await import('../apps/app-dns');
+      await removeAppDNSRecords(hostname);
       repaired.push(`dns:${appId}`);
     } catch (error) {
       unresolved.push(failed(`dns:${appId}`, error));
@@ -790,6 +786,18 @@ async function cleanupAppByScanUnderLifecycle(
     unresolved.push(failed(`verify-ui-drawer:${appId}`, error));
   }
 
+  // Who may use the app: its record is closed once everything else is gone and before the network lease, which the pass
+  // that tries again follows.
+  if (unresolved.length === 0) {
+    try {
+      const closed = await closeAccessRecord({ ...recoveryMetadata,
+        removalForRestore: recoveryMetadata.removalForRestore || options.forRestore }, deletesData || nothingLeft);
+      if (closed) repaired.push(`access:${appId}:${closed}`);
+    } catch (error) {
+      unresolved.push(failed(`access:${appId}`, error));
+    }
+  }
+
   const { deleteAppNetwork, getAppNetworkLease, markAppNetworkCleanupPending, removalStage } = await import('@/lib/incus/app-network');
   if (unresolved.length === 0) {
     try {
@@ -870,6 +878,74 @@ async function cleanupAppByScanUnderLifecycle(
 }
 
 /**
+ * Close the access record (admission) of an app whose removal or failed install was cleaned up, so its next install is
+ * not refused: `retained` when its kept data can be taken back (retained.json, not one an adoption already used),
+ * `deleted` when its data is gone (`dataGone`). Anything else stays as it is: volumes kept without a record of them, an
+ * unfinished restore. So does a record of another installation, one that is set aside, and one closed already.
+ * Never what a restore from a backup removed or was installing (`removalForRestore`): the same restore needs the record
+ * again, and a new install closes it first (`closeAbandonedAccessRecord`).
+ * Returns the state it was given.
+ */
+async function closeAccessRecord(metadata: Pick<InstallMetadata, 'appId' | 'installationId' | 'removalForRestore'>,
+  dataGone: boolean): Promise<'retained' | 'deleted' | null> {
+  if (metadata.removalForRestore) return null;
+  const { appId, installationId } = metadata;
+  const { getAdmissionPolicy } = await import('@/lib/admission/store');
+  const policy = await getAdmissionPolicy(appId);
+  if (!policy || !['ready', 'pending'].includes(policy.state)) return null;
+  if (installationId && installationId !== policy.installationId) return null;
+  const kept = await readRetainedInstallMetadata(appId);
+  const state = kept && kept.retainedRoots?.state !== 'adopted' ? 'retained' : dataGone ? 'deleted' : null;
+  if (!state) return null;
+  const { retainAdmissionOnUninstall } = await import('@/lib/admission/lifecycle');
+  await retainAdmissionOnUninstall(appId, state === 'retained');
+  return state;
+}
+
+/**
+ * An install that failed and was rolled back (or failed before it made anything) leaves no access record: a new app's is
+ * closed as deleted, one that was taking kept data back goes back to retained. Never fails: the next install closes
+ * what is left (`closeAbandonedAccessRecord`).
+ */
+export async function closeFailedInstallRecord(appId: string, options: { adopting: boolean }): Promise<void> {
+  try {
+    const { getAdmissionPolicy } = await import('@/lib/admission/store');
+    // Never one that is set aside, nor one that is closed already (a refused install left it as it was).
+    if (!['ready', 'pending'].includes((await getAdmissionPolicy(appId))?.state ?? '')) return;
+    const { retainAdmissionOnUninstall } = await import('@/lib/admission/lifecycle');
+    await retainAdmissionOnUninstall(appId, options.adopting);
+  } catch (error) {
+    console.warn(`[cleanup] ${appId}: the access record of its failed install could not be closed: ${describeErrorChainForLog(error)}`);
+  }
+}
+
+/**
+ * Before a new install (never a restore, nor one that takes kept data back; under the app's lifecycle lock): an earlier
+ * installation's access record, left `pending` or `ready` by a removal or an install that ended half-way, is closed as
+ * deleted when nothing else of that installation is on the box, so the new install starts its own. Something left, or
+ * an Incus that cannot be read, refuses the install and changes nothing.
+ */
+export async function closeAbandonedAccessRecord(appId: string): Promise<void> {
+  const { appLeftoversMessage, getAdmissionPolicy } = await import('@/lib/admission/store');
+  const policy = await getAdmissionPolicy(appId);
+  if (!policy || !['ready', 'pending'].includes(policy.state)) return;
+  const kept = await readRetainedInstallMetadata(appId);
+  if (await readInstallMetadata(appId) || (kept && kept.retainedRoots?.state !== 'adopted')) return;
+  const { getAppNetworkLease } = await import('@/lib/incus/app-network');
+  const map = await leftoverRecoveryMap(appId);
+  if ('refused' in map) throw new Error(`An earlier installation's leftovers are unknown: ${map.refused}`);
+  const left = [...map.metadata.containers.map((container) => container.containerName),
+    ...(map.metadata.storageVolumes ?? []).map((volume) => volume.name)];
+  if (left.length || await getAppNetworkLease(appId)) {
+    console.warn(`[cleanup] ${appId}: an earlier installation left ${left.join(', ') || 'its network'}; nothing is installed over it`);
+    throw Object.assign(new Error(appLeftoversMessage(appId)), { name: 'AppLeftoversError' });
+  }
+  const { retainAdmissionOnUninstall } = await import('@/lib/admission/lifecycle');
+  await retainAdmissionOnUninstall(appId, false);
+  console.log(`[cleanup] ${appId}: closed the access record an earlier installation left`);
+}
+
+/**
  * Nothing of the app is left (a clean removal or cleanup): the issues that block its next install go
  * (`market.install.rollback.<app>`, the 423 of the install route, and `market.app-network.<app>`), and so does an
  * interrupted install's pending cleanup. Best effort: a failure is logged.
@@ -906,14 +982,15 @@ function interruptedCleanups(): InterruptedCleanups {
  */
 export function startInterruptedInstallCleanups(): Promise<void> {
   const state = interruptedCleanups();
-  state.running ??= (async () => {
+  if (state.running) return state.running;
+  const run = (async () => {
     try {
-      for (const { appId, containers } of interruptedInstallCleanups()) {
+      for (const { appId, containers, forRestore } of interruptedInstallCleanups()) {
         const backoff = state.backoff.get(appId);
         if (backoff && backoff.nextAt > Date.now()) continue;
         let outcome: 'clean' | 'kept' | 'unclean';
         try {
-          outcome = await cleanupInterruptedInstall(appId, containers);
+          outcome = await cleanupInterruptedInstall(appId, containers, undefined, forRestore);
         } catch (error) {
           console.error(`[reconcile] cleanup of the interrupted install of ${appId}: ${describeErrorChainForLog(error)}`);
           outcome = 'unclean';
@@ -924,11 +1001,12 @@ export function startInterruptedInstallCleanups(): Promise<void> {
       }
     } catch (error) {
       console.error(`[reconcile] interrupted install cleanups: ${describeErrorChainForLog(error)}`);
-    } finally {
-      state.running = undefined;
     }
   })();
-  return state.running;
+  state.running = run;
+  // Not in the run itself: one that finds nothing due ends before it is stored, and would be joined for ever.
+  void run.then(() => { if (state.running === run) state.running = undefined; });
+  return run;
 }
 
 /**
@@ -959,18 +1037,22 @@ export async function waitForInterruptedInstallCleanup(appId?: string, timeoutMs
  * One install a Control Panel restart cut: what still runs in Incus on its instances is waited out (bounded, then
  * cancelled), then everything of it is removed with the forced cleanup, which works from its install record or, when
  * the install died before writing one, from what carries the app's tags. A clean result clears the install's block.
- * An install that got as far as an installed app, or a restore's install that keeps data, is left to the usual
- * reconcile.
+ * An install that got as far as an installed app, or one that takes kept data back, is left to the usual reconcile.
  */
 export async function cleanupInterruptedInstall(
   appId: string,
   recorded: string[],
   /** The forced cleanup (a spec gives its own). */
   cleanup: typeof cleanupAppByScan = cleanupAppByScan,
+  /** A restore from a backup ran it. */
+  forRestore = false,
 ): Promise<'clean' | 'kept' | 'unclean'> {
   const meta = await readInstallMetadata(appId);
   const { isUnfinishedFreshInstall } = await import('@/lib/admission/lifecycle');
-  if (meta && !isUnfinishedFreshInstall(meta)) {
+  // A restore's unfinished install goes too: all it holds came from the backup. Its containers have no owner yet, so
+  // left alone the app could be neither removed nor restored again.
+  const unfinishedRestore = forRestore && meta?.lifecycleState === 'installing';
+  if (meta && !isUnfinishedFreshInstall(meta) && !unfinishedRestore) {
     finishInterruptedInstallCleanup(appId);
     console.log(`[reconcile] ${appId}: its interrupted install left an installed app (${meta.lifecycleState ?? 'active'}); nothing to clean up`);
     return 'kept';
@@ -1000,7 +1082,7 @@ export async function cleanupInterruptedInstall(
       return 'kept';
     }
   }
-  const cleaned = await cleanup(appId, { keepData: false, force: true });
+  const cleaned = await cleanup(appId, { keepData: false, force: true, ...(forRestore ? { forRestore } : {}) });
   if (cleaned.unresolved.length) {
     console.warn(`[reconcile] ${appId}: the cleanup of its interrupted install left: ${cleaned.unresolved.join('; ')}`);
     return 'unclean';
@@ -1335,6 +1417,7 @@ async function registerAppWithUI(meta: InstallMetadata): Promise<void> {
   if (!response.ok) {
     throw new Error(`YE-UI register failed with HTTP ${response.status}`);
   }
+  requestAppIconsSync({ registered: true });
 }
 
 async function deregisterAppFromUI(appId: string, keepData = false): Promise<void> {

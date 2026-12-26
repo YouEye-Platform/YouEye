@@ -101,6 +101,8 @@ export async function leasedAddress(containerName: string, network: string, hwad
 
 /** Leased addresses read for a container's start: key name, start, network and MAC address. */
 const keptLeases = new Map<string, { key: string; address: string; at: number }>();
+const leaseKey = (instance: InstanceRecord, nic: { network: string; hwaddr: string }) =>
+  `${instance.last_used_at ?? ''}\u0000${nic.network}\u0000${nic.hwaddr}`;
 /** A kept lease is read again after this long, whatever else changed: a lease that moved under a running container. */
 export const KEPT_LEASE_MS = 10 * 60_000;
 
@@ -128,7 +130,7 @@ export async function runningInstanceAddress(
   if (nic.address || !nic.hwaddr) {
     return { address: nic.address && isUsableIPv4(nic.address) ? nic.address : null, kept: false };
   }
-  const key = `${instance.last_used_at ?? ''}\u0000${nic.network}\u0000${nic.hwaddr}`;
+  const key = leaseKey(instance, nic);
   const kept = keptLeases.get(name);
   const now = Date.now();
   if (!options.fresh && kept?.key === key && now - kept.at >= 0 && now - kept.at < KEPT_LEASE_MS) {
@@ -146,9 +148,35 @@ export async function runningInstanceAddress(
   return { address, kept: false };
 }
 
+/** Stopped containers found without a lease: none comes before their next start (the same key as a kept lease's). */
+const withoutLease = new Map<string, string>();
+
+/**
+ * `hostSideNICAddress` for a container whose instance record is at hand, running or stopped, so no instance read. The
+ * lease is kept as `runningInstanceAddress` keeps it; a stopped container's (or that it has none) until it is started
+ * again, since nothing gives it another one before that.
+ */
+export async function listedNICAddress(instance: InstanceRecord & { name: string }): Promise<HostSideNIC | null> {
+  const nic = nicOfInstance(instance);
+  if (!nic) return null;
+  if (nic.address || !nic.hwaddr) return { network: nic.network, address: nic.address };
+  if (instance.status === 'Running') {
+    withoutLease.delete(instance.name);
+    return { network: nic.network, address: (await runningInstanceAddress(instance)).address };
+  }
+  const key = leaseKey(instance, nic);
+  const kept = keptLeases.get(instance.name);
+  if (kept?.key === key) return { network: nic.network, address: kept.address };
+  if (withoutLease.get(instance.name) === key) return { network: nic.network, address: null };
+  const address = await leasedAddress(instance.name, nic.network, nic.hwaddr);
+  if (address && isUsableIPv4(address)) keptLeases.set(instance.name, { key, address, at: Date.now() });
+  else withoutLease.set(instance.name, key);
+  return { network: nic.network, address };
+}
+
 /** Kept leases of containers no longer in `names` go (a removed app's). */
 export function forgetLeasesExcept(names: ReadonlySet<string>): void {
-  for (const name of keptLeases.keys()) if (!names.has(name)) keptLeases.delete(name);
+  for (const kept of [keptLeases, withoutLease]) for (const name of kept.keys()) if (!names.has(name)) kept.delete(name);
 }
 
 /**

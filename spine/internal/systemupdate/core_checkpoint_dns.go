@@ -48,7 +48,7 @@ func (p NativeCoreCheckpoint) prepareDNSBinding(ctx context.Context, j CoreJourn
 		return actual, fmt.Errorf("assigned DNS host address unavailable")
 	}
 	check := func(a coreCompletionContainer) error {
-		if corepart.IdentityOf(a.Config) != c.UUID || a.Config["user.youeye.core-request"] != j.RequestID || a.Config["boot.autostart"] != "false" {
+		if corepart.IdentityOf(a.Config) != c.UUID || !coreWriterHeld(j, c, a.Config) {
 			return fmt.Errorf("DNS repair ownership changed")
 		}
 		for i, protocol := range []string{"tcp", "udp"} {

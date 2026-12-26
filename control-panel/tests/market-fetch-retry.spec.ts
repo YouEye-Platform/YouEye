@@ -12,8 +12,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { MARKET_POINTER_FILE } from '../src/lib/market/market-format';
 import {
-  MARKET_RETRY_DELAYS_MS, MarketFetchError, openMarketSession, transientConnectionError, type MarketGet,
+  MARKET_RETRY_DELAYS_MS, MarketFetchError, openMarketSession, type MarketGet,
 } from '../src/lib/market/market-fetch';
+import { transientConnectionError } from '../src/lib/releases/transient-error';
 import { MarketRefreshError, refreshMarket, resetMarketStoreMemory } from '../src/lib/market/market-store';
 import { customMarketSource } from '../src/lib/market/source';
 import { UrlAppError, pinnedHttpsRequest } from '../src/lib/market/url-app';

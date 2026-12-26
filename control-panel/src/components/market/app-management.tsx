@@ -23,6 +23,7 @@ import { Switch } from '@/components/ui/switch';
 import { useAutoUpdateOverview, useAutoUpdateStandingText } from '@/components/market/auto-update-standing';
 import { AppSection, groupClass, rowClass } from '@/components/settings-shell/app-section';
 import { notYet, UNREAD, useLostAnswer, useReads, useWhileWaiting } from '@/components/settings-shell/section-reads';
+import { answerLost, removalOutcome } from '@/components/market/removal-outcome';
 import { UninstallDialog } from '@/components/market/uninstall-dialog';
 import { UpdateBlockedNote, installBlockedLabel } from '@/components/market/update-blocked';
 import { authenticatedFetch } from '@/lib/api-client';
@@ -613,6 +614,9 @@ export function AppUninstall({ appId, appName, recovery, onRemoved, onRunning, o
   // Set when the app is uninstalled but a connected app may still list it: shown before leaving the page.
   const [missingData, setMissingData] = useState<MissingAppData>();
   const [connectionsLeft, setConnectionsLeft] = useState<ConnectionLeft[] | null>(null);
+  // The page was left: a removal whose answer got lost is looked after no longer.
+  const left = useRef(false);
+  useEffect(() => { left.current = false; return () => { left.current = true; }; }, []);
 
   // Shown at once, without waiting for the market listing. The dialog needs the id, the name and whether the app
   // signs in with YouEye ID; until the listing is there (or when its market is gone or no longer has it) the
@@ -629,18 +633,34 @@ export function AppUninstall({ appId, appName, recovery, onRemoved, onRunning, o
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ appId: id, keepData }),
-      });
+      }).catch(() => null);
+      if (!res || answerLost(res)) {
+        // No answer is no failure: the removal goes on without this page.
+        const outcome = await removalOutcome(id, { stopped: () => left.current });
+        if (left.current) return;
+        if (outcome === 'unknown') throw new Error(t('uninstall.finishRemoval'));
+        if (onRemoved) onRemoved();
+        else router.push('/settings/apps');
+        return;
+      }
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
+        // Said to a repeat of this same removal (removal-outcome.ts)?
+        if (['operation_in_progress', 'broken_install'].includes(data.code)
+          && await removalOutcome(id, { refused: true, stopped: () => left.current }) === 'removed') {
+          if (onRemoved) onRemoved();
+          else router.push('/settings/apps');
+          return;
+        }
         // The route says why in `errors` (busy, cleanup not finished, …).
         const reasons = Array.isArray(data.errors) ? data.errors.filter((e: unknown) => typeof e === 'string' && e) : [];
         throw new Error(reasons.join('; ') || data.error || `HTTP ${res.status}`);
       }
       const outcome = await res.json().catch(() => null);
-      const left = connectionsLeftFrom(outcome);
-      if (left.length > 0 || outcome?.missingData) {
+      const stillListed = connectionsLeftFrom(outcome);
+      if (stillListed.length > 0 || outcome?.missingData) {
         setMissingData(outcome?.missingData);
-        setConnectionsLeft(left);
+        setConnectionsLeft(stillListed);
         setPending(false);
         onLeft?.();
         return;

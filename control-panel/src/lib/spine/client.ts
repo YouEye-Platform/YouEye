@@ -152,7 +152,8 @@ export type SpineIpv4Request = { mode: 'dhcp' } | { mode: 'static'; address: str
  */
 export type WiFiNetwork = { ssid: string; security: string; signal: number };
 export type WiFiJoin = { ssid: string; security: string; password: string };
-export type WiFiScan = { state: "ready" | "blocked" | "scan-failed" | "no-networks" | "no-radio"; networks?: WiFiNetwork[] };
+/** `busy`: nothing was looked for, as another scan or a network change has the radio. */
+export type WiFiScan = { state: "ready" | "busy" | "blocked" | "scan-failed" | "no-networks" | "no-radio"; networks?: WiFiNetwork[] };
 
 export interface SpineNetworkChange {
   wifi?: boolean;
@@ -219,6 +220,13 @@ export interface SpineUsbDevice {
 export interface SpineLeftoverInstancePath {
   /** `absent`: nothing was at the path. `removed`: what was there is gone (after `unmounted` unmounts). */
   state: 'absent' | 'removed';
+  path?: string;
+  unmounted?: number;
+}
+
+/** What `POST /api/appliance/incus/stopped-instance-root` did: `clean`, or `released` after `unmounted` unmounts. */
+export interface SpineStoppedInstanceRoot {
+  state: 'clean' | 'released';
   path?: string;
   unmounted?: number;
 }
@@ -519,7 +527,10 @@ export interface CoreUpdateStatus {
     /** Why the step failed, as one short line from Spine. Present only for a `failed` step, or for a `started` step
      * whose outcome is uncertain (phase `needs-recovery`) when its action recorded an error, and for a finished
      * `move-postgres` (what became of the system database: "moved …" or "kept PostgreSQL n: why"). */
-    evidence?: string }[]; error?: string;
+    evidence?: string;
+    /** With `code` `app_unsettled`: the id of the app whose last start or stop had not finished, so nothing was
+     * installed. `app_name` is added by the Control Panel's own status route. */
+    app?: string; app_name?: string }[]; error?: string;
     /** Once recovery owns the request, `steps` is the recovery graph; this is the apply step that stopped the update
      * (`failed`, or `started` with an uncertain outcome) and its reason, if Spine has one. `code` is
      * `no_host_address` (with `minutes`, a whole number as text) when the box had no network address after the
@@ -946,6 +957,15 @@ export class SpineClient {
    */
   async clearLeftoverInstancePath(pool: string, name: string): Promise<SpineLeftoverInstancePath> {
     return this.request('/api/appliance/incus/leftover-instance-path', 'POST', { pool, name }, 60_000);
+  }
+
+  /**
+   * Unmount the root of a stopped container that Incus left mounted in a storage pool, so its rebuild can replace it.
+   * Refused (409) unless Incus says the container is stopped, for a mount that is not that pool's own and for one
+   * still in use. A Spine before this call answers 404.
+   */
+  async releaseStoppedInstanceRoot(pool: string, name: string): Promise<SpineStoppedInstanceRoot> {
+    return this.request('/api/appliance/incus/stopped-instance-root', 'POST', { pool, name }, 60_000);
   }
 
   /**
@@ -1464,7 +1484,7 @@ export class SpineClient {
     size_bytes: number;
     reason: 'manual' | 'scheduled' | 'pre-restore';
     source: BackupSourceIdentity;
-  }): Promise<{ status: string; backup_id: string }> {
+  }): Promise<{ status: string; backup_id: string; retention_error?: string }> {
     return this.request('/api/backup/repository/store', 'POST', params, BACKUP_STEP_TIMEOUT_MS);
   }
 

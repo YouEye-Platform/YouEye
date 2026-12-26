@@ -13,7 +13,7 @@
 
 import { readInstalledAppManifest } from '../market/frozen-manifest';
 import { addPersonKey, personHasKeys, personKeyAuthOf } from '../vault/keys';
-import { activateBridge, type WiringOutcome } from './manager';
+import { activateBridge, deferWhileStopped, type WiringOutcome } from './manager';
 import { getBridge, loadBridges, updateBridgeIf, type Bridge } from './store';
 
 /** What a connection whose file needed its person's key, and had none that works, shows. */
@@ -129,6 +129,8 @@ export async function addConnectionKey(
  * or added for a connection), or all their keys went with them (`appId` null: a person removed for good): each of
  * their active connections to it that waited for the key, or whose file sends it (`connectionCarriesPersonKey`), runs
  * its file again, one after the other, as Try again does: with the new key, or, without one, to say the key is needed.
+ * One with a stopped app is only marked, and its file runs once when that app starts, with the key as it is then
+ * (`deferWhileStopped`): the app whose key changed stays free for the person's next change.
  * Best effort: failures are logged and recorded on the connection as any run is. Returns the connections it ran.
  */
 export async function rewireAfterKey(
@@ -138,9 +140,12 @@ export async function rewireAfterKey(
     /** A connection that has run already (the one a key was just added for). */
     except?: string;
     carriesKey?: (fromAppId: string, toAppId: string) => Promise<boolean>;
+    /** The stopped app a connection now waits for, if one is (`deferWhileStopped`). */
+    defer?: (bridgeId: string) => Promise<string | undefined>;
   } = {},
 ): Promise<string[]> {
   const activate = options.activate ?? activateAsUserOperation;
+  const defer = options.defer ?? deferWhileStopped;
   const carriesKey = options.carriesKey ?? (async (from: string, to: string) => {
     const { connectionCarriesPersonKey } = await import('../market/wire-runner');
     return connectionCarriesPersonKey(from, to);
@@ -154,6 +159,7 @@ export async function rewireAfterKey(
   const ran: string[] = [];
   for (const bridge of affected) {
     try {
+      if (await defer(bridge.id).catch(() => undefined)) continue;
       await activate(bridge.id);
       ran.push(bridge.id);
     } catch (error) {

@@ -14,9 +14,11 @@ import { findUserById, hasCompletedOnboarding } from "@/lib/db/queries/users";
 import { getUserAssets } from "@/lib/db/queries/user-assets";
 import { WALLPAPER_ASSET_TYPE, newestWallpaper } from "@/lib/wallpaper-upload";
 import { Walkthrough } from "@/components/walkthrough/walkthrough";
+import { HomeTitleProvider } from "@/components/widgets/home-title";
 import { WidgetGrid } from "@/components/dashboard/widget-grid";
 import { Navbar } from "@/components/layout/navbar";
-import { FontPreloadLink } from "@/components/layout/font-preload";
+import { TitleFontPreload } from "@youeye/branding/title-fonts";
+import { drawnDashboardTitle } from "@/lib/drawn-title";
 import { redirect } from "next/navigation";
 import { resolveTitle } from "@youeye/branding/appearance";
 
@@ -41,36 +43,41 @@ export default async function HomePage() {
   // Use firstName for greeting widget, fall back to display name or username
   const greetingName = user?.firstName || session.name || session.username;
 
-  // Preload the font being used for the site name
   const title = resolveTitle(branding, wordartOverride);
-  const activeStyle = title.style;
-  const fontFamily = activeStyle?.fontFamily ?? "Inter";
+  const drawn = await drawnDashboardTitle(title);
+  const logoUrl = branding.site_name_style?.showHeaderLogo === true ? branding.logo_url : null;
 
   return (
     // On a phone the home is one screen that never scrolls (100vh is taller than what Safari shows).
     <div className="relative min-h-screen max-[640px]:h-dvh max-[640px]:min-h-0 max-[640px]:overflow-hidden">
-      <FontPreloadLink fontFamily={fontFamily} />
+      <TitleFontPreload style={title.style} />
       <Navbar
         username={session.name || session.username}
         email={session.email}
         isAdmin={session.isAdmin}
         siteName={title.name}
         siteNameStyle={title.style}
-        logoUrl={branding.logo_url}
-        showLogo={branding.site_name_style?.showHeaderLogo === true}
+        siteNameDrawn={drawn}
+        logoUrl={logoUrl}
+        showLogo
         hideOnPhone
       />
       <main className="ye-phone-home relative h-[calc(100vh-3.5rem)] overflow-hidden max-[640px]:h-dvh">
-        <WidgetGrid
-          widgets={widgets}
-          username={greetingName}
-          initialBackground={background}
-          initialPhoneHome={phoneHome}
-          isAdmin={session.isAdmin}
-          initialWallpaperPhoto={newestWallpaper(wallpaperPhotos.map((a) => ({ id: a.id, storagePath: a.storagePath, createdAt: a.createdAt ?? null })))?.storagePath ?? null}
-        />
+        <HomeTitleProvider
+          title={{ site_name: title.name, site_name_style: title.style, site_name_drawn: drawn, logo_url: logoUrl }}
+        >
+          <WidgetGrid
+            widgets={widgets}
+            username={greetingName}
+            initialBackground={background}
+            initialPhoneHome={phoneHome}
+            isAdmin={session.isAdmin}
+            initialWallpaperPhoto={newestWallpaper(wallpaperPhotos.map((a) => ({ id: a.id, storagePath: a.storagePath, createdAt: a.createdAt ?? null })))?.storagePath ?? null}
+          />
+        </HomeTitleProvider>
       </main>
-      <Walkthrough name={greetingName} isAdmin={session.isAdmin} unseen={user?.walkthroughSeenAt === null} />
+      <Walkthrough name={greetingName} isAdmin={session.isAdmin} unseen={user?.walkthroughSeenAt === null}
+        unfinished={user?.walkthroughDoneAt === null} />
     </div>
   );
 }

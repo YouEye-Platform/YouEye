@@ -10,13 +10,15 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { NextIntlClientProvider } from "next-intl";
 import { readFileSync } from "node:fs";
 import {
-  HostNetworkCard, NetworkChangeForm, NetworkChangeProgress, draftFrom, type HostNetworkView,
+  HostNetworkCard, NetworkChangeForm, NetworkChangeProgress, WiFiForm, draftFrom, type HostNetworkView,
 } from "../src/components/settings-shell/host-network-card";
 import { NetworkKeepNotice } from "../src/components/settings-shell/network-keep-line";
 import { ScreenOffCard } from "../src/components/settings-shell/screen-off-card";
 import { checkIpv4Draft, subnetPrefix, toSpineIpv4, type Ipv4Draft } from "../src/lib/host-network/ipv4-setting";
 import { keepSecondsLeft, minutesSeconds } from "../src/lib/host-network/change";
-import type { SpineNetworkChange } from "../src/lib/spine/client";
+import { EMPTY_PICKER, mergeNetworks, pickerText, signalStrength, wifiPicker, type WiFiPicker, type WiFiPickerEvent, type WiFiRow } from "../src/lib/host-network/wifi-list";
+import { BUSY_MS, HELD_MS, LOOK_FOR_MS, SCAN_AGAIN_MS, lookForWiFi } from "../src/lib/host-network/wifi-look";
+import type { SpineNetworkChange, WiFiNetwork, WiFiScan } from "../src/lib/spine/client";
 
 const catalogue = (locale: string) => JSON.parse(readFileSync(new URL(`../messages/${locale}.json`, import.meta.url), "utf8"));
 const english = catalogue("en");
@@ -309,4 +311,162 @@ test("scan and join reject non-admin and invalid CSRF requests and never echo th
   assert.equal(response.status, 202);
   assert.doesNotMatch(await response.text(), /fixture-only|password/);
   assert.equal(calls, 2);
+});
+
+const air = (...ssids: string[]): WiFiScan => ({ state: "ready", networks: ssids.map((ssid) => ({ ssid, security: "WPA2", signal: -50 })) });
+const names = (picker: WiFiPicker) => picker.rows.map((row) => row.ssid);
+const after = (...events: WiFiPickerEvent[]) => events.reduce(wifiPicker, EMPTY_PICKER);
+
+test("the Wi-Fi list follows the rule of the installers", () => {
+  type Case = { name: string; steps: { scan: WiFiScan; chosen?: WiFiNetwork; shown: string[] }[] };
+  const cases: Case[] = JSON.parse(readFileSync(new URL("../../appliance/ordering/wifi/testdata/merge.json", import.meta.url), "utf8"));
+  assert.ok(cases.length >= 8);
+  for (const { name, steps } of cases) {
+    let rows: WiFiRow[] = [];
+    for (const [index, step] of steps.entries()) {
+      rows = mergeNetworks(rows, step.scan, step.chosen);
+      assert.deepEqual(rows.map((row) => `${row.ssid}/${row.security}/${row.signal}`), step.shown, `${name}, scan ${index + 1}`);
+    }
+  }
+  const many = mergeNetworks([], air(...Array.from({ length: 80 }, (_, index) => `N${index}`)));
+  assert.equal(many.length, 64);
+  const list = readFileSync(new URL("../../appliance/ordering/wifi/list.go", import.meta.url), "utf8");
+  assert.match(list, new RegExp(`ScanAgain = ${SCAN_AGAIN_MS / 1000} \\* time\\.Second`));
+});
+
+test("the choice stays on its network when the list changes", () => {
+  const chosen = { ssid: "Garden", security: "WPA2", signal: -50 };
+  let picker = after({ scan: air("Attic", "Garden") }, { choose: chosen });
+  for (let scan = 0; scan < 5; scan++) picker = wifiPicker(picker, { scan: air("New", "Attic") });
+  assert.deepEqual(names(picker), ["Attic", "Garden", "New"]);
+  assert.equal(picker.chosen, chosen);
+  assert.equal(wifiPicker(picker, { scan: { state: "busy" } }), picker);
+  assert.equal(after({ choose: "hidden" }, { scan: air("Attic") }).chosen, "hidden");
+});
+
+test("the sheet says what it is doing only while no network is shown", () => {
+  assert.equal(pickerText(EMPTY_PICKER), "looking");
+  assert.equal(pickerText(after({ scan: { state: "busy" } })), "looking");
+  assert.equal(pickerText(after({ scan: { state: "no-networks" } })), "noneYet");
+  assert.equal(pickerText(after({ scan: { state: "no-networks" } }, { looking: false })), "none");
+  assert.equal(pickerText(after({ scan: { state: "scan-failed" } })), "failed");
+  assert.equal(pickerText(after({ scan: { state: "blocked" } })), "blocked");
+  assert.equal(pickerText(after({ scan: { state: "no-radio" } })), "noRadio");
+  assert.equal(pickerText(after({ scan: air("Attic") }, { scan: { state: "scan-failed" } })), null);
+  assert.equal(pickerText(after({ scan: { state: "scan-failed" } }, { looking: false })), "stopped");
+  assert.equal(pickerText(after({ scan: { state: "busy" } }, { looking: false })), "stopped", "nothing was ever looked for");
+  assert.equal(pickerText(after({ scan: air("Attic") }, { scan: { state: "blocked" } })), "blocked", "the old networks are of no use");
+  assert.deepEqual([-40, -60, -61, -72, -73].map(signalStrength), ["strong", "strong", "good", "good", "weak"]);
+  for (const locale of ["en", "ru", "es", "de", "fr"]) {
+    const words = catalogue(locale).hostNetwork;
+    assert.deepEqual(Object.keys(words.look), Object.keys(english.hostNetwork.look));
+    for (const gone of ["scan", "scanning", "scanState", "strength"]) assert.equal(words[gone], undefined);
+    const html = render(createElement(WiFiForm, { busy: false, error: "", onApply: () => {}, onCancel: () => {} }), locale);
+    assert.ok(text(html).includes(words.look.looking));
+    assert.equal((html.match(/<button/g) ?? []).length, 2, "Cancel and Join only");
+    assert.equal((html.match(/type="radio"/g) ?? []).length, 1, "a hidden network can be chosen at once");
+    assert.doesNotMatch(html, /type="password"/);
+  }
+});
+
+/** lookForWiFi over a clock of its own. */
+function look(answer: () => WiFiScan | Promise<WiFiScan> = () => air("Attic")) {
+  const seen = { scans: 0, held: false, looking: true, found: [] as WiFiScan[] };
+  let time = 0;
+  let next = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  const settle = () => new Promise((done) => setImmediate(done));
+  const loop = lookForWiFi({
+    scan: async () => { seen.scans++; return answer(); },
+    held: () => seen.held,
+    onScan: (scan) => seen.found.push(scan),
+    onLooking: (looking) => { seen.looking = looking; },
+    now: () => time,
+    setTimer: (run, ms) => { timers.set(++next, { at: time + ms, run }); return next; },
+    clearTimer: (timer) => { timers.delete(timer as number); },
+  });
+  const pass = async (ms: number) => {
+    await settle();
+    const end = time + ms;
+    for (;;) {
+      const due = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      time = due[1].at;
+      due[1].run();
+      await settle();
+    }
+    time = end;
+  };
+  return { seen, loop, pass, timers };
+}
+
+test("networks are looked for on opening and again by themselves", async () => {
+  const { seen, loop, pass, timers } = look();
+  await pass(0);
+  assert.equal(seen.scans, 1);
+  await pass(SCAN_AGAIN_MS - 1);
+  assert.equal(seen.scans, 1);
+  await pass(1);
+  assert.equal(seen.scans, 2);
+  loop.stop();
+  assert.equal(timers.size, 0);
+  loop.wake();
+  await pass(LOOK_FOR_MS);
+  assert.equal(seen.scans, 2);
+});
+
+test("an answer after the sheet closed is dropped", async () => {
+  const late = Promise.withResolvers<WiFiScan>();
+  const { seen, loop, pass, timers } = look(() => late.promise);
+  await pass(0);
+  loop.stop();
+  late.resolve(air("Attic"));
+  await pass(SCAN_AGAIN_MS);
+  assert.deepEqual([seen.scans, seen.found.length, timers.size], [1, 0, 0]);
+});
+
+test("no scan while a password is typed or the tab is hidden, and it goes on afterwards", async () => {
+  const { seen, pass } = look();
+  await pass(0);
+  seen.held = true;
+  await pass(SCAN_AGAIN_MS * 10);
+  assert.equal(seen.scans, 1);
+  seen.held = false;
+  await pass(HELD_MS);
+  assert.equal(seen.scans, 2);
+});
+
+test("while the box has no scan to spare it asks again soon", async () => {
+  let busy = true;
+  const { seen, pass } = look(() => (busy ? { state: "busy" } : air("Attic")));
+  await pass(BUSY_MS);
+  assert.equal(seen.scans, 2);
+  busy = false;
+  await pass(BUSY_MS + SCAN_AGAIN_MS - 1);
+  assert.equal(seen.scans, 3);
+});
+
+test("it stops after five minutes and a click starts it again", async () => {
+  const { seen, loop, pass, timers } = look();
+  loop.wake();
+  await pass(LOOK_FOR_MS);
+  const scans = LOOK_FOR_MS / SCAN_AGAIN_MS;
+  assert.deepEqual([seen.scans, seen.looking, timers.size], [scans, false, 0]);
+  await pass(LOOK_FOR_MS);
+  assert.equal(seen.scans, scans);
+  loop.wake();
+  loop.wake();
+  await pass(0);
+  assert.deepEqual([seen.scans, seen.looking], [scans + 1, true]);
+  await pass(SCAN_AGAIN_MS);
+  assert.equal(seen.scans, scans + 2);
+});
+
+test("the sheet looks only while it is open, and nothing is looked for while a change is sent", () => {
+  const source = readFileSync(new URL("../src/components/settings-shell/host-network-card.tsx", import.meta.url), "utf8");
+  const form = source.slice(source.indexOf("export function WiFiForm"));
+  assert.match(form, /if \(busy\) return;\s+const look = lookForWiFi\(/);
+  assert.match(form, /held: \(\) => document\.hidden \|\| isTyping\(name\.current\) \|\| isTyping\(password\.current\)/);
+  assert.match(form, /return \(\) => \{\s+stop\(\);/);
 });

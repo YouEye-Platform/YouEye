@@ -68,3 +68,39 @@ func TestIncusLeftoverPathAPI(t *testing.T) {
 		t.Fatalf("unsealed status=%d body=%s asked=%v", response.Code, response.Body.String(), asked)
 	}
 }
+
+func TestIncusStoppedRootAPI(t *testing.T) {
+	server := NewServer("test", config.Default())
+	server.runtimeDetect = func() (appliance.RuntimeStatus, *appliance.Manifest, error) {
+		return appliance.RuntimeStatus{Kind: appliance.RuntimeApplianceImage, ManifestValid: true}, &appliance.Manifest{}, nil
+	}
+	server.leftoverClearer = func(context.Context, string, string) (incus.LeftoverResult, error) {
+		t.Fatal("the leftover path was cleared: that removes the instance's directory")
+		return incus.LeftoverResult{}, nil
+	}
+	server.stoppedRootReleaser = func(_ context.Context, pool, name string) (incus.LeftoverResult, error) {
+		if name == "app-on" {
+			return incus.LeftoverResult{}, &incus.LeftoverRefusal{Status: http.StatusConflict, Path: "/p/app-on", Message: "Incus does not say that the container app-on is stopped (Running)"}
+		}
+		return incus.LeftoverResult{State: "released", Path: "/" + pool + "/" + name, Unmounted: 1}, nil
+	}
+	post := func(body string) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		server.mux.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/appliance/incus/stopped-instance-root", strings.NewReader(body)))
+		return response
+	}
+	response := post(`{"pool":"default","name":"app-memos"}`)
+	var result incus.LeftoverResult
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil || result.State != "released" || result.Path != "/default/app-memos" {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if response = post(`{"pool":"default","name":"app-on"}`); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"leftover_refused"`) {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	server.runtimeDetect = func() (appliance.RuntimeStatus, *appliance.Manifest, error) {
+		return appliance.RuntimeStatus{Kind: appliance.RuntimeMutableHost}, nil, nil
+	}
+	if response = post(`{"pool":"default","name":"app-memos"}`); response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"appliance_required"`) {
+		t.Fatalf("unsealed status=%d body=%s", response.Code, response.Body.String())
+	}
+}

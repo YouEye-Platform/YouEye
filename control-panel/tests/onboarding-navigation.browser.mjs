@@ -49,6 +49,8 @@ test("rapid navigation cannot save a newly exposed avatar, including reduced mot
     if (req.method !== "GET") { mutations.push(req.url); json({ success: true }); return; }
     if (req.url === "/app.js") { res.setHeader("Content-Type", "text/javascript"); res.end(compiled.outputFiles[0].text); return; }
     if (req.url === "/api/ui/branding") { json({ site_name: "Fixture" }); return; }
+    if (req.url === "/api/user/profile") { json({ username: "fixture" }); return; }
+    if (req.url === "/api/ui-settings/profile") { json({ image: "/profile-avatar-art/mine" }); return; }
     if (req.url === "/api/ui-settings/onboarding") { json({ completed: false, has_pin: false, timeline: { configured: false, enabled: false, revision: null } }); return; }
     if (req.url.startsWith("/profile-avatar-art/")) { res.writeHead(204); res.end(); return; }
     res.setHeader("Content-Type", "text/html");
@@ -56,7 +58,7 @@ test("rapid navigation cannot save a newly exposed avatar, including reduced mot
     // old Continue target. The test must exercise trusted pointer events.
     res.end(`<!doctype html><html><head><style>${onboardingCss}
       .onboarding-step[data-step="welcome"] .first-run-actions > button,
-      [aria-label="Profile icon presets"] [role="tabpanel"] button:first-child
+      [role="radiogroup"] button:nth-child(2)
       {position:fixed;left:20px;top:300px;width:120px;height:44px}
       </style></head><body><div id="root"></div><script src="/app.js"></script></body></html>`);
   });
@@ -72,15 +74,17 @@ test("rapid navigation cannot save a newly exposed avatar, including reduced mot
       await page.getByRole("heading", { name: "Welcome, fixture", exact: true }).waitFor();
       const box = await page.getByRole("button", { name: "Continue", exact: true }).boundingBox();
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { clickCount: 3, delay: 15 });
-      await page.getByRole("heading", { name: "Your profile icon", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Pick your picture", exact: true }).waitFor();
       await page.waitForFunction(() => document.querySelector(".onboarding-step").getAttribute("aria-busy") === "false");
       assert.deepEqual(mutations, []);
       assert.equal(await page.locator("h1").evaluate(el => el === document.activeElement), true);
       // Once the guard settles, an intentional choice works normally.
-      await page.getByRole("button", { name: /Use .+ avatar/ }).first().click();
-      await page.waitForFunction(() => document.querySelector(".onboarding-step").getAttribute("aria-busy") === "false");
-      assert.deepEqual(mutations.splice(0), ["/api/user/avatar"]);
+      assert.equal(await page.getByRole("radio").first().getAttribute("aria-checked"), "true", "the clicks picked no other picture");
+      await page.getByRole("radio").nth(1).click();
+      assert.deepEqual(mutations, []);
       await page.getByRole("button", { name: "Continue", exact: true }).click();
+      await page.getByLabel("Timeline PIN", { exact: true }).waitFor();
+      assert.deepEqual(mutations.splice(0), ["/api/user/avatar"]);
       assert.equal(await page.locator(".onboarding-step").evaluate(el => getComputedStyle(el).animationName),
         reducedMotion === "reduce" ? "none" : "onboarding-enter");
       await page.getByLabel("Timeline PIN", { exact: true }).fill(" unsaved draft 🔐 ");

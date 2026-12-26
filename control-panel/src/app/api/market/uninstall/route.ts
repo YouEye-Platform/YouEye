@@ -18,7 +18,7 @@ import { uninstallApp } from '@/lib/market/uninstaller';
 import { emitEvent } from '@/lib/events/emitter';
 import { requireAdmin } from '@/lib/auth/rbac';
 import { verifyCSRFToken } from '@/lib/auth/session';
-import { logOperationFailure } from '@/lib/market/install-tracker';
+import { isRestoreInstallCleanupPending, logOperationFailure } from '@/lib/market/install-tracker';
 import { withUserOperationLockWait } from '@/lib/market/update-admission';
 import { isLifecycleBusy, removalBusyMessage } from '@/lib/http/lifecycle-busy';
 import { keepRecordedOf } from '@/lib/incus/app-network';
@@ -79,7 +79,9 @@ export async function POST(request: NextRequest) {
       // ownership checks and the retained-data path.
       // Whether --force applies is decided inside cleanupAppByScan, under the app's lifecycle lock.
       const { cleanupAppByScan } = await import('@/lib/market/reconciler');
-      const cleaned = await withUserOperationLockWait(() => cleanupAppByScan(appId, { keepData, force: true }));
+      // The command a cut install's refusal names (install-tracker.ts): a restore's install stays restorable after it.
+      const forRestore = isRestoreInstallCleanupPending(appId);
+      const cleaned = await withUserOperationLockWait(() => cleanupAppByScan(appId, { keepData, force: true, forRestore }));
       if (cleaned.unresolved.length) logOperationFailure(`Forced removal of ${appId}`, new Error(cleaned.unresolved.join('; ')));
       // A keep request that came in while it ran stopped it before the data: the reply says so.
       const kept = cleaned.unresolved.some((line) => line.startsWith(`data:${appId}:kept,`));

@@ -29,6 +29,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { AppIcon } from "@youeye/branding/app-icon";
 import { TimelineEmbed, type AppMetaEntry } from "./timeline-embed";
 import { TimelineInfoCard } from "./timeline-info-card";
 import { resolveLucideIcon } from "@/lib/timeline/icon-map";
@@ -78,8 +79,8 @@ const ENTRY_TYPE_ICONS: Record<string, typeof Film> = {
 };
 
 /**
- * Resolve the icon for a timeline entry.
- * Priority: entry-type icon from manifest > app-level icon from manifest > well-known type map > Package
+ * The icon of an entry's kind: from the app's manifest, else the well-known kinds, else a package. An app that names
+ * none for the kind shows its own icon instead (`AppIcon` below).
  */
 function resolveEntryIcon(
   entryType: string,
@@ -87,9 +88,6 @@ function resolveEntryIcon(
 ): typeof Film {
   if (appMeta?.entry_icons[entryType]) {
     return resolveLucideIcon(appMeta.entry_icons[entryType]);
-  }
-  if (appMeta?.icon) {
-    return resolveLucideIcon(appMeta.icon);
   }
   if (ENTRY_TYPE_ICONS[entryType]) {
     return ENTRY_TYPE_ICONS[entryType];
@@ -117,6 +115,7 @@ export function TimelineEntryCard({
 
   const appMeta = appMetaMap?.[entry.entry.app_id];
   const Icon = resolveEntryIcon(entry.entry.entry_type, appMeta);
+  const showsAppIcon = !!appMeta?.icon && !appMeta.entry_icons[entry.entry.entry_type];
 
   const appSlug = entry.entry.app_id.replace(/^ye-/, "");
   const appName = appSlug.charAt(0).toUpperCase() + appSlug.slice(1);
@@ -150,12 +149,16 @@ export function TimelineEntryCard({
           className="flex items-center gap-[7px] rounded transition-colors hover:text-foreground"
           title={t("backToTimeline")}
         >
-          <span
-            className="grid h-[18px] w-[18px] place-items-center rounded-[5px] bg-accent text-muted-foreground"
-            style={chip}
-          >
-            <Icon className="h-[11px] w-[11px]" />
-          </span>
+          {showsAppIcon ? (
+            <AppIcon id={appSlug} icon={appMeta?.icon} iconDark={appMeta?.icon_dark} category={appMeta?.category} size={18} />
+          ) : (
+            <span
+              className="grid h-[18px] w-[18px] place-items-center rounded-[5px] bg-accent text-muted-foreground"
+              style={chip}
+            >
+              <Icon className="h-[11px] w-[11px]" />
+            </span>
+          )}
           <span className="font-medium text-foreground/90">{appName}</span>
         </button>
 

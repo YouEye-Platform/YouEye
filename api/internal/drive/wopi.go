@@ -77,6 +77,7 @@ func (d *Drive) wopiCall(next func(http.ResponseWriter, *http.Request, wopiReque
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		d.appAsked(token, s)
 		next(w, r, wopiRequest{session: s, token: token, person: p, web: web})
 	}
 }
@@ -236,9 +237,9 @@ func (d *Drive) wopiPutFile(w http.ResponseWriter, r *http.Request, q wopiReques
 		return
 	}
 	lock := r.Header.Get("X-WOPI-Lock")
-	d.withOpens(func(s *openStore, _ time.Time) bool {
+	d.withOpens(func(s *openStore, now time.Time) bool {
 		if held := s.Locks[q.session.File].Lock; held != "" && held == lock {
-			s.heard[q.session.File] = lock
+			s.heard[q.session.File] = heardLock{lock, now}
 		}
 		return false
 	})
@@ -291,13 +292,25 @@ func (d *Drive) lockOf(file string) (string, bool) {
 	return "", false
 }
 
-// restarted is whether an app that asks for a file's lock under a name of its own was started anew, and nobody holds the
-// lock it had: a System update takes Drive and the app away together, so the app can't give its lock back. The file is
-// open in this page alone, in this app, and nobody named the old lock since Drive runs. (An app that kept running still
-// has its lock, and names it when the page opens the file there again.)
-func (s *openStore) restarted(by openSession, now time.Time) bool {
+// restarted is whether an app that asks for a file's lock under a name of its own has forgotten the one it had, and
+// nobody holds that: a System update takes Drive and the app away together, so the app can't give its lock back. started
+// is when the app was last started (zero: not known): a lock nobody used since then is forgotten, however many people
+// have the file open, as one they all had together. Any other lock is when the file is open in this page alone, in this
+// app, and nobody named the lock since Drive runs: an app that kept running may have let go of the file while Drive was
+// away. (One that still has it names its lock when the page opens the file there again.)
+func (s *openStore) restarted(by openSession, started, now time.Time) bool {
 	held, ok := s.Locks[by.File]
-	if !ok || held.App != by.App || s.heard[by.File] == held.Lock {
+	if !ok || held.App != by.App {
+		return false
+	}
+	heard := s.heard[by.File]
+	if heard.lock != held.Lock {
+		heard = heardLock{}
+	}
+	if !started.IsZero() && held.Expires.Add(-lockFor).Before(started) && heard.at.Before(started) {
+		return true
+	}
+	if heard.lock != "" {
 		return false
 	}
 	for _, open := range s.Sessions {
@@ -306,6 +319,15 @@ func (s *openStore) restarted(by openSession, now time.Time) bool {
 		}
 	}
 	return true
+}
+
+// lockedByApp is whether an open file's own app has it locked under another name than lock.
+func (d *Drive) lockedByApp(by openSession, lock string) (locked bool) {
+	if held, _ := d.lockOf(by.File); held == "" || held == lock {
+		return false
+	}
+	d.withOpens(func(s *openStore, _ time.Time) bool { locked = s.Locks[by.File].App == by.App; return false })
+	return locked
 }
 
 // mayStillSave is whether the person of an open file may still change it, and use the app. (An app that is away for now
@@ -379,13 +401,18 @@ func (d *Drive) wopiOverride(w http.ResponseWriter, r *http.Request, q wopiReque
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	var started time.Time
+	if override == "LOCK" && old == "" && d.lockedByApp(q.session, lock) {
+		// About to be refused: is it a lock the app forgot? (Asked before the save lock is taken: it may take seconds.)
+		started = d.appsService().door.started(r.Context(), d.currentConfig().Door, q.session.App)
+	}
 	why := ""
 	// (Not while a save is taking its place under the lock of before.)
 	d.opens.saving.Lock()
 	defer d.opens.saving.Unlock()
 	held, _ := d.lockOf(q.session.File)
 	d.withOpens(func(s *openStore, now time.Time) bool {
-		if override == "LOCK" && old == "" && held != lock && s.restarted(q.session, now) {
+		if override == "LOCK" && old == "" && held != lock && s.restarted(q.session, started, now) {
 			held = "" // (the app forgot the lock it had)
 		}
 		expected := lock
@@ -400,7 +427,7 @@ func (d *Drive) wopiOverride(w http.ResponseWriter, r *http.Request, q wopiReque
 			delete(s.Locks, q.session.File)
 		} else {
 			s.Locks[q.session.File] = openLock{Lock: lock, Expires: now.Add(lockFor), App: q.session.App}
-			s.heard[q.session.File] = lock
+			s.heard[q.session.File] = heardLock{lock, now}
 		}
 		return true
 	})

@@ -49,7 +49,7 @@ const APP_SERVICE_ROUTES: RegExp[] = [
 /** The only routes a request with `X-UI-Bridge-Token` reaches without a session: each checks the token itself. */
 const BRIDGE_ROUTES: RegExp[] = [
   /^\/api\/ui-bridge\/.+$/,
-  /^\/api\/v1\/(users|notifications|apps\/register|apps\/sso-entry-url|apps\/install-queue)$/,
+  /^\/api\/v1\/(users|notifications|apps\/register|apps\/sso-entry-url|apps\/icons|apps\/install-queue)$/,
   /^\/api\/v1\/apps\/[^/]+\/(manifest|status|unregister)$/,
 ];
 

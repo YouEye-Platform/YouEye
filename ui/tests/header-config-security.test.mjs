@@ -18,6 +18,13 @@ test('header/config omits the installed-app list for native-app (service) calls'
   assert.match(r, /const isServiceCall = !!request\.headers\.get\("x-youeye-app"\)/);
 });
 
+test("header/config gives the drawn title to the dashboard's own pages only, and the bridge's title path gives the title alone", () => {
+  assert.match(read('src/app/api/v1/header/config/route.ts'), /isServiceCall \? \{\} : \{ site_name_drawn: /);
+  const bridge = read('src/app/api/ui-bridge/settings/[...path]/route.ts');
+  const path = bridge.slice(bridge.indexOf('path === "header/title"'), bridge.indexOf('path === "header/config"'));
+  assert.deepEqual([...path.matchAll(/^        (\w+):/gm)].map((m) => m[1]), ['site_name', 'site_name_style', 'site_name_drawn', 'logo_url']);
+});
+
 test('ui settings bridge exposes the UI base URL for CP iframe hosts', () => {
   const r = read('src/app/api/ui-bridge/settings/[...path]/route.ts');
 

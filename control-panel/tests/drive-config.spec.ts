@@ -66,6 +66,16 @@ test('the spaces carry their names and whether they are private; a plain shared 
   }
 });
 
+test('the door is named for an office app too, and for no app that opens files itself', () => {
+  const input = { people: [], homes: [], mountedHomes: new Set<string>(), mountedShared: [], folders: [], settings: emptyDriveSettings(), apps: [],
+    door: 'http://10.0.0.16:3000' };
+  const app = { app: 'office', name: 'Office', origin: 'https://office.example.com', people: [] };
+  const wopi = { discovery: 'http://10.76.0.5:9980/hosting/discovery', gateway: '10.76.0.1', clients: '10.76.0.0/27' };
+  assert.equal(buildDriveConfig({ ...input, handlers: [{ ...app, wopi }] }).door, input.door);
+  assert.equal(buildDriveConfig({ ...input, handlers: [{ ...app, files: [{ types: ['txt'], url: '/', write: false, by: 'link' }] }] }).door, undefined);
+  assert.equal(buildDriveConfig(input).door, undefined);
+});
+
 test('a name or icon Drive would refuse is made one it takes, never a config it refuses whole', () => {
   const odd = { spaces: {}, folders: { movies: { ...RECORD.folders.movies, icon: 'Film Reel',
     names: { en: '\u00a0Movies\ufffd', ru: 'a:b', es: 'Pel.', de: '...', fr: 'Films' } } } };

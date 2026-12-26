@@ -16,7 +16,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { NotificationBell } from "./notification-bell";
 import { BottomSheet } from "./bottom-sheet";
 import { SLOT_CLASS } from "./tab-parts";
-import { saveThemeMode, signOutOfDashboard, startWalkthrough, useAccountProfile } from "./user-menu";
+import { saveThemeMode, signOutOfDashboard, useAccountProfile } from "./user-menu";
 
 interface YouEyeButtonProps {
   username: string;
@@ -64,7 +64,6 @@ export function YouEyeButton({ username, email, isAdmin, onOpenApps, onEditHome 
           onSignOut={() => void signOutOfDashboard(router)}
           onNavigate={(item, event) => {
             setOpen(false);
-            if (item.key === "walkthrough") return startWalkthrough(event);
             // Home and Timeline are the dashboard's own pages; Settings is another app on this address.
             if (item.key === "settings" || event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
             event.preventDefault();

@@ -10,7 +10,8 @@ import { getBranding } from "@/lib/db/queries/branding";
 import { getUserWordartOverride } from "@/lib/db/queries/settings";
 import { getUserAppsWithConfig } from "@/lib/db/queries/apps";
 import { Navbar } from "@/components/layout/navbar";
-import { FontPreloadLink } from "@/components/layout/font-preload";
+import { TitleFontPreload } from "@youeye/branding/title-fonts";
+import { drawnDashboardTitle } from "@/lib/drawn-title";
 import { CopyAddress } from "@/components/apps/copy-address";
 import { appConnect, dashboardAddress, type AppConnect, type ConnectProtocol } from "@/lib/apps/connect";
 import { getTranslations } from "next-intl/server";
@@ -42,13 +43,14 @@ export default async function ConnectPage({ params }: { params: Promise<{ appId:
 
   return (
     <div className="relative min-h-screen bg-background">
-      <FontPreloadLink fontFamily={title.style?.fontFamily ?? "Inter"} />
+      <TitleFontPreload style={title.style} />
       <Navbar
         username={session.name || session.username}
         email={session.email}
         isAdmin={session.isAdmin}
         siteName={title.name}
         siteNameStyle={title.style}
+        siteNameDrawn={await drawnDashboardTitle(title)}
         logoUrl={branding.logo_url}
         showLogo={branding.site_name_style?.showHeaderLogo === true}
       />

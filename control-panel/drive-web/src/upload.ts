@@ -1,4 +1,4 @@
-import { call, DriveError, signInAgain, type Listing } from './api';
+import { call, csrfToken, DriveError, signInAgain, type Listing } from './api';
 import { leftBehind } from './format';
 
 /**
@@ -34,12 +34,10 @@ let running = false;
 let maxPiece = 64 << 20;
 const listeners = new Set<Listener>();
 let current: XMLHttpRequest | null = null;
-let csrfToken = '';
 /** Called when a file lands in a folder, so the page can show it. */
 let landed: (dir: string) => void = () => {};
 
-export function setupUploads(options: { csrf: string; maxPiece: number; onLanded: (dir: string) => void }) {
-  csrfToken = options.csrf;
+export function setupUploads(options: { maxPiece: number; onLanded: (dir: string) => void }) {
   maxPiece = options.maxPiece || maxPiece;
   landed = options.onLanded;
 }
@@ -217,7 +215,7 @@ function sendPiece(job: Job, offset: number, piece: Blob): Promise<{ status: num
     }, 5000);
     let stalled = false;
     request.open('PUT', `/api/uploads/${encodeURIComponent(job.id!)}`);
-    request.setRequestHeader('X-Drive-CSRF', csrfToken);
+    request.setRequestHeader('X-Drive-CSRF', csrfToken());
     request.setRequestHeader('Upload-Offset', String(offset));
     request.setRequestHeader('Content-Type', 'application/octet-stream');
     request.upload.onprogress = event => {

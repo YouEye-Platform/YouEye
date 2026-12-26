@@ -46,6 +46,8 @@ import { BottomSheet } from "@/components/layout/bottom-sheet";
 import { EDIT_HOME_EVENT, HOME_EDITING_EVENT } from "@/components/layout/mobile-tab-bar";
 import type { PhoneHomeLayout } from "@/lib/phone-home";
 import type { AppWidgetDef } from "./widget-types";
+import { withTitleScale } from "@/components/widgets/title-size";
+import { useWidgetText } from "@/components/widgets/widget-text";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 
@@ -97,6 +99,8 @@ function asSize(value: unknown): Size | undefined {
     ? { width, height }
     : undefined;
 }
+
+const asText = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
 
 /**
  * Clamp a widget to its app-declared min/max (viewport-percentage units).
@@ -198,6 +202,14 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
   const t = useTranslations('widgetGrid');
   const wallpaperT = useTranslations("wallpaperGallery");
   const widgetT = useTranslations("widgetGallery");
+  const text = useWidgetText();
+  /** What a widget is called: an app's one by the name its app gives it, once the apps' widgets are known. */
+  const nameOf = useCallback((w: Pick<WidgetData, "widgetType" | "settings">) => {
+    const app = w.widgetType === "app-widget"
+      ? appWidgets.find((aw) => aw.app_id === w.settings?.appId && aw.widget_id === w.settings?.widgetId)
+      : undefined;
+    return app?.name ?? text.name(w.widgetType);
+  }, [appWidgets, text]);
 
   /** Edit home's toolbar: one gallery at a time; the wallpaper gallery starts from the saved wallpaper
    *  and, closed without Done, puts it back. */
@@ -312,6 +324,11 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
             max_size: asSize(surface.max_size),
             app_id: String(surface.app_id),
             app_name: String(surface.app_name ?? surface.app_id),
+            icon: asText(surface.icon),
+            icon_dark: asText(surface.icon_dark),
+            category: asText(surface.category),
+            custom_name: asText(surface.custom_name),
+            custom_icon_url: asText(surface.custom_icon_url),
           }));
         setAppWidgets(widgetsFromSurfaces);
       })
@@ -475,13 +492,14 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
     [saveWidgets]
   );
 
-  /** Moved, resized or carried to another page on the desktop home; the size held to its declared bounds. */
+  /** Moved, resized or carried to another page on the desktop home; the size held to its declared bounds, a title's
+   *  size (`titleScale`) kept with the box it needs. */
   const handleBoxChange = useCallback(
-    (id: string, box: Partial<Pick<WidgetData, "positionX" | "positionY" | "width" | "height" | "page">>) => {
+    (id: string, { titleScale, ...box }: Partial<Pick<WidgetData, "positionX" | "positionY" | "width" | "height" | "page">> & { titleScale?: number }) => {
       setLocalWidgets((prev) => {
         const next = prev.map((w) => {
           if (w.id !== id) return w;
-          const moved = { ...w, ...box };
+          const moved = { ...w, ...box, ...(titleScale !== undefined ? { settings: withTitleScale(w.settings, titleScale) } : {}) };
           if (box.width === undefined && box.height === undefined) return moved;
           const clamped = clampWidgetSize(w, moved.width, moved.height);
           return { ...moved, width: clamped.width, height: clamped.height };
@@ -533,9 +551,10 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
       const meta = getWidgetMeta(widgetType);
       // App manifests declare default_size directly in viewport percentages (0-100).
       // Built-in widgets use WIDGET_CATALOG defaultSize (also in percentages).
-      const defaultW = appWidgetDef?.default_size?.width
+      // A widget that fits itself to its content comes with the size it had in the gallery.
+      const defaultW = pick.size?.width ?? appWidgetDef?.default_size?.width
         ?? (meta?.defaultSize.width ?? 25);
-      const defaultH = appWidgetDef?.default_size?.height
+      const defaultH = pick.size?.height ?? appWidgetDef?.default_size?.height
         ?? (meta?.defaultSize.height ?? 12);
       const settings: Record<string, unknown> = widgetType === "greeting"
         ? { name: username, homeKey: newHomeKey() }
@@ -573,9 +592,9 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
         saveWidgets(next);
         return next;
       });
-      setNotice(widgetT("added", { name: appWidgetDef?.name ?? meta?.name ?? widgetType }));
+      setNotice(widgetT("added", { name: appWidgetDef?.name ?? text.name(widgetType) }));
     },
-    [username, saveWidgets, widgetT, coveredHome, phone, currentPage]
+    [username, saveWidgets, widgetT, text, coveredHome, phone, currentPage]
   );
 
   const handleReset = useCallback(() => {
@@ -614,10 +633,10 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
   // What the home shows: the wallpaper picked in the open gallery, else the saved one.
   const shownBackground = gallery ? gallery.draft : bgConfig;
   const builtInWidgets = WIDGET_CATALOG.filter((w) => w.category === "built-in");
-  const sampleSettings = { greeting: { name: username }, drive: { sample: true } };
+  const sampleSettings = { greeting: { name: username } };
 
   const wallpaperSections = gallery && (
-    <WallpaperGallerySections state={gallery} onChange={changeGallery} isDark={isDark} ownImageUrl={ownPhoto} onOwnImage={setOwnPhoto} />
+    <WallpaperGallerySections state={gallery} onChange={changeGallery} isDark={isDark} ownImageUrl={ownPhoto} onOwnImage={setOwnPhoto} isAdmin={isAdmin} />
   );
   const wallpaperFooter = gallery && showsFooter(gallery) && (
     <WallpaperGalleryFooter state={gallery} onChange={changeGallery} />
@@ -650,6 +669,8 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
       open={!!settingsWidget}
       onOpenChange={(open) => { if (!open) setSettingsWidget(null); }}
       widgetType={settingsWidgetData.widgetType}
+      widgetName={nameOf(settingsWidgetData)}
+      profileName={username}
       currentSettings={settingsWidgetData.settings}
       onSave={handleSettingsChange}
     />
@@ -669,12 +690,16 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
               sampleSettings={sampleSettings}
               phone
               homeSize={containerSize}
+              homeRef={containerRef}
+              wallpaper={shownBackground}
+              isDark={isDark}
               onAdd={(pick) => { handleAddWidget(pick); close(); }}
             />
           )}
           onOpenWallpaper={openPhoneWallpaper}
           wallpaperOpen={phoneWallpaperOpen}
           onOpenSettings={setSettingsWidget}
+          nameOf={nameOf}
           isAdmin={isAdmin}
         />
         <BottomSheet
@@ -715,6 +740,7 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
         onAddWidget={() => act({ type: "open", gallery: "widgets" })}
         onPageChange={setCurrentPage}
         sizeLimits={widgetSizeLimits}
+        nameOf={nameOf}
         account={username}
         leftReach={edit.gallery ? SIDE_PANEL_REACH(containerSize.width) : 0}
       />
@@ -725,7 +751,7 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
       {/* Edit mode controls — top-left under navbar */}
       <div className="absolute top-4 left-4 z-50">
         {isEditMode ? (
-          <div role="toolbar" data-no-wallpaper-tap aria-label={shell("editHome")} className="flex items-center gap-0.5 rounded-xl border border-border bg-card/95 p-1 shadow-lg backdrop-blur-xl">
+          <div role="toolbar" data-home-editing="" data-no-wallpaper-tap aria-label={shell("editHome")} className="flex items-center gap-0.5 rounded-xl border border-border bg-card/95 p-1 shadow-lg backdrop-blur-xl">
             <Button
               variant="ghost"
               size="sm"
@@ -789,7 +815,7 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
               <h2 className="flex-1 text-[17px] font-semibold">{widgetT("title")}</h2>
               <Button size="sm" onClick={() => act({ type: "close" })}>{t("done")}</Button>
             </div>
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain px-5 pb-4 pt-2">
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-4">
               <WidgetGallery
                 builtInWidgets={builtInWidgets}
                 appWidgets={appWidgets}
@@ -798,6 +824,8 @@ export function WidgetGrid({ widgets, username, initialBackground, initialPhoneH
                 homeSize={containerSize}
                 homeRef={containerRef}
                 panelRef={panelRef}
+                wallpaper={shownBackground}
+                isDark={isDark}
                 onAdd={(pick) => handleAddWidget(pick)}
                 onDrop={(pick, x, y) => handleAddWidget(pick, { x, y })}
               />

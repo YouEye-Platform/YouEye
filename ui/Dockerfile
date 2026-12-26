@@ -1,11 +1,14 @@
 # Build from the repository root with the source inputs in docs/development.md.
 FROM node:26.15.1-bookworm-slim AS build
 WORKDIR /source
-RUN npm install --global pnpm@12.30.1
+RUN npm install --global pnpm@12.31.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY control-panel/package.json ./control-panel/package.json
 COPY ui/package.json ./ui/package.json
+# Every shared package: the install links what each one needs.
+COPY packages/account/package.json ./packages/account/package.json
 COPY packages/branding/package.json ./packages/branding/package.json
+COPY packages/motion/package.json ./packages/motion/package.json
 RUN pnpm install --frozen-lockfile
 COPY . .
 ARG YOUEYE_SOURCE_COMMIT

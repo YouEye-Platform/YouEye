@@ -47,28 +47,27 @@ async function createIdentityTokenHere(user: IdentityUser, sessionId?: string, m
     .sign(key(secret));
 }
 
-async function verifyIdentityTokenHere(token: string): Promise<IdentityUser | null> {
-  try {
-    const secret = await getSigningSecret();
-    const config = await getIdentityConfig();
-    const result = await jwtVerify(token, key(secret), {
-      issuer: config.issuer,
-      audience: 'youeye-id',
-    });
-    const sub = result.payload.sub;
-    if (!sub) return null;
-    if (!result.payload.iat || (!result.payload.sid && await isUserTokenInvalidated(sub, result.payload.iat))) return null;
-    if (result.payload.sid) {
-      const session = await getIdentitySessionById(String(result.payload.sid), true);
-      if (!session || session.user_id !== sub) return null;
-    } else if (result.payload.iat && result.payload.iat < Math.floor(Date.now() / 1000) - 86400) {
-      return null;
-    }
-    const user = await getUserById(sub);
-    return user?.is_active ? user : null;
-  } catch {
+/** The live session's person, or null when the token is no live session. Throws when that could not be looked up. */
+async function lookUpIdentityTokenHere(token: string): Promise<IdentityUser | null> {
+  const [secret, config] = [await getSigningSecret(), await getIdentityConfig()];
+  const payload = await jwtVerify(token, key(secret), { issuer: config.issuer, audience: 'youeye-id' })
+    .then((result) => result.payload, () => null);
+  const sub = payload?.sub;
+  if (!payload || !sub) return null;
+  if (!payload.iat || (!payload.sid && await isUserTokenInvalidated(sub, payload.iat))) return null;
+  if (payload.sid) {
+    const session = await getIdentitySessionById(String(payload.sid), true);
+    if (!session || session.user_id !== sub) return null;
+  } else if (payload.iat < Math.floor(Date.now() / 1000) - 86400) {
     return null;
   }
+  const user = await getUserById(sub);
+  return user?.is_active ? user : null;
+}
+
+/** As `lookUpIdentityToken`, and null when it could not be looked up. */
+async function verifyIdentityTokenHere(token: string): Promise<IdentityUser | null> {
+  return lookUpIdentityTokenHere(token).catch(() => null);
 }
 
 async function identityTokenClaimsHere(token: string): Promise<{ sub: string; sid: string | null } | null> {
@@ -472,6 +471,7 @@ export { SESSION_COOKIE };
 
 // ─── YouEye ID's internal API: signed and verified where the keys are (lib/identity/internal-api.ts) ───
 export const createIdentityToken = identityOperation('tokens.createIdentityToken', createIdentityTokenHere);
+export const lookUpIdentityToken = identityOperation('tokens.lookUpIdentityToken', lookUpIdentityTokenHere);
 export const verifyIdentityToken = identityOperation('tokens.verifyIdentityToken', verifyIdentityTokenHere);
 export const identityTokenClaims = identityOperation('tokens.identityTokenClaims', identityTokenClaimsHere);
 export const identitySessionFromCookie = identityOperation('tokens.identitySessionFromCookie', identitySessionFromCookieHere);

@@ -334,7 +334,7 @@ test('after a delete, installing qBittorrent makes a new empty ye-shared-media b
     '@/lib/identity/internal-api': { identityOperation: (_name: string, body: unknown) => body },
     './lookups': { resetProjectionAcknowledgements: async () => undefined },
     '@/lib/market/metadata': { saveInstallMetadata: async () => undefined },
-    '@/lib/caddy/client': none, '@/lib/caddy/servers': none, '@/lib/identity/config': none, '@/lib/incus/container-ip': none,
+    '@/lib/caddy/client': none, '@/lib/caddy/servers': none, '@/lib/identity/config': none, '@/lib/incus/container-ip': none, '@/lib/incus/instance-round': none,
     './projection': none, './runtime-ownership': none, '@/lib/market/frozen-manifest': none,
     '@/lib/apps/service-credential-store': none, '../../../../shared/app-service-credential': none,
     '@/lib/caddy/scoped-grant-admission': none, 'node:util': nodeRequire('node:util'),

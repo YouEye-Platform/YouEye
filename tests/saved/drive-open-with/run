@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Open with: their saved tests (cases.md). The Go tests of files open in apps (links, messages and office apps), then
-# the Control Panel specs of the pages' side and of the office apps' way to Drive.
+# the Control Panel specs of the pages' side and of the office apps' way to Drive, and the pages in a real browser
+# (Playwright's Chromium).
 # From the repository root:
 #   tests/saved/drive-open-with/run
 set -euo pipefail
@@ -8,8 +9,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 top=$(git -C "$here" rev-parse --show-toplevel)
 
 (cd "$top/api" && go test ./internal/drive -count=1 \
-  -run 'TestOpen|TestWopi|TestLockEnds|TestSave|TestRestoreUnder|TestTwo|TestOnePersons|TestRightsEnd|TestDiscovery|TestHandlers|TestConfigOfAnother')
+  -run 'TestOpen|TestWopi|TestLockEnds|TestSave|TestRestoreUnder|TestTwo|TestOfficeApp|TestOnePersons|TestRightsEnd|TestDiscovery|TestHandlers|TestConfigOfAnother')
 
 cd "$top/control-panel"
 export CONTROL_PANEL_ROOT=$PWD
-node --import tsx --test tests/drive-web-openwith.spec.ts tests/drive-web-exchange.spec.ts tests/app-egress-home-network.spec.ts
+node --import tsx --test tests/drive-web-openwith.spec.ts tests/drive-web-exchange.spec.ts tests/drive-web-session.spec.ts \
+  tests/drive-door.spec.ts tests/app-format-opens.spec.ts tests/app-egress-home-network.spec.ts
+YOUEYE_BROWSER_TEST=1 node --test --test-name-pattern "sign-in ends|isn't there yet|hasn't said yet|someone else signs in|old Windows" tests/drive-new-sidebar.browser.mjs

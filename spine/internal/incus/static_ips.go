@@ -11,6 +11,7 @@ package incus
 
 import (
 	"fmt"
+	"net"
 	"os/exec"
 	"sort"
 	"strings"
@@ -32,16 +33,51 @@ var SystemContainerIPOffsets = map[string]int{
 	"youeye-drive":    20,
 }
 
+// BridgeAddress is incusbr0's IPv4 address with its prefix ("10.75.26.1/24") as the host has it; "" when it has none.
+func BridgeAddress() string {
+	bridge, err := net.InterfaceByName("incusbr0")
+	if err != nil {
+		return ""
+	}
+	addrs, err := bridge.Addrs()
+	if err != nil {
+		return ""
+	}
+	return bridgeIPv4(addrs)
+}
+
+// bridgeIPv4 is the one IPv4 address among an interface's; "" when it has none, or several (Incus says which is its).
+func bridgeIPv4(addrs []net.Addr) string {
+	found := ""
+	for _, addr := range addrs {
+		ipnet, ok := addr.(*net.IPNet)
+		if !ok || ipnet.IP.To4() == nil || ipnet.IP.IsLinkLocalUnicast() {
+			continue
+		}
+		if found != "" {
+			return ""
+		}
+		found = ipnet.String()
+	}
+	return found
+}
+
 // GetSubnetBase reads the incusbr0 bridge configuration and returns the subnet
 // base (e.g., "10.75.26" from "10.75.26.1/24").
+//
+// The bridge's own address says it: this is asked many times a minute, and each `incus network get` makes Incus go
+// through every container for the bridge's users. Incus is asked while the bridge has no address (Incus not started).
 func GetSubnetBase() (string, error) {
-	out, err := exec.Command("incus", "network", "get", "incusbr0", "ipv4.address").Output()
-	if err != nil {
-		return "", fmt.Errorf("failed to read incusbr0 subnet: %w", err)
+	addr := BridgeAddress()
+	if addr == "" {
+		out, err := exec.Command("incus", "network", "get", "incusbr0", "ipv4.address").Output()
+		if err != nil {
+			return "", fmt.Errorf("failed to read incusbr0 subnet: %w", err)
+		}
+		addr = strings.TrimSpace(string(out))
 	}
 
 	// Parse "10.75.26.1/24" → "10.75.26"
-	addr := strings.TrimSpace(string(out))
 	ip := strings.Split(addr, "/")[0]
 	parts := strings.Split(ip, ".")
 	if len(parts) != 4 {

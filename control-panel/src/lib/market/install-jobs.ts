@@ -572,7 +572,7 @@ export const PIHOLE_WAIT_REASON = 'the box is still starting: Pi-hole, which hol
  * Right after a boot an install waits for Pi-hole, which holds the app's DNS records: once per job, before it takes
  * the platform, and the queue says why while it waits. The wait is the install's own (lib/apps/pihole-ready.ts): it
  * covers only the start after a boot; a Pi-hole stopped while the box runs is not waited for, and the install then
- * fails at once with the reason (installApp asks again).
+ * fails with the reason within a few seconds (installApp asks again).
  */
 export async function waitForPiholeOnce(jobId: string, waits: (why: string) => void,
   wait: (options: { onWaiting: () => void }) => Promise<unknown> = async (options) =>

@@ -12,6 +12,8 @@ import { isBoxManageTool } from "@/lib/agents/box-manage-tools";
 /** What Settings → Keys and access reads for the AI agents and personal keys sections (GET /settings/api/agents). */
 export interface AgentAccessData {
   address: string;
+  /** The box's name, for the prompt and the words around it. */
+  siteName: string;
   served: boolean;
   /** Whether the signed-in person is an admin (what the no-Name notice tells them to do). */
   admin: boolean;
@@ -67,9 +69,10 @@ export async function agentRequest<T>(path: string, method: "POST" | "PUT" | "PA
   return answer as T;
 }
 
-async function readAgentAccess(): Promise<AgentAccessData | null> {
+/** The page's data, or null when it could not be read (or `signal` gave up on it). */
+export async function readAgentAccess(signal?: AbortSignal): Promise<AgentAccessData | null> {
   try {
-    const response = await fetch("/settings/api/agents", { cache: "no-store" });
+    const response = await fetch("/settings/api/agents", { cache: "no-store", signal });
     return response.ok ? await response.json() as AgentAccessData : null;
   } catch {
     return null;
@@ -103,7 +106,12 @@ export function useAgentAccess() {
     void read().then(answer => { if (live && answer !== undefined) apply(answer); });
     return () => { live = false; };
   }, [apply, read]);
-  return { data, loading, failed, load };
+  /** Data read elsewhere (the Connect dialog's) is the newest: a read still under way is not applied over it. */
+  const take = useCallback((answer: AgentAccessData) => {
+    latest.current += 1;
+    apply(answer);
+  }, [apply]);
+  return { data, loading, failed, load, take };
 }
 
 /** "Last used 5 minutes ago" or "Never used". */

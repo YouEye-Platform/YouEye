@@ -54,7 +54,10 @@ export const users = pgTable("users", {
   image: text("image"),
   /** Whether user has admin privileges */
   isAdmin: boolean("is_admin").default(false),
+  /** The welcome opened by itself once */
   walkthroughSeenAt: timestamp("walkthrough_seen_at", { withTimezone: true }),
+  /** The tour was finished or its button on the home put away */
+  walkthroughDoneAt: timestamp("walkthrough_done_at", { withTimezone: true }),
   /** Whether user has completed the first-login onboarding flow */
   onboardingCompleted: boolean("onboarding_completed").default(false),
   createdAt: timestamp("created_at", { mode: "date" }).defaultNow(),
@@ -126,8 +129,10 @@ export const apps = pgTable("apps", {
   containerUrl: text("container_url"),
   /** Subdomain for this app (e.g., "notes" → notes.example.com) */
   subdomain: text("subdomain"),
-  /** Lucide icon name */
+  /** A Lucide icon name, or the app's picture (a data URL) */
   icon: text("icon"),
+  /** The picture for the dark theme, `tile` (the usual one on a light tile), or null (the usual one) */
+  iconDark: text("icon_dark").default("tile"),
   /** Whether app is enabled */
   enabled: boolean("enabled").default(true),
   /** Health status: healthy, unhealthy, unknown */

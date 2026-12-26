@@ -44,7 +44,17 @@ func TestConsoleShowsSetupAddressesAndQR(t *testing.T) {
 	if !strings.Contains(view, "Set up at   http://youeye.local or http://192.168.1.24") || !strings.Contains(view, "█") {
 		t.Errorf("unclaimed view: %s", view)
 	}
-	model.snapshot.ConsoleUnclaimed = false
+	model.snapshot.ConsoleUnclaimed, model.snapshot.SetupUnfinished = false, true
+	view = model.View()
+	for _, want := range []string{"Setup is not finished", "Scan the code, or open the address, and sign in to go on.", "Set up at   http://youeye.local or http://192.168.1.24", "Box CA      SHA-256 AB:AB:", "█", "sudo youeye-installer network"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("claimed, unfinished view lacks %q: %s", want, view)
+		}
+	}
+	if strings.Contains(view, "Ready") || strings.Contains(view, "until the box has an admin") {
+		t.Errorf("claimed, unfinished view: %s", view)
+	}
+	model.snapshot.SetupUnfinished = false
 	view = model.View()
 	qrRow := strings.Split(consoleQRCode("http://192.168.1.24"), "\n")[1]
 	if !strings.Contains(view, "Setup       https://192.168.1.24") || strings.Contains(view, qrRow) || strings.Contains(view, ".local") || strings.Contains(view, "SHA-256") {

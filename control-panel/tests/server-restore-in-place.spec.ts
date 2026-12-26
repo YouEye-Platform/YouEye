@@ -8,6 +8,7 @@
  * what the real one does for the network (reserve a lease, refused when the app already owns one; create the
  * bridge; activate) and for the service credential (prepare, publish, activate, mark ready).
  */
+import * as environmentBase from '../src/lib/bridges/environment-base';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -22,6 +23,7 @@ import * as maintenance from '../src/lib/maintenance/container-maintenance';
 import * as configEquality from '../src/lib/incus/config-equality';
 import * as caddyNic from '../src/lib/incus/app-network-caddy-nic';
 import * as nicIpv6 from '../src/lib/incus/nic-ipv6';
+import * as keptReads from '../src/lib/incus/kept-reads';
 import * as deviceMergePatch from '../src/lib/incus/device-merge-patch';
 import * as connectionNic from '../src/lib/incus/connection-nic';
 import * as credentialLifecycle from '../src/lib/apps/service-credential-lifecycle';
@@ -89,6 +91,7 @@ function load(file: string, dependencies: Record<string, unknown>, fetch: unknow
     // The app's web addresses are the real module's.
     if (name === '@/lib/market/app-routes') return appRoutes;
     if (name === '@/lib/drive/constants') return driveConstants;
+    if (name.endsWith('/bridges/environment-base')) return environmentBase;
     if (name.startsWith('node:') || ['fs', 'fs/promises', 'path', 'crypto', 'yaml'].includes(name)) return require(name);
     throw new Error(`Unexpected dependency ${name} in ${file}`);
   }), exports, (work: () => void) => setImmediate(work), fetch);
@@ -392,6 +395,8 @@ async function fixture(t: test.TestContext) {
     getCNAMERecords: async () => [], removeCNAMERecord: async () => {}, removeDNSRecord: async () => {},
   };
 
+  const appDns = load('apps/app-dns.ts', { './pihole-api': pihole });
+
   const appNetwork = load('incus/app-network.ts', {
     '@/lib/identity/location': { CONTROL_CONTAINER: 'youeye-control', IDENTITY_CONTAINER: 'youeye-id', IDENTITY_PORT: 3001, identityContainer: async () => 'youeye-control' },
     '@/lib/market/install-tracker': { describeErrorChainForLog: String },
@@ -400,6 +405,7 @@ async function fixture(t: test.TestContext) {
     './nic-ipv6': { ...nicIpv6, nicIpv6Gate: async () => ({ allowed: false, noIpv6Networks: new Set<string>() }) },
     './device-merge-patch': deviceMergePatch, './connection-nic': connectionNic, './app-network-ipam': ipam,
     './container-ip': { getContainerIP: async () => '10.0.0.2', hostSideNICAddress: async () => null },
+    './instance-round': { listInstancesByName: async () => null }, './kept-reads': keptReads,
     './static-ips': { getSystemStaticIP: async () => null },
     '@/lib/health/issues': {
       assertNoCriticalIssues: async () => {},
@@ -561,7 +567,7 @@ async function fixture(t: test.TestContext) {
     './compatibility': {
       readCurrentBackupSourceIdentity: async () => ({}), assessBackupCompatibility: () => ({ compatible: true }),
     },
-    '@/lib/apps/pihole-api': pihole, '../apps/pihole-api': pihole, '@/lib/apps/box-names-dns': {},
+    '@/lib/apps/pihole-api': pihole, '../apps/app-dns': appDns, '@/lib/apps/box-names-dns': {},
     '@/lib/identity/config': {}, '@/lib/identity/core-clients': {}, '@/lib/acme/storage': {},
     // YouEye AI: this box's folder is kept in the staged volume, and Pointer starts once it is configured again.
     './pointer-folder': { keepBoxPointerFolder: async () => { pointerSteps.push('keep-folder'); } },

@@ -72,7 +72,7 @@ test('install: a native container gets the keys in its instance environment, the
 });
 
 /** The real update provider's configuration step over a fake Incus, for one OCI app and one native app. */
-function updateProvider(bridges: Bridge[] = []) {
+function updateProvider(bridges: Bridge[] = [], envFile = 'PORT=3000\n') {
   const incus = fakeIncus();
   // Installed before it got the platform variables, with one stale value and one of its own.
   incus.addInstance('app-memos', 'Stopped', { config: { 'environment.MEMOS_PORT': '5230',
@@ -108,7 +108,7 @@ function updateProvider(bridges: Bridge[] = []) {
     '../bridges/environment': connectionEnvironment,
     '@/lib/incus/oci-image-volumes': imageVolumes,
     '@/lib/incus/server': { incusRequest: incus.incusRequest,
-      incusDownloadFile: async () => Buffer.from('PORT=3000\n'),
+      incusDownloadFile: async () => Buffer.from(envFile),
       incusUploadFile: async (name: string, path: string, bytes: Buffer) => { uploads.set(`${name}:${path}`, bytes.toString()); } },
   });
   const record = (appId: string) => ({ id: appId, appId, metadataBeforeSHA256: 'digest', resources: [] });
@@ -175,6 +175,31 @@ test('update: only active outgoing connection values survive a render over new i
   const config = disconnected.incus.instances.get('app-memos')!.config;
   assert.equal(config['environment.SEARCH_URL'], undefined);
   assert.equal(config['environment.MEMOS_PORT'], '5230');
+});
+
+test('update from a system container to an OCI one: a connection\'s value from the env file is never saved as the app\'s own', async () => {
+  const connection = 'https://searxng.example.test';
+  const outgoing: Bridge = {
+    id: 'notes-to-searxng', from: 'notes', to: 'searxng', active: true, approved: true, approvedBy: 'admin',
+    approvedAt: '2026-01-01T00:00:00Z', direction: 'one-way',
+    envMappings: [{ container: 'main', key: 'SEARX_URL', template: 'x', resolved: connection }],
+  };
+  // What the new version declares for the key: nothing, or its own default.
+  for (const [declared, base] of [[{}, null], [{ SEARX_URL: 'https://searx.example.test/default' }, 'https://searx.example.test/default']] as const) {
+    const f = updateProvider([outgoing], `OWN=x\nSEARX_URL=${connection}\n`);
+    const spec = f.notes.manifest.containers[0];
+    const target = { ...f.notes.manifest, containers: [{ ...spec, type: 'oci', environment: { ...spec.environment, ...declared } }] };
+    await f.provider.applyConfiguration(f.record('notes'), target, {});
+    const config = f.incus.instances.get('app-notes')!.config;
+    assert.equal(config['environment.OWN'], 'x');
+    assert.equal(config['environment.SEARX_URL'], connection, 'the connection still works');
+    assert.equal(config['user.youeye.bridge-env-base.SEARX_URL'], JSON.stringify(base));
+    const environment = loadSource('lib/bridges/environment.ts', (name) => name === '../incus/server' ? { incusRequest: f.incus.incusRequest } : {});
+    await (await environment.prepareConnectionEnvironment('app-notes', true, outgoing.envMappings, new Map())).apply();
+    const after = f.incus.instances.get('app-notes')!.config;
+    assert.equal(after['environment.SEARX_URL'] || null, base, 'a disconnect leaves the app its own value, or none');
+    assert.equal(after['environment.OWN'], 'x');
+  }
 });
 
 test('update that gives the app sign-in: each OCI container\'s CA variables point at the bundle, unless the manifest sets them', async () => {

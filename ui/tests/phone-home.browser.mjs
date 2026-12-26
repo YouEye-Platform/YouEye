@@ -28,7 +28,7 @@ const source = `
     hidden: [],
   };
   function Fixture() {
-    return <PhoneHome widgets={widgets} initialLayout={layout} renderWidgetGallery={() => null} onOpenWallpaper={() => {}} onOpenSettings={() => {}} />;
+    return <PhoneHome widgets={widgets} initialLayout={layout} renderWidgetGallery={() => null} onOpenWallpaper={() => {}} onOpenSettings={() => {}} nameOf={(w) => w.widgetType} />;
   }
 `;
 
