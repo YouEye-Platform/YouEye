@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { DATABASE_COMMAND_TIMEOUT, incusNotAnswering } from '../incus/unanswered';
 import type { UpdateInventoryObservations } from './update-inventory';
 
 const FORBIDDEN = new Set(['postgres', 'template0', 'template1', 'youeye', 'youeye_ui', 'youeye_id', 'pointer', 'youeye_id_owner', 'youeye_id_app']);
@@ -7,13 +8,30 @@ const quote = (s: string) => `"${s.replaceAll('"', '""')}"`;
 const literal = (s: string) => `'${s.replaceAll("'", "''")}'`;
 
 export class AppUpdatePostgresError extends Error {
-  constructor(readonly code: string) {
+  /** `incusNotAnswering`: the command never ran to an answer, so the same work can succeed later. */
+  constructor(readonly code: string, detail?: string, readonly incusNotAnswering = false) {
     // Never propagate exec errors, SQL, connection strings, or dump contents.
-    super(`App PostgreSQL checkpoint: ${code}`);
+    super(`App PostgreSQL checkpoint: ${code}${detail ? ` (${detail})` : ''}`);
     this.name = 'AppUpdatePostgresError';
   }
 }
 function fail(code: string): never { throw new AppUpdatePostgresError(code); }
+
+/** The file commands (stat, mkdir, mv, sync, rm) are short, but a busy box can take a minute to start one. */
+const FILE_COMMAND_TIMEOUT_MS = 120_000;
+/** Its message names the command and the limit only: no path, SQL or output. */
+function timedOut(command: string, timeoutMs: number): never {
+  throw new AppUpdatePostgresError(DATABASE_COMMAND_TIMEOUT, `${command} did not finish within ${Math.round(timeoutMs / 1000)} s`, true);
+}
+/** Fails with `code`, never with the error's own text; a command that got no answer in time keeps its own code. */
+function failFrom(code: string, error: unknown): never {
+  if (error instanceof AppUpdatePostgresError && error.code === DATABASE_COMMAND_TIMEOUT) throw error;
+  throw new AppUpdatePostgresError(code, undefined, incusNotAnswering(error));
+}
+/** Our own limit on the command, or Incus itself not answering in time. */
+function isTimeout(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'ExecTimeoutError' || /\bSocket (?:connection |absolute )?timeout$/.test(error.message));
+}
 
 function securityScript(bytes: Buffer): Buffer {
   // Earlier v1 receipts captured psql's SET command tag before the SELECT
@@ -249,13 +267,17 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
   const maintenance = ['psql', '--no-psqlrc', '--quiet', '--no-password', '--username', scope.adminRole,
     '--dbname', 'postgres', '--set', 'ON_ERROR_STOP=1', '--tuples-only', '--no-align'];
 
-  async function exec(command: string[], timeout = 30_000) {
+  /** Nothing is tried again here: a command that timed out may still be running, and exec.lock keeps the next one out. */
+  async function exec(command: string[], timeout = FILE_COMMAND_TIMEOUT_MS) {
+    let result: { exitCode: number; stdout: string };
     try {
-      const result = await io.exec(scope.engine, command, { timeout });
-      if (result.exitCode !== 0) fail('execution-failed');
-      return result.stdout;
-    } catch { return fail('execution-failed'); }
+      result = await io.exec(scope.engine, command, { timeout });
+    } catch (error) { return isTimeout(error) ? timedOut(commandName(command), timeout) : failFrom('execution-failed', error); }
+    if (result.exitCode !== 0) fail('execution-failed');
+    return result.stdout;
   }
+  /** `flock -n <lock> rm …` is an rm. */
+  function commandName(command: string[]) { return command[0] === 'flock' ? command[3] : command[0]; }
 
   const observationKey = createHash('sha256').update(JSON.stringify(
     [scope.appId, scope.engine, scope.database, scope.ownerRole],
@@ -284,11 +306,11 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
   }
   async function probeStat(path: string): Promise<string | undefined> {
     try {
-      const result = await io.exec(scope.engine, ['stat', '-c', '%f:%u:%a', path], { timeout: 10_000 });
+      const result = await io.exec(scope.engine, ['stat', '-c', '%f:%u:%a', path], { timeout: FILE_COMMAND_TIMEOUT_MS });
       if (result.exitCode === 1 && !result.stdout) return undefined;
       if (result.exitCode !== 0) fail('staging-observation-failed');
       return result.stdout.trim();
-    } catch { return fail('staging-observation-failed'); }
+    } catch (error) { return isTimeout(error) ? timedOut('stat', FILE_COMMAND_TIMEOUT_MS) : failFrom('staging-observation-failed', error); }
   }
   function ownedMode(stat: string, type: number, mode: string) {
     const parts = stat.split(':');
@@ -304,7 +326,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
     if (size !== markerBytes.length) fail('staging-ownership-unproven');
     let actual: Buffer;
     try { actual = await io.download(scope.engine, `${directory}/owner.json`); }
-    catch { return fail('staging-ownership-unproven'); }
+    catch (error) { return failFrom('staging-ownership-unproven', error); }
     if (!actual.equals(markerBytes)) fail('staging-ownership-unproven');
     return true;
   }
@@ -312,7 +334,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
     if (!scope.operationId) return;
     requireOperation();
     try { await io.persistStaging!(structuredClone(stagingReceipt)); }
-    catch { fail('staging-persistence-failed'); }
+    catch (error) { failFrom('staging-persistence-failed', error); }
   }
   /**
    * This exact receipt-recorded initializer is NEVER used for payloads. Recover
@@ -335,7 +357,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
       if (!Number.isSafeInteger(size) || size < 0 || size > markerBytes.length) fail('staging-initialization-unproven');
       let bytes: Buffer;
       try { bytes = await io.download(scope.engine, markerPath); }
-      catch { return fail('staging-initialization-unproven'); }
+      catch (error) { return failFrom('staging-initialization-unproven', error); }
       if (bytes.length !== size || !bytes.equals(markerBytes.subarray(0, size))) fail('staging-initialization-unproven');
       await exec(['rm', '--', markerPath]);
     }
@@ -364,7 +386,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
       if ((await stagingCapacity()).availableBytes < stagingReceipt.reservedBytes) fail('insufficient-staging-capacity');
       await exec(['mkdir', '-m0700', initializationRoot]);
       try { await io.upload(scope.engine, `${initializationRoot}/owner.json`, markerBytes, { mode: '0600', timeout: 30_000 }); }
-      catch { fail('staging-marker-write-failed'); }
+      catch (error) { failFrom('staging-marker-write-failed', error); }
       await exec(['sync', '-f', initializationRoot]);
       if (!(await validateStaging(initializationRoot))) fail('staging-initialization-unproven');
       // Same filesystem atomic publication; never replace any existing final
@@ -403,11 +425,19 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
           : '-c client_min_messages=error -c statement_timeout=300000')}\n` +
         `ulimit -f ${Math.ceil(scope.maxDumpBytes / 1024)}\n${text}\n`,
       ), { mode: '0700', timeout: 30_000 });
-    } catch { fail('upload-failed'); }
+    } catch (error) { failFrom('upload-failed', error); }
     // Bound the remote command too; losing CP's polling connection must
     // not leave an orphan holding the operation lock indefinitely.
-    return exec(['timeout', '-k', '5', String(Math.ceil(timeout / 1000)),
-      'flock', '-n', lockPath, 'bash', path], timeout + 10_000);
+    const name = /'(pg_dump|pg_restore|psql)'/.exec(text)?.[1] ?? 'bash';
+    let result: { exitCode: number; stdout: string };
+    try {
+      result = await io.exec(scope.engine, ['timeout', '-k', '5', String(Math.ceil(timeout / 1000)),
+        'flock', '-n', lockPath, 'bash', path], { timeout: timeout + 10_000 });
+    } catch (error) { return isTimeout(error) ? timedOut(name, timeout) : failFrom('execution-failed', error); }
+    // `timeout` ended it: 124, or 137 when the command ignored the first signal and was killed (`-k`).
+    if (result.exitCode === 124 || result.exitCode === 137) timedOut(name, timeout);
+    if (result.exitCode !== 0) fail('execution-failed');
+    return result.stdout;
   }
   function shellArg(s: string) { return `'${s.replaceAll("'", "'\\''")}'`; }
   function command(args: string[]) { return args.map(shellArg).join(' '); }
@@ -416,7 +446,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
       const path = `${dir}/step.sql`;
       try {
         await io.upload(scope.engine, path, Buffer.from(text), { mode: '0600', timeout: 30_000 });
-      } catch { fail('upload-failed'); }
+      } catch (error) { failFrom('upload-failed', error); }
       const args = [...maintenance];
       args[args.indexOf('--dbname') + 1] = target;
       return script(dir, `${command([...args, '--file', path])} ${output ? '' : '>/dev/null'} 2>/dev/null`);
@@ -425,7 +455,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
 
   async function runtime(stopped: boolean, requireIngress = true, requireClosure = true): Promise<AppUpdatePostgresRuntime> {
     let r: AppUpdatePostgresRuntime;
-    try { r = await io.runtime(); } catch { return fail('runtime-observation-failed'); }
+    try { r = await io.runtime(); } catch (error) { return failFrom('runtime-observation-failed', error); }
     if (!r.lifecycleExcluded || (requireIngress && !r.ingressBlocked)
       || r.engine.name !== scope.engine) fail('runtime-not-excluded');
     if (r.engine.state !== 'Running') fail('engine-stopped-start-after-journal');
@@ -463,7 +493,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
       c = JSON.parse((await sql(catalogQuery, scope.database, true)).trim()) as Catalog;
       if (!Array.isArray(c.acl) || !Array.isArray(c.foreignOwners) || !Array.isArray(c.foreignWriters)
         || !Array.isArray(c.superusers) || !Array.isArray(c.sessions)) fail('invalid-observation');
-    } catch { return fail('invalid-observation'); }
+    } catch (error) { return failFrom('invalid-observation', error); }
     checkCatalog(c, r, stopped);
     return c;
   }
@@ -476,7 +506,7 @@ export function createAppUpdatePostgresProvider(scopeInput: AppUpdatePostgresSco
       if (c.ownerRole !== scope.ownerRole || typeof c.allowConnections !== 'boolean'
         || !Number.isInteger(c.connectionLimit)) fail('database-identity-changed');
       return c;
-    } catch { return fail('database-identity-changed'); }
+    } catch (error) { return failFrom('database-identity-changed', error); }
   }
   const closeSql = `ALTER DATABASE ${db} ALLOW_CONNECTIONS false; ALTER DATABASE ${db} CONNECTION LIMIT 0;
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=${literal(scope.database)} AND pid<>pg_backend_pid();`;
@@ -730,13 +760,13 @@ END $clear$;`;
  AND pg_catalog.current_setting('local_preload_libraries')=''
  THEN 1 ELSE 0 END;`;
         try { await io.upload(scope.engine, checkPath, Buffer.from(loggingCheck), { mode: '0600', timeout: 30_000 }); }
-        catch { fail('upload-failed'); }
+        catch (error) { failFrom('upload-failed', error); }
         const safe = await script(dir,
           `${command([...ownerArgs, '--file', checkPath])} 2>/dev/null`, 30_000, false);
         if (safe.trim() !== '1') fail('sql-owner-session-logging-unsafe');
         const sqlPath = `${dir}/migration.sql`;
         try { await io.upload(scope.engine, sqlPath, bytes, { mode: '0600', timeout: 30_000 }); }
-        catch { fail('upload-failed'); }
+        catch (error) { failFrom('upload-failed', error); }
         await script(dir, `${command([...ownerArgs, '--file', sqlPath])} >/dev/null 2>/dev/null`, 300_000, false);
       });
     },
@@ -767,7 +797,7 @@ END $clear$;`;
         engine: scope.engine, database: scope.database, ownerRole: scope.ownerRole,
         operationId: scope.operationId, originalAllowConnections: c.allowConnections,
         originalConnectionLimit: c.connectionLimit, originalAcl: c.acl };
-      try { await persist(structuredClone(f)); } catch { fail('fence-persistence-failed'); }
+      try { await persist(structuredClone(f)); } catch (error) { failFrom('fence-persistence-failed', error); }
       await close();
       await requireClosed();
       return f;
@@ -787,7 +817,7 @@ ${command(['pg_restore', '--exit-on-error', '--file=/dev/null', path])} >/dev/nu
           const size = Number((await exec(['stat', '-c', '%s', path])).trim());
           if (!Number.isSafeInteger(size) || size < 5 || size > scope.maxDumpBytes) fail('dump-size-invalid');
           let bytes: Buffer;
-          try { bytes = await io.download(scope.engine, path); } catch { return fail('download-failed'); }
+          try { bytes = await io.download(scope.engine, path); } catch (error) { return failFrom('download-failed', error); }
           if (bytes.length !== size || bytes.subarray(0, 5).toString() !== 'PGDMP') fail('dump-incomplete');
           return { schema: 'youeye.app-postgres-checkpoint.v1', engine: scope.engine,
             database: scope.database, ownerRole: scope.ownerRole, serverVersion: c.version,
@@ -842,27 +872,27 @@ ALLOW_CONNECTIONS false CONNECTION LIMIT 0;`);
           try {
             await io.upload(scope.engine, archive, checkpoint.bytes, { mode: '0600', timeout: 300_000 });
             await io.upload(scope.engine, query, Buffer.from(securityQuery), { mode: '0600', timeout: 30_000 });
-          } catch { fail('upload-failed'); }
+          } catch (error) { failFrom('upload-failed', error); }
           const target = [...maintenance];
           target[target.indexOf('--dbname') + 1] = scope.database;
           await script(dir, `${command(['pg_restore', '--exit-on-error', '--file=/dev/null', archive])} >/dev/null 2>/dev/null
 ${command([...target, '--file', query])} >${shellArg(security)} 2>/dev/null`);
           if (!retained) {
             let bytes: Buffer;
-            try { bytes = await io.download(scope.engine, security); } catch { return fail('download-failed'); }
+            try { bytes = await io.download(scope.engine, security); } catch (error) { return failFrom('download-failed', error); }
             if (!bytes.length || bytes.length > scope.maxDumpBytes) fail('security-checkpoint-invalid');
             retained = { schema: 'youeye.app-postgres-security.v1', engine: scope.engine,
               database: scope.database, ownerRole: scope.ownerRole,
               encoding: current.encoding, collate: current.collate, ctype: current.ctype, version: current.version,
               acl: current.acl, bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
-            try { await options.persistSecurity(retained); } catch { fail('security-persistence-failed'); }
+            try { await options.persistSecurity(retained); } catch (error) { failFrom('security-persistence-failed', error); }
           }
           // Upload the reconciled script for both freshly captured and retained
           // security; the durable original bytes remain unchanged.
           try { await io.upload(scope.engine, security, securityScript(retained.bytes), { mode: '0600', timeout: 30_000 }); }
           catch (error) {
             if (error instanceof AppUpdatePostgresError) throw error;
-            fail('upload-failed');
+            failFrom('upload-failed', error);
           }
           if (Math.floor(current.version / 10000) < Math.floor(retained.version / 10000)) fail('logical-downgrade-unsupported');
           // Capture CURRENT database privileges; roles/credentials/memberships
@@ -907,7 +937,10 @@ ALLOW_CONNECTIONS false CONNECTION LIMIT 0;`);
         });
         await sql(`ALTER DATABASE ${db} CONNECTION LIMIT ${f.originalConnectionLimit};
 ALTER DATABASE ${db} ALLOW_CONNECTIONS ${phase === 'apply' ? 'true' : String(f.originalAllowConnections)};`);
-      } catch { await close(); fail('unfence-failed'); }
+      } catch (error) {
+        await close();
+        failFrom('unfence-failed', error);
+      }
     },
 
     async verify(expected: 'closed' | 'apply' | 'original', f: AppUpdatePostgresFence): Promise<void> {

@@ -59,6 +59,19 @@ test('message handlers take only bounded plain messages and whole load variables
   ]) assert.throws(() => parseApp(appYAML(files(handler))), AppFormatError);
 });
 
+test('an editor may say when it has changes it has not handed over, and that it has none any more', () => {
+  const said = { ...message, changed: { event: 'dirty', by: { hand: true } }, clean: { event: 'pristine' } };
+  assert.deepEqual(appFixture(files({ ...diagram, message: said })).opens?.files?.[0].message, { ...said, encoding: 'json-text' });
+  for (const field of ['changed', 'clean']) {
+    for (const bad of [{}, 'dirty', { event: '${open.name}' }, { event: 'a'.repeat(5000) }]) {
+      assert.throws(() => parseApp(appYAML(files({ ...diagram, message: { ...message, [field]: bad } }))), AppFormatError);
+    }
+    const app = (youeye: string) => parseAppSource({ manifest: appYAML({ ...files({ ...diagram, message: { ...message, [field]: { event: 'x' } } }), requires: { youeye } }), setups: {} });
+    assert.ok(requiresProblems(app('>=0.12.0'), FIRST_FORMAT_VERSION).some(problem => problem.includes(`message.${field}`) && problem.includes('0.13.0')));
+    assert.deepEqual(requiresProblems(app('>=0.13.0'), FIRST_FORMAT_VERSION), []);
+  }
+});
+
 test('old frozen copies still load with a host port the box has kept since, on main and sidecars', () => {
   for (const host of [3004, 3702, 5357]) {
     const ports = [{ name: 'service', protocol: 'tcp', container: 9000, host }];

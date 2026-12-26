@@ -151,7 +151,11 @@ async function consentDisplay(user: NonNullable<Awaited<ReturnType<typeof resolv
       id: app?.id ?? appId,
       name: app?.customName ?? app?.name ?? appId,
       icon: displayIcon,
-      icon_url: publicUrl(displayIcon),
+      // A data URL is in `icon` already.
+      icon_url: displayIcon?.startsWith("data:") ? null : publicUrl(displayIcon),
+      // A picture the person chose is not checked for the dark theme: it gets the light tile there.
+      icon_dark: app?.customIconUrl ? "tile" : app?.iconDark ?? null,
+      category: app?.category ?? null,
       header_display_mode: app?.headerDisplayMode ?? "logo-text",
       branding_css: brandingCss,
       branding_font_url: brandingFontUrl,

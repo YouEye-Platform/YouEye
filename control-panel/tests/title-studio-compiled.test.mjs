@@ -11,7 +11,7 @@ const babel = require("next/dist/compiled/babel/core");
 const compiler = require("babel-plugin-react-compiler");
 const esbuild = require("esbuild");
 
-test("production-compiled Title Studio and Icon studio render with real React", async () => {
+test("production-compiled Title Studio and its icon page render with real React", async () => {
   const compiledFiles = [];
   const result = await esbuild.build({
     stdin: {
@@ -19,13 +19,12 @@ test("production-compiled Title Studio and Icon studio render with real React", 
         import React from "react";
         import { renderToString } from "react-dom/server";
         import TitleBuilder from "./packages/branding/creative/TitleBuilder";
-        import IconStudio from "./packages/branding/creative/IconStudio";
+        import { IconPick } from "./packages/branding/creative/IconPick";
         import { defaultDesign } from "./packages/branding/lib/design";
-        export const background = defaultDesign.icon.background;
         export function render() {
           const props = {d: defaultDesign, theme: "light", kind: "title",
             onChange() {}, onMark() {}, onColours() {}, onDetails() {}};
-          return renderToString(<><TitleBuilder {...props}/><IconStudio {...props} kind="icon"/></>);
+          return renderToString(<><TitleBuilder {...props}/><IconPick {...props}/></>);
         }
       `,
       resolveDir: root,
@@ -37,6 +36,7 @@ test("production-compiled Title Studio and Icon studio render with real React", 
     format: "cjs",
     jsx: "automatic",
     write: false,
+    loader: { ".css": "empty" },
     plugins: [{
       name: "actual-react-production-compiler",
       setup(build) {
@@ -57,14 +57,11 @@ test("production-compiled Title Studio and Icon studio render with real React", 
   mod.paths = require.resolve.paths("react");
   mod._compile(result.outputFiles[0].text, import.meta.filename);
   const html = mod.exports.render();
-  assert.ok(compiledFiles.some((file) => file.endsWith("/IconStudio.tsx")));
+  assert.ok(compiledFiles.some((file) => file.endsWith("/IconParts.tsx")));
   assert.ok(compiledFiles.some((file) => file.endsWith("/Rows.tsx")));
   assert.match(html, /Make a name for yourself/);
-  assert.match(html, /Now give it an icon/);
-  assert.match(html, /At its real size/);
-  // The Picture row shows the picture on its own background (a bare one vanished on a tile of the same lightness).
-  const picture = html.match(/data-part="picture"[\s\S]*?<\/section>/)?.[0] ?? "";
-  assert.ok(picture.includes("<svg"), "the Picture row has its artwork");
-  assert.ok(picture.toLowerCase().includes(`<g fill="${mod.exports.background.toLowerCase()}">`),
-    "the Picture row paints the icon's background behind the picture");
+  const icons = html.match(/role="radio"[^>]*>/g) ?? [];
+  assert.equal(icons.length, 8);
+  assert.deepEqual(icons.map((icon) => /aria-checked="true"/.test(icon)), [true, ...Array(7).fill(false)]);
+  assert.equal(new Set(icons.map((icon) => icon.match(/aria-label="([^"]*)"/)[1])).size, 8, "each icon has its own name");
 });

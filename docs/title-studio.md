@@ -11,9 +11,12 @@ Branding, per-app branding and the greeting widget.
 - the MyTitle renderer (`lib/render.ts`) and the editable design schema, `version: 1` (`lib/design.ts`);
 - 49 local fonts with glyph coverage data (`lib/font-coverage.json`) and 1,512 Phosphor symbols (`lib/icons.json`);
 - the editor, one step at a time: `Studio.tsx` (`TitleStudio`) shows the title step (`creative/TitleBuilder.tsx`),
-  then the icon step (`creative/IconStudio.tsx`, its galleries in `creative/icon-options.ts`); `creative/starter.ts`
-  draws a first design (a curated name from `creative/server-names.ts` with a look made for it), which setup opens
-  on (`control-panel/src/lib/setup/starter-title.ts`);
+  then the icon step (`creative/IconPick.tsx`: eight icons made for the name; its sheet **Choose myself**,
+  `creative/IconParts.tsx`, sets picture, shape and colours; what both offer is in `creative/icon-options.ts`);
+  `creative/starter.ts` draws a first design (the name setup suggests, or a curated one from
+  `creative/server-names.ts`, with a look made for it), which setup opens on
+  (`control-panel/src/lib/setup/starter-title.ts`);
+- `Sheet.tsx`: the sheet (phone) or dialog (wider) both use, also for the pictures of people;
 - `resolveTitle` (`appearance.ts`), the shared rule for which title a person sees;
 - its own translations (`messages/`, five languages; see [localization.md](localization.md)).
 
@@ -87,12 +90,27 @@ removes it, and the screen then shows the server's name in plain letters. Neithe
 - Icons and browser/PWA artwork use the immutable PNGs.
 - Native app headers get validated outline artwork through their branding CSS, so they need no fonts and no extra
   permission.
-- Compact places fit the actual lettering bounds; the title widget fills its width; the sign-in artwork stays in
+- Compact places fit the actual lettering bounds; the home's title widget has about the same footprint whatever the
+  name's length, times the size the person gave it; the sign-in artwork stays in
   its centred box.
 
 After a confirmed save or reset, open title views in the same document and in other tabs of the same origin
 re-read their title (the notice carries no data; each view reads through its own authenticated API, no-store).
 Focus, visibility and history navigation also refresh it. Failed saves announce nothing. No reload is needed.
+
+### From the first paint
+
+The server draws the title into the page, so it never appears in one look and then changes to another while the font
+loads. `drawnTitle` (`@youeye/branding/server`) turns a saved Studio design into outlines, light and dark, and
+remembers the last 50. The dashboard's pages pass them to the header and the home's title widget; `Brand` uses a
+drawing only while the name and design are the ones it was drawn from, so a change in Title Studio shows at once with
+the fonts as before. No title font is loaded for a drawn title.
+
+- Settings and the Market ask the dashboard for the drawing (`header/title?page=` on the settings bridge) and wait at
+  most 300 ms. After that, or when the dashboard is an older release, the header keeps an empty space of the same height
+  until the title is known. When the dashboard does not answer at all, the header says what the page is (Settings, Market).
+- The older plain titles (`FONT_CSS_MAP`) are text. `TitleFontPreload` asks for their font in the page's head.
+- The title widget is shown once it has its size.
 
 ### The box's name in titles
 
@@ -115,8 +133,11 @@ and keeps its own on the other; an outline changes with the letters. Title Studi
 
 - Locks and Undo are editor state only; Undo keeps the last 20 changes.
 - The monogram follows the name until the person picks their own letters or another mark.
-- The icon step's colours start with the title's own (**Your title's colours**, and a dark version); any other
-  colour pair is the icon's own. **Surprise me** and **Shuffle** change only what is not ticked to keep.
+- The icon step shows the current icon first, picked, and seven others in the title's colours and a few of their own.
+  **Show others** keeps the picked one and replaces the rest. **Choose myself** opens a sheet with the parts; Cancel and
+  Escape leave the icon as it was. Opening the step, or saving without a pick, changes nothing. In the sheet the
+  colours start with the title's own (**Your title's colours**, and a dark version); any other colour pair is the
+  icon's own.
 - Save buttons stay visible while scrolling. Appearance waits for both the shared and the personal design before
   showing the editor, so a slow first response cannot overwrite typing; a failed first read offers Retry.
 - Emoji look depends on the device's emoji font; the bundled fonts do not include colour emoji.
@@ -129,12 +150,20 @@ insert keeps the previous layout.
 
 ## Tests
 
+- `packages/branding/tests/drawn-title.spec.mjs`: the server's drawing (outlines only, repeated ones once, used only
+  for the title it was made from) and the plain titles' font files.
+- `control-panel/tests/header-title.spec.ts`: what Settings and the Market do with a quick, late, older or failed answer.
+- `control-panel/tests/title-first-paint.browser.mjs` (opt-in): frame by frame, the dashboard, Settings and the Market
+  show one look from the first one with a title on it.
 - `packages/branding/tests/`: renderer (font hashes, glyph coverage, refusal of executable uploads, unknown
   symbols, unknown versions and out-of-range values), title appearance, dashboard language rendering, catalogs in
   five languages; an exported SVG's `<title>` is the name alone.
+- `control-panel/tests/setup-icon.browser.mjs` (opt-in): the icon step in setup, Settings and a widget: picking moves
+  nothing, others come without the ones just seen, Cancel and Escape, the keyboard.
 - `ui/tests/mytitle-renderer.spec.ts`: every title style the studio offers renders path geometry.
 - `control-panel/tests/setup-starter-title.spec.ts`: a fresh box opens setup on a random curated name and look; a
-  name typed before a retry, a saved design and one restored from a backup are kept.
+  name typed before a retry, a saved design and one restored from a backup are kept; the owner's last name gives the
+  suggested one in five languages.
 - `control-panel/tests/title-appearance.browser.mjs` (opt-in): real Settings, header and widget components against
   a local fixture API (overrides, shared changes, reset, other tabs, failed saves, slow responses).
 - `control-panel/tests/title-studio-gallery.browser.mjs` (opt-in): the studio with its own CSS. On a tablet a click

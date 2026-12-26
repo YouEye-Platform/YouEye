@@ -247,3 +247,10 @@ export async function markWalkthroughSeen(userId: string): Promise<boolean> {
     .where(and(eq(users.id, userId), isNull(users.walkthroughSeenAt))).returning({ id: users.id });
   return marked.length > 0;
 }
+
+/** The tour was finished or its button put away: the home shows no button any more. */
+export async function markWalkthroughDone(userId: string): Promise<void> {
+  await ensureSchema();
+  await db.update(users).set({ walkthroughDoneAt: sql`now()` })
+    .where(and(eq(users.id, userId), isNull(users.walkthroughDoneAt)));
+}

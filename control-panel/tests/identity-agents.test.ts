@@ -44,7 +44,12 @@ test('agents and personal keys: consent, tokens, the check, rotation and removal
       INSERT INTO identity_users (id, username, password_hash, first_name, is_admin) VALUES
         ('${ann}', 'ann', 'x', 'Ann', false), ('${bob}', 'bob', 'x', 'Bob', false);`);
     const resource = 'https://home.example/mcp';
-    assert.deepEqual(await agents.agentSite(), { resource, issuer: 'https://id.home.example', host: 'home.example' });
+    assert.deepEqual(await agents.agentSite(), { resource, issuer: 'https://id.home.example', host: 'home.example', name: 'Home' });
+    // The box's name goes out as one clean line; settings that can't be read leave it empty, not the address.
+    const raw = settingsService.getRaw;
+    settingsService.getRaw = async () => ({ ...await raw(), site_name: ' Ann\u202e\n  & Bob ' });
+    assert.equal((await agents.agentSite()).name, 'Ann & Bob');
+    settingsService.getRaw = raw;
 
     // Registration: only this computer's addresses or an app's own scheme.
     await assert.rejects(agents.registerAgentClient({ redirect_uris: ['https://evil.example/cb'] }), /this computer/);
@@ -77,20 +82,26 @@ test('agents and personal keys: consent, tokens, the check, rotation and removal
     await assert.rejects(agents.allowAgent({ userId: ann, clientId, scopes: [], redirectUri, resource: 'https://other.example/mcp', codeChallenge: challenge }),
       (error: unknown) => agents.isAgentRefusal(error) && error.code === 'invalid_target');
     const code = await allow(ann, ['apps:read', 'notifications:read', 'box:manage']);
+    const signedInAt = async () => (await agents.listAgentGrants(ann))[0].signedInAt;
+    assert.equal(await signedInAt(), null, 'allowed, but the answer has not reached the agent');
 
     // The code: once, with the right verifier and return address.
     const exchange = (input: Partial<{ code: string; redirectUri: string; codeVerifier: string }>) =>
       agents.exchangeAgentCode({ code, clientId, redirectUri, codeVerifier: verifier, resource, ...input });
     assert.equal(await exchange({ codeVerifier: randomBytes(32).toString('base64url') }), null, 'a wrong verifier');
+    assert.equal(await signedInAt(), null, 'a refused exchange is no sign-in');
     const otherCode = await allow(ann, ['apps:read', 'notifications:read']);
     assert.equal(await exchange({ code: otherCode, redirectUri: 'http://127.0.0.1:50123/other' }), null, 'another return address');
     const thirdCode = await allow(ann, ['apps:read', 'notifications:read']);
     const tokens = await exchange({ code: thirdCode });
     assert.ok(tokens);
     assert.equal(tokens.scope, 'apps:read notifications:read');
+    const firstSignIn = await signedInAt();
+    assert.ok(firstSignIn, 'signed in');
     // A code presented again: refused, and the tokens its first use gave end (RFC 6749 4.1.2).
     const replayCode = await allow(ann, ['apps:read', 'notifications:read']);
     const replayFirst = await exchange({ code: replayCode });
+    assert.ok(Date.parse((await signedInAt())!) > Date.parse(firstSignIn), 'allowed and signed in again: a later time');
     assert.ok(replayFirst && await agents.checkAgentCredential({ credential: replayFirst.access_token, resource }));
     // The code alone (a wrong verifier or another return address) is refused and ends nothing.
     assert.equal(await exchange({ code: replayCode, codeVerifier: randomBytes(32).toString('base64url') }), null);
@@ -120,6 +131,13 @@ test('agents and personal keys: consent, tokens, the check, rotation and removal
     assert.deepEqual(await agents.agentActivity(bob, caller.grantId), [], 'another person does not see it');
     assert.equal((await agents.allAgentActivity({})).length, 1);
     assert.ok((await agents.listAgentGrants(ann))[0].lastUsedAt, 'the check notes its last use');
+    // Noted at most once a minute, but its first call after a sign-in always (Settings then knows it sees the box).
+    await database.command(`UPDATE identity_agent_grants SET last_used_at = (SELECT max(used_at) FROM identity_agent_codes) - interval '5 seconds'`);
+    assert.ok(await agents.checkAgentCredential({ credential: tokens.access_token, resource }));
+    const [used] = await agents.listAgentGrants(ann);
+    assert.ok(Date.parse(used.lastUsedAt!) > Date.parse(used.signedInAt!), 'the first call after the sign-in');
+    await agents.checkAgentCredential({ credential: tokens.access_token, resource });
+    assert.deepEqual((await agents.listAgentGrants(ann))[0].lastUsedAt, used.lastUsedAt, 'the next within the minute');
 
     // A narrowed scope holds from the next call, and from the next refresh.
     assert.equal(await agents.updateAgentGrant(bob, caller.grantId, { scopes: [] }), null, 'only its person changes it');
@@ -140,8 +158,10 @@ test('agents and personal keys: consent, tokens, the check, rotation and removal
       (error: unknown) => agents.isAgentRefusal(error) && error.code === 'invalid_scope', 'not added again');
     await assert.rejects(agents.updateAgentGrant(ann, caller.grantId, { scopes: ['apps:read', 'made:up'] }), 'an unknown scope');
     assert.deepEqual((await agents.checkAgentCredential({ credential: tokens.access_token, resource }))?.scopes, ['apps:read']);
+    const lastSignIn = await signedInAt();
     const refreshed = await agents.refreshAgentToken({ refreshToken: tokens.refresh_token, clientId, resource });
     assert.ok(refreshed);
+    assert.equal(await signedInAt(), lastSignIn, 'neither an edit nor a refresh is a sign-in');
     assert.equal(refreshed.scope, 'apps:read');
     assert.notEqual(refreshed.refresh_token, tokens.refresh_token);
 

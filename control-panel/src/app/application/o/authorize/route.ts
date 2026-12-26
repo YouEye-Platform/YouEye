@@ -18,6 +18,8 @@ import { evaluateClientAdmission } from '@/lib/admission/store';
 import { submitOnceScript } from '@/lib/identity/submit-once';
 import { identityStandalone } from '@/lib/identity/standalone';
 import { spineClient } from '@/lib/spine/client';
+import { APP_ICON_DEFAULT_SYMBOL, APP_ICON_LIGHT_TILE, appIconFace } from '@youeye/branding/app-icon-face';
+import { installedAppIconImage } from '@/lib/market/installed-app-icon';
 
 // Drive's pages are the box's own, as the dashboard is: no consent screen.
 const FIRST_PARTY_CLIENTS = new Set(['youeye-control', 'youeye-ui', 'youeye-drive']);
@@ -60,6 +62,9 @@ interface ConsentDisplay {
     name?: string;
     icon?: string | null;
     icon_url?: string | null;
+    /** Its picture for dark mode, or "tile". */
+    icon_dark?: string | null;
+    category?: string | null;
     header_display_mode?: string | null;
     branding_css?: Record<string, string | number | undefined> | null;
     branding_font_url?: string | null;
@@ -201,31 +206,6 @@ function initials(value: string): string {
   return letters || 'A';
 }
 
-function svgIcon(icon: string | null | undefined): string | null {
-  switch ((icon || '').toLowerCase()) {
-    case 'book-open':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>';
-    case 'search':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>';
-    case 'sticky-note':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"/><path d="M14 3v4a2 2 0 0 0 2 2h4"/></svg>';
-    case 'film':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="2.18"/><path d="M7 2v20M17 2v20M2 12h20M2 7h5M2 17h5M17 7h5M17 17h5"/></svg>';
-    case 'cloud-sun':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2M4.93 4.93l1.41 1.41M20 12h2M19.07 4.93l-1.41 1.41"/><path d="M15.95 12.65a4 4 0 0 0-5.93-4.13"/><path d="M13 22H7a5 5 0 1 1 4.9-6H13a3 3 0 0 1 0 6Z"/></svg>';
-    case 'languages':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6"/></svg>';
-    case 'cloud':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>';
-    case 'globe':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10A15.3 15.3 0 0 1 12 2Z"/></svg>';
-    case 'package':
-      return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5M12 22V12"/></svg>';
-    default:
-      return null;
-  }
-}
-
 function absoluteAssetUrl(value: string | null | undefined, baseUrl: string | null): string | null {
   if (!value) return null;
   if (value.startsWith('http://') || value.startsWith('https://') || value.startsWith('data:')) return value;
@@ -233,20 +213,22 @@ function absoluteAssetUrl(value: string | null | undefined, baseUrl: string | nu
   return null;
 }
 
-function appIcon(display: ConsentDisplay['app'] | undefined, appName: string, baseUrl: string | null): string {
-  const iconUrl = absoluteAssetUrl(display?.icon_url || display?.icon, baseUrl);
-  if (iconUrl) {
-    return `<span class="app-icon app-icon-image"><img src="${escapeHtml(iconUrl)}" alt="" /></span>`;
+/** The app's icon as everywhere (docs/home.md, "App icons"), in plain HTML: this page follows the browser's theme. */
+function appIcon(display: ConsentDisplay['app'] | undefined, baseUrl: string | null): string {
+  const face = appIconFace({
+    icon: absoluteAssetUrl(display?.icon_url || display?.icon, baseUrl) ?? display?.icon,
+    iconDark: display?.icon_dark === 'tile' ? 'tile' : absoluteAssetUrl(display?.icon_dark, baseUrl),
+  });
+  if (face.kind === 'picture') {
+    // `srcset` ends an address at a space.
+    const dark = face.dark && face.dark !== 'tile'
+      ? `<source media="(prefers-color-scheme: dark)" srcset="${escapeHtml(face.dark.replace(/\s/g, '%20'))}" />` : '';
+    return `<picture class="app-icon${face.dark === 'tile' ? ' app-icon-on-tile' : ''}">${dark}<img src="${escapeHtml(face.light)}" alt="" /></picture>`;
   }
-  const icon = display?.icon || '';
-  if (icon.startsWith('emoji:')) {
-    return `<span class="app-icon app-icon-emoji" aria-hidden="true">${escapeHtml(icon.slice(6))}</span>`;
-  }
-  const svg = svgIcon(icon);
-  if (svg) {
-    return `<span class="app-icon app-icon-svg">${svg}</span>`;
-  }
-  return `<span class="app-icon app-icon-fallback">${escapeHtml(initials(appName).charAt(0))}</span>`;
+  if (face.kind === 'emoji') return `<span class="app-icon app-icon-emoji" aria-hidden="true">${escapeHtml(face.emoji)}</span>`;
+  const app = { id: display?.id, category: display?.category };
+  const tile = installedAppIconImage(face.name, app) ?? installedAppIconImage(APP_ICON_DEFAULT_SYMBOL, app);
+  return `<span class="app-icon" aria-hidden="true">${tile ? new TextDecoder().decode(tile.bytes) : ''}</span>`;
 }
 
 function safeCssName(name: string): string {
@@ -288,7 +270,7 @@ function appNameMarkup(display: ConsentDisplay['app'] | undefined, appName: stri
 
 function appBrand(display: ConsentDisplay['app'] | undefined, appName: string, baseUrl: string | null): string {
   const mode = display?.header_display_mode || 'logo-text';
-  const icon = mode === 'text-only' ? '' : appIcon(display, appName, baseUrl);
+  const icon = mode === 'text-only' ? '' : appIcon(display, baseUrl);
   const name = mode === 'logo-only' ? '' : appNameMarkup(display, appName);
   return `<div class="app-brand" aria-label="${escapeHtml(appName)}">${icon}${name}</div>`;
 }
@@ -400,18 +382,16 @@ async function consentHtml(params: {
     .app-icon {
       display: grid;
       place-items: center;
-      width: 20px;
-      height: 20px;
-      color: var(--text);
-      font-size: 18px;
-      font-weight: 700;
-      overflow: hidden;
+      width: 28px;
+      height: 28px;
       flex: 0 0 auto;
     }
-    .app-icon img { width: 20px; height: 20px; border-radius: 4px; object-fit: cover; display: block; }
-    .app-icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-    .app-icon-emoji { font-size: 18px; line-height: 1; }
-    .app-icon-fallback { font-size: 13px; }
+    .app-icon img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .app-icon svg { width: 100%; height: 100%; display: block; }
+    .app-icon-emoji { font-size: 22px; line-height: 1; }
+    @media (prefers-color-scheme: dark) {
+      .app-icon-on-tile { padding: 13%; border-radius: 24%; background: ${APP_ICON_LIGHT_TILE}; }
+    }
     .app-name { display: inline-block; line-height: 1.2; }
     .app-name-branded { font-size: 1rem; }
     .intro { display: grid; gap: 8px; margin-bottom: 18px; text-align: center; }
@@ -467,6 +447,7 @@ async function consentHtml(params: {
     @media (max-width: 460px) {
       main { padding: 18px; }
       .actions { flex-direction: column-reverse; }
+      .approve { flex: none; }
       .runtime-permission { grid-template-columns: auto 1fr; }
     }
   </style>

@@ -44,12 +44,13 @@ import {
   releaseSetupOperation,
 } from '@/lib/identity/store';
 import { tlsStorage } from '@/lib/acme/storage';
-import { NamesBrokerError, namesErrorMessage, namesLogReason } from '@/lib/youeye-names/client';
+import { NamesBrokerError, namesLogReason } from '@/lib/youeye-names/client';
 import { loadCertificateIntoCaddy } from '@/lib/youeye-names/fallback';
 import {
   activateNamesCertificate,
   activateStagedNamesBundle,
   awaitNamesCertificate,
+  namesStepFailure,
 } from '@/lib/youeye-names/provision';
 import {
   byoDomainBundleCertStillValid,
@@ -582,14 +583,13 @@ export async function POST(request: NextRequest) {
           ['names', async () => {
             const name = body.yen_name;
             if (body.tls_choice !== 'youeye-names' || !name) return 'Not used';
-            if (await activateStagedNamesBundle(name, body.domain)) return 'Reused your YouEye Names certificate';
-            stepUpdate('names', 'running', 'Waiting for your YouEye Names certificate…');
             try {
+              if (await activateStagedNamesBundle(name, body.domain)) return 'Reused your YouEye Names certificate';
+              stepUpdate('names', 'running', 'Waiting for your YouEye Names certificate…');
               await awaitNamesCertificate(name, body.domain);
               await activateNamesCertificate(body.domain);
             } catch (err) {
-              if (err instanceof NamesBrokerError) throw new StepFailure(namesErrorMessage(err), namesLogReason(err));
-              throw err;
+              throw namesStepFailure(err);
             }
             return 'YouEye Names certificate installed';
           }],
@@ -742,7 +742,7 @@ export async function POST(request: NextRequest) {
       });
       } catch {
         await releaseSetupOperation(leaseOwnerId, leaseSessionId).catch(() => {});
-        send({ error: 'Setup is blocked by retained lifecycle or System state. Reconcile the existing operation and retry.', complete: false, hasErrors: true });
+        send({ code: 'busy', error: 'Your server is busy with something else and could not start. Wait a minute, then try again.', complete: false, hasErrors: true });
         finish();
       } finally {
         endRun();

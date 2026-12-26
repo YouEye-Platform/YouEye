@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# First setup, one question at a time: the saved tests (cases.md). The Control Panel's specs, then the shipped pages in
+# a real browser where the pinned Playwright browser is installed. From the repository root:
+#   tests/saved/setup-look/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+CONTROL_PANEL_ROOT=$PWD node --import tsx --test tests/setup-starter-title.spec.ts tests/setup-owner-name-route.spec.ts \
+  tests/names-verified-setup.spec.ts tests/names-setup-recovery.spec.mjs tests/names-after-setup.spec.mjs \
+  tests/picture-choices.spec.ts tests/setup-progress.spec.mjs
+if node -e 'require("../node_modules/.pnpm/playwright@1.59.1/node_modules/playwright").chromium
+  .launch({ args: ["--no-sandbox"] }).then((browser) => browser.close(), () => process.exit(1))' 2>/dev/null; then
+  YOUEYE_BROWSER_TEST=1 node --import tsx --test tests/setup-address.browser.mjs tests/setup-icon.browser.mjs \
+    tests/your-picture.browser.mjs
+else
+  echo "no Playwright browser here: the browser tests are skipped"
+fi

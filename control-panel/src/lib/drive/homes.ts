@@ -90,8 +90,24 @@ export function homeFromVolume(pool: string, volume: IncusVolume): HomeVolume | 
   };
 }
 
+type AppStorageVolumes = { volumes: Array<{ pool: string; volume: IncusVolume }>; readable: Set<string>; complete: () => Promise<boolean>;
+  /** `storagePlacesChanges` before the list was read, for `noteFoundPlaces`. */
+  changes: number };
+
+/**
+ * What one Drive pass asks of the volumes, asked once: such a list makes Incus work out every volume's users and size,
+ * seconds of its CPU on a box with many apps, and a pass needs it for the Homes, those set aside, the backup disks and
+ * the shared folders. Read before the pass changes anything.
+ */
+export interface VolumeRound { volumes?: Promise<AppStorageVolumes> }
+
 /** The custom volumes of every storage location set up for apps that can be read, and what says so. */
-export async function appStorageVolumes(): Promise<{ volumes: Array<{ pool: string; volume: IncusVolume }>; readable: Set<string>; complete: () => Promise<boolean> }> {
+export function appStorageVolumes(round?: VolumeRound): Promise<AppStorageVolumes> {
+  return round ? round.volumes ??= readAppStorageVolumes() : readAppStorageVolumes();
+}
+
+async function readAppStorageVolumes(): Promise<AppStorageVolumes> {
+  const changes = storagePlacesChanges();
   const { listStorageLocations, unreachableAppStorage } = await import('@/lib/market/storage');
   const locations = await listStorageLocations();
   // Homes are made on internal storage: without it nothing can be said of them.
@@ -102,7 +118,7 @@ export async function appStorageVolumes(): Promise<{ volumes: Array<{ pool: stri
     if (response.type === 'error' || !Array.isArray(response.metadata)) throw new Error('Could not list the Home folders');
     for (const volume of response.metadata) volumes.push({ pool, volume });
   }
-  return { volumes, readable: new Set(locations.map(location => location.id)),
+  return { volumes, changes, readable: new Set(locations.map(location => location.id)),
     complete: async () => (await unreachableAppStorage(locations)).length === 0 };
 }
 
@@ -112,9 +128,8 @@ const placeOf = (home: HomeVolume): HomePlace => ({ volume: home.name, pool: hom
  * Every Home of the box, one a person: those on the storage locations that can be read, and those recorded on one that
  * can't (`available: false`). With two volumes for a person, the one on the recorded location.
  */
-export async function listHomes(): Promise<HomeVolume[]> {
-  const changes = storagePlacesChanges();
-  const { volumes, readable, complete } = await appStorageVolumes();
+export async function listHomes(round?: VolumeRound): Promise<HomeVolume[]> {
+  const { volumes, readable, complete, changes } = await appStorageVolumes(round);
   const found: Record<string, HomeVolume[]> = {};
   for (const { pool, volume } of volumes) {
     const home = homeFromVolume(pool, volume);
@@ -146,8 +161,8 @@ export function homeAsideFromVolume(volume: IncusVolume): HomeAside | null {
 }
 
 /** Every Home set aside on a storage location that can be read. */
-export async function listHomesAside(): Promise<HomeAside[]> {
-  return (await appStorageVolumes()).volumes.map(({ volume }) => homeAsideFromVolume(volume)).filter((aside): aside is HomeAside => aside !== null);
+export async function listHomesAside(round?: VolumeRound): Promise<HomeAside[]> {
+  return (await appStorageVolumes(round)).volumes.map(({ volume }) => homeAsideFromVolume(volume)).filter((aside): aside is HomeAside => aside !== null);
 }
 
 async function poolDriver(): Promise<string> {

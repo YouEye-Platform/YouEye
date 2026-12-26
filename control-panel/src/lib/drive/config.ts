@@ -30,8 +30,8 @@ export interface DriveConfig {
   keep?: string[];
   /** Drive's own pages; none: the pages are off (no domain, or YouEye ID not set up yet). */
   web?: DriveWebConfig;
-  /** The Control Panel's door for apps' own files (`http://<address>:<port>`, lib/drive/door.ts); only when an app has
-   * files in Drive. */
+  /** The Control Panel's door (`http://<address>:<port>`, lib/drive/door.ts); only when an app has files in Drive, or is
+   * an office app. */
   door?: string;
   /** The apps that open files (manifest `opens:`), each with the people who may open it (lib/drive/handlers.ts). */
   handlers?: DriveHandler[];
@@ -92,6 +92,8 @@ export interface DriveApp {
   files?: DriveAppFiles;
   /** Its icon on the dashboard, and its own address (both https). */
   icon?: string;
+  /** Its picture for dark mode, or `tile`: the light one on a light tile. */
+  icon_dark?: string;
   url?: string;
 }
 
@@ -139,6 +141,16 @@ export function driveIcon(value: string | undefined): value is string {
   if (ICON_NAME.test(value)) return true;
   if (value.startsWith('data:')) return value.length <= DRIVE_ICON_DATA_MAX && ICON_DATA.test(value);
   return httpsAddress(value);
+}
+
+/**
+ * An app's icon and its picture for dark mode as Drive takes them. A dark picture Drive can't take becomes `tile`, so a
+ * dark logo never disappears there; a symbol's tile looks the same in both.
+ */
+export function driveIcons({ icon, icon_dark: dark }: { icon?: string; icon_dark?: string }): { icon?: string; icon_dark?: string } {
+  if (!driveIcon(icon)) return {};
+  if (!dark || ICON_NAME.test(icon)) return { icon };
+  return { icon, icon_dark: driveIcon(dark) && !ICON_NAME.test(dark) ? dark : 'tile' };
 }
 
 /** An https address Drive takes for an app's page. */
@@ -347,7 +359,7 @@ export function buildDriveConfig(input: {
     } : undefined;
     if (!GROUP.test(app.id) || (folders.length === 0 && !files) || apps.some(other => other.id === app.id)) continue;
     apps.push({ id: app.id, name: printableName(app.name, 64) || app.id, folders,
-      ...(driveIcon(app.icon) ? { icon: app.icon } : {}), ...(httpsAddress(app.url) ? { url: app.url } : {}),
+      ...driveIcons(app), ...(httpsAddress(app.url) ? { url: app.url } : {}),
       ...(files ? { files } : {}) });
   }
   const admins = people.filter(person => person.admin).map(person => person.id);
@@ -373,7 +385,7 @@ export function buildDriveConfig(input: {
     ...(apps.length ? { apps } : {}),
     ...(keep.length ? { keep: keep.sort() } : {}),
     ...(input.web ? { web: input.web } : {}),
-    ...(input.door && DOOR.test(input.door) && apps.some(app => app.files) ? { door: input.door } : {}),
+    ...(input.door && DOOR.test(input.door) && (apps.some(app => app.files) || handlers.some(handler => handler.wopi)) ? { door: input.door } : {}),
     ...(handlers.length ? { handlers } : {}),
   };
 }

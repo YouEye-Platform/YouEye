@@ -125,7 +125,7 @@ official Market).
 - **A store.** The Market home has search and category chips (and "Added by address" for apps added by URL, all of
   them), then **Trending**: up to eight apps by the market's popularity trend (its score until it knows the trend;
   native apps left out; the official Market's apps before other markets', whose numbers are on their own scale), each
-  a large card with its first screenshot (its icon on its category's tile when it has none), one line and one fact
+  a large card with its first screenshot (its icon when it has none), one line and one fact
   ("121K stars · rising fast"; "rising fast" only from real 90-day star growth). A market without popularity numbers
   shows no Trending. Then one section per category: first its own trending apps as large cards (about a third of
   its apps, one to three, by the same trend), then the rest of its apps as icons: icon, name, one line and **Get**
@@ -404,7 +404,13 @@ serves only what the owner already chose to read:
 
 The dashboard has no image route of its own. An installed app's dashboard icon is inlined as a data URI at install,
 read from the store of the market it is installed from (`app-icon.ts`); anything else falls back to the listing's
-Lucide icon name.
+Lucide icon name. After that the dashboard follows the Market (`app-icons-sync.ts`): at the Control Panel's start, after
+a refresh that changed them and after an install, every installed app's icon and its icon for dark mode (`icon_dark`)
+go to the dashboard, `POST /api/v1/apps/icons` (the bridge token only; many big pictures in several calls), which writes
+only what changed. An app from a file or a link, one with an icon the admin chose at its install, and one its market no
+longer lists keep their icon. Installs before 0.13.0 did not record that choice, so those apps get their market's icon.
+Drive's config gets both icons too (`icon`, `icon_dark` in `apps` and `handlers`). How icons are drawn:
+[home.md](home.md#app-icons).
 
 ## Installs and updates wait in one queue
 
@@ -767,7 +773,7 @@ An app signs in with YouEye ID in one of three ways:
   key; its credentials are not shown. Off is the app's own login, public as its manifest says on install; switched off
   afterwards, the gate stays closed until an administrator opens it with "Only users". An app added by URL
   keeps its own login. An update that brings the list moves the app there (the gate closes first, chosen people
-  stay). A reinstall and a CLI install apply the same rule as the update, and so does the first start of 0.10.0 for apps
+  stay). A reinstall over kept data and a CLI install apply the same rule as the update, and so does the first start of 0.10.0 for apps
   reinstalled earlier: an "everyone" no administrator chose becomes "Only me". See [app-admission.md](app-admission.md).
 
 Admins: YouEye ID admins are in group `admin`. The ID token and userinfo carry `groups` and `is_admin`, and
@@ -781,7 +787,7 @@ Every new app is for **all active household users** (since 0.6.20), unless its m
 (0.6.22; an agent that acts for one person): then a new install is "Only me". The installing admin can choose either
 under the install dialog's "Name, address and more" (`accessMode: "owner"` or `"all_users"`); a CLI or Pointer install
 that sends no choice takes the manifest's default, and its owner is the box's owner. With "Only me" only the admission
-owner is admitted. Being a YouEye admin alone does not admit anyone. A reinstall keeps the policy it had; apps
+owner is admitted. Being a YouEye admin alone does not admit anyone. A reinstall over kept data keeps the policy it had, an app removed with its data starts over; apps
 installed before 0.6.20 stay owner-only until an admin changes them. An admin can change the policy to owner only,
 all users, selected users or selected groups (in the app's Market settings, or `GET`/`PUT
 /api/market/apps/<id>/access`); "Who may enter" also decides the dashboard and YouEye ID sign-in of a public app. YouEye ID enforces it at sign-in, token use and Caddy
@@ -795,8 +801,9 @@ added and trusted, it starts with the switch off (the installer can turn it on; 
 markets differ only in system updates, never in what an app starts with. Apps without a sign-in of their own, or that
 trust the YouEye sign-in header, or that sign in with YouEye only, stay locked on. Then Caddy's forward-auth check lets every request
 through to the app (`src/lib/identity/forward-auth.ts`). Apps added by URL never take this default from the
-manifest (`sourceTakesPublicAccess` in `lib/market/source.ts`). A reinstall, from any source, never reopens an app an
-administrator closed: the manifest's default does not override an administrator's earlier change. It is applied after the app is installed and healthy; if that fails, the app stays
+manifest (`sourceTakesPublicAccess` in `lib/market/source.ts`). A reinstall over kept data, from any source, never reopens an app an
+administrator closed: the manifest's default does not override an administrator's earlier change. An app removed with
+its data starts as a new one ([app-admission.md](app-admission.md#after-a-removal)). It is applied after the app is installed and healthy; if that fails, the app stays
 household-only. An admin can change it later in the app's access settings.
 
 The first time a user signs in to an app, YouEye ID shows a consent screen with the requested scopes and any
@@ -1623,7 +1630,7 @@ already stopped no longer logs that as a failed stop.
 
 ### Shared folders
 
-`GET /api/shared-folders` (admin; Settings → Apps → Shared folders, `youeye shared-folders`) lists each shared
+`GET /api/shared-folders` (admin; Settings → Drive → Library, `youeye shared-folders`) lists each shared
 folder on the box with its size, the installed apps that mount it and the removed apps whose kept data still counts
 it. `POST /api/shared-folders` with `{ action: "delete", name, confirm: true }` (`youeye shared-folders delete
 <name>`, which asks first unless `--yes` is given) deletes one with all its files. It holds the backup operation lock (as a
@@ -1633,8 +1640,10 @@ app mounts it, the kept data of a removed app counts it, an install runs, an unf
 update is running (since 0.9.0 an update may add a shared folder: it makes or finds the folder, then mounts it). Then it
 deletes the Incus volume and reads that it is gone. The folder's share identity (`admission_shares`) stays: a share
 marked deleted can't be made again, so a later install of an app on that folder makes a new empty one under the
-same share. Settings → Apps offers Delete only on an unused folder, behind a confirmation that names it and its
-size and says it cannot be undone.
+same share. Settings → Drive offers Delete only on an unused folder, behind a confirmation that names it, its
+size and the folders in it, and says it cannot be undone; for the others it says by what, or why, they are kept. It works also while
+Drive's own settings can't be read. A refusal has a `code` beside `error`, which the page says in the reader's language
+([drive.md](drive.md#apis)).
 
 Each folder's `available` is false while its storage location can't be read (an unplugged drive): it stays in the list
 as "not connected", and can't be deleted then ([control-panel.md](control-panel.md#where-homes-and-shared-folders-are)).
@@ -1681,7 +1690,7 @@ with opens nothing new to others.
 - **Status:** `GET /api/shared-folders` gives each folder `householdAccess`: `ready`, `running` with the files looked
   at so far, `pending` (no pass asked for on this volume yet: the minute after the Control Panel starts, or a
   restored folder), `waiting`, `failed` with why (a file it could not change; tried again an hour later), `removing`,
-  `remove-pending`, `off` or `unavailable` (a Spine before it). Settings → Apps → Shared folders and `youeye shared-folders` show it.
+  `remove-pending`, `off` or `unavailable` (a Spine before it). `youeye shared-folders` shows it, and Settings → Drive → Library while it is not `ready`.
 - **Taking it off:** `youeye shared-folders access <name> --remove` (`POST /api/shared-folders` `{ action: "access",
   name, remove: true }`) marks the folder `removed`, so no later pass gives it again, and Spine puts each file's own
   permissions back: an ACL a file had before is kept in `trusted.youeye.household_before` and restored exactly, the
@@ -1699,7 +1708,13 @@ with opens nothing new to others.
   connected ([drive.md](drive.md#the-library), Files).
 
 If any step fails, `install.json` stays with `cleanupPending: true`, the network lease is kept, and the next uninstall
-or cleanup retries. Since 0.6.20:
+or cleanup retries. Whoever finishes it (the background pass, Health's Fix, the command again, `--force`) does every
+step that is left: the sign-in client, forward-auth and the DNS record as well as the containers, data and network, and
+last the access record, so the app installs again ([app-admission.md](app-admission.md#after-a-removal)). A DNS step
+waits up to 60 s for a free Pi-hole session, and one that fails leaves the removal pending instead of ending it.
+Taking the app's network off Caddy may take three minutes, and counts as done when the device is gone. In Settings a removal whose answer
+was lost (the connection broke, or a proxy gave up) is not called failed: the page looks for up to five minutes
+whether the app is still installed. Since 0.6.20:
 - each container delete waits for the delete operation's own result (`metadata.status`, not just the reply), tries a
   failed attempt again (3 attempts in all) and gives a finished delete a few seconds to read back absent;
 - the data (volumes), and with them the secrets, and the app's own shared database go only after every container is
@@ -1781,7 +1796,7 @@ its place is made; an install or update that fails takes back what it added, unl
 admin set for it in Drive meanwhile; a limit that was there before stays). From then on its
 space, its place (or parts) and whether the space is private never change on this box, whatever the dictionary says
 later. Its names, icon, people's access and `working` follow the official Market at each catalog read. Removing an app
-never forgets a folder; deleting the space in Settings → Apps → Shared folders does. At its start the Control Panel adds
+never forgets a folder; deleting the space in Settings → Drive → Library does. At its start the Control Panel adds
 what the installed apps' records know and the file lacks, so a settings restore from before the file loses nothing. The
 app's own record (`install.json` `householdFolders`) says, per container, each kind with its access (`read`, `write` or
 `whole`), the place it resolved to, and whether its space is private.
@@ -1867,8 +1882,8 @@ has no free sessions, wait a few minutes for an old session to expire and try ag
   operation is running, cancelled, an app-network preflight message, "The box is still starting; try again in a
   minute" (Pi-hole, which the install asks for its DNS records, did not answer within 90 s of a boot; the install
   waits that long first, before it takes the app inventory; an app restore waits inside its own holds), "The network shield (Pi-hole) is
-  stopped …" (stopped while the box runs: no wait) or "… does not answer …" (running for over 2 minutes and not
-  answering for 15 s), or a generic "Installation failed" pointing to Health. Progress events are redacted the same way before they are streamed or stored.
+  stopped …" (stopped while the box runs, looked at again for 5 s) or "… does not answer …" (running for over 2 minutes and not
+  answering for 15 s, or gone for 15 s during the install), or a generic "Installation failed" pointing to Health. Progress events are redacted the same way before they are streamed or stored.
 - A failed install also sends a dashboard notification. The final error says whether the rollback was clean or left
   resources marked `cleanup_pending`.
 - **Image fetch retries.** Creating or rebuilding an OCI container retries a failed image fetch up to five times

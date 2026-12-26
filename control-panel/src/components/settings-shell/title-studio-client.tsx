@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { effectiveIdentityName, IDENTITY_NAME_MAX_LENGTH } from "@/lib/identity/name";
+import { designSchema } from "@youeye/branding";
 import { TitleStudio, initialDesign } from "@youeye/branding/studio";
 import { notifyAppearanceSaved } from "@youeye/branding/appearance-events";
 import { PageHeader } from "./page-header";
@@ -23,6 +24,12 @@ const DEFAULT_STYLE: SiteNameStyle = {
   textShadow: "none",
   textTransform: "none",
 };
+
+/** The saved design; one this version can't read (a newer version saved it) starts a new title instead. */
+function designOf(style: SiteNameStyle, name: string) {
+  const saved = designSchema.safeParse(style.mytitle);
+  return saved.success ? saved.data : initialDesign(name);
+}
 
 interface Branding {
   site_name: string;
@@ -98,7 +105,7 @@ export function TitleStudioClient({ mode }: { mode: "personal" | "server" }) {
       const res = await fetch(uiSettingsApi("wordart"), {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ wordart: { ...style, mytitle: style.mytitle || initialDesign(branding?.site_name || "YouEye") } }),
+        body: JSON.stringify({ wordart: { ...style, mytitle: designOf(style, branding?.site_name || "YouEye") } }),
       });
       if (res.ok) {
         const saved = await res.json();
@@ -143,7 +150,7 @@ export function TitleStudioClient({ mode }: { mode: "personal" | "server" }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           site_name: siteName,
-          site_name_style: { ...style, mytitle: style.mytitle || initialDesign(siteName) },
+          site_name_style: { ...style, mytitle: designOf(style, siteName) },
           expected_revision: branding?.site_name_style?.mytitleRevision ?? null,
           accent_color: branding?.accent_color || "#8B5CF6",
           logo_url: branding?.logo_url ?? null,
@@ -218,14 +225,14 @@ export function TitleStudioClient({ mode }: { mode: "personal" | "server" }) {
         {mode === "personal" ? (
           <TitleStudio
             subject="you"
-            design={style.mytitle || initialDesign(branding?.site_name || "YouEye")}
+            design={designOf(style, branding?.site_name || "YouEye")}
             onChange={(mytitle) => setStyle((current) => ({ ...current, mytitle }))}
           />
         ) : (
           <>
             <TitleStudio
               subject="server"
-              design={style.mytitle || initialDesign(siteName)}
+              design={designOf(style, siteName)}
               onChange={(design) => {
                 setSiteName(design.name);
                 setStyle((current) => ({ ...current, mytitle: design }));

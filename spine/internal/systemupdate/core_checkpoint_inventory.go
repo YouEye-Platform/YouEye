@@ -381,6 +381,19 @@ func (p NativeCoreCheckpoint) installedOwners() (map[string]bool, string, error)
 	return owned, digest, err
 }
 
+// verifyAppInventory proves that the apps' ownership records are the ones the checkpoint froze. A record that cannot
+// be read, or that this Spine refuses, is told apart from one that changed: the cause is in the error.
+func (p NativeCoreCheckpoint) verifyAppInventory(inventory CoreCheckpointInventory, changed string) error {
+	_, digest, err := p.installedOwners()
+	if err != nil {
+		return fmt.Errorf("%s: %w", changed, err)
+	}
+	if digest != inventory.AppInventorySHA256 {
+		return errors.New(changed)
+	}
+	return nil
+}
+
 // installedOwnersKeepable is installedOwners, plus the app containers the checkpoint of an update with no host part
 // may leave running: those of an app whose install.json says `databaseMode` `none` or `own` and names no shared
 // database or role. Such an app writes nothing the checkpoint captures (its volumes are its own datasets, an own
@@ -434,8 +447,10 @@ func (p NativeCoreCheckpoint) installedOwnersKeepable() (map[string]bool, map[st
 		if json.Unmarshal(raw, &meta) != nil || entry.Name() != "app-"+meta.AppID || meta.AppID == "" || len(meta.Containers) == 0 {
 			return nil, nil, "", fmt.Errorf("application ownership metadata is invalid")
 		}
-		if meta.Lifecycle != nil && meta.Lifecycle.State != "completed" {
-			return nil, nil, "", fmt.Errorf("application lifecycle must settle before core checkpoint")
+		// One that ended with an error ("partial") has nobody working on it: the containers are recorded and brought
+		// back as they are now. Any other state is an operation that goes on.
+		if meta.Lifecycle != nil && meta.Lifecycle.State != "completed" && meta.Lifecycle.State != "partial" {
+			return nil, nil, "", AppUnsettledError{App: meta.AppID}
 		}
 		keep := (meta.DatabaseMode == "none" || meta.DatabaseMode == "own") && meta.DatabaseName == "" && meta.DatabaseUser == "" && len(meta.ExecSidecars) == 0 && !meta.CleanupPending
 		for _, c := range meta.Containers {
@@ -452,6 +467,25 @@ func (p NativeCoreCheckpoint) installedOwnersKeepable() (map[string]bool, map[st
 		_, _ = hash.Write([]byte{0})
 	}
 	return owned, keepable, fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+// AppUnsettledError refuses a checkpoint while an app's last start or stop still goes on by its record. Its text is
+// what the status and the nightly job's history show (AppUnsettled reads the app back).
+type AppUnsettledError struct{ App string }
+
+func (e AppUnsettledError) Error() string {
+	return fmt.Sprintf("the last start or stop of %s has not finished", e.App)
+}
+
+var appUnsettledText = regexp.MustCompile(`the last start or stop of ([a-z0-9][a-z0-9_.-]*) has not finished`)
+
+// AppUnsettled says whether a step's evidence is an AppUnsettledError, and the id of its app.
+func AppUnsettled(evidence string) (string, bool) {
+	match := appUnsettledText.FindStringSubmatch(evidence)
+	if match == nil {
+		return "", false
+	}
+	return match[1], true
 }
 
 // retainedOwners adds the stopped `ye-retained-*` root copies that a keep-data uninstall records in the Control

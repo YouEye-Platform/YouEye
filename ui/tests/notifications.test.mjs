@@ -39,7 +39,7 @@ test("the app's notification page gets the notification's own title and message 
 test('each card: a header YouEye draws (app, time, new dot, More, ×) above the body, outside any embed', () => {
   const i = read('src/components/notifications/notification-item.tsx');
   const header = i.slice(i.indexOf('const header = ('), i.indexOf('return (\n    <div className="relative">'));
-  assert.match(header, /<AppMark group=\{group\} meta=\{meta\} \/>/);
+  assert.match(header, /<GroupIcon group=\{group\} meta=\{meta\} \/>/);
   assert.match(header, /\{appName\}/);
   assert.match(header, /<time /);
   assert.match(header, /unread && <span role="img" aria-label=\{t\("new"\)\}/);

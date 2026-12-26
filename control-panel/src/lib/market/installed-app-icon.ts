@@ -1,7 +1,13 @@
 import * as lucide from 'lucide-static';
+import { appTileColor, appTileSvg } from '@youeye/branding/app-icon-face';
 import { installedAppIconData } from './app-icon';
 
-export function installedAppIconImage(icon: string | null | undefined) {
+/**
+ * An installed app's icon as a picture file, for the surfaces that carry no icon set of their own (Drive's pages, YouEye
+ * AI): the app's own picture, or its symbol in white on the filled tile that the shared app icon draws. Null when it
+ * is neither. `app` gives the tile its colour.
+ */
+export function installedAppIconImage(icon: string | null | undefined, app: { id?: string; category?: string | null } = {}) {
   const image = installedAppIconData(icon);
   if (image) {
     return { contentType: `image/${image[1]}`, bytes: Uint8Array.from(Buffer.from(image[2], 'base64')) };
@@ -13,7 +19,6 @@ export function installedAppIconImage(icon: string | null | undefined) {
   const svg = lucide[name as keyof typeof lucide];
   if (typeof svg !== 'string' || !svg.trimStart().startsWith('<svg')) return null;
 
-  // A standalone image cannot inherit the surrounding text color. Slate reads on light and dark surfaces.
-  const bytes = new TextEncoder().encode(svg.replace('stroke="currentColor"', 'stroke="#64748b"'));
+  const bytes = new TextEncoder().encode(appTileSvg(svg, appTileColor(app.id, app.category)));
   return { contentType: 'image/svg+xml', bytes };
 }

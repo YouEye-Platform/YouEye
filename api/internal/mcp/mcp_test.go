@@ -66,6 +66,33 @@ func TestInitializeNegotiates(t *testing.T) {
 	}
 }
 
+func TestInitializeIntroducesTheServerToTheCaller(t *testing.T) {
+	var audit []Activity
+	s, call := testServer(&audit)
+	initialize := func() map[string]any {
+		return decode(t, s.Handle(context.Background(), call, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)))["result"].(map[string]any)
+	}
+	if _, told := initialize()["instructions"]; told {
+		t.Fatal("instructions without any")
+	}
+	s.Instructions = func(_ context.Context, call *Call) string { return "for " + call.Caller.Subject }
+	if got := initialize()["instructions"]; got != "for u1" {
+		t.Fatalf("instructions %v", got)
+	}
+	s.Instructions = func(context.Context, *Call) string { return "" }
+	if _, told := initialize()["instructions"]; told {
+		t.Fatal("empty instructions sent")
+	}
+}
+
+func TestLine(t *testing.T) {
+	for in, want := range map[string]string{"  a \n\t b ": "a b", "a\u202eb\u200b": "ab", "abcdefghij": "abcdefghij", "abcdefghijk": "abcdefghi…", "\xff x": "x", "": ""} {
+		if got := Line(in, 10); got != want {
+			t.Fatalf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestNotificationsAndResponsesGetNoAnswer(t *testing.T) {
 	var audit []Activity
 	s, call := testServer(&audit)

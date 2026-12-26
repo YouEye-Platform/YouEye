@@ -80,6 +80,9 @@ type Share struct {
 	Away *ShareAway `json:"away,omitempty"`
 	// Number tells it from its owner's other shares of the same name, in their folder of Shared with me (nameShares).
 	Number int `json:"number,omitempty"`
+	// Stale is since when an old version of the file may still have its mark: the share went on with a new one, and nobody
+	// saw where the old one went (shares_watch.go).
+	Stale *time.Time `json:"stale,omitempty"`
 }
 
 // level is what a person in Drive may do with a share of someone else's: "view", "edit" or "".
@@ -220,10 +223,8 @@ type shareStore struct {
 	making map[string]*sync.Mutex
 
 	// For the watch over shared files (shares_watch.go). went has the names that shared files were given over SMB or
-	// WebDAV, by share, and stale the shares whose old file may still have the mark, since when. changed says that shares
-	// changed.
+	// WebDAV, by share. changed says that shares changed.
 	went    map[string]string
-	stale   map[string]time.Time
 	changed chan struct{}
 	// took are the shared files Drive itself took from their names (taking), by share.
 	took map[string]*tookAway
@@ -252,13 +253,16 @@ func (s *shareStore) lockShare(id string) func() {
 type shareWalk struct {
 	at   time.Time
 	done chan struct{}
+	// want are folders it looks for by which they are on the disk, and folders where it found them (once done).
+	want    map[dirID]bool
+	folders map[dirID]string
 }
 
 // openShares reads the shares. A file that can't be read is put aside: Drive runs on without shares, and nothing is
 // written over them.
 func openShares(file string, log *slog.Logger) *shareStore {
 	s := &shareStore{path: file, log: log, walks: map[string]*shareWalk{}, making: map[string]*sync.Mutex{},
-		went: map[string]string{}, stale: map[string]time.Time{}, changed: make(chan struct{}, 1), took: map[string]*tookAway{}}
+		went: map[string]string{}, changed: make(chan struct{}, 1), took: map[string]*tookAway{}}
 	raw, err := readNoFollow(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return s
@@ -318,7 +322,6 @@ func (s *shareStore) change(edit func([]Share) []Share) error {
 		places[share.ID] = share.Path
 	}
 	maps.DeleteFunc(s.went, func(id, _ string) bool { return places[id] == "" })
-	maps.DeleteFunc(s.stale, func(id string, _ time.Time) bool { return places[id] == "" })
 	maps.DeleteFunc(s.took, func(id string, _ *tookAway) bool { return places[id] == "" })
 	s.shares, s.ended = next, ended
 	s.tell()
@@ -388,23 +391,48 @@ func (s *shareStore) remove(id string) error {
 // program's save (renamedBy). A name no share can have
 // (a control character in it) is not followed: the share is not found until its item has another.
 func (s *shareStore) moved(owner, from, to string, step bool) {
-	under := func(share Share) (string, bool) {
-		if share.Owner != owner || share.Path != from && !strings.HasPrefix(share.Path, from+"/") {
+	s.follows(owner, from, to, func(Share) bool { return true }, func(id string) {
+		if !step {
+			delete(s.went, id)
+		}
+	})
+}
+
+// relocate follows a rename of a folder that a computer made, for the shares in it that are of that folder.
+func (s *shareStore) relocate(owner, from, to string, of func(Share) bool) {
+	s.follows(owner, from, to, of, func(id string) {
+		if at := s.went[id]; at != "" && under(at, from) {
+			s.went[id] = to + strings.TrimPrefix(at, from) // (a save may be under way in it)
+		}
+	})
+}
+
+// follows changes the records of an item and of what is shared inside it; then is told of each, under mu.
+func (s *shareStore) follows(owner, from, to string, of func(Share) bool, then func(id string)) {
+	at := func(share Share) (string, bool) {
+		if share.Owner != owner || !under(share.Path, from) {
 			return "", false
 		}
 		at := to + strings.TrimPrefix(share.Path, from)
 		return at, checkRel(at) == nil
 	}
-	if s == nil || len(s.list(func(share Share) bool { _, ok := under(share); return ok })) == 0 {
+	if s == nil {
+		return
+	}
+	is := map[string]string{} // (where they are now, asked before the change)
+	for _, share := range s.list(func(share Share) bool { _, ok := at(share); return ok }) {
+		if of(share) {
+			is[share.ID] = share.Path
+		}
+	}
+	if len(is) == 0 {
 		return
 	}
 	if err := s.change(func(all []Share) []Share {
 		for i := range all {
-			if at, ok := under(all[i]); ok {
-				all[i].Path = at
-				if !step {
-					delete(s.went, all[i].ID)
-				}
+			if to, ok := at(all[i]); ok && is[all[i].ID] == all[i].Path {
+				all[i].Path = to
+				then(all[i].ID)
 			}
 		}
 		return all
@@ -587,7 +615,7 @@ func openMarked(owner Person, home *os.Root, share Share) (*sharedItem, string) 
 // search looks through a Home for the marks of its owner's shares, unless one did a moment ago. It answers true when
 // one ended while it waited: a big Home's goes on, and the next request finds what it found.
 func (s *shareStore) search(owner Person) bool {
-	w := s.searchFrom(owner, time.Now().Add(-shareWalkEvery))
+	w := s.searchFrom(owner, time.Now().Add(-shareWalkEvery), nil)
 	if w == nil {
 		return false
 	}
@@ -600,8 +628,9 @@ func (s *shareStore) search(owner Person) bool {
 	}
 }
 
-// searchFrom starts a search unless the latest began after since, and answers the one under way (nil: none).
-func (s *shareStore) searchFrom(owner Person, since time.Time) *shareWalk {
+// searchFrom starts a search unless the latest began after since, and answers the one under way (nil: none). It looks for
+// some folders too (want), and says when it is over if there are any.
+func (s *shareStore) searchFrom(owner Person, since time.Time, want map[dirID]bool) *shareWalk {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	w := s.walks[owner.ID]
@@ -617,19 +646,45 @@ func (s *shareStore) searchFrom(owner Person, since time.Time) *shareWalk {
 		if w != nil && w.at.After(since) {
 			return nil
 		}
-		w = &shareWalk{at: time.Now(), done: make(chan struct{})}
+		w = &shareWalk{at: time.Now(), done: make(chan struct{}), want: want}
 		s.walks[owner.ID] = w
 		go func() {
-			defer close(w.done)
-			s.follow(owner.ID, w.at, findMarks(HomePath(owner.ID)))
+			var found map[string][]string
+			found, w.folders = findIn(HomePath(owner.ID), want)
+			s.follow(owner.ID, w.at, found)
+			close(w.done)
+			if len(want) > 0 {
+				s.tell()
+			}
 		}()
 	}
 	return w
 }
 
-// findMarks is every marked item in a Home, by mark. No link is followed, and Drive's own folder is left out.
+// lastWalk is the latest search of a Home, once it is over.
+func (s *shareStore) lastWalk(owner string) *shareWalk {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.walks[owner]
+	if w != nil {
+		select {
+		case <-w.done:
+			return w
+		default:
+		}
+	}
+	return nil
+}
+
+// findMarks is every marked item in a Home, by mark.
 func findMarks(home string) map[string][]string {
-	found := map[string][]string{}
+	found, _ := findIn(home, nil)
+	return found
+}
+
+// findIn is findMarks, and where in the Home some folders are. No link is followed, and Drive's own folder is left out.
+func findIn(home string, want map[dirID]bool) (map[string][]string, map[dirID]string) {
+	found, folders := map[string][]string{}, map[dirID]string{}
 	seen := 0
 	buf := make([]byte, 64)
 	_ = filepath.WalkDir(home, func(at string, entry fs.DirEntry, err error) error {
@@ -649,9 +704,13 @@ func findMarks(home string) map[string][]string {
 		if n, err := unix.Lgetxattr(at, shareMark, buf); err == nil {
 			found[string(buf[:n])] = append(found[string(buf[:n])], rel)
 		}
+		var st unix.Stat_t
+		if entry.IsDir() && len(want) > 0 && unix.Lstat(at, &st) == nil && want[dirIDOf(&st)] {
+			folders[dirIDOf(&st)] = rel
+		}
 		return nil
 	})
-	return found
+	return found, folders
 }
 
 // follow takes in what a search begun at a time found, as it is when it ends: an item may have been renamed meanwhile. A file
@@ -667,6 +726,8 @@ func (s *shareStore) follow(owner string, begun time.Time, found map[string][]st
 	type place struct {
 		was, now string
 		twice    bool
+		// settled is the Stale that is over (nil: none is).
+		settled *time.Time
 	}
 	news := map[string]place{}
 	for _, share := range s.of(owner) {
@@ -674,27 +735,22 @@ func (s *shareStore) follow(owner string, begun time.Time, found map[string][]st
 			continue
 		}
 		at := marked(home, share.ID, append([]string{share.Path}, found[share.ID]...))
-		s.mu.Lock()
-		since, stale := s.stale[share.ID]
-		s.mu.Unlock()
-		if stale && len(at) > 1 && at[0] == share.Path {
+		settled := false
+		if share.Stale != nil && len(at) > 1 && at[0] == share.Path {
 			// The share went on with a new file, and the old one is found now.
 			for _, old := range at[1:] {
 				s.unmark(home, share.ID, old)
 			}
-			at = at[:1]
-			since = time.Time{}
-		}
-		if stale && begun.After(since) { // (one begun before the save may have passed the old one by)
-			s.mu.Lock()
-			delete(s.stale, share.ID)
-			s.mu.Unlock()
+			at, settled = at[:1], true
 		}
 		now := place{was: share.Path, now: share.Path, twice: len(at) > 1}
+		if share.Stale != nil && (settled || begun.After(*share.Stale)) { // (one begun before the save may have passed the old one by)
+			now.settled = share.Stale
+		}
 		if len(at) == 1 && checkRel(at[0]) == nil {
 			now.now = at[0]
 		}
-		if now.now != share.Path || now.twice != share.Twice {
+		if now.now != share.Path || now.twice != share.Twice || now.settled != nil {
 			news[share.ID] = now
 		}
 	}
@@ -712,6 +768,9 @@ func (s *shareStore) follow(owner string, begun time.Time, found map[string][]st
 		for i, share := range all {
 			if to, ok := news[share.ID]; ok && share.Path == to.was {
 				all[i].Path, all[i].Twice = to.now, to.twice
+				if to.settled != nil && share.Stale != nil && share.Stale.Equal(*to.settled) {
+					all[i].Stale = nil
+				}
 			}
 		}
 		return all

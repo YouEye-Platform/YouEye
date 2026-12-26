@@ -326,6 +326,7 @@ func (d *Drive) webHandler() http.Handler {
 	api.HandleFunc("GET /api/download", d.handleDownload)
 	api.HandleFunc("GET /api/thumbnail", d.handleThumbnail)
 	api.HandleFunc("POST /api/folders", d.handleMkdir)
+	api.HandleFunc("POST /api/documents", d.handleDocument)
 	api.HandleFunc("POST /api/rename", d.handleRename)
 	api.HandleFunc("POST /api/move", d.handleMove)
 	api.HandleFunc("POST /api/copy", d.handleCopy)
@@ -348,8 +349,9 @@ func (d *Drive) webHandler() http.Handler {
 	api.HandleFunc("GET /api/devices", d.handleMyDevices)
 	api.HandleFunc("POST /api/devices", d.handleMyNewDevice)
 	mux.Handle("/api/", d.requireSession(api))
-	// A look picked changes no file: it leaves everyone's Recent as it is.
+	// A look picked, or the sidebar put in another order, changes no file: it leaves everyone's Recent as it is.
 	mux.Handle("POST /api/header/forget", d.requireSession(http.HandlerFunc(d.handleHeaderForget)))
+	mux.Handle("PUT /api/sidebar", d.requireSession(http.HandlerFunc(d.handleSidebar)))
 	// Opening a file in an app changes none either; what the app saves drops Recent's answers itself (saveOpened).
 	opens := http.NewServeMux()
 	opens.HandleFunc("GET /api/open", d.handleOpeners)

@@ -53,6 +53,7 @@ import {
 import { getInstalledApp, upsertInstalledApp, removeInstalledApp, updateForwardAuthEnabled } from './installed-apps';
 import { explicitInstallPublicAccess, gateOnlyReason, installYouEyeSignIn, recordedGateBypass } from './public-access';
 import { deployOCIContainer, startOCIContainer } from '../infrastructure/oci-deployer';
+import { deployError, inDeployPhase } from '../infrastructure/deploy-error';
 import type { AppDevicePlan } from './app-devices';
 import { joinHomeNetworkAndWait } from './home-network-join';
 import type { InstallInputPlan } from './app-inputs';
@@ -154,6 +155,8 @@ import { appAutostartPriority } from '../apps/autostart-order';
 import { assertPrivateCredentialMapping, assertPrivateCredentialConfig } from '../apps/service-credential-runtime';
 import { ManagedAIRefusalError } from './managed-ai-refusal';
 import { forgetUIRegistrations } from './ui-registrations-cache';
+import { requestAppIconsSync } from './app-icons-sync';
+import { chosenAppIcon, resolveAppIcon } from './app-icon';
 
 // ─── Install Rollback ─────────────────────────────────────
 
@@ -299,19 +302,8 @@ async function rollbackInstall(
   // 3c. Remove exact app DNS records. Missing records are already clean.
   if (ctx.subdomain && ctx.domain) {
     try {
-      const { getCNAMERecords, getDNSRecords, removeCNAMERecord, removeDNSRecord } = await import('../apps/pihole-api');
-      const hostname = `${ctx.subdomain}.${ctx.domain}`;
-      for (const record of await getCNAMERecords()) {
-        if (record.domain === hostname) await removeCNAMERecord(record.domain, record.target);
-      }
-      for (const record of await getDNSRecords()) {
-        if (record.domain === hostname) await removeDNSRecord(record.ip, record.domain);
-      }
-      const [remainingCNAMEs, remainingRecords] = await Promise.all([getCNAMERecords(), getDNSRecords()]);
-      if (remainingCNAMEs.some((record) => record.domain === hostname)
-        || remainingRecords.some((record) => record.domain === hostname)) {
-        throw new Error('app DNS records remain');
-      }
+      const { removeAppDNSRecords } = await import('../apps/app-dns');
+      await removeAppDNSRecords(`${ctx.subdomain}.${ctx.domain}`);
     } catch (err) {
       recordFailure('app DNS records', err);
     }
@@ -1079,7 +1071,7 @@ async function preflightInstallResources(
 
   // Pi-hole answered before the install took its locks (installApp, waitForPiholeWeb).
   const { getCNAMERecords, getDNSRecords } = await import('../apps/pihole-api');
-  const [cnames, dnsRecords] = await Promise.all([getCNAMERecords(), getDNSRecords()]);
+  const [cnames, dnsRecords] = await Promise.all([getCNAMERecords({ waitForSeat: true }), getDNSRecords({ waitForSeat: true })]);
   const recorded = hostnames.find((host) => cnames.some((record) => record.domain === host)
     || dnsRecords.some((record) => record.domain === host));
   if (recorded) throw new AppNetworkOperationConflictError(`Hostname ${recorded} already has a DNS record`);
@@ -1118,7 +1110,8 @@ async function preflightInstallResources(
     const orphanPath = leftoverAppPaths(appId)[0];
     if (orphanPath) {
       throw new AppNetworkOperationConflictError(
-        `App ${appId} has retained data without an active install; use supported recovery before retrying`,
+        `Files of an earlier ${appId} installation are still on this box. Finish its removal first: `
+        + `youeye app remove ${appId} --force --delete-data (deletes them)`,
       );
     }
   }
@@ -1210,6 +1203,8 @@ async function registerAppWithUI(
   if (!res.ok) {
     throw new Error(`UI registration failed with HTTP ${res.status}`);
   }
+  // Its icon for dark mode follows (the dashboard gives a new picture a light tile until then).
+  requestAppIconsSync({ registered: true });
 }
 
 async function unregisterAppWithUI(appId: string, keepData = false): Promise<void> {
@@ -1391,6 +1386,7 @@ async function runInstallJobs(manifest: AppManifest, input: {
   created: (containerName: string) => void;
 }): Promise<number> {
   const { installJobs, jobVolumes, runAppJob, AppJobError, jobContainerName } = await import('./app-jobs');
+  const { jobFailedMessage, jobSecrets } = await import('./job-message');
   const run = new Set(installJobs(manifest, input.dataCameBack).map((job) => job.name));
   const mainName = getContainerName(manifest.metadata.id, (manifest.containers.find((c) => c.primary) ?? manifest.containers[0]).name, manifest.containers.length);
   const mainVolumes = volumesForContainer(input.storageVolumes, mainName);
@@ -1415,7 +1411,7 @@ async function runInstallJobs(manifest: AppManifest, input: {
         ? (await stageFileImage(file, { what: `the image of ${manifest.metadata.name}` })).fingerprint : undefined;
       const result = await runAppJob({
         owner: input.owner, job, image: job.image, ...(imageFingerprint ? { imageFingerprint } : {}),
-        environment, nic: input.nic, signal: input.signal,
+        environment, secrets: jobSecrets(manifest, job, input.ctx), nic: input.nic, signal: input.signal,
         command: job.command?.map((word) => resolveVariables(word, input.ctx)),
         volumes: jobVolumes(job, mainVolumes),
       });
@@ -1423,12 +1419,14 @@ async function runInstallJobs(manifest: AppManifest, input: {
         duration: Date.now() - started, ...(result.output ? { detail: result.output } : {}) });
     } catch (error) {
       input.onEvent({
-        step, totalSteps: input.totalSteps, status: 'error', message: `The job ${job.name} failed`,
+        step, totalSteps: input.totalSteps, status: 'error',
+        message: jobFailedMessage(job.name, error instanceof AppJobError ? error.personMessage : undefined),
         duration: Date.now() - started,
         detail: error instanceof AppJobError && error.output ? `${error.message}\n${error.output}` : error instanceof Error ? error.message : String(error),
-        errorContext: { suggestion: 'A setup job of the app did not finish; its output is above. The install is undone.' },
+        errorContext: { suggestion: 'A setup job of the app did not finish. The install is undone.' },
       });
-      throw error;
+      // A job that never ran: its container's deployment says why.
+      throw error instanceof AppJobError ? error : deployError(jobContainerName(input.owner.appId, job.name), error);
     }
   }
   return step;
@@ -1522,11 +1520,21 @@ export async function installApp(
 
   // In the first minute after a boot Spine may not have started Pi-hole yet: wait for its web (up to 90 s) before the
   // install takes the app inventory and the platform's shared hold, so a System update is not kept waiting behind it.
-  // A Pi-hole stopped while the box runs fails here at once, one running for minutes without answering after 15 s
+  // A Pi-hole stopped while the box runs fails here after 5 s (a restart is shorter), one running for minutes without answering after 15 s
   // more; both are named.
   await (await import('../apps/pihole-ready')).waitForPiholeWeb();
 
-  await withAppInventory(() => withAppLifecycle(appId, () => withPortReservation(appId, () => withAppNetworkOperationLock(appId, 'install', async () => {
+  /** Set while the install has an access record and `rollbackInstall` is not in charge yet. */
+  let failedBeforeRollback: (() => Promise<void>) | undefined;
+  const closingRecord = async (install: () => Promise<void>) => {
+    try {
+      await install();
+    } catch (error) {
+      await failedBeforeRollback?.();
+      throw error;
+    }
+  };
+  await withAppInventory(() => withAppLifecycle(appId, () => withPortReservation(appId, () => withAppNetworkOperationLock(appId, 'install', () => closingRecord(async () => {
     // An app that needs a newer YouEye is refused before anything is created.
     await assertYouEyeRequirement(manifest);
     // Household folders: refused here with their sentences (a kind no dictionary knows, a whole space not granted);
@@ -1645,8 +1653,17 @@ export async function installApp(
     const portPlan = await planAppPorts(manifest, { ports: config.ports, restoredPorts: config.restoredPorts,
       keptPorts: restoreOptions?.retainedRuntimes && config.restoredPorts === undefined ? await keptPortsOf(appId) : undefined });
     const { ensureAppAdmission, getAdmissionResourceOwners } = await import('@/lib/admission/store');
+    // An access record a removal or an install that ended half-way left: closed when nothing else of it is here.
+    if (!restoreOptions) await import('./reconciler').then((reconciler) => reconciler.closeAbandonedAccessRecord(appId));
+    // From here on this install has an access record of its own: one that fails and leaves nothing closes it again.
+    // A backup restore leaves it as it is.
+    const closeRecord = async () => {
+      if (restoreOptions?.restoredIdentity || (restoreOptions && !restoreOptions.retainedRuntimes)) return;
+      await import('./reconciler').then((reconciler) => reconciler.closeFailedInstallRecord(appId, { adopting: Boolean(restoreOptions) }));
+    };
+    failedBeforeRollback = closeRecord;
     const admission = await ensureAppAdmission({ appId, actorId: config.admissionActorId,
-      // Only when the policy is created: a reinstall keeps the policy it had.
+      // For a new policy and an app that was removed with its data; a reinstall over kept data keeps the policy it had.
       mode: installAccessMode(manifest, config),
       // "Everyone" with YouEye sign-in is a choice (its default is "Only me"); a later reinstall keeps it.
       chosen: config.youeyeSignIn === true && config.accessMode === 'all_users',
@@ -1682,6 +1699,7 @@ export async function installApp(
     const recoveredArtifacts = recoveredNativeArtifacts(
       appId, manifest.version, restoreOptions?.recoveredNativeArtifacts, recoveredNativeContainers);
 
+    failedBeforeRollback = undefined;
     try {
       // A native app's package was checked against its manifest's source.package (size and SHA-256) when it was staged.
       try {
@@ -1754,10 +1772,8 @@ export async function installApp(
       } catch (error) {
         if (error instanceof AppServiceIntegrationPending) throw error;
         const rollback = await rollbackInstall(rollbackCtx, onEvent, totalSteps);
-        if (restoreOptions?.retainedRuntimes) {
-          const { retainAdmissionOnUninstall } = await import('@/lib/admission/lifecycle');
-          await retainAdmissionOnUninstall(appId, true);
-        }
+        // (One that left something keeps its record for the clean-up that finishes it.)
+        if (rollback.clean || restoreOptions?.retainedRuntimes) await closeRecord();
         const rollbackSummary = rollback.clean
           ? 'rollback verified clean'
           : rollback.cleanupPending
@@ -1771,7 +1787,7 @@ export async function installApp(
     } finally {
       await stagedNativeArtifacts.cleanup();
     }
-  }))));
+  })))));
   // Pi-hole answers the new app's names for IPv6 too (no data, not the upstream NXDOMAIN): best effort, never fails
   // the install (the health pass writes them too).
   await import('../apps/box-names-dns').then((dns) => dns.refreshBoxHostRecords(`the install of ${appId}`)).catch(() => undefined);
@@ -2181,20 +2197,20 @@ async function installAppLocked(
           const retainedRuntime = restoreOptions?.retainedRuntimes?.[containerName];
           if (retainedRuntime) {
             const { copyRetainedRuntime } = await import('@/lib/admission/retained-runtime');
-            await copyRetainedRuntime({ appId, installationId: config.admissionInstallationId!,
+            await inDeployPhase('create', () => copyRetainedRuntime({ appId, installationId: config.admissionInstallationId!,
               ownerId: retainedRuntime.ownerId, sourceName: containerName,
-              retainedName: retainedRuntime.name, pool: retainedRuntime.pool });
+              retainedName: retainedRuntime.name, pool: retainedRuntime.pool }));
             await adoptRestoredLXDContainer(lxdSpec, appNIC, owner);
           } else if (recoveredRuntime) {
             const recoveryNetwork = appNIC?.eth0?.network;
             if (!recoveryNetwork) throw new Error('Recovered native runtime has no target app network');
-            await spineClient.importIncusInstance({
+            await inDeployPhase('create', () => spineClient.importIncusInstance({
               archivePath: recoveredRuntime.archivePath,
               name: containerName,
               pool: recoveredRuntime.pool,
               network: recoveryNetwork,
-            });
-            await adoptRestoredLXDContainer(lxdSpec, appNIC, owner);
+            }));
+            await adoptRestoredLXDContainer(lxdSpec, appNIC, owner, recoveredRuntime.dataOwnerId);
           } else {
             if (!stagedArtifact) throw new Error(`Native artifact preflight is missing for ${containerSpec.name}`);
             await deployMarketLXDContainer(lxdSpec, stagedArtifact, appNIC, owner);
@@ -2209,7 +2225,7 @@ async function installAppLocked(
           await setPlatformConfig(containerName, platform, Object.keys(fullEnv));
 
           // Restart service to pick up env
-          await execShell(containerName, `systemctl restart ${containerName}`, { timeout: 15_000 });
+          await inDeployPhase('start', () => execShell(containerName, `systemctl restart ${containerName}`, { timeout: 15_000 }));
 
         } else {
           // ── OCI container deployment ─────────────────
@@ -2243,7 +2259,8 @@ async function installAppLocked(
           let imageFingerprint = restoreOptions?.runtimeImages?.[containerName];
           if (!imageFingerprint && fileImage) {
             emit(onEvent, step, totalSteps, 'running', `Loading the image of ${manifest.metadata.name}...`);
-            imageFingerprint = (await stageFileImage(fileImage, { what: `the image of ${manifest.metadata.name}` })).fingerprint;
+            imageFingerprint = (await inDeployPhase('image', () =>
+              stageFileImage(fileImage, { what: `the image of ${manifest.metadata.name}` }))).fingerprint;
           }
           const ociManifest = buildOCIManifest(
             // `${…}` in a command resolve at install as they do on update (update-provider.ts), one argument at a time.
@@ -2304,9 +2321,12 @@ async function installAppLocked(
         if (appBridgeName) {
           await addSystemProxyDevices(appId, await systemServices());
 
-          const state = await incusRequest<{ status?: string }>('GET', `/1.0/instances/${containerName}/state`);
-          if (state.type === 'error') throw new Error(state.error || state.status);
-          if (state.metadata?.status !== 'Running') {
+          const running = await inDeployPhase('read-back', async () => {
+            const state = await incusRequest<{ status?: string }>('GET', `/1.0/instances/${containerName}/state`);
+            if (state.type === 'error') throw new Error(state.error || state.status);
+            return state.metadata?.status === 'Running';
+          });
+          if (!running) {
             await startOCIContainer(containerName);
           }
         }
@@ -2318,17 +2338,21 @@ async function installAppLocked(
 
         emit(onEvent, step, totalSteps, 'success', `${containerName} deployed`);
       } catch (err) {
+        // Which part failed and why, in words from fixed lists; Incus's own text goes to the log with the cause.
+        const failure = deployError(containerName, err);
         onEvent({
           step,
           totalSteps,
           status: 'error',
-          message: `Failed to deploy ${containerName}`,
+          message: signal?.aborted ? `Failed to deploy ${containerName}` : failure.message,
           detail: 'Container deployment or exact read-back failed',
           errorContext: {
+            phase: failure.phase,
+            reason: failure.reason,
             suggestion: 'Container deployment failed. Check disk space, image availability, and incus status.',
           },
         });
-        throw err;
+        throw failure;
       }
 
       // Health check
@@ -2607,6 +2631,7 @@ async function installAppLocked(
     installationId: config.admissionInstallationId,
     sharedFolders: sharedFoldersOf(manifest),
     ...(config.householdFolders?.length ? { householdFolders: config.householdFolders } : {}),
+    ...(chosenAppIcon(config.customIcon) ? { customIcon: true as const } : {}),
     lifecycleState: 'installing',
     recoveryPreserveData: Boolean(restoreOptions),
     storageVolumes,
@@ -2688,7 +2713,6 @@ async function installAppLocked(
     const displayName = config.customName || manifest.metadata.name;
     // Inline the icon from the app's market (a picture its accepted index or bundle names, never a URL)
     // so it works on all subdomains; fall back to the Lucide icon name.
-    const { resolveAppIcon } = await import('./app-icon');
     const { readInstallIconPicture } = await import('./market-store');
     const displayIcon = await resolveAppIcon({
       appId,

@@ -26,7 +26,7 @@ func TestRebuildFromARealRepositoryAfterTheListWasEmptied(t *testing.T) {
 		set := filepath.Join(backupSetsRoot, backupID)
 		writeTestFile(t, filepath.Join(set, "backup-set.json"), setRecordJSON(backupID, createdAt, apps, shared))
 		writeTestFile(t, filepath.Join(set, "apps", "notes.tar.enc"), "an encrypted archive")
-		err := StoreBackupSet(context.Background(), RepositoryStoreRequest{
+		_, err := StoreBackupSet(context.Background(), RepositoryStoreRequest{
 			MediaID: mediaID, BackupID: backupID, Passphrase: testRecovery, Reason: "manual", CreatedAt: createdAt,
 			Apps: apps, SizeBytes: 4096, Source: testSource(), SharedFolders: shared,
 		})

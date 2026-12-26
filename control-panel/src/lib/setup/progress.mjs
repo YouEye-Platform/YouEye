@@ -1,6 +1,6 @@
 /** @typedef {'pending' | 'running' | 'done' | 'error'} StepStatus */
-/** @typedef {{step?: string, status?: StepStatus, message?: string, error?: string, complete?: boolean, hasErrors?: boolean}} SetupEvent */
-/** @typedef {{failed: string, unknown: string}} Messages */
+/** @typedef {{step?: string, status?: StepStatus, message?: string, error?: string, code?: string, complete?: boolean, hasErrors?: boolean}} SetupEvent */
+/** @typedef {{failed: string, unknown: string, busy?: string}} Messages */
 /** @typedef {{messages: Messages, onEvent?: (event: SetupEvent) => void, onChecking?: (checking: boolean) => void, fetchStatus?: (url: string, init?: RequestInit) => Promise<Response>, wait?: (ms: number) => Promise<void>, now?: () => number, timeoutMs?: number, pollMs?: number, stopWhenIdle?: boolean}} ProgressOptions */
 
 const stepIds = new Set(['config', 'caddy', 'names', 'dns', 'ai', 'sso_control', 'sso_ui', 'finalize']);
@@ -117,7 +117,8 @@ export async function followSetupProgress(submit, options) {
         try { event = JSON.parse(line.slice(6)); } catch { continue; }
         if (!event || typeof event !== 'object') continue;
         if (event.status === 'error') failure ||= event.message || options.messages.failed;
-        if (event.error) failure = event.error;
+        // The server's own sentence is English; what the page can say in the person's language, it does.
+        if (event.error) failure = (event.code === 'busy' && options.messages.busy) || event.error;
         if (event.hasErrors) failure ||= options.messages.failed;
         options.onEvent?.(event);
         if (event.complete === true && !failure) { complete = true; break; }

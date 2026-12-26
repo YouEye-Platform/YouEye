@@ -5,11 +5,11 @@ import { useEffect, useState, type ReactNode } from 'react';
 import * as LucideIcons from 'lucide-react';
 import { Package, type LucideIcon } from 'lucide-react';
 import { useTranslations as useInterfaceTranslations } from 'next-intl';
+import { AppIcon } from '@youeye/branding/app-icon';
 import type { MarketApp, MarketCategory } from '@/lib/market/types';
 import { installBlockedLabel } from '@/components/market/update-blocked';
 
-// Category labels, icons, order and tile colours come from the catalog's `categories:` (data), not from code.
-export const DEFAULT_TILE = { bg: '#f4f4f5', fg: '#52525b' };
+// Category labels, icons and order come from the catalog's `categories:` (data), not from code.
 
 export function prettify(id: string): string {
   return id.charAt(0).toUpperCase() + id.slice(1).replace(/[-_]/g, ' ');
@@ -22,13 +22,12 @@ export function lucideByName(name?: string): LucideIcon {
   return map[name] || map[pascal] || Package;
 }
 
-/** Looks up a category's label, tile colours, icon and order in the catalog's list. */
+/** Looks up a category's label, icon and order in the catalog's list. */
 export function categoryLookup(categories: MarketCategory[]) {
   const index = new Map(categories.map((category) => [category.id, category]));
   const of = (id?: string) => index.get(id || 'other');
   return {
     label: (id?: string) => of(id)?.label ?? prettify(id || 'other'),
-    tile: (id?: string) => of(id)?.tile ?? DEFAULT_TILE,
     icon: (id?: string) => of(id)?.icon,
     order: (id?: string) => of(id)?.order ?? Number.MAX_SAFE_INTEGER,
   };
@@ -40,21 +39,9 @@ export function appHref(app: Pick<MarketApp, 'id' | 'sourceId'>): string {
     : `/market/${encodeURIComponent(app.id)}`;
 }
 
-export function MarketIcon({ app, size = 48, tile }: { app: Pick<MarketApp, 'icon' | 'iconUrl'>; size?: number; tile?: { bg: string; fg: string } }) {
-  const radius = Math.round(size * 0.24);
-  if (app.iconUrl) {
-    return (
-      // eslint-disable-next-line @next/next/no-img-element
-      <img src={app.iconUrl} alt="" className="shrink-0 object-contain" style={{ width: size, height: size, borderRadius: radius }} />
-    );
-  }
-  const { bg, fg } = tile || DEFAULT_TILE;
-  const Icon = lucideByName(app.icon);
-  return (
-    <span className="flex shrink-0 items-center justify-center" style={{ width: size, height: size, borderRadius: radius, background: bg, color: fg }} aria-hidden>
-      <Icon style={{ width: Math.round(size * 0.46), height: Math.round(size * 0.46) }} />
-    </span>
-  );
+/** A Market app's icon, drawn as everywhere (docs/home.md, "App icons"). */
+export function MarketIcon({ app, size = 48 }: { app: Pick<MarketApp, 'id' | 'icon' | 'iconUrl' | 'iconDarkUrl' | 'category'>; size?: number }) {
+  return <AppIcon id={app.id} icon={app.iconUrl || app.icon} iconDark={app.iconDarkUrl} category={app.category} size={size} />;
 }
 
 /**
@@ -96,11 +83,11 @@ export function SourceTag({ app }: { app: MarketApp }) {
  * One app as a card: what it looks like at work (its first screenshot) above its icon, name and one line. Only
  * whether it is installed here is shown; its health, updates and access are on its page in Settings → Apps.
  */
-export function AppCard({ app, installed, tile, size = 'regular' }: { app: MarketApp; installed: boolean; tile?: { bg: string; fg: string }; size?: 'large' | 'regular' }) {
+export function AppCard({ app, installed, size = 'regular' }: { app: MarketApp; installed: boolean; size?: 'large' | 'regular' }) {
   const translateInterface = useInterfaceTranslations('interface');
   const blocked = installed ? null : installBlockedLabel(translateInterface, app);
   const shot = app.detail?.screenshots?.[0];
-  const noShot = <span className="market-card-noshot" style={{ background: (tile || DEFAULT_TILE).bg }}><MarketIcon app={app} size={size === 'large' ? 72 : 56} tile={tile} /></span>;
+  const noShot = <span className="market-card-noshot"><MarketIcon app={app} size={size === 'large' ? 72 : 56} /></span>;
   return (
     <Link href={appHref(app)} className={`market-card${size === 'large' ? ' market-card-large' : ''}`}>
       <span className="market-card-shot">
@@ -109,7 +96,7 @@ export function AppCard({ app, installed, tile, size = 'regular' }: { app: Marke
         ) : noShot}
       </span>
       <span className="market-card-text">
-        <MarketIcon app={app} size={size === 'large' ? 40 : 32} tile={tile} />
+        <MarketIcon app={app} size={size === 'large' ? 40 : 32} />
         <span className="min-w-0 flex-1">
           <span className="market-card-name">
             <span className="truncate">{app.name}</span>
@@ -127,12 +114,12 @@ export function AppCard({ app, installed, tile, size = 'regular' }: { app: Marke
  * One app in a list: icon, name, one line about it, and only whether it is installed here (its health, updates and
  * access are on its page in Settings → Apps).
  */
-export function AppTile({ app, installed, tile, detail }: { app: MarketApp; installed: boolean; tile?: { bg: string; fg: string }; detail?: string }) {
+export function AppTile({ app, installed, detail }: { app: MarketApp; installed: boolean; detail?: string }) {
   const translateInterface = useInterfaceTranslations('interface');
   const blocked = installed ? null : installBlockedLabel(translateInterface, app);
   return (
     <Link href={appHref(app)} className="market-tile">
-      <MarketIcon app={app} size={48} tile={tile} />
+      <MarketIcon app={app} size={48} />
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate font-medium text-foreground">{app.name}</span>

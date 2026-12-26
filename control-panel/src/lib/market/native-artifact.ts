@@ -164,7 +164,7 @@ export async function stageMarketPackage(
   try {
     written = await download(pkg.url, artifactPath, pkg.size);
   } catch (error) {
-    throw new MarketNativeArtifactPolicyError(`The app package could not be downloaded from ${pkg.url}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new MarketNativeArtifactPolicyError(`The app package could not be downloaded from ${pkg.url}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
   if (written.bytes !== pkg.size || written.sha256 !== pkg.sha256) {
     throw new MarketNativeArtifactPolicyError(`The app package from ${pkg.url} is not the one the manifest names (size or SHA-256 differs)`);

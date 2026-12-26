@@ -191,3 +191,39 @@ test('the cache is a bounded LRU with TTL', async () => {
   now = 200;
   assert.equal(await cache.getOrLoad('a', async () => 7), 7);
 });
+
+test('a public app that is not in force yet waits, and opens at once when it is acknowledged', async () => {
+  clearForwardAuthCaches();
+  const { state, deps } = fakeBox();
+  let applied = false;
+  deps.publicAccessApplied = async () => { state.commands++; return applied; };
+  const open = { ...policy, publicAccess: true };
+  deps.hostRoutes = async () => [{ pathPrefix: '/', policy: open }];
+  const ask = (sessionToken: string | null) => checkForwardAuth({ host: 'mealie.box.test', path: '/', method: 'GET', sessionToken }, deps);
+  assert.deepEqual(await ask(null), { kind: 'wait' });
+  assert.deepEqual(await ask('ended'), { kind: 'wait' }, 'a session that ended is no reason to sign in either');
+  assert.equal((await ask('valid-a')).kind, 'allow', 'a live session is decided as for any app');
+  applied = true;
+  const before = state.commands;
+  assert.deepEqual(await ask(null), { kind: 'wait' }, 'the answer is kept');
+  assert.equal(state.commands, before);
+  dropPendingForwardAuthDecisions();
+  assert.deepEqual(await ask(null), { kind: 'pass' });
+  // In force is kept through a later drop.
+  dropPendingForwardAuthDecisions();
+  const kept = state.commands;
+  assert.deepEqual(await ask(null), { kind: 'pass' });
+  assert.equal(state.commands, kept);
+  clearForwardAuthCaches();
+});
+
+test('a session that could not be looked up waits; it is looked up again at the next request', async () => {
+  const { deps } = fakeBox();
+  const caches = createForwardAuthCaches();
+  const identify = deps.identify;
+  deps.identify = async () => { throw new Error('Platform database command failed'); };
+  assert.deepEqual(await check(deps, caches), { kind: 'wait' });
+  assert.equal((await check(deps, caches, { sessionToken: null })).kind, 'login', 'no session at all: sign in, as before');
+  deps.identify = identify;
+  assert.equal((await check(deps, caches)).kind, 'allow');
+});

@@ -11,6 +11,7 @@ import {
   readNamesLifecycleState,
   updateNamesLifecycleState,
 } from '@/lib/youeye-names/state';
+import { forgetNamesStartError } from '@/lib/youeye-names/provision';
 import { settingsService } from '@/lib/settings';
 import { spineClient } from '@/lib/spine/client';
 
@@ -65,6 +66,7 @@ export async function POST(request: NextRequest) {
       lastBrokerContactAt: new Date().toISOString(),
       lastError: null,
     }));
+    forgetNamesStartError();
     // A certificate kept for a Move goes with the name.
     await tlsStorage.dropKeptNamesCert();
     // Provisioning reruns every step for the next name (domain, routes, SSO).

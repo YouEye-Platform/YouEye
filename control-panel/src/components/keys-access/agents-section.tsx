@@ -2,29 +2,39 @@
 
 import { useState } from "react";
 import { useTranslations } from "next-intl";
-import { AlertTriangle, Bot, ChevronDown, Loader2, Plus, X } from "lucide-react";
+import { AlertTriangle, Bot, ChevronDown, Loader2, Plus } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
-  AgentRequestFailed, AppTicks, CopyLine, Lately, ScopeTicks, agentAppEdits, agentAppsToSend, agentRequest, agentScopeEdits,
+  AgentRequestFailed, AppTicks, Lately, ScopeTicks, agentAppEdits, agentAppsToSend, agentRequest, agentScopeEdits,
   editedAppGrants, editedScopes, newerGrant, pendingAppEdits, pendingScopeEdits, useAgentAccess, useAppSummary, useLastUsed,
   useScopeSummary, type AgentAccessData, type AgentAppEdits, type AgentGrantView, type OfferedAgentApp,
 } from "./agent-access-shared";
 import { WaitingRequests } from "./agent-requests";
 import { TimelineEntries } from "./agent-timeline-entries";
+import { ConnectDialog } from "./connect-agent-dialog";
 
 /**
  * Settings → Keys and access → AI agents (design A): the agents the person allowed on YouEye ID's consent page, what
  * each may do (and the apps it uses as the person) and when it was last used; Details opens in place (scope and app ticks,
- * Save changes, Timeline entries, Lately, Remove). Connect an
- * agent shows this box's agent address and the line to paste into each agent.
+ * Save changes, Timeline entries, Lately, Remove). Connect an agent (connect-agent-dialog.tsx) gives the prompt that
+ * lets the agent set itself up and waits until it is connected.
  */
 export function AgentsSection() {
   const t = useTranslations("agentAccess");
-  const { data, loading, failed, load } = useAgentAccess();
+  const { data, loading, failed, load, take } = useAgentAccess();
   const [connecting, setConnecting] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
+  function showDetails(id: string) {
+    setConnecting(false);
+    setOpen(id);
+    window.requestAnimationFrame(() => {
+      const toggle = document.querySelector<HTMLElement>(`[aria-controls="agent-details-${CSS.escape(id)}"]`);
+      toggle?.focus({ preventScroll: true });
+      toggle?.closest("li")?.scrollIntoView({ block: "nearest" });
+    });
+  }
 
   return (
     <section className="mt-8" aria-labelledby="agents-heading">
@@ -57,6 +67,7 @@ export function AgentsSection() {
               agent={agent}
               scopes={data.scopes}
               apps={data.apps ?? []}
+              siteName={data.siteName}
               open={open === agent.id}
               onToggle={() => setOpen(open === agent.id ? null : agent.id)}
               onChanged={load}
@@ -65,7 +76,14 @@ export function AgentsSection() {
         </ul>
       ) : null}
 
-      {connecting && data && <ConnectDialog address={data.address} served={data.served} admin={data.admin} onClose={() => setConnecting(false)} />}
+      {connecting && data && (
+        <ConnectDialog
+          data={data}
+          onConnected={take}
+          onDetails={showDetails}
+          onClose={() => setConnecting(false)}
+        />
+      )}
     </section>
   );
 }
@@ -86,10 +104,11 @@ function ServerNotices({ data }: { data: AgentAccessData }) {
   return null;
 }
 
-function AgentRow({ agent, scopes, apps, open, onToggle, onChanged }: {
+function AgentRow({ agent, scopes, apps, siteName, open, onToggle, onChanged }: {
   agent: AgentGrantView;
   scopes: string[];
   apps: OfferedAgentApp[];
+  siteName: string;
   open: boolean;
   onToggle: () => void;
   onChanged: () => Promise<void>;
@@ -209,7 +228,7 @@ function AgentRow({ agent, scopes, apps, open, onToggle, onChanged }: {
       <ConfirmDialog
         open={removing}
         title={t("removeTitle", { name: agent.name })}
-        description={t("removeBody", { name: agent.name })}
+        description={t("removeBody", { name: agent.name, site: siteName })}
         confirmLabel={t("remove")}
         cancelLabel={t("cancel")}
         confirmDisabled={busy}
@@ -218,91 +237,5 @@ function AgentRow({ agent, scopes, apps, open, onToggle, onChanged }: {
         onCancel={() => { if (!busy) setRemoving(false); }}
       />
     </li>
-  );
-}
-
-type AgentTab = "claude" | "desktop" | "cursor" | "other";
-
-/**
- * Claude's desktop app: its own connectors are reached from Anthropic's cloud, which cannot reach a box on a home
- * network, so it runs a local bridge (mcp-remote, pinned; the sign-in opens the browser) from its config file.
- */
-export const MCP_REMOTE_PACKAGE = "mcp-remote@0.19.0";
-export function claudeDesktopConfig(address: string): string {
-  return JSON.stringify({ mcpServers: { youeye: { command: "npx", args: ["-y", MCP_REMOTE_PACKAGE, address] } } }, null, 2);
-}
-
-/** Claude Code's command: for every project of this person (user scope), not only the folder it is run in. */
-export function claudeCodeCommand(address: string): string {
-  return `claude mcp add --transport http --scope user youeye ${address}`;
-}
-
-/** Connect an agent: the address, and per agent the line to paste. */
-function ConnectDialog({ address, served, admin, onClose }: { address: string; served: boolean; admin: boolean; onClose: () => void }) {
-  const t = useTranslations("agentAccess");
-  const [tab, setTab] = useState<AgentTab>("claude");
-  // The agents' own names, the same in every language.
-  const tabs: { id: AgentTab; name: string }[] = [
-    { id: "claude", name: "Claude Code" },
-    { id: "desktop", name: "Claude Desktop" },
-    { id: "cursor", name: "Cursor" },
-    { id: "other", name: t("tabOther") },
-  ];
-  const cursorConfig = JSON.stringify({ mcpServers: { youeye: { url: address } } }, null, 2);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" onKeyDown={event => { if (event.key === "Escape") onClose(); }}>
-      <div className="absolute inset-0 bg-black/40" onClick={onClose} aria-hidden="true" />
-      <div role="dialog" aria-modal="true" aria-labelledby="connect-agent-title" className="relative z-10 max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-xl border bg-card p-5 shadow-lg">
-        <div className="flex items-start justify-between gap-3">
-          <h2 id="connect-agent-title" className="text-[15px] font-semibold">{t("connectTitle")}</h2>
-          <Button variant="ghost" size="icon" className="-me-2 -mt-2 shrink-0" onClick={onClose} autoFocus>
-            <X className="size-4" aria-hidden="true" /><span className="sr-only">{t("close")}</span>
-          </Button>
-        </div>
-        {!served && <Alert className="mt-3"><AlertDescription>{t(admin ? "notServedAdmin" : "notServed")}</AlertDescription></Alert>}
-        <h3 className="mt-4 text-[13px] font-semibold">{t("address")}</h3>
-        <div className="mt-1.5"><CopyLine value={address} label={t("address")} /></div>
-
-        <div role="tablist" aria-label={t("connectTabs")} className="mt-5 flex gap-1 border-b">
-          {tabs.map(item => (
-            <button
-              key={item.id}
-              role="tab"
-              type="button"
-              id={`connect-tab-${item.id}`}
-              aria-selected={tab === item.id}
-              aria-controls={`connect-panel-${item.id}`}
-              className={`-mb-px min-h-10 border-b-2 px-3 text-sm ${tab === item.id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
-              onClick={() => setTab(item.id)}
-            >
-              {item.name}
-            </button>
-          ))}
-        </div>
-        <div role="tabpanel" id={`connect-panel-${tab}`} aria-labelledby={`connect-tab-${tab}`} className="mt-3 space-y-2">
-          {tab === "claude" && (
-            <>
-              <p className="text-sm text-muted-foreground">{t("claudeSteps")}</p>
-              <CopyLine value={claudeCodeCommand(address)} label={t("command")} multiline />
-            </>
-          )}
-          {tab === "desktop" && (
-            <>
-              <p className="text-sm text-muted-foreground">{t("desktopSteps")}</p>
-              <CopyLine value={claudeDesktopConfig(address)} label={t("settingsText")} multiline />
-            </>
-          )}
-          {tab === "cursor" && (
-            <>
-              <p className="text-sm text-muted-foreground">{t("cursorSteps")}</p>
-              <CopyLine value={cursorConfig} label={t("settingsText")} multiline />
-            </>
-          )}
-          {tab === "other" && <p className="text-sm text-muted-foreground">{t("otherSteps")}</p>}
-          <p className="text-sm text-muted-foreground">{t("browserSignIn")}</p>
-        </div>
-        <p className="mt-5 border-t pt-3 text-sm text-muted-foreground">{t("keyInstead")}</p>
-      </div>
-    </div>
   );
 }

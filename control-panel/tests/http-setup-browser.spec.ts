@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { randomBrowserUUID } from '../src/lib/browser-random';
 import * as verifiedChannel from '../src/lib/youeye-names/verified-setup-channel';
+import * as pictureChoices from '../src/lib/picture-choices';
 import * as restoreStatus from '../src/components/setup/restore-status';
 
 type Element = { type: string; props: Record<string, any> };
@@ -34,6 +35,7 @@ function browser() {
   return {window,crypto,sessionStorage,frame,sent,stored,listeners,randomCalls:()=>randomCalls,
     emit(data:unknown,source:unknown=frame,origin='https://names.test') {for(const fn of [...listeners])fn({data,source,origin} as MessageEvent);},
     tick() {const pending=[...timers.values()];timers.clear();for(const fn of pending)fn();},
+    /** An addition given as a path is a part of the component, compiled the same way. */
     component(filename:string, additions:Record<string,unknown>={}) {
       const slots:any[]=[];let cursor=0;const effects:Array<()=>void>=[];const layoutEffects:Array<()=>void>=[];
       const useState=(initial:any)=>{const slot=cursor++;if(!(slot in slots))slots[slot]=typeof initial==='function'?initial():initial;return [slots[slot],(next:any)=>{slots[slot]=typeof next==='function'?next(slots[slot]):next;}];};
@@ -51,7 +53,7 @@ function browser() {
       const latestRef:Record<string,any>={};
       vm.runInNewContext(ts.transpileModule(readFileSync(path.join(import.meta.dirname,'../src/lib/use-latest-ref.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,
         {exports:latestRef,require:(id:string)=>{if(id==='react')return react;throw Error('Unexpected dependency '+id);}});
-      const jsx=(type:string,props:Record<string,any>)=>{if(type==='iframe'&&props.ref)props.ref.current={contentWindow:frame,focus(){}};return {type,props};};
+      const jsx=(type:string,props:Record<string,any>)=>{if(type==='iframe'&&props.ref)props.ref({contentWindow:frame,focus(){}});return typeof type==='function'?(type as any)(props):{type,props};};
       const dependencies:Record<string,unknown>={
         react,'@/lib/use-latest-ref':latestRef,'react/jsx-runtime':{jsx,jsxs:jsx,Fragment:'fragment'},
         'next-intl':{useLocale:()=> 'en',useTranslations:()=> (key:string)=>key},
@@ -61,11 +63,14 @@ function browser() {
         '@/components/ui/button':{Button:'button'},'@/components/ui/input':{Input:'input'},'@/components/ui/label':{Label:'label'},
         '@/lib/browser-random':{randomBrowserUUID},...additions,
       };
+      const load=(filename:string)=>{
       const output=ts.transpileModule(readFileSync(path.join(import.meta.dirname,'..',filename),'utf8'),{fileName:filename,compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX}}).outputText;
       const exports:Record<string,any>={};
-      vm.runInNewContext(output,{exports,require:(id:string)=>{if(id in dependencies)return dependencies[id];throw Error('Unexpected client dependency '+id);},
+      vm.runInNewContext(output,{exports,require:(id:string)=>{if(id in dependencies)return typeof dependencies[id]==='string'?dependencies[id]=load(dependencies[id] as string):dependencies[id];throw Error('Unexpected client dependency '+id);},
         window,document:{body:{},activeElement:{}},sessionStorage,crypto,fetch:(...args:Parameters<typeof fetch>)=>globalThis.fetch(...args),
         AbortController,AbortSignal,TextDecoder,URL,Date,JSON,setTimeout:window.setTimeout,clearTimeout:window.clearTimeout,clearInterval(){}});
+      return exports;};
+      const exports=load(filename);
       return {render(props:Record<string,any>={}) {cursor=0;const element=(exports.default??exports.OnboardingClient)(props) as Element;for(const effect of [...layoutEffects.splice(0),...effects.splice(0)])effect();return element;},
         dispose(){for(const slot of slots)slot?.cleanup?.();}};
     },
@@ -88,8 +93,8 @@ test('HTTP fresh setup creates a secure channel and accepts one admitted verifie
       context:'signed-context'.repeat(4),cdata:'bound-cdata',publicKey:'A'.repeat(43),installFingerprint:'B'.repeat(43),expiresAt:new Date(Date.now()+60000).toISOString(),name:'calm-river',currentIp:'192.168.1.50',parentOrigin:b.window.location.origin,sessionId:input.sessionId};
     return Response.json({challenge});
   };
-  const client=b.component('src/components/setup/SetupNamesVerification.tsx',{'@/lib/youeye-names/verified-setup-channel':verifiedChannel,'@/lib/youeye-names/popup':{runNamesEnrollment(){throw Error('Unexpected enrollment popup');}}});
-  const props={name:'calm-river',fqdn:'calm-river.ui.bingo',useVerifiedSetup:true,onVerified:(...value:any[])=>verified.push(value),onBack(){}};
+  const client=b.component('src/components/setup/SetupNamesVerification.tsx',{'@/components/setup/SetupNamesCheck':'src/components/setup/SetupNamesCheck.tsx','@/lib/youeye-names/verified-setup-channel':verifiedChannel,'@/lib/youeye-names/popup':{runNamesEnrollment(){throw Error('Unexpected enrollment popup');}}});
+  const props={title:'Confirm',lead:'Lead',verify:'Verify',name:'calm-river',fqdn:'calm-river.ui.bingo',useVerifiedSetup:true,onVerified:(...value:any[])=>verified.push(value),onBack(){}};
   try {
     find(client.render(props),node=>node.type==='button'&&Boolean(node.props.onClick)&&node.props.variant!=='ghost').props.onClick();await flush();
     client.render(props);
@@ -140,7 +145,8 @@ test('HTTP personal onboarding retains the same secure request UUID when retryin
     if(String(url).endsWith('/complete')) {requests.push(JSON.parse(String(init?.body)));if(requests.length===1)throw Error('fixture-lost-response');return Response.json({completed:true,enabled:false});}
     return Response.json(snapshot);
   };
-  const client=b.component('src/components/onboarding/onboarding-client.tsx',{'@youeye/branding/brand':{Brand:'brand'},'../../../../shared/timeline-secret':{validTimelineSecret:()=>true},'@/components/settings-shell/profile-icon-picker':{ProfileIconPicker:'icons'}});
+  const client=b.component('src/components/onboarding/onboarding-client.tsx',{'@youeye/branding/brand':{Brand:'brand'},'../../../../shared/timeline-secret':{validTimelineSecret:()=>true},'@/components/settings-shell/profile-icon-picker':{ProfileIconPicker:'icons'},
+    '@/components/settings-shell/use-picture-choice':'src/components/settings-shell/use-picture-choice.ts','@/lib/picture-choices':pictureChoices,'./api-base':{uiSettingsApi:(name:string)=>`/api/ui-settings/${name}`}});
   try {
     client.render({name:'fixture'});await flush();
     const click=async(label:string)=>{const tree=client.render({name:'fixture'});find(tree,node=>node.type==='button'&&text(node).includes(label)).props.onClick();await flush();client.render({name:'fixture'});b.tick();};

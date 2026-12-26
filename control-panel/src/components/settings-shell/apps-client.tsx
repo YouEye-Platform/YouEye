@@ -7,10 +7,10 @@ import { HouseholdFolderLines, useFolderRefusals } from "@/components/market/hou
 import type { FolderProblem } from "@/lib/market/household-dictionary";
 import { refusedPlaceValues, type HouseholdFolderView, type RefusedPlaceView } from "@/lib/market/household-lines";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ComponentType, CSSProperties, ReactNode } from "react";
+import type { ReactNode } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import * as LucideIcons from "lucide-react";
+import { AppIcon } from "@youeye/branding/app-icon";
 import { AlertCircle, CheckCircle2, ChevronRight, ExternalLink, Loader2, Power, PowerOff, RefreshCw, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -35,7 +35,6 @@ import { UPDATE_COMPLETE_TEXT } from "@/lib/market/update-stages";
 import { uiSettingsApi } from "./api-base";
 import { AppSection, groupClass, selectClass } from "./app-section";
 import { AppConnections } from "./app-connections";
-import { SharedFoldersSection } from "./shared-folders-section";
 import { appTabFromLink, appTabs, hasAppSettingsPanel, SECTION_TAB, type AppTab } from "./app-tabs";
 import { AppOverview, AppTabBar } from "./app-tab-navigation";
 import { approvableCount, pendingSuggestionsFor, suggestionNames, type ConnectionSuggestion } from "./app-connections-model";
@@ -50,7 +49,10 @@ interface DrawerApp {
   name: string;
   original_name?: string;
   icon: string | null;
+  /** Its picture for dark mode, or "tile". */
+  icon_dark?: string | null;
   custom_icon_url?: string | null;
+  category?: string | null;
   visible: boolean;
   status: string | null;
   url?: string | null;
@@ -69,7 +71,11 @@ interface UnifiedApp {
   displayName: string;
   description: string;
   icon: string;
+  /** Its picture for dark mode, or "tile". */
+  iconDark?: string;
   category: "system" | "infrastructure" | "user";
+  /** Its category in the Market: the colour of its tile. */
+  marketCategory?: string;
   type: string;
   containers: Array<{ name: string; status: string; ip?: string; canControl: boolean }>;
   version?: string;
@@ -84,7 +90,7 @@ interface UnifiedApp {
   /** Its removal stopped after the credential was revoked: removing it again finishes it */
   removalUnfinished?: boolean;
   databaseMode?: "shared" | "own" | "none";
-  /** The household shared folders the app mounts (Settings → Apps → Shared folders lists them all). */
+  /** The household shared folders the app mounts (Settings → Drive → Library lists them all). */
   sharedFolders?: string[];
   /** The household folders it sees or changes (they replace the plain shared-folder line for those spaces). */
   householdFolders?: HouseholdFolderView;
@@ -205,48 +211,11 @@ async function fetchCSRFToken(translateInterface: ReturnType<typeof useInterface
   return body.csrfToken as string;
 }
 
-function kebabToPascal(value: string) {
-  return value.split("-").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join("");
-}
-
-function getLucideIcon(name: string): ComponentType<{ className?: string; style?: CSSProperties }> | null {
-  const direct = (LucideIcons as Record<string, unknown>)[name];
-  if (
-    typeof direct === "function" ||
-    (typeof direct === "object" && direct !== null && "$$typeof" in direct)
-  ) {
-    return direct as ComponentType<{ className?: string; style?: CSSProperties }>;
-  }
-  const pascal = (LucideIcons as Record<string, unknown>)[kebabToPascal(name)];
-  return (
-    typeof pascal === "function" ||
-    (typeof pascal === "object" && pascal !== null && "$$typeof" in pascal)
-  )
-    ? pascal as ComponentType<{ className?: string; style?: CSSProperties }>
-    : null;
-}
-
-function AppIcon({ app, size = "md" }: { app: DrawerApp | UnifiedApp; size?: "md" | "lg" }) {
-  const [imgError, setImgError] = useState(false);
-  const name = "name" in app ? app.name : app.displayName;
-  const icon = "custom_icon_url" in app ? app.custom_icon_url || app.icon : app.icon;
-  const Icon = icon && !imgError ? getLucideIcon(icon) : null;
-  const box = size === "lg" ? "h-14 w-14 rounded-2xl" : "h-9 w-9 rounded-lg";
-
-  return (
-    <div className={`flex shrink-0 items-center justify-center overflow-hidden bg-accent ${box}`}>
-      {icon?.startsWith("emoji:") ? (
-        <span className={size === "lg" ? "text-3xl" : "text-lg"}>{icon.slice(6)}</span>
-      ) : icon && (icon.startsWith("/") || icon.startsWith("http") || icon.startsWith("data:")) ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        !imgError ? <img src={icon} alt="" className={`object-cover ${box}`} onError={() => setImgError(true)} /> : <span className="text-sm font-bold text-muted-foreground">{name.charAt(0).toUpperCase()}</span>
-      ) : Icon ? (
-        <Icon className={size === "lg" ? "h-7 w-7 text-foreground/80" : "h-5 w-5 text-foreground/80"} />
-      ) : (
-        <span className="text-sm font-bold text-muted-foreground">{name.charAt(0).toUpperCase()}</span>
-      )}
-    </div>
-  );
+/** The app's icon as everywhere (docs/home.md, "App icons"); the dashboard's entry knows the person's own icon. */
+function appIconProps(app: DrawerApp | UnifiedApp) {
+  return "displayName" in app
+    ? { id: app.id, icon: app.icon, iconDark: app.iconDark, category: app.marketCategory }
+    : { id: app.id, icon: app.icon, iconDark: app.icon_dark, customIcon: app.custom_icon_url, category: app.category };
 }
 
 /** The permission that is the person's consent to sign in to the app with YouEye ID; the others are the dashboard's. */
@@ -310,11 +279,11 @@ function InstalledAppsList({ isAdmin }: { isAdmin: boolean }) {
     <AppSection
       id="installed"
       title={translateInterface("mdf76d7f1e93c")}
-      action={
+      action={isAdmin && (
         <Link href="/market" className="inline-flex shrink-0 items-center rounded-sm text-sm font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring pointer-coarse:min-h-11">
           {translateInterface("mfbf25423f41e")}
         </Link>
-      }
+      )}
     >
       {loading ? (
         <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />{translateInterface("mf8bcca389b95")}</div>
@@ -327,7 +296,7 @@ function InstalledAppsList({ isAdmin }: { isAdmin: boolean }) {
           {apps.map((app) => (
             <li key={app.id}>
               <Link href={`/settings/apps/${encodeURIComponent(app.id)}`} className="settings-row hover:bg-accent/40">
-                <AppIcon app={app} />
+                <AppIcon {...appIconProps(app)} size={36} />
                 <span className="min-w-0 flex-1 truncate font-medium text-foreground">{app.name}</span>
                 {/* A status only when the app is not running. */}
                 {app.status === "stopped" && <span className="shrink-0 text-[13px] text-muted-foreground">{translateInterface("mca7981b46ecf")}</span>}
@@ -846,7 +815,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                 <div key={app.id} className="min-w-0 px-4 py-3">
                   <div className="flex w-full min-w-0 items-center gap-3">
                     <button type="button" onClick={() => onOpen(app.id)} className="flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-                      <AppIcon app={app} />
+                      <AppIcon {...appIconProps(app)} size={36} />
                       <div className="min-w-0 flex-1">
                         <p className="flex min-w-0 items-center gap-2">
                           <span className="truncate text-[15px] font-medium text-foreground">{app.displayName}</span>
@@ -915,7 +884,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
           {blockedApps.map((app) => (
             <div key={`blocked-${app.id}`} className="min-w-0 px-4 py-3">
               <button type="button" onClick={() => onOpen(app.id)} className="flex min-h-11 w-full min-w-0 items-center gap-3 rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-                <AppIcon app={app} />
+                <AppIcon {...appIconProps(app)} size={36} />
                 <p className="min-w-0 flex-1 truncate text-[15px] font-medium text-foreground">{app.displayName}</p>
               </button>
               <UpdateBlockedNote blocked={app.updateBlocked!} appId={app.id} className="mt-2" />
@@ -933,7 +902,7 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
         <div>
           {systemApps.map((app) => (
             <button key={app.id} onClick={() => onOpen(app.id)} className="flex w-full items-center gap-3 border-t px-[18px] py-3 text-left hover:bg-accent/40">
-              <AppIcon app={app} />
+              <AppIcon {...appIconProps(app)} size={36} />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <p className="truncate text-[13px] font-medium">{app.displayName}</p>
@@ -1779,11 +1748,12 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
   const credentialState = unifiedApp?.serviceCredentialState;
   // A removal that stopped after the revocation: Reconcile can't bring the credential back; Remove finishes it.
   const removalUnfinished = unifiedApp?.removalUnfinished === true;
+  // What stopping does to the app's database, if it has one. The dialog itself already says that the data is kept.
   const databaseNote = unifiedApp?.databaseMode === "shared"
     ? translateInterface("m2b43e68d0127")
     : unifiedApp?.databaseMode === "own"
       ? translateInterface("m0a30a7ab7ad1")
-      : translateInterface("m54dd7b4ad1cb");
+      : null;
 
   // The one place the app's state is said, and only when it is not simply running.
   const status: { text: string; serious: boolean } | null =
@@ -1848,12 +1818,12 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
         onCancel={() => setConfirmStop(false)}
         onConfirm={() => controlPower("stop")}
       >
-        <p className="text-[13px] leading-relaxed text-muted-foreground">{databaseNote}</p>
+        {databaseNote && <p className="text-[13px] leading-relaxed text-muted-foreground">{databaseNote}</p>}
       </ConfirmDialog>
 
       <header id="overview" className="min-w-0 scroll-mt-24 space-y-4">
         <div className="flex min-w-0 items-start gap-4">
-          <AppIcon size="lg" app={drawerApp || unifiedApp || { id: appId, displayName: title, description: "", icon: "", category: "user", type: "", containers: [], status: "unknown", updateAvailable: false }} />
+          <AppIcon {...(drawerApp || unifiedApp ? appIconProps((drawerApp || unifiedApp)!) : { id: appId })} size={56} />
           <div className="min-w-0 flex-1">
             <h1 className="text-2xl font-semibold tracking-tight text-foreground [overflow-wrap:anywhere]">{title}</h1>
             {unifiedApp?.description && <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{unifiedApp.description}</p>}
@@ -2352,6 +2322,10 @@ export function AppsClient({ isAdmin, hasUserContext = true, initialAppId }: { i
   // Old links: /settings/apps?app=<id>.
   const appId = initialAppId || searchParams.get("app");
   const open = (id: string) => router.push(`/settings/apps/${encodeURIComponent(id)}`);
+  // Shared folders are in Settings → Drive now; their old address leads there.
+  useEffect(() => {
+    if (isAdmin && !appId && window.location.hash === "#shared-folders") router.replace("/settings/drive#shared-folders");
+  }, [isAdmin, appId, router]);
 
   // The way back (to Apps, or to System for its components) is the Settings shell's.
   if (appId) return <AppDetail key={appId} appId={appId} isAdmin={isAdmin} hasUserContext={hasUserContext} />;
@@ -2361,7 +2335,6 @@ export function AppsClient({ isAdmin, hasUserContext = true, initialAppId }: { i
       <PageHeader title={translateInterface("m89dd748442c1")} description={translateInterface("mbc5dbd212da8")} />
       {hasUserContext && <InstalledAppsList isAdmin={isAdmin} />}
       {isAdmin && <AdminAppSections part="updates" onOpen={open} />}
-      {isAdmin && <SharedFoldersSection />}
     </div>
   );
 }

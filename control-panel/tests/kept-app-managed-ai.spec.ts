@@ -5,6 +5,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
+import * as environmentBase from '../src/lib/bridges/environment-base';
+
 const require = createRequire(import.meta.url);
 
 const OWNER = '10000000-0000-4000-8000-000000000001';
@@ -75,6 +77,7 @@ function box(pointer: Record<string, any>, connection = saved, groups = [{ id: '
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(process.cwd(), 'src/lib/market/managed-ai.ts'), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText, { exports, console, Error, require(name: string) {
+    if (name === '../bridges/environment-base') return environmentBase;
     if (name in mocks) return mocks[name];
     if (name === 'crypto' || name.startsWith('node:')) return require(name);
     throw new Error(`Unexpected module ${name}`);

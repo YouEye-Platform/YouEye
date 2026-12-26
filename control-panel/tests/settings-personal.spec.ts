@@ -58,7 +58,10 @@ test('Profile: photo and name, details, security rows; the time zone and the raw
   assert.match(profile, /from "@\/components\/ui\/avatar"/);
   assert.match(profile, /Your account on this server/);
   assert.match(profile, />Details</);
-  assert.match(profile, /ProfileIconPicker/);
+  // One button opens the picker; nothing is saved until "Use this picture".
+  assert.match(profile, /Change picture/);
+  assert.match(profile, /<ProfileIconPicker picture=\{picture\}/);
+  assert.doesNotMatch(profile, /type="file"|fetch\("\/api\/user\/avatar", \{ method: "POST"/);
   assert.match(profile, /Save changes/);
   assert.match(profile, /Sign out everywhere/);
   // The time zone is on Language & region; the profile PATCH no longer sends it.
@@ -66,6 +69,19 @@ test('Profile: photo and name, details, security rows; the time zone and the raw
   assert.match(profile, /body: JSON\.stringify\(\{ bio: local\.bio \}\)/);
   // The user ID is only inside the folded account details.
   assert.match(profile, /<details className="settings-details">[\s\S]*shownUserId[\s\S]*<\/details>/);
+});
+
+test('Profile opens the tour of the home again, in every language', () => {
+  const profile = read('src/components/settings-shell/profile-client.tsx');
+  assert.match(profile, /<a href="\/\?walkthrough=1" className="settings-row">[\s\S]*?\{t\("showMeAround"\)\}[\s\S]*?<\/a>/);
+  for (const lang of ['en', 'ru', 'es', 'de', 'fr']) {
+    const words = JSON.parse(read(`messages/${lang}.json`)).settingsYou.profile;
+    const home = JSON.parse(read(`../ui/messages/${lang}.json`)).walkthrough;
+    // The row and the button on the home have one name, and the home's words name the page as Settings does.
+    assert.equal(words.showMeAround, home.open, lang);
+    const page = JSON.parse(read(`messages/${lang}.json`)).settingsNavigation.profile;
+    for (const key of ['note', 'pictureText', 'accountText', 'youText']) assert.ok(home[key].includes(page), `${lang} ${key}`);
+  }
 });
 
 test('Profile exposes real password management and no fabricated join date', () => {

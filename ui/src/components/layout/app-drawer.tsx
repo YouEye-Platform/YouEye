@@ -28,7 +28,7 @@ import {
 } from "./drawer/model";
 import { createPinSaver } from "./drawer/pin-saver";
 
-export { AppIcon, DotsIcon } from "./drawer/icons";
+export { DotsIcon } from "./drawer/icons";
 
 /** The icons wiggle in Edit; Reduce Motion stops them. */
 const WIGGLE_CSS = `@keyframes ye-drawer-wiggle{0%{rotate:-1.4deg}50%{rotate:1.4deg}100%{rotate:-1.4deg}}

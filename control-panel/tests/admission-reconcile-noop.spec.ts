@@ -82,12 +82,13 @@ async function reconcile(config: Record<string, any>) {
     '@/lib/identity/store': { ensureIdentitySchema: async () => {}, identityCommand: async () => {} },
     '@/lib/identity/internal-api': { identityOperation: (_name: string, body: unknown) => body },
     './lookups': { resetProjectionAcknowledgements: async () => {} },
-    '@/lib/market/metadata': { listInstalledApps: async () => [structuredClone(meta)] },
+    '@/lib/market/metadata': { listInstalledApps: async () => [structuredClone(meta)], readInstallMetadata: async () => null },
     '@/lib/caddy/client': caddyClient(state),
     '@/lib/caddy/servers': servers,
     '@/lib/identity/config': { getIdentityConfig: async () => ({ containerName: 'youeye-control', port: 3001 }) },
-    '@/lib/incus/container-ip': { getContainerIP: async () => '10.45.18.40' },
-    '@/lib/market/update-admission': { withAppLifecycle: async () => undefined, isAppHeld: () => false },
+    '@/lib/incus/instance-round': { listInstancesByName: async () => new Map([['app-notes', { name: 'app-notes', status: 'Running' }]]) },
+    '@/lib/incus/container-ip': { runningInstanceAddress: async () => ({ address: '10.45.18.40', kept: false }) },
+    '@/lib/market/update-admission': { withAppLifecycle: async (_appId: string, work: () => Promise<unknown>) => work(), isAppHeld: () => false },
     '@/lib/market/update-executor-lock': { isAppUpdateExecutorLockBusy: () => false },
     '@/lib/caddy/scoped-grant-admission': { scopedGrantHandlers: () => null },
   });
@@ -118,10 +119,15 @@ const busyLock = () => Object.assign(new Error('App update executor lock is busy
  * A box with three installed apps and a converged gateway. `fail` makes an app's bind throw at its policy step,
  * `held` marks an app another operation of this process holds, `busy` one whose lock another process holds.
  */
-function startBox() {
+function startBox(apps: string[] = APPS) {
   const box = {
+    incusCalls: [] as string[], incusDown: false, beforeBind: (_appId: string) => {},
     fail: new Map<string, string>(), held: new Set<string>(), busy: new Set<string>(), gatewayDown: false,
     commands: [] as string[], bindings: [] as string[], logs: [] as string[], errors: [] as string[],
+    /** The install records on disk, whether each app's admission is on, and what happens while the gate step runs. */
+    records: new Map(apps.map(appId => [appId, { appId, subdomain: appId, domain: 'box.test',
+      lifecycleState: 'active', containers: [{ containerName: `app-${appId}` }] } as Record<string, any>])),
+    enabled: new Map<string, boolean>(), whileGating: async () => {},
   };
   const fakeConsole = {
     log: (...args: unknown[]) => box.logs.push(args.join(' ')),
@@ -143,6 +149,7 @@ function startBox() {
       reserveAppUserData: async () => {},
       saveResourceOwnership: async () => {},
       setGateBypass: async () => {},
+      setAdmissionAppEnabled: async (appId: string, _installationId: string, on: boolean) => { box.enabled.set(appId, on); },
     },
     './gate-bypass': { isGateBypassList: () => false },
     '@/lib/market/public-access': { youeyeSignInOn: () => false },
@@ -160,20 +167,28 @@ function startBox() {
       box.commands.push('UPDATE admission_outbox SET acknowledged_revision = 0');
     } },
     '@/lib/market/metadata': {
-      listInstalledApps: async () => APPS.map(appId => ({ appId, subdomain: appId, domain: 'box.test',
-        lifecycleState: 'active', containers: [{ containerName: `app-${appId}` }] })),
-      saveInstallMetadata: async () => {},
+      listInstalledApps: async () => [...box.records.values()].map(record => structuredClone(record)),
+      readInstallMetadata: async (appId: string) => structuredClone(box.records.get(appId) ?? null),
+      saveInstallMetadata: async (record: { appId: string }) => { box.records.set(record.appId, JSON.parse(JSON.stringify(record))); },
     },
     '@/lib/caddy/client': { ...caddy, getConfig: async () => {
       if (box.gatewayDown) throw new Error('connect ECONNREFUSED 10.45.18.2:2019');
+      await box.whileGating();
       return caddy.getConfig();
     } },
     '@/lib/caddy/servers': servers,
     '@/lib/identity/config': { getIdentityConfig: async () => ({ containerName: 'youeye-control', port: 3001 }) },
-    '@/lib/incus/container-ip': { getContainerIP: async () => null },
+    '@/lib/incus/instance-round': { listInstancesByName: async () => {
+      box.incusCalls.push('list');
+      if (box.incusDown) return null;
+      return new Map([...box.records.keys()].map(appId => [`app-${appId}`, { name: `app-${appId}`,
+        status: box.records.get(appId)!.desiredState === 'stopped' ? 'Stopped' : 'Running' }]));
+    } },
+    '@/lib/incus/container-ip': { runningInstanceAddress: async () => ({ address: null, kept: false }) },
     '@/lib/market/update-admission': {
       withAppLifecycle: async (appId: string, work: () => Promise<unknown>) => {
         if (box.busy.has(appId)) throw busyLock();
+        box.beforeBind(appId);
         return work();
       },
       isAppHeld: (appId: string) => box.held.has(appId),
@@ -269,6 +284,64 @@ test('an app whose lock another process holds waits like a held one', async () =
   assert.deepEqual([...next.admitted], ['wiki']);
 });
 
+/** The owner's start, stop or removal of notes, from its record on disk, as `lib/apps/lifecycle.ts` writes it. */
+function power(box: ReturnType<typeof startBox>['box'], on: boolean) {
+  const record = box.records.get('notes')!;
+  box.records.set('notes', { ...record, enabled: on, desiredState: on ? 'running' : 'stopped' });
+  box.enabled.set('notes', on);
+}
+
+test('an app started while the pass works on the gate stays started: its record, and its access', async () => {
+  const { box, lifecycle } = startBox();
+  power(box, false);
+  box.whileGating = async () => power(box, true);
+  const pass = await lifecycle.reconcileInstalledAdmission();
+  assert.deepEqual([...pass.admitted], APPS);
+  assert.equal(box.records.get('notes')!.enabled, true);
+  assert.equal(box.records.get('notes')!.desiredState, 'running');
+  assert.equal(box.records.get('notes')!.installationId, 'inst-notes', 'and bound');
+  assert.equal(box.enabled.get('notes'), true);
+});
+
+test('an app turned off while the pass works on the gate stays off', async () => {
+  const { box, lifecycle } = startBox();
+  power(box, true);
+  box.whileGating = async () => power(box, false);
+  await lifecycle.reconcileInstalledAdmission();
+  assert.equal(box.records.get('notes')!.enabled, false);
+  assert.equal(box.records.get('notes')!.desiredState, 'stopped');
+  assert.equal(box.enabled.get('notes'), false);
+});
+
+test('an app removed, or being installed again, while the pass works on the gate gets no old record back', async () => {
+  const removed = startBox();
+  removed.box.whileGating = async () => { removed.box.records.delete('notes'); };
+  const pass = await removed.lifecycle.reconcileInstalledAdmission();
+  assert.deepEqual([...pass.admitted], ['mealie', 'wiki']);
+  assert.deepEqual([[...pass.waiting], [...pass.failed]], [[], []]);
+  assert.equal(removed.box.records.has('notes'), false);
+  assert.deepEqual(removed.box.bindings, ['mealie', 'wiki']);
+  assert.equal(removed.startPending.awaitsStartAdmission('notes'), false);
+
+  const again = startBox();
+  again.box.whileGating = async () => { again.box.records.set('notes', { ...again.box.records.get('notes')!, lifecycleState: 'installing' }); };
+  await again.lifecycle.reconcileInstalledAdmission();
+  assert.equal(again.box.records.get('notes')!.lifecycleState, 'installing');
+  assert.deepEqual(again.box.bindings, ['mealie', 'wiki'], 'its install binds it when it ends');
+});
+
+test('an app whose address changed while the pass works on the gate is gated and bound there by the next pass', async () => {
+  const { box, lifecycle, startPending } = startBox();
+  box.whileGating = async () => { box.records.get('notes')!.domain = 'new.test'; };
+  const pass = await lifecycle.reconcileInstalledAdmission();
+  assert.deepEqual([...pass.waiting], ['notes']);
+  assert.equal(startPending.awaitsStartAdmission('notes'), true);
+  assert.equal(box.records.get('notes')!.domain, 'new.test');
+  const next = await lifecycle.reconcileInstalledAdmission();
+  assert.deepEqual([...next.admitted], ['notes']);
+  assert.equal(box.records.get('notes')!.domain, 'new.test');
+});
+
 test('a gateway that does not answer fails the whole pass with its step; the next pass tries every app again', async () => {
   const { box, lifecycle, startPending, resets } = startBox();
   box.gatewayDown = true;
@@ -350,4 +423,71 @@ test('the projection leaves out the apps not bound yet, and drops cached "pendin
   await projection.reconcileAdmissionProjections();
   assert.deepEqual([...acknowledged].sort(), APPS);
   assert.equal(drops, 3);
+});
+
+// ─── The apps that are on first (a box with many apps that are off) ────────────────────────────────────────────────
+
+/** Three apps that are on among ninety that are off, whose names sort before them. */
+function fullBox() {
+  const on = ['mealie', 'notes', 'wiki'];
+  const off = Array.from({ length: 90 }, (_, index) => `app${String(index).padStart(2, '0')}`);
+  const started = startBox([...off, ...on]);
+  for (const appId of off) started.box.records.get(appId)!.desiredState = 'stopped';
+  return { ...started, on, off };
+}
+
+test('3 apps on and 90 off: the three are let in before one that is off is prepared', async () => {
+  const { box, lifecycle, startPending, on, off } = fullBox();
+  let letIn: string[] | null = null;
+  const pass = await lifecycle.reconcileInstalledAdmission(() => {
+    letIn ??= [...box.bindings];
+    // Nothing else is open yet: the projection leaves out every app that is off.
+    for (const appId of off) assert.equal(startPending.awaitsStartAdmission(appId), true, appId);
+    for (const appId of on) assert.equal(startPending.awaitsStartAdmission(appId), false, appId);
+  });
+  assert.deepEqual(letIn, on);
+  assert.equal(pass.admitted.length, 93);
+  assert.deepEqual(box.bindings.slice(0, 3), on);
+});
+
+test('every app is behind the gate before one is bound, with one read of the containers', async () => {
+  const { box, lifecycle, startPending } = fullBox();
+  let gated = false;
+  box.whileGating = async () => { gated = true; assert.equal(box.bindings.length, 0); };
+  box.beforeBind = appId => { assert.ok(gated); assert.equal(startPending.awaitsStartAdmission(appId), true); };
+  await lifecycle.reconcileInstalledAdmission();
+  assert.deepEqual(box.incusCalls, ['list']);
+});
+
+test('apps that are off and fail do not hold back the ones that are on', async () => {
+  const { box, lifecycle, startPending, on, off } = fullBox();
+  for (const appId of off) box.fail.set(appId, 'Persistent volume is unavailable');
+  let calls = 0;
+  const pass = await lifecycle.reconcileInstalledAdmission(() => { calls++; });
+  assert.equal(calls, 1);
+  assert.deepEqual([...pass.admitted], on);
+  assert.equal(pass.failed.length, 90);
+  for (const appId of off) assert.equal(startPending.awaitsStartAdmission(appId), true);
+});
+
+test('an app that is on and was held is let in as soon as it is free, not after the ones that are off', async () => {
+  const { box, lifecycle } = fullBox();
+  box.held.add('notes');
+  box.beforeBind = appId => { if (appId === 'app04') box.held.delete('notes'); };
+  const letIn: number[] = [];
+  const pass = await lifecycle.reconcileInstalledAdmission(() => { letIn.push(box.bindings.length); });
+  assert.deepEqual(letIn, [2, 8]);
+  assert.equal(box.bindings[7], 'notes');
+  assert.deepEqual([...pass.waiting], []);
+  assert.equal(pass.admitted.length, 93);
+});
+
+test('containers that cannot be read: nothing is bound, and the next pass does all of it', async () => {
+  const { box, lifecycle, startPending } = startBox();
+  box.incusDown = true;
+  await assert.rejects(lifecycle.reconcileInstalledAdmission(), /gateway: The containers could not be read/);
+  assert.deepEqual(box.bindings, []);
+  assert.equal(startPending.awaitsStartAdmission('notes'), true);
+  box.incusDown = false;
+  assert.equal((await lifecycle.reconcileInstalledAdmission()).admitted.length, 3);
 });

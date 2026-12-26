@@ -234,46 +234,53 @@ export function firstHost(cidr: string): string {
   return formatIPv4((range.network + 1) >>> 0);
 }
 
+/** `pool` without `excluded`, which lies inside it, as the fewest aligned ranges (in address order). */
+function rangeComplement(pool: CidrBlock, excluded: CidrBlock): CidrBlock[] {
+  const output: CidrBlock[] = [];
+  const excludedEnd = excluded.network + 2 ** (32 - excluded.prefix);
+  const walk = (network: number, prefix: number): void => {
+    if (network >= excludedEnd || network + 2 ** (32 - prefix) <= excluded.network) {
+      output.push({ network, prefix });
+      return;
+    }
+    if (prefix === excluded.prefix) return;
+    const childPrefix = prefix + 1;
+    walk(network, childPrefix);
+    walk(network + 2 ** (32 - childPrefix), childPrefix);
+  };
+  walk(pool.network, pool.prefix);
+  return output;
+}
+
+type CidrBlock = Pick<CidrRange, 'network' | 'prefix'>;
+const cidrText = ({ network, prefix }: CidrBlock): string => `${formatIPv4(network)}/${prefix}`;
+
 export function cidrComplement(poolCIDR: string, excludedCIDR: string): string[] {
   const pool = parseCIDR(poolCIDR);
   const excluded = parseCIDR(excludedCIDR);
   if (!cidrContains(pool.cidr, excluded.cidr)) {
     throw new AppNetworkStateError(`${excluded.cidr} is not contained in ${pool.cidr}`);
   }
-
-  const output: string[] = [];
-  const walk = (network: number, prefix: number): void => {
-    const cidr = `${formatIPv4(network)}/${prefix}`;
-    if (!cidrOverlaps(cidr, excluded.cidr)) {
-      output.push(cidr);
-      return;
-    }
-    if (prefix === excluded.prefix) return;
-    const childPrefix = prefix + 1;
-    const childSize = 2 ** (32 - childPrefix);
-    walk(network, childPrefix);
-    walk((network + childSize) >>> 0, childPrefix);
-  };
-
-  walk(pool.network, pool.prefix);
-  return output;
+  return rangeComplement(pool, excluded).map(cidrText);
 }
 
 /**
  * `baseCIDR` without every range in `excludedCIDRs`, as the fewest aligned CIDRs (in address order). Exclusions
- * outside the base are ignored; overlapping exclusions are fine.
+ * outside the base are ignored; overlapping exclusions are fine. Every running app's rules ask for this on every
+ * network pass, so it counts with numbers and writes the text once.
  */
 export function cidrSubtract(baseCIDR: string, excludedCIDRs: readonly string[]): string[] {
-  let blocks = [parseCIDR(baseCIDR).cidr];
+  let blocks: CidrBlock[] = [parseCIDR(baseCIDR)];
   for (const excludedCIDR of excludedCIDRs) {
-    const excluded = parseCIDR(excludedCIDR).cidr;
+    const excluded = parseCIDR(excludedCIDR);
     blocks = blocks.flatMap((block) => {
-      if (!cidrOverlaps(block, excluded)) return [block];
-      if (cidrContains(excluded, block)) return [];
-      return cidrComplement(block, excluded);
+      const end = block.network + 2 ** (32 - block.prefix) - 1;
+      if (block.network > excluded.broadcast || end < excluded.network) return [block];
+      if (block.network >= excluded.network && end <= excluded.broadcast) return [];
+      return rangeComplement(block, excluded);
     });
   }
-  return blocks.sort((left, right) => parseCIDR(left).network - parseCIDR(right).network);
+  return blocks.sort((left, right) => left.network - right.network).map(cidrText);
 }
 
 export function validateAppNetworkConfig(config: AppNetworkConfig): AppNetworkConfig {
@@ -658,6 +665,12 @@ export async function writeIpamStateAtomic(state: AppNetworkIpamState, outputPat
   }
 }
 
+/**
+ * The last store that passed its checks, by its text and the pools it was read for. A pass reads the store once per
+ * running app and checking it costs more with every app; the file itself, and its mode, are looked at every time.
+ */
+let checkedState: { raw: string; pools: string; state: AppNetworkIpamState } | null = null;
+
 export async function readIpamState(options: AppNetworkStoreOptions = {}): Promise<AppNetworkIpamState> {
   const inputPath = statePath(options);
   try {
@@ -672,14 +685,18 @@ export async function readIpamState(options: AppNetworkStoreOptions = {}): Promi
       throw new AppNetworkStateError('App network state directory must have mode 0700');
     }
     const raw = await readFile(inputPath, 'utf8');
+    const pools = JSON.stringify(options.config ?? null);
+    if (checkedState?.raw === raw && checkedState.pools === pools) return structuredClone(checkedState.state);
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
       throw new AppNetworkStateError('App network IPAM store is corrupt or truncated');
     }
-    const state = validateIpamState(parsed);
-    return options.config ? reconcileConfiguredPools(state, options.config) : state;
+    const valid = validateIpamState(parsed);
+    const state = options.config ? reconcileConfiguredPools(valid, options.config) : valid;
+    checkedState = { raw, pools, state: structuredClone(state) };
+    return state;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       if (!options.allowInitialize) {

@@ -13,6 +13,7 @@
 import type { OCIManifest } from '../infrastructure/types';
 import type { InstanceOwner } from './instance-ownership';
 import type { AppManifest, JobSpec, StorageVolumeMeta } from './types';
+import { jobMessage } from './job-message';
 
 /** The tag a job's container carries (its job name), beside the app's ownership tags. */
 export const JOB_TAG = 'user.youeye.job';
@@ -82,7 +83,10 @@ export function jobVolumes(job: JobSpec, mainVolumes: readonly StorageVolumeMeta
 
 /** A job that did not succeed: its exit status (or why it did not run) and the last lines of its output. */
 export class AppJobError extends Error {
-  constructor(message: string, readonly output: string) {
+  readonly code = 'app-job-failed';
+  constructor(message: string, readonly output: string, readonly job: string,
+    /** What the job's own `youeye-message:` line says to a person (job-message.ts). */
+    readonly personMessage?: string) {
     super(message);
     this.name = 'AppJobError';
   }
@@ -98,6 +102,8 @@ export interface AppJobRun {
   command?: string[];
   /** Resolved env (platform variables included). */
   environment: Record<string, string>;
+  /** The secrets among its environment and command (`jobSecrets`): its line for people never shows one. */
+  secrets: readonly string[];
   volumes: OCIManifest['volumes'];
   /** The app network NIC (`buildAppNIC`). */
   nic: Record<string, Record<string, string>>;
@@ -173,7 +179,7 @@ export async function runAppJob(run: AppJobRun, deps?: AppJobDeps): Promise<AppJ
   const use = deps ?? await defaultDeps();
   const { owner, job } = run;
   const name = jobContainerName(owner.appId, job.name);
-  if (isAppJobRunning(name)) throw new AppJobError(`The job ${job.name} is already running`, '');
+  if (isAppJobRunning(name)) throw new AppJobError(`The job ${job.name} is already running`, '', job.name);
   running().add(name);
   const started = use.now();
   let created = false;
@@ -184,7 +190,7 @@ export async function runAppJob(run: AppJobRun, deps?: AppJobDeps): Promise<AppJ
     if (existing) {
       if (existing[JOB_TAG] !== job.name || existing['user.youeye.app_id'] !== owner.appId
         || existing['user.youeye.installation_id'] !== owner.installationId) {
-        throw new AppJobError(`An Incus instance named ${name} already exists and is not this app's job; it is left untouched`, '');
+        throw new AppJobError(`An Incus instance named ${name} already exists and is not this app's job; it is left untouched`, '', job.name);
       }
       await use.remove(name, owner);
     }
@@ -196,19 +202,19 @@ export async function runAppJob(run: AppJobRun, deps?: AppJobDeps): Promise<AppJ
     // What the image runs (Incus took it from the image's configuration), then the idle init in its place.
     const instance = await use.request<{ config?: Record<string, string> }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
     const config = instance.metadata?.config;
-    if (instance.type === 'error' || !config) throw new AppJobError(`The job container ${name} could not be read`, '');
+    if (instance.type === 'error' || !config) throw new AppJobError(`The job container ${name} could not be read`, '', job.name);
     let argv = run.command;
     if (!argv) {
       const { commandArgv } = await import('./app-format/command');
       argv = config['oci.entrypoint'] ? commandArgv(config['oci.entrypoint']) : [];
-      if (argv.length === 0) throw new AppJobError(`The image of the job ${job.name} names no command: give the job a command`, '');
+      if (argv.length === 0) throw new AppJobError(`The image of the job ${job.name} names no command: give the job a command`, '', job.name);
     }
     const patched = await use.request('PATCH', `/1.0/instances/${encodeURIComponent(name)}`, { config: { 'oci.entrypoint': IDLE_ENTRYPOINT } });
     try {
       await use.wait(patched, 60, `Preparing the job container ${name}`);
     } catch (error) {
       throw new AppJobError(`The job container ${name} could not be prepared: ${(error as { reason?: string }).reason
-        ?? (error instanceof Error ? error.message : 'Incus refused')}`, '');
+        ?? (error instanceof Error ? error.message : 'Incus refused')}`, '', job.name);
     }
     try {
       await use.start(name);
@@ -216,7 +222,7 @@ export async function runAppJob(run: AppJobRun, deps?: AppJobDeps): Promise<AppJ
       if (!ready.shell) throw new Error('no shell');
     } catch (error) {
       throw new AppJobError(`The job ${job.name} could not start: its image needs /bin/sh to run as a job `
-        + `(${error instanceof Error ? error.message : String(error)})`, '');
+        + `(${error instanceof Error ? error.message : String(error)})`, '', job.name);
     }
     let result: { exitCode: number; stdout: string; stderr: string };
     try {
@@ -230,10 +236,12 @@ export async function runAppJob(run: AppJobRun, deps?: AppJobDeps): Promise<AppJ
       const reason = error instanceof Error ? error.message : String(error);
       throw new AppJobError(/timed out/i.test(reason)
         ? `The job ${job.name} did not finish within ${Math.round(job.timeout / 1000)} s`
-        : `The job ${job.name} could not run: ${reason}`, '');
+        : `The job ${job.name} could not run: ${reason}`, '', job.name);
     }
     const output = lastLines([result.stdout, result.stderr].filter(Boolean).join('\n'));
-    if (result.exitCode !== 0) throw new AppJobError(`The job ${job.name} exited with status ${result.exitCode}`, output);
+    if (result.exitCode !== 0) {
+      throw new AppJobError(`The job ${job.name} exited with status ${result.exitCode}`, output, job.name, jobMessage(result, run.secrets));
+    }
     return { exitCode: 0, output, seconds: Math.round((use.now() - started) / 1000) };
   } finally {
     if (created) {

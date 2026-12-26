@@ -26,10 +26,22 @@ import {
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
 import { DRIVE_APP_ICON, DRIVE_APP_ID } from "@/lib/apps/drive-app";
 
+/** The names and icons one person gave their apps, by app id (only the apps they changed). */
+export async function getOwnAppLooks(userId: string): Promise<Map<string, { customName: string | null; customIconUrl: string | null }>> {
+  await ensureSchema();
+  const rows = await db
+    .select({ appId: userAppConfig.appId, customName: userAppConfig.customName, customIconUrl: userAppConfig.customIconUrl })
+    .from(userAppConfig)
+    .where(eq(userAppConfig.userId, userId));
+  return new Map(rows.filter((row) => row.customName || row.customIconUrl).map(({ appId, ...look }) => [appId, look]));
+}
+
 export interface AppWithConfig {
   id: string;
   name: string;
   icon: string | null;
+  /** The picture for the dark theme, `tile`, or null */
+  iconDark: string | null;
   containerUrl: string | null;
   subdomain: string | null;
   ssoEntryUrl: string | null;
@@ -89,6 +101,11 @@ export const PLATFORM_APPS = [
 ] as const;
 const PLATFORM_ORDER = 1000;
 
+/** The dashboard's own apps this person can use: only an admin gets the Market. */
+export function platformAppsFor(isAdmin: boolean) {
+  return PLATFORM_APPS.filter((platform) => isAdmin || platform.id !== "platform-market");
+}
+
 export function isPlatformApp(appId: string): boolean {
   return appId === DRIVE_APP_ID || PLATFORM_APPS.some((platform) => platform.id === appId);
 }
@@ -106,11 +123,11 @@ async function lockArrangement(tx: DbOrTx, userId: string) {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`youeye-apps:${userId}`}))`);
 }
 
-/** The registered apps this person may use (enabled and admitted), and when the person was created. */
-async function usableApps(userId: string): Promise<{ usable: AppRow[]; userCreatedAt: Date | null; drive: string | null }> {
-  const [person] = await db.select({ identityId: users.identityId, createdAt: users.createdAt }).from(users).where(eq(users.id, userId)).limit(1);
+/** The registered apps this person may use (enabled and admitted), when the person was created and whether an admin. */
+async function usableApps(userId: string): Promise<{ usable: AppRow[]; userCreatedAt: Date | null; drive: string | null; isAdmin: boolean }> {
+  const [person] = await db.select({ identityId: users.identityId, createdAt: users.createdAt, isAdmin: users.isAdmin }).from(users).where(eq(users.id, userId)).limit(1);
   const [usable, drive] = await Promise.all([usableAppsForIdentity(person?.identityId ?? ""), driveFor(person?.identityId)]);
-  return { usable, userCreatedAt: person?.createdAt ?? null, drive };
+  return { usable, userCreatedAt: person?.createdAt ?? null, drive, isAdmin: person?.isAdmin === true };
 }
 
 /**
@@ -211,7 +228,7 @@ async function placePendingApps(userId: string, usable: AppRow[], userCreatedAt:
 export async function getUserAppsWithConfig(userId: string): Promise<UserApps> {
   await ensureSchema();
 
-  const { usable, userCreatedAt, drive } = await usableApps(userId);
+  const { usable, userCreatedAt, drive, isAdmin } = await usableApps(userId);
 
   let configs = await db.select().from(userAppConfig).where(eq(userAppConfig.userId, userId));
   if (usable.some((app) => isPending(app, configs.find((row) => row.appId === app.id), userCreatedAt))) {
@@ -235,6 +252,7 @@ export async function getUserAppsWithConfig(userId: string): Promise<UserApps> {
       id: app.id,
       name: app.name,
       icon: app.icon,
+      iconDark: app.iconDark ?? null,
       containerUrl: app.containerUrl,
       subdomain: app.subdomain,
       ssoEntryUrl: app.ssoEntryUrl ?? null,
@@ -262,15 +280,17 @@ export async function getUserAppsWithConfig(userId: string): Promise<UserApps> {
   });
 
   // Drive, while its pages are set up and this person may use them: in All apps from the start (just before Market
-  // and Settings), pinnable, found by search; an old pin is left out while it is gone.
+  // and Settings), pinnable, found by search; an old pin is left out while it is gone. Market the same way: only an
+  // admin has it, and what a member had saved for it (a pin, a place) stays stored.
   const platforms: Array<{ id: string; name: string; icon: string; containerUrl: string; shown: boolean; order: number }> = [
     ...(drive ? [{ id: DRIVE_APP_ID, name: "Drive", icon: DRIVE_APP_ICON, containerUrl: drive, shown: true, order: PLATFORM_ORDER - 1 }] : []),
-    ...PLATFORM_APPS.map((platform) => ({ ...platform, shown: false, order: PLATFORM_ORDER })),
+    ...platformAppsFor(isAdmin).map((platform) => ({ ...platform, shown: false, order: PLATFORM_ORDER })),
   ];
   for (const { shown, order, ...platform } of platforms) {
     const config = configMap.get(platform.id);
     mergedApps.push({
       ...platform,
+      iconDark: null,
       subdomain: null,
       ssoEntryUrl: null,
       status: "running",

@@ -80,14 +80,20 @@ export function editURL(path: string, app: string) {
   return `/edit${path.split('/').map(part => encodeURIComponent(part)).join('/')}?app=${encodeURIComponent(app)}`;
 }
 
+/** The address of a text file open in Drive's own editor. */
+export function textURL(path: string) {
+  return `${editURL(path, '').split('?')[0]}?text`;
+}
+
 /** The file and the app of such an address, or null. */
-export function editOf(pathname: string, search: string): { path: string; app: string } | null {
+export function editOf(pathname: string, search: string): { path: string; app: string; text?: boolean } | null {
   if (!pathname.startsWith('/edit/')) return null;
   const parts = pathname.slice('/edit/'.length).split('/').filter(Boolean).map(part => {
     try { return decodeURIComponent(part); } catch { return part; }
   });
   if (parts.length < 2 || parts.some(part => part === '.' || part === '..' || part.includes('/'))) return null;
-  return { path: `/${parts.join('/')}`, app: new URLSearchParams(search).get('app') ?? '' };
+  const query = new URLSearchParams(search);
+  return { path: `/${parts.join('/')}`, app: query.get('app') ?? '', ...(query.has('text') ? { text: true } : {}) };
 }
 
 /** What an office app's message asks of the page around it, or says about the file: it is open, or the app gave up on it. */

@@ -7,16 +7,14 @@
 
 "use client";
 
-import { WIDGET_REGISTRY } from "@/components/widgets";
+import { WIDGET_REGISTRY, type WidgetComponentProps } from "@/components/widgets";
 import { useTranslations } from "next-intl";
 
-interface WidgetCardProps {
+interface WidgetCardProps extends WidgetComponentProps {
   widgetType: string;
-  settings?: Record<string, unknown>;
-  onAutoSize?: (size: { height: number; width?: number }) => void;
 }
 
-export function WidgetCard({ widgetType, settings, onAutoSize }: WidgetCardProps) {
+export function WidgetCard({ widgetType, settings, onAutoSize, homeSize }: WidgetCardProps) {
   const t = useTranslations('widgets');
   const Component = WIDGET_REGISTRY[widgetType];
 
@@ -28,5 +26,5 @@ export function WidgetCard({ widgetType, settings, onAutoSize }: WidgetCardProps
     );
   }
 
-  return <Component settings={settings} onAutoSize={onAutoSize} />;
+  return <Component settings={settings} onAutoSize={onAutoSize} homeSize={homeSize} />;
 }

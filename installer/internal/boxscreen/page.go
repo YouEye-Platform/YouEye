@@ -39,6 +39,8 @@ type Page struct {
 	Name string
 	// Address is under the logo on the everyday page, Note one line below it.
 	Address, Note string
+	// Plain: the note needs nobody's attention and stands without a mark.
+	Plain bool
 
 	// Title takes the logo's place at the top of a page with a Heading.
 	Title string
@@ -53,8 +55,24 @@ type Page struct {
 	// QR is what the code opens.
 	QR string
 
+	// A page a person works on. List goes with Title, Status and Body; Fields,
+	// a Problem with what was typed, and Buttons (Marked is what Enter does)
+	// stand under the words of a page with a Heading.
+	List    *List
+	Fields  []Field
+	Problem string
+	Buttons []string
+	Marked  int
+	// Working is such a page between two steps.
+	Working bool
+
 	Keys    []Key
 	Version string
+}
+
+// form says whether the keyboard is at work on this page.
+func (page Page) form() bool {
+	return page.List != nil || len(page.Fields) > 0 || len(page.Buttons) > 0 || page.Working
 }
 
 // The dashboard draws the server's logo at most LogoWidth by LogoHeight pixels:
@@ -145,15 +163,22 @@ func (painter *Painter) Layout(page Page, width, height int) []Block {
 		}
 	}
 	sheet.page.Heading = painter.fonts.shown(page.Heading)
+	if page.form() {
+		// It may name a network, which has to stay the one that was chosen.
+		sheet.page.Heading = painter.fonts.legible(page.Heading)
+	}
 	sheet.page.Name = painter.fonts.shown(page.Name)
 	if sheet.page.Name == "" {
 		sheet.page.Name = strings.TrimPrefix(page.Address, "https://")
 	}
 	foot := sheet.foot()
 	middle := image.Rect(sheet.area.Min.X, sheet.area.Min.Y, sheet.area.Max.X, foot-int(3*unit))
-	if page.Heading == "" {
+	switch {
+	case page.List != nil:
+		sheet.list(middle)
+	case page.Heading == "":
 		sheet.home(middle)
-	} else {
+	default:
 		sheet.message(middle)
 	}
 	return sheet.blocks
@@ -220,12 +245,19 @@ type row struct {
 	add    func(y int)
 }
 
-func (rows column) place(middle image.Rectangle) {
+func (rows column) height() int {
 	height := 0
 	for _, row := range rows {
 		height += row.height
 	}
-	y := middle.Min.Y + max(0, (middle.Dy()-height)/2)
+	return height
+}
+
+func (rows column) place(middle image.Rectangle) {
+	rows.from(middle.Min.Y + max(0, (middle.Dy()-rows.height())/2))
+}
+
+func (rows column) from(y int) {
 	for _, row := range rows {
 		if row.add != nil {
 			row.add(y)
@@ -265,12 +297,15 @@ func (sheet *sheet) home(middle image.Rectangle) {
 		gap(4)
 		size := 3.2 * sheet.unit
 		dot := sheet.px(3.3)
+		if sheet.page.Plain {
+			dot = 0
+		}
 		lines := sheet.fonts.wrap(sheet.page.Note, regular, size, middle.Dx()-2*dot)
 		for index, line := range lines {
 			runs := []run{{line, regular, bright}}
 			left := centre - (sheet.fonts.runsWidth(runs, size)+dot)/2
 			rows = append(rows, row{lineHeight(size), func(y int) {
-				if index == 0 {
+				if index == 0 && !sheet.page.Plain {
 					sheet.dot(ToneWarn, left, y, size)
 				}
 				sheet.line(runs, size, left+dot, y)
@@ -305,24 +340,7 @@ func disc(picture *image.RGBA, where image.Rectangle, colour color.RGBA) {
 // upright screen).
 func (sheet *sheet) message(middle image.Rectangle) {
 	left := middle.Min.X
-	top := middle.Min.Y
-	switch {
-	case sheet.page.Title != "":
-		lines, size := sheet.fonts.fit(sheet.page.Title, semiBold, 8.4*sheet.unit, 5*sheet.unit, middle.Dx(), 2)
-		for _, line := range lines {
-			top = sheet.line([]run{{line, semiBold, bright}}, size, left, top).Max.Y
-		}
-	case sheet.page.Logo != nil:
-		size := sheet.logoSize(13, sheet.width*46/100)
-		sheet.picture(sheet.page.Logo, image.Rectangle{Min: image.Pt(left, top), Max: image.Pt(left, top).Add(size)})
-		top += size.Y
-	case sheet.page.Name != "":
-		lines, size := sheet.fonts.fit(sheet.page.Name, semiBold, 8.4*sheet.unit, 5*sheet.unit, middle.Dx(), 2)
-		for _, line := range lines {
-			top = sheet.line([]run{{line, semiBold, bright}}, size, left, top).Max.Y
-		}
-	}
-	middle.Min.Y = top + sheet.px(2)
+	middle.Min.Y = sheet.title(middle) + sheet.px(2)
 
 	columns := middle
 	upright := sheet.height > sheet.width
@@ -378,14 +396,67 @@ func (sheet *sheet) message(middle image.Rectangle) {
 			}
 		}
 	}
+	if len(sheet.page.Fields) > 0 {
+		width := min(columns.Dx(), sheet.px(formWidth))
+		for _, field := range sheet.page.Fields {
+			gap(2.2)
+			rows = append(rows, sheet.field(field, width)...)
+		}
+		if sheet.page.Problem != "" {
+			gap(1.8)
+			dot := sheet.px(3.3)
+			lines, size := sheet.fonts.fit(sheet.page.Problem, regular, 3.1*sheet.unit, 2.6*sheet.unit, columns.Dx()-dot, 3)
+			for index, line := range lines {
+				rows = append(rows, row{lineHeight(size), func(y int) {
+					if index == 0 {
+						sheet.dot(ToneBad, left, y, size)
+					}
+					sheet.line([]run{{line, regular, bright}}, size, left+dot, y)
+				}})
+			}
+		}
+	}
+	if len(sheet.page.Buttons) > 0 {
+		gap(4)
+		rows = append(rows, sheet.buttons(sheet.page.Buttons, sheet.page.Marked))
+	}
 	if code.side > 0 && upright {
 		gap(5)
 		rows = append(rows, row{code.side, func(y int) { sheet.add(code.block(image.Pt(left, y))) }})
+	}
+	if sheet.page.form() {
+		// From one step to the next, and when a problem comes or goes, what
+		// the person works on stays where it is.
+		rows.from(middle.Min.Y + sheet.px(3))
+		return
 	}
 	rows.place(middle)
 	if code.side > 0 && !upright {
 		sheet.add(code.block(image.Pt(middle.Max.X-code.side, middle.Min.Y+max(0, (middle.Dy()-code.side)/2))))
 	}
+}
+
+// title puts the page's title, or the server's logo or name, at the top and
+// returns where it ends.
+func (sheet *sheet) title(middle image.Rectangle) int {
+	left, top := middle.Min.X, middle.Min.Y
+	switch {
+	case sheet.page.Title != "":
+		lines, size := sheet.fonts.fit(sheet.page.Title, semiBold, 8.4*sheet.unit, 5*sheet.unit, middle.Dx(), 2)
+		for _, line := range lines {
+			top = sheet.line([]run{{line, semiBold, bright}}, size, left, top).Max.Y
+		}
+	case sheet.page.Logo != nil:
+		size := sheet.logoSize(13, sheet.width*46/100)
+		sheet.picture(sheet.page.Logo, image.Rectangle{Min: image.Pt(left, top), Max: image.Pt(left, top).Add(size)})
+		top += size.Y
+	case sheet.page.Name != "":
+		lines, size := sheet.fonts.fit(sheet.page.Name, semiBold, 8.4*sheet.unit, 5*sheet.unit, middle.Dx(), 2)
+		for _, line := range lines {
+			top = sheet.line([]run{{line, semiBold, bright}}, size, left, top).Max.Y
+		}
+	}
+	return top
 }
 
 // qrQuiet is the light edge a scanner needs around the code, in modules.
@@ -429,7 +500,9 @@ func (sheet *sheet) foot() int {
 	for _, key := range sheet.page.Keys {
 		items = append(items, []run{{key.Key, semiBold, bright}, {" " + key.Does, regular, dim}})
 	}
-	items = append(items, []run{{"Recovery: hold ", regular, dim}, {"Space", semiBold, bright}, {" while it starts", regular, dim}})
+	if !sheet.page.form() {
+		items = append(items, []run{{"Recovery: hold ", regular, dim}, {"Space", semiBold, bright}, {" while it starts", regular, dim}})
+	}
 	logo := sheet.wordmark.Bounds().Size()
 
 	size := 2.6 * sheet.unit
@@ -480,13 +553,18 @@ func (sheet *sheet) foot() int {
 		y -= height + sheet.px(1)
 		room, gaps = sheet.area.Dx()-(total-mark-version), len(items)-1
 	}
+	between := 0
+	if gaps > 0 {
+		between = room / gaps
+	}
+	if sheet.page.form() {
+		// The keys of one page belong together.
+		between = min(between, sheet.px(5))
+	}
 	x = sheet.area.Min.X
 	for index, item := range items {
 		sheet.line(item, size, x, y)
-		x += widths[index]
-		if gaps > 0 {
-			x += room / gaps
-		}
+		x += widths[index] + between
 	}
 	return y
 }

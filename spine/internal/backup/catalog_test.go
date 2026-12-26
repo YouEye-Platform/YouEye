@@ -89,11 +89,12 @@ func setRecordJSON(id, createdAt string, apps []string, shared []string) string 
 func storeTestSet(t *testing.T, mediaID, backupID string) error {
 	t.Helper()
 	writeTestFile(t, filepath.Join(backupSetsRoot, backupID, "backup-set.json"), "{}")
-	return StoreBackupSet(context.Background(), RepositoryStoreRequest{
+	_, err := StoreBackupSet(context.Background(), RepositoryStoreRequest{
 		MediaID: mediaID, BackupID: backupID, Passphrase: testRecovery, Reason: "manual",
 		CreatedAt: "2026-12-19T03:00:00.000Z", Apps: []string{"notes"}, SizeBytes: 100, Source: testSource(),
 		SharedFolders: []string{},
 	})
+	return err
 }
 
 // syncRecorder replaces the three sync hooks with ones that note what they synced, in order.

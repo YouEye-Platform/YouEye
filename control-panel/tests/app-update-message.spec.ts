@@ -326,3 +326,37 @@ test('the updater says each of its stages, in order, and the transaction says wh
   const prepare = transaction.slice(transaction.indexOf('async prepare('));
   assert.ok(prepare.indexOf("onPhase?.('stopping')") < prepare.indexOf("onPhase?.('restore-point')"));
 });
+
+test('a command on the database that did not finish in time is named, with what happened to the app', () => {
+  const error = 'App PostgreSQL checkpoint: database-command-timeout (pg_dump did not finish within 1800 s)';
+  assert.equal(resultFailureMessage({ error, operationId: 'op' }, { id: 'op', rolledBack: true }),
+    "The box was too busy: pg_dump on the app's database did not finish within 1800 seconds. "
+    + 'The update was rolled back: the app runs its previous version. Try again later.');
+  assert.equal(resultFailureMessage({ error }, null),
+    "The box was too busy: pg_dump on the app's database did not finish within 1800 seconds. The update was not started. Try again later.");
+});
+
+test('an update rolled back by a failed job says which, with the job\'s own line for people', () => {
+  const operation = { id: 'op', rolledBack: true };
+  const say = (error: string) => resultFailureMessage({ errorCode: 'app-job-failed', error, operationId: 'op' }, operation);
+  assert.equal(say('The job migrate failed: The database is too old'),
+    'The job migrate failed: The database is too old. The update was rolled back: the app runs its previous version.');
+  assert.equal(say('The job migrate failed: Too old!'), 'The job migrate failed: Too old! The update was rolled back: the app runs its previous version.');
+  assert.equal(say('The job migrate failed'), 'The job migrate failed. The update was rolled back: the app runs its previous version.');
+  // Any other text of such an error, and one whose rollback is not verified, is not shown.
+  assert.equal(say('exit 1: made-up-secret'), resultFailureMessage({ errorCode: undefined, operationId: 'op' }, operation));
+  assert.doesNotMatch(resultFailureMessage({ errorCode: 'app-job-failed', error: 'The job migrate failed: x', operationId: 'op' }, { id: 'op', rolledBack: false }), /rolled back/);
+  // The updater gives the event and its result this sentence only; the output stays in the detail, which no stream carries.
+  const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
+  assert.match(updater, /message: jobFailedMessage\(job\.name, error instanceof AppJobError \? error\.personMessage : undefined\)/);
+  assert.match(updater, /: error instanceof AppJobError \? jobFailedMessage\(error\.job, error\.personMessage\)/);
+});
+
+test('an update whose old container the box still held says to restart the box; any other failure keeps its text', () => {
+  const operation = { id: 'op', rolledBack: true };
+  const busy = resultFailureMessage({ errorCode: 'runtime-busy', error: 'dataset is busy at /made/up/path', operationId: 'op' }, operation);
+  assert.match(busy, /rolled back: the app runs its previous version\. .*still in use on the box\. Restart the box, then update the app again\.$/);
+  assert.doesNotMatch(busy, /made\/up/);
+  const other = resultFailureMessage({ errorCode: undefined, error: 'Rebuild failed', operationId: 'op' }, operation);
+  assert.doesNotMatch(other, /Restart the box/);
+});

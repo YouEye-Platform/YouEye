@@ -138,6 +138,11 @@ export const MarketIndexEntrySchema = z.object({
   tags: z.array(z.string().max(40)).max(40).optional(),
   developer: z.string().max(200).optional(),
   icon: FileRef.optional(),
+  /**
+   * The icon's picture for dark mode (0.13.0 on), only beside `icon`. Not needed to list the app, so a value this reader
+   * cannot use drops the field, never the entry.
+   */
+  icon_dark: FileRef.optional().catch(undefined),
   /** `>=X.Y.Z`. Read here, so a box that is too old never has to parse the manifest. */
   requires: z.object({ youeye: z.string().regex(/^>=\d+\.\d+\.\d+$/) }).optional(),
   /** True when the app has setup files (they run inside its containers). */
@@ -155,6 +160,19 @@ export const MarketIndexEntrySchema = z.object({
   }
 });
 export type MarketIndexEntry = z.infer<typeof MarketIndexEntrySchema>;
+
+/** Whether a market says how its icons look in dark mode: one that gives no app a dark icon was never checked for it. */
+export function hasDarkIcons(index: { apps: readonly Pick<MarketIndexEntry, 'icon_dark'>[] }): boolean {
+  return index.apps.some((entry) => entry.icon_dark !== undefined);
+}
+
+/**
+ * An entry's icon for dark mode: its own second picture; `tile` (the picture on a light tile) while its market has no
+ * dark icons at all; undefined when the market has them and this app needs none.
+ */
+export function darkIconOf(entry: Pick<MarketIndexEntry, 'icon_dark'>, marketHasDarkIcons: boolean): string | undefined {
+  return entry.icon_dark ?? (marketHasDarkIcons ? undefined : 'tile');
+}
 
 const Category = z.object({
   id: z.string().regex(/^[a-z0-9-]{1,40}$/),

@@ -6,6 +6,7 @@ import { runNamesMaintenance } from '@/lib/youeye-names/maintenance';
 import { peekDnsCheck, refreshDnsCheck } from '@/lib/setup/dns-check';
 import { namesFallbackFor } from '@/lib/youeye-names/fallback';
 import { keptForMove } from '@/lib/youeye-names/kept';
+import { namesStartStatus } from '@/lib/youeye-names/provision';
 import { settingsService } from '@/lib/settings';
 import {
   readNamesLifecycleState,
@@ -41,11 +42,19 @@ function lifecycleStatus(state: NamesLifecycleState | null) {
   };
 }
 
-export async function GET() {
+/** `?claim=1`: only `active`, `state` and the claim (`starting`, `startError`, `startAttempt`), at once. */
+export async function GET(request: NextRequest) {
   const session = await getSession();
   if (!session?.isAdmin) return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
   try {
+    const start = namesStartStatus();
     const state = await readNamesLifecycleState();
+    if (request.nextUrl.searchParams.has('claim')) {
+      return NextResponse.json(
+        { active: !!state && state.status !== 'released', state: lifecycleStatus(state), ...start },
+        { headers: { 'cache-control': 'no-store' } },
+      );
+    }
     const certificate = await tlsStorage.getCert();
     const readiness = await getNamesReadiness().catch(() => null);
     // Whether the household's DNS answers the name: the last result at once; an old or missing one is asked in the
@@ -78,6 +87,7 @@ export async function GET() {
         active: !!state && state.status !== 'released',
         fallback,
         state: lifecycleStatus(state),
+        ...start,
         certificateMatches:
           !!state && (!!kept || (!!certificate && certificate.domains.includes(state.fqdn))),
         awaitingMove,

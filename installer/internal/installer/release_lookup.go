@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,9 +19,9 @@ import (
 
 // An installation chosen on the installer's own screens needs no internet:
 // the first start chooses and downloads the release (`youeye update core
-// select`). While the owner looks at the Software page, the installer asks
-// the chosen channel once, in the background, for what is worth knowing
-// before the drive is erased. No answer changes nothing.
+// select`). When the review opens, and when another source or channel was
+// saved, the installer asks the chosen channel in the background for what is
+// worth knowing before the drive is erased. No answer changes nothing.
 
 const (
 	releaseLookupLimit = 10 * time.Second
@@ -35,6 +36,11 @@ type releaseVerdict struct {
 	State string `json:"state"`
 	// Text is the one sentence for the screen.
 	Text string `json:"text,omitempty"`
+	// Channel is set when this installer is newer than the chosen channel's
+	// release: another channel of the same source that takes it.
+	Channel string `json:"channel,omitempty"`
+	// newer: the refusal is about an installer newer than the channel.
+	newer bool
 }
 
 func (v releaseVerdict) refusal() error {
@@ -82,15 +88,63 @@ func (l *releaseLookup) look(parent context.Context, policy applianceReleasePoli
 	l.cancel = cancel
 	l.mu.Unlock()
 	verdict, err := lookupRelease(ctx, l.client(), policy, l.bundle)
+	if err == nil {
+		// The refusal counts at once, before the other channels have answered.
+		l.keep(policy, verdict)
+		if verdict.newer {
+			if channel, answered := l.fitting(ctx, policy); answered || channel != "" {
+				verdict.Channel = channel
+				l.mu.Lock()
+				l.known[policy] = verdict
+				l.mu.Unlock()
+			}
+		}
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if serial == l.serial {
 		l.cancel = nil
 	}
-	if err == nil {
-		l.known[policy] = verdict
-	}
 	return l.known[policy]
+}
+
+// keep records an answer. A refusal said again keeps the channel found before.
+func (l *releaseLookup) keep(policy applianceReleasePolicy, verdict releaseVerdict) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if before := l.known[policy]; before.Text == verdict.Text {
+		verdict.Channel = before.Channel
+	}
+	l.known[policy] = verdict
+}
+
+// fitting is the first other channel of the same source whose release takes
+// this installer; all are asked at once. answered is false when a channel gave no usable answer.
+func (l *releaseLookup) fitting(ctx context.Context, policy applianceReleasePolicy) (channel string, answered bool) {
+	channels := offeredChannels(policy.Repository)
+	takes, failed := make([]bool, len(channels)), make([]bool, len(channels))
+	var asked sync.WaitGroup
+	for index, candidate := range channels {
+		if candidate == policy.Channel {
+			continue
+		}
+		other := policy
+		other.Channel = candidate
+		asked.Add(1)
+		go func(index int, other applianceReleasePolicy) {
+			defer asked.Done()
+			verdict, err := lookupRelease(ctx, l.client(), other, l.bundle)
+			if failed[index] = err != nil; !failed[index] {
+				l.keep(other, verdict)
+				takes[index] = verdict.refusal() == nil
+			}
+		}(index, other)
+	}
+	asked.Wait()
+	if index := slices.Index(takes, true); index >= 0 {
+		return channels[index], true
+	}
+	return "", !slices.Contains(failed, true)
 }
 
 // verdict is the last answer for policy, without asking.
@@ -159,7 +213,7 @@ func compareImage(raw []byte, media applianceBundleManifest, policy applianceRel
 		return releaseVerdict{}
 	}
 	if ordering.CompareVersion(offered, have) <= 0 {
-		return releaseVerdict{State: "refused", Text: (&coreMediaMismatchError{
+		return releaseVerdict{State: "refused", newer: true, Text: (&coreMediaMismatchError{
 			imageVersion: media.ImageVersion, release: version, channel: policy.Channel, repository: policy.Repository, choosing: true,
 		}).Error()}
 	}

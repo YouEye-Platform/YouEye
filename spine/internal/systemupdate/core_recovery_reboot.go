@@ -41,7 +41,7 @@ func (p NativeCoreCheckpoint) resumeRecoveredPower(ctx context.Context, j CoreJo
 		return actual, fmt.Errorf("recovery reboot machine changed")
 	}
 	owned := func(a coreCompletionContainer) bool {
-		return corepart.IdentityOf(a.Config) == c.UUID && a.Config["user.youeye.core-request"] == j.RequestID && a.Config["boot.autostart"] == "false" && (a.Status == "Stopped" || a.Status == "Running")
+		return corepart.IdentityOf(a.Config) == c.UUID && coreWriterHeld(j, c, a.Config) && (a.Status == "Stopped" || a.Status == "Running")
 	}
 	if !owned(actual) {
 		return actual, fmt.Errorf("recovery reboot container ownership changed")

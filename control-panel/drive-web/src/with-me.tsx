@@ -209,7 +209,8 @@ export function SharedView({ me, phone, go, toast, tick, files, tab }: ViewProps
       pickFile(dot > 0 ? found.name.slice(dot) : '', file => setAsked({ kind: 'replace', item: found, file }));
     },
   });
-  const viewer = useViewer(served.map(media), file => itemMenu(served.find(item => item.path === file.path)!), stars.button);
+  const viewer = useViewer(served.map(media), file => itemMenu(served.find(item => item.path === file.path)!), stars.button,
+    file => served.find(item => item.path === file.path)?.level === 'edit' ? () => files.edit(file.path) : undefined);
   const open = (item: SharedItem) => {
     if (item.kind === 'folder') go({ view: 'files', path: item.path });
     else files.open(item.path, item.name, () => viewer.open(media(item)));

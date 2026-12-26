@@ -33,7 +33,8 @@ import { animate, measure, play, prefersReducedMotion, spring, type FlipRects, t
 import { createPortal } from "react-dom";
 import { useTranslations } from "next-intl";
 import { Check, Image as ImageIcon, MoveDiagonal2, Plus, RotateCcw, Settings2, Undo2, X } from "lucide-react";
-import { AppIcon } from "@/components/layout/app-drawer";
+import { AppIcon } from "@youeye/branding/app-icon";
+import { appIconProps } from "@/lib/apps/app-icon-props";
 import { appState } from "@/components/layout/app-state";
 import { recordAppOpen } from "@/lib/apps/record-open";
 import { launchFromIcon, watchReturn } from "@/lib/app-launch";
@@ -80,7 +81,9 @@ interface HomeApp {
   id: string;
   name: string;
   icon: string | null;
+  icon_dark?: string | null;
   custom_icon_url: string | null;
+  category?: string | null;
   url: string | null;
   status: string | null;
   order: number;
@@ -113,6 +116,8 @@ interface Drag {
   target: PhoneHomeTarget | null;
 }
 
+/** The Market is an admin's: no place is kept for it while a member's apps load. */
+const MARKET_TILE = "a:platform-market";
 /** How far a picked-up tile lifts: apps more than widgets. */
 const LIFT = { app: 1.12, widget: 1.04 } as const;
 /** Every tile on the pages, by its key (for FLIP). */
@@ -195,6 +200,7 @@ export function PhoneHome({
   onOpenWallpaper,
   wallpaperOpen = false,
   onOpenSettings,
+  nameOf,
   isAdmin = false,
 }: {
   widgets: WidgetData[];
@@ -205,6 +211,8 @@ export function PhoneHome({
   /** The wallpaper gallery is open over the home (Esc is its own then). */
   wallpaperOpen?: boolean;
   onOpenSettings: (widgetId: string) => void;
+  /** What a widget is called. */
+  nameOf: (widget: WidgetData) => string;
   /** An admin's home shows the apps being installed ("Your apps", docs/home.md). */
   isAdmin?: boolean;
 }) {
@@ -327,7 +335,7 @@ export function PhoneHome({
   useEffect(() => {
     window.dispatchEvent(new CustomEvent(HOME_EDITING_EVENT, { detail: { editing } }));
     if (!editing) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !addOpen && !wallpaperOpen) setEditing(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented && !addOpen && !wallpaperOpen) setEditing(false); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [editing, addOpen, wallpaperOpen]);
@@ -363,8 +371,8 @@ export function PhoneHome({
     const appKeys = apps === null ? null : [...apps]
       .sort((a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false) || a.order - b.order)
       .map((a) => `a:${a.id}`);
-    return homePages(layout, reading, appKeys, spanFn, rows);
-  }, [layout, widgets, apps, spanFn, rows]);
+    return homePages(layout, reading, appKeys, spanFn, rows, isAdmin ? [] : [MARKET_TILE]);
+  }, [layout, widgets, apps, spanFn, rows, isAdmin]);
 
   /** What the screen shows: while dragging, the pages with the tile where it would go (and room for a
    *  new page past the last); while resizing, the widget at the size it would take. */
@@ -941,7 +949,7 @@ export function PhoneHome({
 
   const label = (key: string) => {
     const w = widgetByKey.get(key);
-    if (w) return getWidgetMeta(w.widgetType)?.name ?? w.widgetType;
+    if (w) return nameOf(w);
     return appByKey.get(key)?.name ?? "";
   };
 
@@ -969,9 +977,7 @@ export function PhoneHome({
       const state = appState(app.status);
       const body = (
         <>
-          <span data-launch-icon className="grid size-[58px] place-items-center overflow-hidden rounded-[17px] border border-border/60 bg-card shadow-sm [&>img]:size-full [&>img]:rounded-none">
-            <AppIcon icon={app.icon} customIconUrl={app.custom_icon_url} name={app.name} size={58} />
-          </span>
+          <AppIcon {...appIconProps(app)} data-launch-icon="" size={58} onWallpaper />
           <span className="w-full truncate px-0.5 text-center text-[12.5px] font-medium leading-tight text-foreground [text-shadow:0_1px_3px_var(--background)]">{app.name}</span>
           {state.kind !== "ready" && <span className="text-[11px] leading-none text-muted-foreground [text-shadow:0_1px_3px_var(--background)]">{shell(`state.${state.kind}`)}</span>}
         </>
@@ -1153,7 +1159,7 @@ export function PhoneHome({
 
       {/* While editing, the floating bar's place holds Add widget, Wallpaper and Done. */}
       {editing && (
-        <div ref={editBar} role="toolbar" data-no-wallpaper-tap aria-label={shell("editHome")} className={`${FLOATING_BAR_CLASS} gap-1.5 px-2`}>
+        <div ref={editBar} role="toolbar" data-home-editing="" data-no-wallpaper-tap aria-label={shell("editHome")} className={`${FLOATING_BAR_CLASS} gap-1.5 px-2`}>
           <button type="button" onClick={() => setAddOpen(true)} className="inline-flex h-12 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full text-[15px] font-semibold hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
             <Plus className="size-[18px]" />{t("addWidget")}
           </button>

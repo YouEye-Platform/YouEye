@@ -24,6 +24,8 @@
  *   index.html, apps/<id>/, make-your-own-market/, notices/index.html, site.css, site.js, fonts/
  *                               the website (scripts/market-site.ts)
  *
+ * An app folder may hold `icon-dark.<svg|png|webp>`, its icon for dark mode: the index entry names it (`icon_dark`).
+ *
  * The website's "Add to YouEye" buttons: with --official, each app page links
  * https://my.youeye.me/app?id=<id>; with --address (another market), the pages link
  * https://my.youeye.me/add?market=<address>; with neither, there is no button.
@@ -84,6 +86,11 @@ const LICENCE_QUALIFIER = /^(?:(?:A|L)?GPL|MPL|EPL|EUPL|CDDL|Apache|BSD|MIT|ISC|
 export const MAX_NOTICE_BYTES = 1024 * 1024;
 /** How far the sequence may be ahead of this machine's clock, in seconds. */
 export const SEQUENCE_CLOCK_SKEW = 300;
+/** An app's icon for dark mode, beside its other files: `apps/<id>/icon-dark.svg`. */
+const DARK_ICON = 'icon-dark.';
+const DARK_ICON_TYPES = ['svg', 'png', 'webp'];
+/** A box keeps the icons of its installed apps, and takes none larger (src/lib/market/app-icon.ts). */
+const DARK_ICON_BYTES = 512 * 1024;
 const PROVENANCE_FILE = 'asset-provenance.json';
 const PROVENANCE_API_VERSION = 'youeye.market/asset-provenance/v1';
 const PROVENANCE_EVIDENCE = ['exact-source', 'project-reference', 'local-capture'];
@@ -301,6 +308,13 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
 
   // Apps.
   const pictures = new Map<string, Picture>();
+  const pictureProblem = (bytes: Buffer, most: number = MARKET_LIMITS.file): string | null => bytes.length > most
+    ? `${bytes.length} bytes, more than the ${most} allowed` : bytes.length === 0 ? 'the file is empty' : null;
+  const addPicture = (extension: string, bytes: Buffer): string => {
+    const sha256 = sha256Hex(bytes);
+    pictures.set(filePath(sha256, extension), { sha256, extension, bytes });
+    return filePath(sha256, extension);
+  };
   const prepared: Array<{ id: string; manifest: string; setups: Record<string, string>; files: Record<string, string>;
     entry: Record<string, unknown>; site: SiteApp }> = [];
   for (const id of appIds) {
@@ -339,11 +353,21 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
       if (!Object.hasOwn(MARKET_IMAGE_TYPES, extension)) { problems.push(`${name}: pictures are ${Object.keys(MARKET_IMAGE_TYPES).join(', ')}`); continue; }
       if (!has.has(file)) { problems.push(`${name}: the listing names it, but the file does not exist`); continue; }
       const bytes = read(file);
-      if (bytes.length > MARKET_LIMITS.file) { problems.push(`${name}: ${bytes.length} bytes, more than the ${MARKET_LIMITS.file} allowed`); continue; }
-      if (bytes.length === 0) { problems.push(`${name}: the file is empty`); continue; }
-      const sha256 = sha256Hex(bytes);
-      pictures.set(filePath(sha256, extension), { sha256, extension, bytes });
-      fileMap.push([name, filePath(sha256, extension)]);
+      const problem = pictureProblem(bytes);
+      if (problem) { problems.push(`${name}: ${problem}`); continue; }
+      fileMap.push([name, addPicture(extension, bytes)]);
+    }
+    // The icon for dark mode lies beside the app's files: the manifest does not name it, and nothing of the app changes.
+    let iconDark: string | undefined;
+    const darkIcons = files.filter((file) => path.dirname(file) === where && path.basename(file).startsWith(DARK_ICON));
+    if (darkIcons.length > 1) problems.push(`${darkIcons.map((file) => path.basename(file)).join(', ')}: an app has one icon for dark mode`);
+    else if (darkIcons.length === 1) {
+      const name = path.basename(darkIcons[0]);
+      const extension = name.slice(DARK_ICON.length).toLowerCase();
+      const problem = !DARK_ICON_TYPES.includes(extension) ? `the icon for dark mode is ${DARK_ICON_TYPES.map((type) => `${DARK_ICON}${type}`).join(', ')}`
+        : !listing.icon_file ? 'an icon for dark mode needs the app\'s own icon (listing.icon_file)' : pictureProblem(read(darkIcons[0]), DARK_ICON_BYTES);
+      if (problem) problems.push(`${name}: ${problem}`);
+      else iconDark = addPicture(extension, read(darkIcons[0]));
     }
     if (problems.length) { errors.push(...problems.map((problem) => `${where}: ${problem}`)); continue; }
     prepared.push({
@@ -362,6 +386,7 @@ export function buildMarket(root: string, options: BuildOptions): BuiltMarket {
         tags: listing.tags,
         developer: listing.developer,
         icon: listing.icon_file ? fileMap.find(([name]) => name === listing.icon_file)?.[1] : undefined,
+        icon_dark: iconDark,
         requires: app.requires ? { youeye: app.requires.youeye } : undefined,
         runs_setup: Object.keys(setups).length > 0,
       },
@@ -601,6 +626,7 @@ export function verifyFiles(get: (file: string) => Buffer | null): string[] {
     if (index.bundles.length !== (raw.bundles ?? []).length) problems.push('the reader refuses a bundle definition');
     for (const entry of index.apps) {
       if (entry.icon) checkPicture(`app ${entry.id} icon`, entry.icon);
+      if (entry.icon_dark) checkPicture(`app ${entry.id} icon for dark mode`, entry.icon_dark);
       if (!entry.bundle) { problems.push(`app ${entry.id}: no bundle`); continue; }
       const bundleBytes = fetch(entry.bundle.path, entry.bundle.sha256, entry.bundle.size);
       if (!bundleBytes) continue;

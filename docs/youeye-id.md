@@ -556,13 +556,21 @@ its tables in `agents-schema.ts` (part of YouEye ID's schema).
   after a day.
 - **Consent** (`/oauth/agent/authorize`): PKCE S256 and `resource=https://<domain>/mcp` (RFC 8707; the only resource)
   are required. The page names the agent and the person, says where the answer goes (a program on this computer,
-  `localhost:<port>`, or the app that opens `<scheme>://<host>`), ticks what it asked for of what is offered, lists the
-  apps the agent may use as the person (none ticked unless the grant had them; "Also make changes" under an app that
-  offers it), and posts
+  `localhost:<port>`, or the app that opens `<scheme>://<host>`), and lists what is offered and the
+  apps the agent may use as the person ("Also make changes" under an app that offers it; "Untick all apps" where the
+  browser runs the page's script). **What is ticked** (`openingTicks` in `oauth/agent/authorize/route.ts`): for a new
+  agent what it asked for of what is offered (all of it when it asked for none), and every app to read, but never
+  the timeline, Manage the box or changes in an app. For an agent allowed before, exactly what its grant holds; the
+  person ticks Manage the box, and the timeline's entries with their PIN, each time. Claude Code and Codex register anew at every sign-in, so
+  a new agent with the name of one the person has opens with only those of the new agent's ticks that the newest one of
+  that name holds: what the person took away does not come back by itself, and since the name is the agent's own claim,
+  it never opens with more than another new agent. The page posts
   back only from its own origin (its referrer policy is `same-origin`, so the browser sends `Origin`; a post with
   `Origin: null` is refused). A refusal goes back to the agent as `access_denied`, `invalid_scope`, `invalid_target`,
   `unauthorized_client` or `invalid_request`. Allowing makes or updates the person's one grant for that agent (`identity_agent_grants`,
   kind `agent`: scopes, per-app access, an expiry) and a code (10 minutes, once). The answer carries `iss` (RFC 9207).
+  `agents.list` gives each agent's `signedInAt`, when it last exchanged a code: the Connect dialog in Settings waits
+  for it, so an Allow whose answer never reached the agent, or an edit of the grant, does not count as connected.
 - **Tokens** (`/oauth/agent/token`): `authorization_code` with the verifier, and `refresh_token`. The access token is
   an RS256 JWT of YouEye ID's key, an hour, audience `https://<domain>/mcp`, with the grant's id (`gid`) and its
   refresh family (`fid`); the refresh token is random, kept as its SHA-256, 30 days, rotated at each use. A used
@@ -585,7 +593,8 @@ its tables in `agents-schema.ts` (part of YouEye ID's schema).
   kept 90 days).
 - **Apps, as the person** (`lib/identity/agent-apps.ts`). The Control Panel sends the whole list of installed apps
   that offer agents tools (`agents.syncApps`, `lib/agents/app-catalog.ts`: at its start, after every app change and
-  every 10 minutes; an app being updated or whose manifest cannot be read keeps its last entry) into
+  every 10 minutes; when an app that should run has no address yet, or YouEye ID did not take the list, again after 5,
+  15 and 45 seconds, and once when the app prober first finds that app healthy; an app being updated or whose manifest cannot be read keeps its last entry) into
   `identity_agent_apps` (app id, entry: name, address, sign-in, tools, MCP server address). `agents.offeredApps` is
   the apps a person may open now (admission), for the consent page and Settings. A grant's `apps` (app id → `read` or
   `change`) are narrowed when kept: only offered apps, `change` only where the app has a change tool or an MCP
@@ -596,7 +605,10 @@ its tables in `agents-schema.ts` (part of YouEye ID's schema).
   connects with the apps it had). `agents.apps` (youeye-api, at every call) checks the credential again (as `agents.check`) and answers the
   grant's apps that are still listed and that the person may open now; with `token: true` and one app that signs in
   with YouEye ID (`provision: identity`), a 5-minute access token for the app's own client (`client_id` the app's,
-  scope `openid profile email`, the person as `sub`).
+  scope `openid profile email`, the person as `sub`). With `others: true` it also answers `others`, the id and name
+  of the apps the person may open that the grant does not hold, only for a grant with `apps:read`; for another it leaves
+  the field out, as an older YouEye ID does, and youeye-api takes that as not known. `agents.site` answers the box's addresses
+  and `name` (its `site_name`, one line).
 - **Settings** (the person's own, through the internal API): `agents.list`, `agents.update` (scopes, apps, name; a scope
   the grant holds that the person can no longer give, an admin's after they stopped being one, may be kept or taken
   away, never added again),

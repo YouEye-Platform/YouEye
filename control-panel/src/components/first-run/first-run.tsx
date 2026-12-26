@@ -104,6 +104,18 @@ export function FirstRunFrame({ journey, current, personal, wide = false, childr
   );
 }
 
+/**
+ * The classes around a step: it fades out towards where the person goes (`leaving`) and the next one fades in. Only the
+ * fade and the shift are animated, never the layout: a step as high as the window measures what its bars take
+ * (use-window-fit.ts), and half-grown bars never fit. Settled there is no shift at all, so the title studio's bottom
+ * sheet (position: fixed) stays on the screen's edge.
+ */
+export function stepMotion(leaving: 'forward' | 'back' | null): string {
+  const motion = 'transition-[opacity,translate] motion-reduce:transition-none motion-reduce:translate-none';
+  if (!leaving) return `opacity-100 duration-300 ${motion}`;
+  return `opacity-0 duration-200 ${motion} ${leaving === 'forward' ? '-translate-x-4' : 'translate-x-4'}`;
+}
+
 /** The step's heading and its one-line purpose. */
 export function FirstRunHeader({ title, lead, children }: { title: ReactNode; lead?: ReactNode; children?: ReactNode }) {
   return (
@@ -117,7 +129,7 @@ export function FirstRunHeader({ title, lead, children }: { title: ReactNode; le
 
 /**
  * The step's actions. Give the one primary action `first-run-primary`, Back `first-run-back` and any other choice
- * `first-run-secondary`.
+ * `first-run-secondary`. A phone keeps the bar in view at the bottom.
  */
 export function FirstRunActions({ children }: { children: ReactNode }) {
   return <div className="first-run-actions">{children}</div>;

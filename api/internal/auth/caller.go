@@ -67,6 +67,15 @@ func (c *Caller) Has(scope string) bool {
 	return slices.Contains(c.Scopes, scope)
 }
 
+// AccessPlace is where the person changes what the caller may do, as the agent tells them. A personal key keeps what it
+// was made with: other access takes a new key.
+func (c *Caller) AccessPlace() string {
+	if c != nil && c.Kind == KindKey {
+		return "Settings → Keys and access → Personal keys (a key keeps what it was made with: they make a new one)"
+	}
+	return "Settings → Keys and access → AI agents"
+}
+
 var homeNetworks = func() []netip.Prefix {
 	var out []netip.Prefix
 	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"} {

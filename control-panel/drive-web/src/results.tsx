@@ -156,7 +156,8 @@ export function Results({ me, phone, go, toast, onChanged, kind, query = '', ans
   const last = [...listed];
   // (From the top: each place was counted with those above it still there.)
   for (const { file, at } of [...held].sort((a, b) => a.at - b.at)) if (!listed.some(other => other.path === file.path)) listed.splice(at, 0, file);
-  const viewer = useViewer(error || !answer ? null : listed.map(media), file => menuItems(file.entry as SearchEntry), path => stars.button(path, () => hold(path)));
+  const viewer = useViewer(error || !answer ? null : listed.map(media), file => menuItems(file.entry as SearchEntry), path => stars.button(path, () => hold(path)),
+    file => (file.entry as SearchEntry).read_only ? undefined : () => files.edit(file.path));
   const open = (file: SearchEntry) => {
     if (file.dir) goTo({ view: 'files', path: file.path });
     else files.open(file.path, file.name, () => openHere(file));

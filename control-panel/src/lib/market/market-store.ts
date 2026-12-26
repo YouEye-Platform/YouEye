@@ -36,6 +36,7 @@
  * (the running refresh per source, the timers, the in-memory copies) lives on `globalThis`.
  */
 
+import { requestAppIconsSync } from './app-icons-sync';
 import { access, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -459,6 +460,7 @@ async function loadAccepted(sourceId: string, directory: string, parsed: NonNull
   const damaged: string[] = [];
   for (const entry of index.apps) {
     if (entry.icon) pictures.add(entry.icon);
+    if (entry.icon_dark) pictures.add(entry.icon_dark);
     if (!entry.bundle) continue;
     const bytes = await readHashed(directory, entry.bundle);
     if (!bytes) {
@@ -834,6 +836,7 @@ function refreshAddress(source: MarketSource, address: string, options: MarketSt
         schedule.nextDueAt = started + marketRefreshWait(options.random);
         await recordAttempt(source.id, started);
         if (isOfficialMarketSource(source)) await followHouseholdNames(accepted);
+        requestAppIconsSync();
       }
       void removeOldMarketFiles(source);
       return accepted;

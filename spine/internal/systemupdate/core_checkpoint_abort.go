@@ -79,9 +79,8 @@ func (p NativeCoreCheckpoint) AbortCheckpoint(ctx context.Context, request strin
 	if err = p.verifyContainerIdentities(ctx, record.Inventory, !open); err != nil {
 		return record, err
 	}
-	_, digest, err := p.installedOwners()
-	if err != nil || digest != record.Inventory.AppInventorySHA256 {
-		return record, fmt.Errorf("checkpoint abort application inventory changed")
+	if err = p.verifyAppInventory(record.Inventory, "checkpoint abort application inventory changed"); err != nil {
+		return record, err
 	}
 	// This also proves no unowned database writer remains. Do not compare an
 	// incomplete capture's security digest or rewind a new grant/user change.

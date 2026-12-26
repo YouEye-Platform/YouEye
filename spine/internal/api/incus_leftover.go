@@ -17,6 +17,13 @@ func defaultLeftoverClearer(ctx context.Context, pool, name string) (incus.Lefto
 	return incus.ClearLeftoverInstancePath(ctx, incus.DefaultLeftoverHost(), pool, name)
 }
 
+// stoppedRootReleaser unmounts the root of a stopped instance that Incus left mounted (incus.ReleaseStoppedInstanceRoot).
+type stoppedRootReleaser func(ctx context.Context, pool, name string) (incus.LeftoverResult, error)
+
+func defaultStoppedRootReleaser(ctx context.Context, pool, name string) (incus.LeftoverResult, error) {
+	return incus.ReleaseStoppedInstanceRoot(ctx, incus.DefaultLeftoverHost(), pool, name)
+}
+
 type leftoverInstancePathRequest struct {
 	Pool string `json:"pool"`
 	Name string `json:"name"`
@@ -26,12 +33,22 @@ type leftoverInstancePathRequest struct {
 // asks it after deleting the failed instance and before renaming the restore copy onto its name. It never answers
 // 404 (the Control Panel reads a 404 as a Spine without this route).
 func (s *Server) handleIncusLeftoverPath(w http.ResponseWriter, r *http.Request) {
+	s.answerInstancePath(w, r, s.leftoverClearer)
+}
+
+// handleIncusStoppedRoot is POST /api/appliance/incus/stopped-instance-root {pool, name}: a container's rebuild asks it
+// once the container is stopped. The same answers as the leftover path, and never a 404 either.
+func (s *Server) handleIncusStoppedRoot(w http.ResponseWriter, r *http.Request) {
+	s.answerInstancePath(w, r, s.stoppedRootReleaser)
+}
+
+func (s *Server) answerInstancePath(w http.ResponseWriter, r *http.Request, act func(ctx context.Context, pool, name string) (incus.LeftoverResult, error)) {
 	if r.Method != http.MethodPost {
 		errorResponse(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	// Sealed appliances only; the Control Panel reads this refusal (409 appliance_required) as it reads an older
-	// Spine's 404: the rollback goes on as before.
+	// Spine's 404: the update goes on as before.
 	if !s.requireSealedAppliance(w) {
 		return
 	}
@@ -42,7 +59,7 @@ func (s *Server) handleIncusLeftoverPath(w http.ResponseWriter, r *http.Request)
 		errorResponse(w, "invalid leftover instance path request", http.StatusBadRequest)
 		return
 	}
-	result, err := s.leftoverClearer(stepRequestContext(r), request.Pool, request.Name)
+	result, err := act(stepRequestContext(r), request.Pool, request.Name)
 	var refusal *incus.LeftoverRefusal
 	if errors.As(err, &refusal) {
 		jsonStatusResponse(w, map[string]string{"code": "leftover_refused", "error": refusal.Message, "path": refusal.Path}, refusal.Status)

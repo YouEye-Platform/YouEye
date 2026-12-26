@@ -7,11 +7,12 @@ import * as uiRegistration from '../src/lib/market/ui-registration';
 
 function fixture() {
   const registered = new Set(Array.from({ length: 17 }, (_, i) => `example${i}`));
-  const sql: string[] = []; const created: string[] = []; const projected: string[] = [];
+  const sql: string[] = []; const created: string[] = []; const projected: string[] = []; const iconSyncs: unknown[] = [];
   let batchBroken = false;
   const mocks: Record<string, unknown> = {
     'fs/promises': { readFile: async () => 'fixture-token' },
     './ui-registration': uiRegistration,
+    './app-icons-sync': { requestAppIconsSync(options: unknown) { iconSyncs.push(options); } },
     '@/lib/incus/container-ip': { getContainerIP: async () => '192.0.2.10' },
     '../bridges/manager': { refreshConnectionGrants: async () => [], startRewirePass: async () => [], pushConnectionsToUI: async (id: string) => { if (!registered.has(id)) throw Error('UI app absent'); projected.push(id); } },
     '@/lib/incus/server': { execCommand: async (_container: string, argv: string[]) => {
@@ -28,13 +29,14 @@ function fixture() {
     require: (name: string) => mocks[name] ?? {},
     fetch: async (_url: string, options: { body: string }) => { const id = JSON.parse(options.body).id; registered.add(id); created.push(id); return { ok: true }; },
   });
-  return { ...exports, sql, created, projected, registered, breakBatch() { batchBroken = true; } } as any;
+  return { ...exports, sql, created, projected, iconSyncs, registered, breakBatch() { batchBroken = true; } } as any;
 }
 
 test('one database execution verifies 17 existing registrations without per-app shell/SQL', async () => {
   const f = fixture(); const observed = await f.listUIRegistrations();
   for (const appId of f.registered) assert.equal(await f.reconcileUIRegistration({ appId }, observed), false);
   assert.equal(f.sql.length, 1); assert.equal(f.projected.length, 17); assert.deepEqual(f.created, []);
+  assert.deepEqual(f.iconSyncs, []);
 });
 
 test('a stale missing registration is read again before creation and verified afterward', async () => {
@@ -43,6 +45,7 @@ test('a stale missing registration is read again before creation and verified af
   assert.equal(await f.reconcileUIRegistration({ appId: 'concurrent' }, observed), false);
   assert.deepEqual(f.created, []);
   assert.equal(await f.reconcileUIRegistration({ appId: 'missing' }, observed), true);
+  assert.equal(JSON.stringify(f.iconSyncs), '[{"registered":true}]', 'its icons are sent again');
   assert.deepEqual(f.created, ['missing']);
   assert.equal(f.sql.length, 4); // batch, concurrent recheck, missing pre/post checks
 });

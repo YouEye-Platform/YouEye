@@ -36,10 +36,10 @@ import (
 //   - no process on the host runs any `update core` command: no continuation
 //     unit, boot unit, action unit or console session is at work;
 //   - fewer than coreWatchdogAttempts continuations were started for this
-//     situation, and the last one at least Idle ago. Two situations are the
-//     exception: the release of a finished request, and a started step that
+//     situation, and the last one at least Idle ago. Three situations are the
+//     exception: the release of a finished request, a started step that
 //     restarts the machine (activate-host, recovery-host) whose restart did not
-//     happen. After those attempts they are started again every Slow, for as
+//     happen, and the recovery fence of an update that never activated. After those attempts they are started again every Slow, for as
 //     long as the request holds the platform.
 //
 // Journal states are compared as text (request and change time) and never as
@@ -74,6 +74,12 @@ import (
 // be read just then) used to use up one of exactly three attempts, and the box
 // stayed held with a restart still owed. The slow attempts go on until
 // RebootAgain has restarted the machine or given the update up.
+//
+// So is the recovery fence of an update that never activated
+// (coreCheckpointUnapplied). It restores nothing and each run finds what the
+// last one did; what stopped it (an Incus busy with a container) passes, and
+// the box holds its installed release all along. The fence of an update that
+// did change something is left for a person after coreWatchdogAttempts.
 //
 // The slow attempts share one command ID and one continuation unit: before
 // each, the previous one's unit and delivery receipt are removed (Forget), so
@@ -264,8 +270,9 @@ func coreReleaseLost(root, lifecycle string, j CoreJournal) bool {
 //   - needs recovery: the request stopped past its checkpoint and has no
 //     recovery graph; `resume` restores the previous release
 //     (runCoreContinuationToAnEnd in the command layer);
-//   - a recovery that stopped: a recovery graph with no failed step (a failed
-//     recovery step is never run again and stays for a person), in phase
+//   - a recovery that stopped: a recovery graph with no failed step (one
+//     proved to have failed stays for a person; a fence that gave up or was
+//     cut off is left started, and `resume` runs it again), in phase
 //     `recovering` or `needs-recovery`, with no action child running.
 func (w *CoreContinuationWatchdog) lost(ctx context.Context, j CoreJournal, state string, waited time.Duration) (why, key string) {
 	if coreContinuationLost(j) {
@@ -372,11 +379,13 @@ func (w *CoreContinuationWatchdog) Check(ctx context.Context) (string, error) {
 	if why == "" {
 		return "", nil
 	}
-	// Tried without end: the release of a finished request, and a host step
-	// whose restart is owed (RebootAgain counts those itself).
+	// Tried without end: the release of a finished request, a host step whose
+	// restart is owed (RebootAgain counts those itself), and the fence of an
+	// update that never changed anything.
 	endless := why == coreWatchdogNotReleased
 	if step, started := coreStartedStep(again); started && (why == coreWatchdogStepLost || why == coreWatchdogRecoveryLost) {
-		endless = step.Name == "activate-host" || step.Name == "recovery-host"
+		endless = step.Name == "activate-host" || step.Name == "recovery-host" ||
+			(step.Name == "recovery-fence" && coreCheckpointUnapplied(again))
 	}
 	// The next attempt is the first one this value has not made and the runner
 	// holds no receipt for (an earlier API service may have made it).

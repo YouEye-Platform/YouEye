@@ -18,10 +18,12 @@
 import { describeErrorChainForLog } from '@/lib/market/install-tracker';
 import type { InstallMetadata } from '@/lib/market/types';
 import { incusRequest as providerIncusRequest, execShell } from './server';
-import { waitForIncusOperation } from './operations';
+import { IncusOperationError, unfinishedInstanceOperations, waitForIncusOperation } from './operations';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sameIncusFields, sameIncusAcl } from './config-equality';
-import { getContainerIP, hostSideNICAddress } from './container-ip';
+import { getContainerIP, hostSideNICAddress, listedNICAddress } from './container-ip';
+import { instanceInRound, listInstancesByName, type InstanceRound } from './instance-round';
+import { forgetKeptReads, incusEventsLive, keptIncusAnswer, keptIncusRead, readAndKeep } from './kept-reads';
 import { isOciInstance, nicIpv6Gate, withNicIpv6, NIC_IPV6_KEY } from './nic-ipv6';
 import { getSubnetBase, getSystemStaticIP } from './static-ips';
 import {
@@ -107,12 +109,32 @@ async function incusRequest<T = unknown>(...args: Parameters<typeof providerIncu
   if (method !== 'GET') throw new Error('Network audit requires a fresh admitted repair');
   let response = reads.get(path);
   if (!response) {
-    response = providerIncusRequest(...args);
+    response = auditRead(reads, path, () => providerIncusRequest(...args));
     reads.set(path, response);
   }
   // Helpers may construct writable maps from a response. Never let one helper
   // alter the shared observation used by another app in the same pass.
   return structuredClone(await response) as Awaited<ReturnType<typeof providerIncusRequest<T>>>;
+}
+
+/** Where an audit's reads keep the pass's one list of every container. */
+const AUDIT_INSTANCES = '/1.0/instances?recursion=1';
+
+/**
+ * One read of the audit: a container out of one list for the whole pass, a bridge or an ACL as Incus last answered it
+ * while its events say it has not changed (`kept-reads.ts`), anything else (and what the list does not show) on its own.
+ * So another running app adds no request to a pass that finds everything in place.
+ */
+async function auditRead(reads: Map<string, Promise<unknown>>, path: string, read: () => Promise<unknown>): Promise<unknown> {
+  const instance = /^\/1\.0\/instances\/([^/?]+)$/.exec(path)?.[1];
+  if (!instance) return keptIncusRead(path, read);
+  let list = reads.get(AUDIT_INSTANCES);
+  if (!list) {
+    list = listInstancesByName();
+    reads.set(AUDIT_INSTANCES, list);
+  }
+  const listed = (await list as Awaited<ReturnType<typeof listInstancesByName>>)?.get(decodeURIComponent(instance));
+  return listed ? { type: 'sync', status_code: 200, metadata: listed } : read();
 }
 
 // ─── Constants ──────────────────────────────────────────────
@@ -128,6 +150,7 @@ const BRIDGE_PREFIX = 'yeapp';
 
 const NETWORK_CONFIG_PATH = '/var/lib/youeye/config/youeye.yaml';
 const NETWORK_ISSUE_PREFIX = 'market.app-network';
+const PLATFORM_PART_ISSUE_PREFIX = 'market.app-network-part';
 const OWNERSHIP_KIND_KEY = 'user.youeye.kind';
 const OWNERSHIP_APP_KEY = 'user.youeye.app_id';
 const OWNERSHIP_CIDR_KEY = 'user.youeye.cidr';
@@ -164,11 +187,18 @@ interface IncusInstanceWritable {
   stateful: boolean;
 }
 
+/**
+ * How long Incus gets to take devices off a running core container: on a box with many apps a NIC leaves Caddy only
+ * after more than a minute. (Attaching keeps the usual minute: an install that waits longer is stuck.)
+ */
+const DETACH_WAIT_SECONDS = 180;
+
 async function applyInstanceDeviceMergePatch(
   instance: string,
   metadata: IncusInstanceWritable,
   devicePatch: IncusDeviceMergePatch,
   operation: string,
+  waitSeconds = 60,
 ): Promise<void> {
   // Incus 7.2's instance PATCH decoder cannot preserve nested nulls. Apply the
   // RFC 7396 device patch locally and submit only InstancePut's writable fields.
@@ -181,7 +211,17 @@ async function applyInstanceDeviceMergePatch(
     profiles: metadata.profiles,
     stateful: metadata.stateful,
   });
-  await waitForIncusOperation(updated, 60, operation);
+  try {
+    await waitForIncusOperation(updated, waitSeconds, operation);
+  } catch (error) {
+    // The wait is over, not Incus's work: devices that are gone are removed, whatever it still tidies up.
+    if (!(error instanceof IncusOperationError) || error.outcome !== 'timeout') throw error;
+    const removed = Object.entries(devicePatch).filter(([, device]) => device === null).map(([name]) => name);
+    const now = await incusRequest<IncusInstanceWritable>('GET', `/1.0/instances/${instance}`);
+    if (removed.length < Object.keys(devicePatch).length || now.type === 'error' || !now.metadata?.devices
+      || removed.some((name) => name in now.metadata.devices)) throw error;
+    console.warn(`[app-network] ${operation} took longer than ${waitSeconds} s; the devices are gone`);
+  }
 }
 
 function assertIncusSuccess<T>(
@@ -195,6 +235,12 @@ function assertIncusSuccess<T>(
 }
 
 const STOPPED_APP_AUDIT_MS = 10 * 60 * 1000;
+
+/** Whether something kept at `at` is younger than `ms`. A time in the future (the box's clock went back) is not. */
+function keptWithin(at: number, ms: number): boolean {
+  const age = Date.now() - at;
+  return age >= 0 && age < ms;
+}
 
 /** When each stopped app's network was last audited clean (per process). */
 function stoppedNetworkAudits(): Map<string, number> {
@@ -232,7 +278,7 @@ async function quietStoppedBridge(network: IncusNetwork): Promise<boolean> {
   const appId = network.config?.[OWNERSHIP_APP_KEY];
   if (!appId || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(appId)) return false;
   const audited = stoppedNetworkAudits().get(appId);
-  if (audited === undefined || Date.now() - audited >= STOPPED_APP_AUDIT_MS - 60_000) return false;
+  if (audited === undefined || !keptWithin(audited, STOPPED_APP_AUDIT_MS - 60_000)) return false;
   const { readInstallMetadata } = await import('../market/metadata');
   const metadata = await readInstallMetadata(appId).catch(() => null);
   if (!metadata || metadata.lifecycleState === 'installing') return false;
@@ -257,6 +303,8 @@ async function fetchIncusNetworks(reuse?: (network: IncusNetwork) => Promise<boo
   const kept = keptBridgeReads();
   const listed = new Set(urls.map((url) => decodeURIComponent(String(url).split('/').pop() ?? '')));
   for (const name of [...kept.keys()]) if (!listed.has(name)) kept.delete(name);
+  // While Incus's events are watched they say which bridge to read again, a stopped app's too.
+  const watched = incusEventsLive();
   let next = 0;
   await Promise.all(Array.from(
     { length: Math.min(NETWORK_INVENTORY_CONCURRENCY, urls.length) },
@@ -269,23 +317,34 @@ async function fetchIncusNetworks(reuse?: (network: IncusNetwork) => Promise<boo
           throw new AppNetworkStateError('Incus returned an invalid network inventory entry');
         }
         const name = decodeURIComponent(url.split('/').pop() ?? '');
+        // Incus's events say it has not changed since it was read (`kept-reads.ts`).
+        const unchanged = reuse && keptIncusAnswer<Awaited<ReturnType<typeof incusRequest<IncusNetwork>>>>(url);
+        if (unchanged) {
+          networks[index] = assertIncusSuccess(unchanged, `Read Incus network ${url}`);
+          continue;
+        }
         const previous = kept.get(name);
-        if (reuse && previous && Date.now() - previous.at < STOPPED_APP_AUDIT_MS && await reuse(previous.network)) {
+        if (reuse && !watched && previous && keptWithin(previous.at, STOPPED_APP_AUDIT_MS) && await reuse(previous.network)) {
           networks[index] = structuredClone(previous.network);
           continue;
         }
-        const response = await incusRequest<IncusNetwork>(
+        const response = await readAndKeep(url, () => incusRequest<IncusNetwork>(
           'GET',
           url,
           undefined,
           { timeout: NETWORK_OBJECT_TIMEOUT_MS },
-        );
+        ));
+        // Another app's removal deleted it after the list was answered: it is not there, its range is free.
+        if (response.type === 'error' && (response.error_code === 404 || response.status_code === 404)) {
+          kept.delete(name);
+          continue;
+        }
         networks[index] = assertIncusSuccess(response, `Read Incus network ${url}`);
         kept.set(name, { network: structuredClone(networks[index]), at: Date.now() });
       }
     },
   ));
-  return networks;
+  return networks.filter(Boolean);
 }
 
 async function listIncusNetworks(reuse?: (network: IncusNetwork) => Promise<boolean>): Promise<IncusNetwork[]> {
@@ -359,10 +418,15 @@ interface LoadedAppNetworkConfig {
   explicitPools: boolean;
 }
 
+/** The last `youeye.yaml` parsed: a pass asks for it once per running app, and it is the same text nearly always. */
+let parsedConfig: { text: string; value: unknown } | null = null;
+
 async function loadAppNetworkConfigState(): Promise<LoadedAppNetworkConfig> {
   let fileConfig: unknown = {};
   try {
-    fileConfig = parseYaml(await readFile(process.env.YOUEYE_CONFIG_PATH ?? NETWORK_CONFIG_PATH, 'utf8')) ?? {};
+    const text = await readFile(process.env.YOUEYE_CONFIG_PATH ?? NETWORK_CONFIG_PATH, 'utf8');
+    if (parsedConfig?.text !== text) parsedConfig = { text, value: parseYaml(text) ?? {} };
+    fileConfig = parsedConfig.value; // only read below
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       throw new AppNetworkStateError('Cannot read or parse app network configuration');
@@ -631,7 +695,25 @@ interface AppNetworkObservation {
   externalCIDRs: string[];
 }
 
-async function observeAppNetworkState(
+/**
+ * Every app's bridge checked against its lease. Each app changes its own bridge under its own lock, so a look while
+ * another app is installed or removed can catch a bridge without its lease; what contradicts is looked at once more
+ * before anything is refused. (The periodic pass has its own second look, reconcileAppNetworks.)
+ */
+async function observeAppNetworkState(): Promise<AppNetworkObservation> {
+  try {
+    return await lookAtAppNetworks();
+  } catch (error) {
+    if (!(error instanceof AppNetworkStateError)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, APP_NETWORK_LOOK_AGAIN_MS));
+    return lookAtAppNetworks();
+  }
+}
+
+/** The wait before that second look: longer than a removal needs between deleting a bridge and giving its lease back. */
+const APP_NETWORK_LOOK_AGAIN_MS = 1_500;
+
+async function lookAtAppNetworks(
   options: { reuse?: (network: IncusNetwork) => Promise<boolean> } = {},
 ): Promise<AppNetworkObservation> {
   const [config, networks, routes] = await Promise.all([
@@ -699,12 +781,15 @@ export async function getAppBridgeName(appId: string): Promise<string | null> {
   return observation.state.leases.find((lease) => lease.appId === appId)?.bridgeName ?? null;
 }
 
+/** The app's gateway: its recorded bridge, checked against that lease. Only this bridge is read, not every app's. */
 export async function getAppBridgeGatewayIP(appId: string): Promise<string | null> {
-  const bridgeName = await getAppBridgeName(appId);
-  if (!bridgeName) return null;
+  const lease = await readRecordedAppNetworkLease(appId);
+  if (!lease) return null;
 
-  const res = await incusRequest<{ config?: Record<string, string> }>('GET', `/1.0/networks/${bridgeName}`);
-  const address = assertIncusSuccess(res, `Read app bridge ${bridgeName}`).config?.['ipv4.address'];
+  const res = await incusRequest<IncusNetwork>('GET', `/1.0/networks/${lease.bridgeName}`);
+  const network = assertIncusSuccess(res, `Read app bridge ${lease.bridgeName}`);
+  assertOwnedNetworkMatchesLease(network, lease);
+  const address = network.config?.['ipv4.address'];
   if (!address || address === 'none') return null;
   return address.split('/')[0] || null;
 }
@@ -1723,6 +1808,7 @@ export async function removeCaddyFromAppNetwork(appId: string): Promise<void> {
       metadata,
       devicePatch,
       `Remove Caddy NIC for ${appId}`,
+      DETACH_WAIT_SECONDS,
     );
   }
   const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', '/1.0/instances/youeye-caddy');
@@ -1869,16 +1955,56 @@ export async function addSystemProxyDevices(
   return addSystemProxiesToProvedGateway(appId, services, gatewayIP);
 }
 
+/**
+ * YouEye parts (their containers) that an app's doorways lead to, or the proxy, are not there yet: being made, started, stopped or
+ * replaced, or without an address. Says nothing against the app itself.
+ */
+export class PlatformContainerNotReadyError extends Error {
+  constructor(readonly containers: string[], options?: ErrorOptions) {
+    super(`Not ready yet: ${containers.join(', ')}`, options);
+    this.name = 'PlatformContainerNotReadyError';
+  }
+}
+
+/** By what Incus says of the container now: gone, not running, or a start, stop or other change of it under way. */
+async function platformContainerNotReady(name: string): Promise<boolean> {
+  const res = await incusRequest<{ status?: string }>('GET', `/1.0/instances/${name}`);
+  if (res.type === 'error' && (res.status_code === 404 || res.error_code === 404)) return true;
+  if (assertIncusSuccess(res, `Observe ${name}`).status !== 'Running') return true;
+  // A command in the container (class websocket) keeps nothing from it.
+  return (await unfinishedInstanceOperations([name])).some((operation) => operation.class === 'task');
+}
+
+/**
+ * `work` on a YouEye part's container. When it fails: `PlatformContainerNotReadyError` if the container is not ready;
+ * once more if it is, since it can have become ready meanwhile.
+ */
+async function onPlatformContainer(name: string, work: () => Promise<void>): Promise<void> {
+  for (let again = false; ; again = true) {
+    try {
+      return await work();
+    } catch (error) {
+      // An audit has no say here: the repair that follows it looks again.
+      if (readOnlyAudit.getStore()) throw error;
+      if (await platformContainerNotReady(name).catch(() => false)) throw new PlatformContainerNotReadyError([name], { cause: error });
+      if (again) throw error;
+    }
+  }
+}
+
+/** Every doorway whose YouEye part is there is made, also when another's is not (`PlatformContainerNotReadyError`). */
 async function addSystemProxiesToProvedGateway(appId: string, services: ProxyService[], gatewayIP: string): Promise<void> {
   // nat-mode (kernel DNAT) requires each proxy be attached to the instance whose
   // STATIC IP it connects to — so group doorways by target instance and PATCH
   // each. This replaces the userspace forkproxy (~17 MiB RSS each) with an
   // nftables DNAT rule (~0 RAM). See plans/proxy-nat-mode-optimization.md.
   const byInstance = new Map<string, Record<string, Record<string, string>>>();
+  const notReady = new Set<string>();
   for (const svc of services) {
     const serviceIP = await getSystemStaticIP(svc.containerName) || await getContainerIP(svc.containerName);
     if (!serviceIP) {
-      throw new Error(`Cannot resolve IP for system service ${svc.containerName}`);
+      notReady.add(svc.containerName);
+      continue;
     }
     const listenPort = svc.listenPort ?? svc.port;
     const group = byInstance.get(svc.containerName) ?? {};
@@ -1892,24 +2018,34 @@ async function addSystemProxiesToProvedGateway(appId: string, services: ProxySer
     byInstance.set(svc.containerName, group);
   }
 
+  let cause: unknown;
   for (const [instance, newDevices] of byInstance) {
-    const res = await incusRequest<{
-      devices: Record<string, Record<string, string>>;
-    }>('GET', `/1.0/instances/${instance}`);
-    const metadata = assertIncusSuccess(res, `Read system proxy target ${instance}`);
-    if (Object.entries(newDevices).every(([name, expected]) => sameIncusFields(metadata.devices?.[name], expected))) continue;
-    const devices = { ...metadata.devices, ...newDevices };
-    const patched = await incusRequest('PATCH', `/1.0/instances/${instance}`, { devices });
-    await waitForIncusOperation(patched, 60, `Attach system proxies for ${appId} to ${instance}`);
-    const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${instance}`);
-    const observed = assertIncusSuccess(readBack, `Read back system proxies on ${instance}`).devices ?? {};
-    for (const [name, expected] of Object.entries(newDevices)) {
-      const actual = observed[name];
-      if (!actual || Object.entries(expected).some(([key, value]) => actual[key] !== value)) {
-        throw new AppNetworkStateError(`System proxy ${name} did not read back exactly on ${instance}`);
-      }
+    try {
+      await onPlatformContainer(instance, async () => {
+        const res = await incusRequest<{
+          devices: Record<string, Record<string, string>>;
+        }>('GET', `/1.0/instances/${instance}`);
+        const metadata = assertIncusSuccess(res, `Read system proxy target ${instance}`);
+        if (Object.entries(newDevices).every(([name, expected]) => sameIncusFields(metadata.devices?.[name], expected))) return;
+        const devices = { ...metadata.devices, ...newDevices };
+        const patched = await incusRequest('PATCH', `/1.0/instances/${instance}`, { devices });
+        await waitForIncusOperation(patched, 60, `Attach system proxies for ${appId} to ${instance}`);
+        const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${instance}`);
+        const observed = assertIncusSuccess(readBack, `Read back system proxies on ${instance}`).devices ?? {};
+        for (const [name, expected] of Object.entries(newDevices)) {
+          const actual = observed[name];
+          if (!actual || Object.entries(expected).some(([key, value]) => actual[key] !== value)) {
+            throw new AppNetworkStateError(`System proxy ${name} did not read back exactly on ${instance}`);
+          }
+        }
+      });
+    } catch (error) {
+      if (!(error instanceof PlatformContainerNotReadyError)) throw error;
+      notReady.add(instance);
+      cause ??= error.cause;
     }
   }
+  if (notReady.size > 0) throw new PlatformContainerNotReadyError([...notReady], { cause });
   if (!readOnlyAudit.getStore()) console.log(`[app-network] Added ${services.length} nat-mode proxy devices for ${appId} on ${gatewayIP}`);
 }
 
@@ -1952,6 +2088,7 @@ export async function removeSystemProxyDevices(appId: string): Promise<void> {
           metadata,
           devicePatch,
           `Remove system proxies for ${appId} from ${instance}`,
+          DETACH_WAIT_SECONDS,
         );
         console.log(`[app-network] Removed ${removed} system proxy devices for ${appId} from ${instance}`);
       }
@@ -1990,7 +2127,8 @@ export async function removeSystemProxyServiceDevices(
         instance,
         metadata,
         patch,
-        `Remove selected system proxies for ${appId} from ${instance}`
+        `Remove selected system proxies for ${appId} from ${instance}`,
+        DETACH_WAIT_SECONDS,
       );
     }
   }
@@ -2004,7 +2142,7 @@ function appAclName(appId: string): string {
 
 function canonicalAclRules(rules: Array<Record<string, string>>): string[] {
   return rules
-    .map((rule) => JSON.stringify(Object.fromEntries(Object.entries(rule).sort(([left], [right]) => left.localeCompare(right)))))
+    .map((rule) => JSON.stringify(rule, Object.keys(rule).sort()))
     .sort();
 }
 
@@ -2370,18 +2508,21 @@ export async function removeAppEgressAcl(appId: string): Promise<void> {
  * lease CIDR and not the gateway. Used for every address the platform sends to: setup-runner
  * URLs, connection ACLs, events, back-channel logout and Caddy upstreams.
  * `allowStopped` accepts the lease of a stopped container (Incus keeps the NIC's reservation).
+ * `round`: a pass over many apps passes its list of the containers, and the address comes from it (eth0 only).
  */
 export async function appContainerAddress(
   containerName: string,
   appId: string,
   iface = 'eth0',
-  options: { allowStopped?: boolean } = {},
+  options: { allowStopped?: boolean; round?: InstanceRound } = {},
 ): Promise<string> {
   // The recorded lease is enough here: the NIC's network and address are checked against it below. Observing the
   // whole Incus network inventory instead cost a read of every app network per connection, every reconcile pass.
   const lease = await readRecordedAppNetworkLease(appId);
   if (!lease) throw new AppNetworkStateError(`${appId} has no app network`);
-  const nic = await hostSideNICAddress(containerName, iface, options);
+  const listed = options.round && iface === 'eth0' ? await instanceInRound(options.round, containerName) : undefined;
+  const nic = listed && (options.allowStopped || listed.status === 'Running') ? await listedNICAddress(listed)
+    : await hostSideNICAddress(containerName, iface, { allowStopped: options.allowStopped });
   if (!nic) throw new AppNetworkStateError(`${containerName} is not running or has no ${iface}`);
   if (nic.network !== lease.bridgeName) {
     throw new AppNetworkStateError(`${containerName}'s ${iface} is not on ${appId}'s network`);
@@ -2925,6 +3066,11 @@ export interface AppNetworkReconcileResult {
   unresolved: string[];
   /** Apps whose lock was held (an install, an update, a System update until it commits): not repaired this pass. */
   skipped?: string[];
+  /**
+   * Apps with a doorway that waits for a YouEye part (not there yet, or being started or replaced). Everything else of
+   * their network is in place; they keep running, and the next pass makes the doorway.
+   */
+  waiting?: string[];
   observedNetworks?: AppNetworkSummary[];
 }
 
@@ -3030,18 +3176,65 @@ async function stopWorkloadsAfterObservationFailure(error: unknown): Promise<str
   return [...stopped];
 }
 
+/** What a person calls the YouEye parts an app is connected to: its doorways' and the proxy. */
+const PLATFORM_PART_NAMES: Record<string, string> = {
+  'youeye-caddy': 'the reverse proxy',
+  'youeye-id': 'YouEye ID (sign-in)', 'youeye-ui': 'the YouEye dashboard', 'youeye-postgres': 'the shared database', 'youeye-pointer': 'YouEye AI',
+};
+/** A YouEye part that is replaced or restarted is back well before this. */
+const PLATFORM_PART_PATIENCE_MS = 5 * 60_000;
+
+/** Since when apps wait for a YouEye part, by its container (per process); absent before the first pass. */
+function platformPartsAwaited(): { since?: Map<string, number> } {
+  const registry = globalThis as typeof globalThis & { __youeyePlatformPartsAwaited?: { since?: Map<string, number> } };
+  return registry.__youeyePlatformPartsAwaited ??= {};
+}
+
+/** One warning per YouEye part apps have waited for past the patience, with the apps that wait for it; closed once none does. */
+async function notePlatformContainers(notReady: ReadonlyMap<string, string[]>, skipped: string[]): Promise<void> {
+  const awaited = platformPartsAwaited();
+  // A warning can be left from before this start of the Control Panel.
+  const known = awaited.since ? [...awaited.since.keys()] : Object.keys(PLATFORM_PART_NAMES);
+  const since = awaited.since ??= new Map();
+  for (const name of known) {
+    // An app this pass could not look at may still wait for it.
+    if (notReady.has(name) || (since.has(name) && skipped.length > 0)) continue;
+    since.delete(name);
+    await resolveIssue(`${PLATFORM_PART_ISSUE_PREFIX}.${name}`);
+  }
+  for (const [name, apps] of notReady) {
+    const from = since.get(name) ?? Date.now();
+    since.set(name, from);
+    if (Date.now() - from < PLATFORM_PART_PATIENCE_MS) continue;
+    const part = PLATFORM_PART_NAMES[name] ?? name;
+    await observeIssue({
+      id: `${PLATFORM_PART_ISSUE_PREFIX}.${name}`,
+      severity: 'warning',
+      source: 'app-network',
+      title: `Apps wait for ${part}`,
+      body: `${name} has not been ready for more than 5 minutes, so these apps can't reach it: ${apps.join(', ')}. Nothing of them was stopped; they are connected as soon as it is back.`,
+      fixable: false,
+      learnMore: '/settings/system/health',
+      debounce: 1,
+    });
+  }
+}
+
+/** Wait before a second look when the first app-network observation fails (see reconcileAppNetworks). */
+const APP_NETWORK_REOBSERVE_MS = 3_000;
+
 /**
  * Compare the strict allocator store with Incus and repair only resources whose
  * ownership is proved by the lease and Incus metadata. Ambiguous or corrupt
  * state is never adopted or deleted automatically.
  */
-/** Wait before a second look when the first app-network observation fails (see reconcileAppNetworks). */
-const APP_NETWORK_REOBSERVE_MS = 3_000;
-
 export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult> {
   const repaired: string[] = [];
   const unresolved: string[] = [];
   const skipped: string[] = [];
+  const waiting: string[] = [];
+  /** The YouEye parts those apps wait for, each with its apps. */
+  const notReady = new Map<string, string[]>();
   let observation: AppNetworkObservation;
   /** The bridges this pass's observation took from kept reads, not read now. */
   const keptInPass = new Set<string>();
@@ -3054,7 +3247,7 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
     interruptedCleanupPending = tracker.isInterruptedInstallCleanupPending;
     try {
       // A stopped-on-purpose app's bridge read in an earlier pass stands in for a new read (`quietStoppedBridge`).
-      observation = await observeAppNetworkState({ reuse: async (network) => {
+      observation = await lookAtAppNetworks({ reuse: async (network) => {
         const quiet = await quietStoppedBridge(network);
         if (quiet) keptInPass.add(network.name);
         return quiet;
@@ -3063,12 +3256,12 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
       keptInPass.clear();
       // A kept read may be what differs (a stopped app updated since): look again with every bridge read now.
       try {
-        observation = await observeAppNetworkState();
+        observation = await lookAtAppNetworks();
       } catch {
         // An uninstall deleting a bridge in the same second leaves a half-changed view; look once more before
         // raising a critical issue (which blocks installs and may stop workloads).
         await new Promise((resolve) => setTimeout(resolve, APP_NETWORK_REOBSERVE_MS));
-        observation = await observeAppNetworkState();
+        observation = await lookAtAppNetworks();
       }
     }
     await resolveIssue(`${NETWORK_ISSUE_PREFIX}.state`);
@@ -3139,7 +3332,7 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
         const { shouldSuppressAppRecovery } = await import('../market/app-prober');
         const stopped = shouldSuppressAppRecovery(metadata);
         const audited = stoppedNetworkAudits().get(candidate.appId);
-        if (stopped && audited !== undefined && Date.now() - audited < STOPPED_APP_AUDIT_MS) {
+        if (stopped && audited !== undefined && keptWithin(audited, STOPPED_APP_AUDIT_MS)) {
           unchangedApps++;
           continue;
         }
@@ -3160,6 +3353,9 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
       } catch {
         // Drift, disconnects and unknown state never authorize effects from a
         // shared snapshot. Re-observe under both mutation locks below.
+        // What was kept of the objects this audit compared is read again: it may be what was wrong (an event that never came).
+        forgetKeptReads(`/1.0/networks/${originalLease.bridgeName}`,
+          `/1.0/network-acls/${appAclName(originalLease.appId)}`, `/1.0/network-acls/${CADDY_APP_ACL}`);
       }
     }
     try {
@@ -3294,6 +3490,14 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
             // decide health instead of raising a false critical issue.
             if (error instanceof AppNetworkOperationConflictError) return;
 
+            // Only a doorway waits: what isolates the app was checked in this pass, so it keeps running.
+            if (error instanceof PlatformContainerNotReadyError) {
+              waiting.push(originalLease.appId);
+              for (const name of error.containers) notReady.set(name, [...notReady.get(name) ?? [], originalLease.appId]);
+              await resolveIssue(`${NETWORK_ISSUE_PREFIX}.${originalLease.appId}`);
+              return;
+            }
+
             // Reconciliation observes the allocator and Incus before it starts
             // checking each lease. A supported uninstall can finish between that
             // snapshot and this catch block. If the exact lease no longer exists,
@@ -3355,9 +3559,12 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
     }
   }
 
+  if (waiting.length > 0) console.log(`[app-network] ${waiting.join(', ')}: running; a connection to YouEye waits for ${[...notReady.keys()].join(', ')}`);
+  await notePlatformContainers(notReady, skipped);
+
   // Only a wholly unchanged pass can lend its observation to the outer scan.
   // Repair, cleanup or an admission/ownership race invalidates that shortcut.
-  return { repaired, unresolved, skipped, observedNetworks: unchangedApps === initialLeaseCount
+  return { repaired, unresolved, skipped, waiting, observedNetworks: unchangedApps === initialLeaseCount
     ? summarizeAppNetworks(observation.state.leases) : undefined };
 }
 
@@ -3376,13 +3583,28 @@ async function reconcileActiveAppNetwork(
   // The bridge's NAT follows the record's internet and home network choices (an app installed before they were
   // recorded keeps the NAT it has).
   await reconcileAppBridgeNat(network, lease, appNatWanted(metadata));
-  await addCaddyToProvedAppNetwork(lease.appId, lease.bridgeName);
-  await addSystemProxiesToProvedGateway(lease.appId, await getSystemServices(options), lease.gateway);
+  // A YouEye part that is not there yet (the proxy, YouEye ID while it is replaced) keeps nothing else of the app from
+  // its check: what isolates the app follows, and only then this pass says what the app waits for.
+  const waiting: PlatformContainerNotReadyError[] = [];
+  for (const connect of [
+    () => onPlatformContainer('youeye-caddy', () => addCaddyToProvedAppNetwork(lease.appId, lease.bridgeName)),
+    async () => addSystemProxiesToProvedGateway(lease.appId, await getSystemServices(options), lease.gateway),
+  ]) {
+    try {
+      await connect();
+    } catch (error) {
+      if (!(error instanceof PlatformContainerNotReadyError)) throw error;
+      waiting.push(error);
+    }
+  }
   await applyEgressAclToProvedBridge(lease.appId, containerNames, options, lease.bridgeName);
   // Manifest `exec:`: Spine's Docker API stand-in follows the record (a Spine restart, a restore, a reboot).
   if (metadata.execSidecars?.length) {
     const { reconcileAppExec } = await import('../market/app-exec');
     await reconcileAppExec(metadata, lease.bridgeName, { audit: Boolean(readOnlyAudit.getStore()) });
+  }
+  if (waiting.length > 0) {
+    throw new PlatformContainerNotReadyError(waiting.flatMap((error) => error.containers), { cause: waiting[0].cause });
   }
 }
 

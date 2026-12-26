@@ -1,0 +1,16 @@
+/* An app's icon (app-icon.tsx): the app's own picture bare, or a white symbol on a filled tile. */
+.ye-app-icon { position: relative; display: inline-block; flex: none; width: 100%; aspect-ratio: 1; line-height: 0; vertical-align: middle; }
+.ye-app-icon > * { box-sizing: border-box; width: 100%; height: 100%; max-width: none; }
+.ye-app-icon-picture { display: block; object-fit: contain; pointer-events: none; }
+.ye-app-icon-emoji { display: block; overflow: visible; }
+.ye-app-icon-tile { display: grid; place-items: center; border-radius: 24%; color: #fff; }
+.ye-app-icon-tile > svg { display: block; width: 56%; height: 56%; }
+/* On a wallpaper a picture without a box needs a little ground of its own. */
+.ye-app-icon-raised { filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.28)); }
+
+/* Two pictures, chosen by the theme's class: right from the first paint, without a script. */
+.ye-app-icon-dark { display: none; }
+:is(.dark, [data-theme="dark"]) .ye-app-icon-dark { display: block; }
+:is(.dark, [data-theme="dark"]) .ye-app-icon-light { display: none; }
+/* A picture nobody checked for dark mode: on a light tile there, bare in light mode. */
+:is(.dark, [data-theme="dark"]) .ye-app-icon-on-tile { padding: 13%; border-radius: 24%; background: #f3f5f7; }

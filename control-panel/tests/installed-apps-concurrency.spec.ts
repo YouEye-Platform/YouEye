@@ -198,3 +198,38 @@ test('an unchanged probe state writes nothing; a changed one is written', () =>
       assert.equal(await apps.getInstalledApp('missing'), null);
     `);
   }));
+
+test('the app checks read an unchanged store once, and see at once what another process wrote', () =>
+  temporary(async directory => {
+    await child(directory, `
+      const assert = require('node:assert/strict');
+      const fs = require('node:fs');
+      const file = process.env.YOUEYE_INSTALLED_APPS_PATH;
+      const read = () => JSON.parse(fs.readFileSync(file, 'utf8')).apps.fixture;
+      await apps.upsertInstalledApp({ appId: 'fixture', type: 'market', installedVersion: '1.0.0', subdomain: 'fixture' });
+      const probe = { failures: 0, backoffMs: 1, capCycles: 0, lastRestartAt: 0, healthySince: 5 };
+      await apps.updateHealthStatus('fixture', 'healthy', { appHealthState: 'running' });
+      await apps.updateHealthProbeState('fixture', probe);
+      const settled = fs.statSync(file, { bigint: true }).ino;
+      const parse = JSON.parse;
+      let reads = 0;
+      JSON.parse = (...args) => { reads++; return parse(...args); };
+      for (let round = 0; round < 20; round++) {
+        await apps.updateHealthStatus('fixture', 'healthy', { appHealthState: 'running' });
+        await apps.updateHealthProbeState('fixture', probe);
+      }
+      JSON.parse = parse;
+      assert.equal(reads, 1);
+      assert.equal(fs.statSync(file, { bigint: true }).ino, settled);
+      // Another process says the app is unhealthy: the same healthy result is news again.
+      const store = JSON.parse(fs.readFileSync(file, 'utf8'));
+      store.apps.fixture.healthStatus = 'unhealthy';
+      fs.writeFileSync(file + '.new', JSON.stringify(store), { mode: 0o600 });
+      fs.renameSync(file + '.new', file);
+      await apps.updateHealthStatus('fixture', 'healthy', { appHealthState: 'running' });
+      assert.equal(read().healthStatus, 'healthy');
+      // A store that is no longer private is refused, not answered from what was read before.
+      fs.chmodSync(file, 0o644);
+      await assert.rejects(apps.updateHealthStatus('fixture', 'healthy', { appHealthState: 'running' }), /corrupt or insecure/);
+    `);
+  }));

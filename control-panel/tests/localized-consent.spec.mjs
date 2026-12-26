@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import ts from 'typescript';
 import {createTranslator} from 'next-intl';
+import {APP_ICON_LIGHT_TILE} from '../../packages/branding/lib/app-icon.ts';
 const source = readFileSync(new URL('../src/app/application/o/authorize/route.ts', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('route.ts', source, ts.ScriptTarget.Latest, true);
 const declaration = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'consentHtml');
@@ -18,7 +19,7 @@ runInNewContext(code, {
   mergeMessages: (a,b) => ({interface: {...a.interface, ...b.interface}}),
   settingsService: {getRaw: async () => ({language: 'de'})},
   resolvePreferredLocale: (user, system) => ['en','ru','es','de','fr'].includes(user) ? user : system,
-  localeDirection: () => 'ltr', escapeHtml,
+  localeDirection: () => 'ltr', escapeHtml, APP_ICON_LIGHT_TILE,
   scopeList: s => s.split(' '), absoluteAssetUrl: () => null,
   appBrand: () => '', identityFaviconLinks: () => '', accountAvatar: () => '',
   submitOnceScript: id => `/*submit-once ${id}*/`,

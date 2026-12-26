@@ -218,9 +218,9 @@ exist, there is no `pointer` database and the state directory is empty; any othe
 
 ## Building Pointer
 
-In the Pointer repository (Node 26.15.1, pnpm 12.30.1, Bun 1.5.0): the entrypoint `.youeye/build/pointer` with
+In the Pointer repository (Node 26.15.1, pnpm 12.31.0, Bun 1.5.0): the entrypoint `.youeye/build/pointer` with
 `.youeye/build/manifests/pointer.json` (`youeye.build.v1`, build kit `youeye-pointer-build-kit`, kind
-`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.30 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
+`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.35 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
 stays readable by the 2.100.22 engine of the previous release. The
 output `standalone.tar` carries the Bun runtime, `server.js`, `start.js`, the migrations, provider manifests and the
 UI; the release adds `image.tar` and `image.json`, made from it by the release tooling.

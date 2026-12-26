@@ -332,6 +332,7 @@ install -D -m 0755 "$source_dir/appliance/scripts/youeye-recovery" "$rootfs/usr/
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-recovery-console" "$rootfs/usr/local/libexec/youeye-recovery-console"
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-recovery-apply" "$rootfs/usr/local/libexec/youeye-recovery-apply"
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-incus-wait" "$rootfs/usr/local/libexec/youeye-incus-wait"
+install -D -m 0755 "$source_dir/appliance/scripts/youeye-incus-stop" "$rootfs/usr/local/libexec/youeye-incus-stop"
 install -D -m 0755 "$source_dir/appliance/scripts/youeye-apply-development-overlay" "$rootfs/usr/local/libexec/youeye-apply-development-overlay"
 install -D -m 0755 "$source_dir/appliance/initramfs/youeye-state-hook" "$rootfs/etc/initramfs-tools/hooks/youeye-state"
 install -D -m 0755 "$source_dir/appliance/initramfs/youeye-state" "$rootfs/etc/initramfs-tools/scripts/local-bottom/youeye-state"
@@ -343,7 +344,7 @@ install -D -m 0755 "$source_dir/appliance/initramfs/youeye-splash-failed" "$root
 for unit in \
     youeye.service youeye-appliance-state.service youeye-appliance-storage.service \
     youeye-appliance-ssh-keys.service youeye-wifi.service youeye-wifi-prepare.service \
-    youeye-appliance-incus-sockets.service \
+    youeye-appliance-incus-sockets.service youeye-incus-stop.service \
     youeye-setup-gate.service youeye-setup-page.service youeye-mdns.service youeye-first-deploy.service youeye-core-update.service youeye-appliance-bless.service \
     youeye-screen.service youeye-console-status.service youeye-console-serial.service youeye-console-access.service youeye-development-overlay.service youeye-recovery-apply.service youeye-recovery.service youeye-recovery.target; do
     install -D -m 0644 "$source_dir/appliance/systemd/$unit" "$rootfs/usr/lib/systemd/system/$unit"
@@ -352,6 +353,8 @@ install -D -m 0644 "$source_dir/appliance/systemd/incus-startup.service.d/youeye
 install -D -m 0644 "$source_dir/appliance/systemd/incus.service.d/youeye-appliance.conf" "$rootfs/usr/lib/systemd/system/incus.service.d/youeye-appliance.conf"
 install -D -m 0644 "$source_dir/appliance/systemd/resolved.conf.d/20-youeye-appliance.conf" "$rootfs/usr/lib/systemd/resolved.conf.d/20-youeye-appliance.conf"
 install -D -m 0644 "$source_dir/appliance/systemd/journald.conf.d/20-youeye-appliance.conf" "$rootfs/usr/lib/systemd/journald.conf.d/20-youeye-appliance.conf"
+install -D -m 0644 "$source_dir/appliance/systemd/logind.conf.d/20-youeye-appliance.conf" "$rootfs/usr/lib/systemd/logind.conf.d/20-youeye-appliance.conf"
+install -D -m 0644 "$source_dir/appliance/systemd/sleep.conf.d/20-youeye-appliance.conf" "$rootfs/usr/lib/systemd/sleep.conf.d/20-youeye-appliance.conf"
 install -D -m 0644 "$source_dir/appliance/zram-generator.conf" "$rootfs/usr/lib/systemd/zram-generator.conf"
 
 install -d -m 0755 \
@@ -965,6 +968,9 @@ install -m 0444 "$rootfs/usr/share/youeye/core-selection-required" config/includ
 sha256sum "$artifacts/appliance-manifest.json" | cut -d' ' -f1 > config/includes.chroot/usr/share/youeye/wifi-manifest
 install -m 0644 "$source_dir/appliance/systemd/youeye-wifi.service" config/includes.chroot/usr/lib/systemd/system/
 install -D -m 0644 "$rootfs/etc/systemd/network/20-youeye.network" config/includes.chroot/etc/systemd/network/20-youeye.network
+# An install goes on when the laptop's lid is shut.
+install -D -m 0644 "$source_dir/appliance/systemd/logind.conf.d/20-youeye-appliance.conf" config/includes.chroot/usr/lib/systemd/logind.conf.d/20-youeye-appliance.conf
+install -D -m 0644 "$source_dir/appliance/systemd/sleep.conf.d/20-youeye-appliance.conf" config/includes.chroot/usr/lib/systemd/sleep.conf.d/20-youeye-appliance.conf
 # live-build leaves an empty /etc/resolv.conf in the live system once systemd-resolved is in it, so no name resolves
 # there (the installer asks the chosen channel for its release). The link is made at every start of the live system.
 install -d -m 0755 config/includes.chroot/usr/lib/tmpfiles.d

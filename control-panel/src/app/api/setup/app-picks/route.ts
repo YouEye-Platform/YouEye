@@ -52,6 +52,7 @@ export async function GET(request: NextRequest) {
           id: group.id,
           apps: group.apps.map((app) => ({
             id: app.id, name: app.name, icon: app.icon ? `/api/setup/app-picks/icon/${app.id}` : null,
+            ...(app.iconDark ? { iconDark: app.iconDark === 'tile' ? app.iconDark : `/api/setup/app-picks/icon/${app.id}?dark=1` } : {}),
             ...(app.folders ? { folders: app.folders } : {}),
           })),
         })),

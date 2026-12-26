@@ -59,8 +59,10 @@ type Server struct {
 	consoleAccess           consoleAccessService
 	networkStatus           networkStatusService
 	networkChange           networkChangeService
+	wifiScans               *wifiScans
 	hostDevices             hostDevicesService
 	leftoverClearer         leftoverClearer
+	stoppedRootReleaser     stoppedRootReleaser
 	containerRebaser        containerRebaser
 	imageLoader             imageLoader
 	dnsCheck                dnsCheckService
@@ -93,21 +95,23 @@ type Server struct {
 
 func NewServer(version string, cfg *config.Config) *Server {
 	s := &Server{
-		version:          version,
-		socketPath:       cfg.API.SocketPath,
-		mux:              http.NewServeMux(),
-		cfg:              cfg,
-		pamGate:          newPAMGate(cfg),
-		runtimeDetect:    appliance.Detect,
-		systemUpdate:     systemupdate.NewDefault(),
-		remoteAccess:     remoteaccess.NewDefault(),
-		consoleAccess:    consoleaccess.Default(),
-		networkStatus:    networkstatus.NewDefault(),
-		hostDevices:      hostdevices.NewDefault(),
-		leftoverClearer:  defaultLeftoverClearer,
-		containerRebaser: incus.RebaseOntoPinnedBase,
-		imageLoader:      defaultImageLoader,
-		dnsCheck:         NewBoxDNSCheck(),
+		version:             version,
+		socketPath:          cfg.API.SocketPath,
+		mux:                 http.NewServeMux(),
+		cfg:                 cfg,
+		pamGate:             newPAMGate(cfg),
+		runtimeDetect:       appliance.Detect,
+		systemUpdate:        systemupdate.NewDefault(),
+		remoteAccess:        remoteaccess.NewDefault(),
+		consoleAccess:       consoleaccess.Default(),
+		networkStatus:       networkstatus.NewDefault(),
+		wifiScans:           newWiFiScans(),
+		hostDevices:         hostdevices.NewDefault(),
+		leftoverClearer:     defaultLeftoverClearer,
+		stoppedRootReleaser: defaultStoppedRootReleaser,
+		containerRebaser:    incus.RebaseOntoPinnedBase,
+		imageLoader:         defaultImageLoader,
+		dnsCheck:            NewBoxDNSCheck(),
 	}
 	s.controlRestart = newControlRestarter(cfg.Deployment.Container.Name)
 	setProcessRestarter(s.controlRestart)
@@ -221,6 +225,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/appliance/lan-announce", s.handleLANAnnounce)
 	s.mux.HandleFunc("/api/appliance/dns-check", s.handleDNSCheck)
 	s.mux.HandleFunc("/api/appliance/incus/leftover-instance-path", s.handleIncusLeftoverPath)
+	s.mux.HandleFunc("/api/appliance/incus/stopped-instance-root", s.handleIncusStoppedRoot)
 	s.mux.HandleFunc("/api/appliance/incus/rebase", s.handleIncusRebase)
 	s.mux.HandleFunc("/api/appliance/images/load", s.handleImageLoad)
 	s.mux.HandleFunc("/api/appliance/disk", s.handleDiskHealth)
@@ -560,19 +565,8 @@ func (s *Server) handlePostgresCredentials(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Get container IP dynamically
-	containerIP := ""
-	out, err := exec.Command("incus", "list", "^youeye-postgres$", "--format", "csv", "-c", "4").Output()
-	if err == nil {
-		// Parse IP from output (format: "10.x.x.x (eth0)")
-		ipLine := strings.TrimSpace(string(out))
-		if idx := strings.Index(ipLine, " "); idx > 0 {
-			containerIP = ipLine[:idx]
-		} else if ipLine != "" {
-			containerIP = ipLine
-		}
-	}
-
-	if containerIP == "" {
+	containerIP, err := incus.InstanceIPv4("youeye-postgres")
+	if err != nil {
 		containerIP = "youeye-postgres" // Fallback to container name
 	}
 
@@ -773,23 +767,8 @@ func (s *Server) handlePiholeCredentials(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-func getInstanceIPv4(instanceName string) (string, error) {
-	out, err := exec.Command("incus", "list", "^"+instanceName+"$", "--format", "csv", "-c", "4").Output()
-	if err != nil {
-		return "", err
-	}
-	ipLine := strings.TrimSpace(string(out))
-	if idx := strings.Index(ipLine, " "); idx > 0 {
-		ipLine = ipLine[:idx]
-	}
-	if ipLine == "" {
-		return "", fmt.Errorf("%s has no IPv4 address", instanceName)
-	}
-	return ipLine, nil
-}
-
 func ensureUIIdentityProxy(uiContainerName string) error {
-	controlIP, err := getInstanceIPv4(identityplace.Container)
+	controlIP, err := incus.InstanceIPv4(identityplace.Container)
 	if err != nil {
 		return fmt.Errorf("resolve %s IP: %w", identityplace.Container, err)
 	}
@@ -959,15 +938,7 @@ func getUIStatus(cfg *config.Config) map[string]interface{} {
 		}()
 		go func() {
 			defer wg.Done()
-			ipOut, err := exec.Command("incus", "list", "^"+containerName+"$", "--format", "csv", "-c", "4").Output()
-			if err == nil {
-				ipLine := strings.TrimSpace(string(ipOut))
-				if idx := strings.Index(ipLine, " "); idx > 0 {
-					ip = ipLine[:idx]
-				} else if ipLine != "" {
-					ip = ipLine
-				}
-			}
+			ip, _ = incus.InstanceIPv4(containerName) // unreadable: the status says no address, as for a stopped one
 		}()
 		go func() {
 			defer wg.Done()
@@ -1197,7 +1168,7 @@ CREATE TABLE IF NOT EXISTS system_settings (
 		// Health check — max 10 iterations x 2s = 20s
 		healthy := false
 		port := s.cfg.Deployment.UI.Port
-		uiIP, _ := getInstanceIPv4(containerName)
+		uiIP, _ := incus.InstanceIPv4(containerName)
 		client := &http.Client{Timeout: 3 * time.Second}
 		for i := 0; i < 10 && uiIP != ""; i++ {
 			time.Sleep(2 * time.Second)
@@ -1732,11 +1703,21 @@ func (s *Server) handleBackupRepositoryStore(w http.ResponseWriter, r *http.Requ
 		}
 		request.Passphrase = stored
 	}
-	if err := backup.StoreBackupSet(stepRequestContext(r), request); err != nil {
+	result, err := backup.StoreBackupSet(stepRequestContext(r), request)
+	if err != nil {
+		var full backup.DriveFullError
+		if errors.As(err, &full) {
+			errorResponse(w, full.Error(), http.StatusInsufficientStorage)
+			return
+		}
 		errorResponse(w, fmt.Sprintf("Could not store recovery point: %v", err), http.StatusBadRequest)
 		return
 	}
-	jsonResponse(w, map[string]string{"status": "stored", "backup_id": request.BackupID})
+	answer := map[string]string{"status": "stored", "backup_id": request.BackupID}
+	if result.RetentionError != "" {
+		answer["retention_error"] = result.RetentionError
+	}
+	jsonResponse(w, answer)
 }
 
 func (s *Server) handleBackupRepositoryImport(w http.ResponseWriter, r *http.Request) {

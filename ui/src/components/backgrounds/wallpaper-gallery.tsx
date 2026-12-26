@@ -83,7 +83,13 @@ export function WallpaperGallerySections({
   isDark,
   ownImageUrl,
   onOwnImage,
-}: GalleryProps & { ownImageUrl: string | null; onOwnImage: (url: string) => void }) {
+  isAdmin,
+}: GalleryProps & {
+  ownImageUrl: string | null;
+  onOwnImage: (url: string) => void;
+  /** Only an admin is sent to the Market for the Weather app. */
+  isAdmin: boolean;
+}) {
   const t = useTranslations("wallpaperGallery");
   const names = useTranslations("wallpapers");
   const savedImage = state.saved.type === "image" ? safeImageUrl(state.saved.settings.imageUrl) : null;
@@ -119,6 +125,7 @@ export function WallpaperGallerySections({
                   tile={tile}
                   state={state}
                   isDark={isDark}
+                  isAdmin={isAdmin}
                   label={name(tile)}
                   description={tile.kind === "animated" ? names(`${tile.style}.description`) : undefined}
                   onPick={() => onChange((s) => pickTile(s, tile))}
@@ -132,10 +139,11 @@ export function WallpaperGallerySections({
   );
 }
 
-function Tile({ tile, state, isDark, label, description, onPick }: {
+function Tile({ tile, state, isDark, isAdmin, label, description, onPick }: {
   tile: Exclude<GalleryTile, { kind: "upload" }>;
   state: GalleryState;
   isDark: boolean;
+  isAdmin: boolean;
   label: ReactNode;
   description?: string;
   onPick: () => void;
@@ -160,7 +168,7 @@ function Tile({ tile, state, isDark, label, description, onPick }: {
         {label}
         {tile.kind === "animated" && tile.isNew && <em className="ml-1 text-xs font-semibold not-italic text-primary">{t("new")}</em>}
       </span>
-      {tile.kind === "animated" && tile.style === WEATHER_STYLE && <WeatherLine />}
+      {tile.kind === "animated" && tile.style === WEATHER_STYLE && <WeatherLine isAdmin={isAdmin} />}
     </div>
   );
 }
@@ -184,8 +192,8 @@ function TilePicture({ tile, state, isDark }: { tile: Exclude<GalleryTile, { kin
   }
 }
 
-/** Under the Weather tile: its weather and place, or what is missing, with where to get it. */
-function WeatherLine() {
+/** Under the Weather tile: its weather and place, or what is missing, with where to get it (a member: whom to ask). */
+function WeatherLine({ isAdmin }: { isAdmin: boolean }) {
   const t = useTranslations("wallpaperGallery.weatherLine");
   const kinds = useTranslations("wallpaperGallery.weatherKinds");
   const state = useHomeWeather(true);
@@ -211,10 +219,12 @@ function WeatherLine() {
     : line.key === "okNoPlace"
       ? t("okNoPlace", { weather: kinds(line.kind ?? "clear") })
       : t(line.key);
-  const href = line.link === "market" ? "/market" : line.link === "weather" ? weatherUrl : null;
+  const ask = line.link === "market" && !isAdmin;
+  const href = line.link === "market" ? (isAdmin ? "/market" : null) : line.link === "weather" ? weatherUrl : null;
   return (
     <small className={`block text-[12px] leading-snug ${line.warn ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}`}>
-      {text}
+      {line.key === "oldApp" && ask ? null : text}
+      {ask && <>{" "}{t(line.key === "oldApp" ? "askToUpdate" : "askToAdd")}</>}
       {href && (
         <>
           {" "}

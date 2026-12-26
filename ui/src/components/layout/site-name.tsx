@@ -10,8 +10,9 @@
 import { useEffect } from "react";
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
 import { CHARACTER_SHAPE_PRESETS } from "@/lib/wordart-presets";
-import { FONT_CSS_MAP } from "@/lib/site-name-utils";
+import { addTitleFontSheet } from "@/lib/title-font-sheet";
 import { Brand } from "@youeye/branding/brand";
+import type { DrawnTitle } from "@youeye/branding/drawn-title";
 import { pageTitleInk } from "@youeye/branding/title-ink";
 
 // Re-export for any existing consumers
@@ -25,6 +26,8 @@ interface SiteNameProps {
   as?: "h1" | "span" | "div";
   /** The title sits straight on the page's background: a colour that can't be read there gives way to the text colour. */
   onPage?: boolean;
+  /** Studio titles the server drew: the one of this name and style needs no font. */
+  drawn?: readonly (DrawnTitle | null | undefined)[];
 }
 
 const DEFAULT_STYLE: SiteNameStyle = {
@@ -38,21 +41,13 @@ const DEFAULT_STYLE: SiteNameStyle = {
   textTransform: "none",
 };
 
-export function SiteName({ name, style, className, as: Tag = "span", onPage = false }: SiteNameProps) {
+export function SiteName({ name, style, className, as: Tag = "span", onPage = false, drawn }: SiteNameProps) {
   const s = style ?? DEFAULT_STYLE;
 
   // Load the font CSS on mount
   useEffect(() => {
-    const cssPath = FONT_CSS_MAP[s.fontFamily];
-    if (!cssPath) return;
-    const id = `gf-${s.fontFamily.replace(/\s+/g, '-')}`;
-    if (document.getElementById(id)) return;
-    const link = document.createElement('link');
-    link.id = id;
-    link.rel = 'stylesheet';
-    link.href = cssPath;
-    document.head.appendChild(link);
-  }, [s.fontFamily]);
+    if (!s.mytitle) addTitleFontSheet(s.fontFamily);
+  }, [s.fontFamily, s.mytitle]);
 
   const cssProps: React.CSSProperties = {
     fontFamily: `"${s.fontFamily}", sans-serif`,
@@ -92,7 +87,7 @@ export function SiteName({ name, style, className, as: Tag = "span", onPage = fa
     ? CHARACTER_SHAPE_PRESETS.find(p => p.id === s.charShapeId) ?? null
     : null;
 
-  if (s.mytitle) return <Tag className={className}><Brand design={s.mytitle} name={name} /></Tag>;
+  if (s.mytitle) return <Tag className={className}><Brand design={s.mytitle} name={name} drawn={drawn} /></Tag>;
 
   if (charShape) {
     const intensity = s.charShapeIntensity ?? 1;

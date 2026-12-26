@@ -304,10 +304,10 @@ test('a release during the certificate wait stops the job without bringing the n
 });
 
 test('the wizard status exposes only name, stage and a plain error', async () => {
-  assert.deepEqual(await provision.namesJobStatus(), { name: null, fqdn: null, stage: 'none', running: false, error: null });
+  assert.deepEqual(await provision.namesJobStatus(), { name: null, fqdn: null, stage: 'none', running: false, error: null, starting: null, startError: null, startAttempt: null });
   await state.writeNamesLifecycleState({ ...provisioningState('certificate_waiting', true), lastError: { code: 'request_cooldown', requestId: 'req-1', at: '2026-11-17T10:00:00.000Z', retryAfterSeconds: 60 } });
   const status = await provision.namesJobStatus();
-  assert.deepEqual(Object.keys(status).sort(), ['error', 'fqdn', 'name', 'running', 'stage']);
+  assert.deepEqual(Object.keys(status).sort(), ['error', 'fqdn', 'name', 'running', 'stage', 'startAttempt', 'startError', 'starting']);
   assert.match(status.error!, /asking this device to wait.*req-1/);
   assert.doesNotMatch(JSON.stringify(status), /PRIVATE KEY|CERTIFICATE REQUEST/);
 });
@@ -363,6 +363,127 @@ test('nothing is followed when the start failed before any claim', async () => {
   await provision.followClaimedNamesJob(broker.io);
   assert.equal(broker.count('poll'), 0);
   assert.equal(await state.readNamesLifecycleState(), null);
+});
+
+test('while a claim is under way the status names it, and forgets it once the name is held', async () => {
+  const broker = fakeBroker();
+  let answer!: () => void;
+  const slow = new Promise<void>((resolve) => { answer = resolve; });
+  const claim = broker.io.claim;
+  broker.io.claim = async (...args) => { await slow; return claim(...args); };
+  const claiming = { stage: 'none', starting: { name: NAME, fqdn: FQDN }, startError: null };
+  const shown = async () => {
+    const { stage, starting, startError } = await provision.namesJobStatus();
+    return { stage, starting, startError };
+  };
+  // Another operation holds the box: the start waits to be let in, and the status names it already.
+  let letIn!: () => void;
+  const turn = new Promise<void>((resolve) => { letIn = resolve; });
+  const first = provision.startNamesJob({ ...startInput, fqdn: `${FQDN.toUpperCase()}.` }, broker.io, async (work) => { await turn; return work(); });
+  assert.deepEqual(await shown(), claiming);
+  letIn();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(await shown(), claiming);
+  const second = provision.startNamesJob(startInput, broker.io);
+  answer();
+  const answers = await Promise.all([first, second]);
+  assert.ok(answers.every((status) => status.fqdn === FQDN && status.stage === 'certificate_waiting'));
+  assert.equal(broker.count('claim'), 1);
+  assert.deepEqual(await shown(), { stage: 'certificate_waiting', starting: null, startError: null });
+});
+
+test('a failed claim leaves its plain words and holds nothing; the next start clears them', async () => {
+  const broker = fakeBroker({ claimError: new client.NamesBrokerError({ status: 429, code: 'request_cooldown', requestId: 'req-7' }) });
+  const attempt = 'a1'.repeat(16);
+  await assert.rejects(provision.startNamesJob({ ...startInput, attempt }, broker.io));
+  const failed = await provision.namesJobStatus();
+  assert.equal(failed.startAttempt, attempt, 'the browser that sent it knows its own');
+  assert.equal(failed.stage, 'none');
+  assert.equal(failed.starting, null);
+  assert.match(failed.startError!, /asking this device to wait.*req-7/);
+  // A released name takes the old failure with it.
+  provision.forgetNamesStartError();
+  assert.deepEqual(provision.namesStartStatus(), { starting: null, startError: null, startAttempt: null });
+  await assert.rejects(provision.startNamesJob({ ...startInput, attempt: 'not a mark' }, broker.io));
+  assert.equal(provision.namesStartStatus().startAttempt, null);
+  const again = provision.startNamesJob({ ...startInput, attempt }, fakeBroker().io);
+  const { startError, startAttempt } = await provision.namesJobStatus();
+  assert.deepEqual([startError, startAttempt], [null, attempt]);
+  await again;
+  assert.equal((await provision.namesJobStatus()).startError, null);
+  // What the browser sent wrong is never taken for a claim under way.
+  await assert.rejects(provision.startNamesJob({ ...startInput, name: 'No Name' }, broker.io), /valid YouEye Names address/);
+  assert.deepEqual(provision.namesStartStatus(), { starting: null, startError: null, startAttempt: null });
+});
+
+test('setup lets the claim in through its request work, with the claim already in the status', () => {
+  const route = readFileSync(path.join(process.cwd(), 'src/app/api/setup/names/start/route.ts'), 'utf8');
+  assert.match(route, /await startNamesJob\(\{[\s\S]*?\}, undefined, \(work\) => withSetupRequestWork\(auth\.session\.authMethod, work\)\)/);
+});
+
+const PLAIN_UNREACHABLE = 'YouEye Names could not be reached. Check the internet connection, then press Try again.';
+const unreachable = () => new Error('youeye_names_service_unavailable');
+
+test('a Names service that answers the third question is enough; the waits are 2 and 5 seconds', async () => {
+  const waits: number[] = [];
+  let asked = 0;
+  const found = await provision.discoverPatiently(async () => {
+    if (++asked < 3) throw unreachable();
+    return service as never;
+  }, async (ms) => { waits.push(ms); });
+  assert.equal(found, service);
+  assert.deepEqual(waits, [2_000, 5_000]);
+
+  // "Securing your address" after such a start goes through.
+  const broker = fakeBroker();
+  asked = 0;
+  broker.io.service = () => provision.discoverPatiently(async () => {
+    if (++asked < 3) throw unreachable();
+    return service as never;
+  }, async () => undefined);
+  await provision.startNamesJob(startInput, broker.io);
+  asked = 0;
+  await provision.awaitNamesCertificate(NAME, FQDN, broker.io);
+  assert.equal((await provision.namesJobStatus()).stage, 'ready');
+});
+
+test('a saved name staged before setup asks for the service as patiently, and fails in the same words', () => {
+  const source = (file: string) => readFileSync(path.join(process.cwd(), file), 'utf8');
+  const staged = source('src/lib/youeye-names/provision.ts').split('export async function activateStagedNamesBundle')[1];
+  const [patient, claim] = ['await discoverPatiently();', 'await claimName(staged.name'].map((text) => staged.indexOf(text));
+  assert.ok(patient > 0 && patient < claim, 'the service is found before the lease is resumed');
+  assert.match(source('src/app/api/setup/run/route.ts'),
+    /try \{\s*if \(await activateStagedNamesBundle\(name, body\.domain\)\)[\s\S]{0,400}\} catch \(err\) \{\s*throw namesStepFailure\(err\);/);
+});
+
+test('a Names service that never answers is told in plain words, the code only in the reason', async () => {
+  let asked = 0;
+  const broker = fakeBroker();
+  await provision.startNamesJob(startInput, broker.io);
+  broker.io.service = () => provision.discoverPatiently(async () => { asked++; throw unreachable(); }, async () => undefined);
+  const failure = await provision.awaitNamesCertificate(NAME, FQDN, broker.io).then(() => null, (error) => provision.namesStepFailure(error));
+  assert.equal(asked, 3);
+  assert.ok(failure instanceof Error);
+  assert.equal(failure.message, PLAIN_UNREACHABLE);
+  assert.equal((failure as Error & { reason?: string }).reason, 'youeye_names_service_unavailable');
+  await provision.markNamesFailure(unreachable());
+  assert.equal((await provision.namesJobStatus()).error, PLAIN_UNREACHABLE);
+});
+
+test('a wrong service document fails at once, in words too', async () => {
+  let asked = 0;
+  await assert.rejects(provision.discoverPatiently(async () => { asked++; throw new Error('youeye_names_service_contract_invalid'); }, async () => assert.fail('no wait')), /contract_invalid/);
+  assert.equal(asked, 1);
+  const failure = provision.namesStepFailure(new Error('youeye_names_service_contract_invalid')) as Error;
+  assert.match(failure.message, /gave an answer this server cannot use/);
+  // This server's own files are not the service's answer.
+  for (const code of ['youeye_names_identity_json_invalid', 'youeye_names_lifecycle_file_unsafe', 'youeye_names_provisioning_material_missing']) {
+    const own = provision.namesStepFailure(new Error(code)) as Error & { reason?: string };
+    assert.match(own.message, /^The YouEye Names files on this server cannot be used\./);
+    assert.equal(own.reason, code);
+  }
+  const other = new Error('Caddy did not answer');
+  assert.equal(provision.namesStepFailure(other), other);
 });
 
 async function realAdmission() {

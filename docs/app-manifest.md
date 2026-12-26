@@ -57,6 +57,9 @@ listing:                         # store text only; not part of the digest
 image: ghcr.io/mealie-recipes/mealie@sha256:36c2…   # OCI image, pinned by digest (required; sidecars too)
 port: 9000                       # the web page; an app with only ports: has none (see "Ports on the box")
 health: /api/app/about           # or { path: /api/app/about, timeout: 120 }  (seconds; default 120)
+                                 # timeout is also the time a start may take, at every start (after an install, an
+                                 # update, a restart of the box), before YouEye restarts an app that does not answer:
+                                 # set it to what the app's slowest start needs
                                  # healthy = 2xx, 3xx, 401 or 403 (probes stay on the app): pick a route that needs
                                  # the app and its database, not one that only redirects to a login page
                                  # or { command: [curl, -fs, localhost:9000/health], timeout: 120 } (exit 0 is
@@ -319,8 +322,8 @@ installed app means removing and reinstalling it.
 **Shared folders** (`shared:` on main or on a sidecar) are the household's: one Incus volume per group
 (`ye-shared-<group>`), made empty by the first app that names the group (on that app's storage location) and mounted
 by every container that names it, at its own path; main and a sidecar on the same group share that one volume (a
-Kavita-shaped app: a web server as main, the reader in a sidecar). No app's removal deletes one; Settings → Apps →
-Shared folders deletes one nothing uses ([market.md](market.md#shared-folders)). The app's page in Settings → Apps
+Kavita-shaped app: a web server as main, the reader in a sidecar). No app's removal deletes one; Settings → Drive
+deletes one nothing uses ([market.md](market.md#shared-folders)). The app's page in Settings → Apps
 lists the shared folders it uses.
 
 An **update may add a shared folder** (YouEye 0.9.0+): a group the container did not mount, on main or a sidecar.
@@ -830,8 +833,10 @@ again after it. A person who skips adds it later there or in Keys and access.
 and access, or added for a connection, each of that person's active connections to the app whose file sends their key
 (`${peer.api_key}`, as above) or that waited for it runs its file again in the background, one after the other, as Try
 again does: the consumer still holds the old key, which "Make a new one" or Remove took out of the app. Without a key
-any more the run says so and asks for one. When a person's removal is final, their connections that carried their key
-run again the same way and say that someone else's key is needed (or to connect them again).
+any more the run says so and asks for one. A connection with a stopped app is only marked (`deferWhileStopped`): its
+file runs once when that app starts, with the key as it is then, and no app is held busy meanwhile. When a person's
+removal is final, their connections that carried their key run again the same way and say that someone else's key is
+needed (or to connect them again).
 
 **Switching the provider** ("Use …", `POST /api/bridges/switch`): the new connection gets the old one's person (or the
 switching person's, when it had none). When its file needs that person's key for the new provider and has none, the
@@ -1134,6 +1139,19 @@ the type or a boolean (`${open.readonly}`). `json-text` sends JSON strings by de
 send objects. Each of up to four `save` entries names a top-level field with the new text or data URL.
 Drive ignores saves for a read-only file. The optional `saved` reply acknowledges a write and an optional
 `close` match returns to Drive.
+
+An editor that hands its file over a while after a change can say so with two more matches, from YouEye 0.13.0
+(`requires: { youeye: ">=0.13.0" }`):
+
+```yaml
+        changed: {event: dirty}   # it has changes it has not handed over yet
+        clean: {event: pristine}  # it has none any more (undone, or saved elsewhere)
+```
+
+After `changed` Drive counts the file as not saved until the next `save` is written or `clean` comes. When the
+person goes back it waits up to 10 seconds for that `save`, writes it and closes; without one it asks whether to
+leave. So hand over the file within 10 seconds of `changed`. Closing the tab asks too. Drive ignores both for a
+read-only file. An editor that saves on every change, like the example above, needs neither.
 
 ## Connections by type, links and pages
 
@@ -1825,6 +1843,17 @@ jobs:
   code and the last 50 lines of output.
 - **A failure** (a non-zero exit, or the timeout) fails the install, which is rolled back, or rolls the update back:
   its restore point undoes what the job wrote.
+- **Saying why.** A job's output is not shown, as it may hold anything. A job that fails can give the reason itself, on
+  a line of its own in its output or error output:
+
+  ```sh
+  echo "youeye-message: The address of the photo library does not answer"
+  ```
+
+  The install and the update then say "The job page failed: The address of the photo library does not answer". The last
+  such line counts, at most 200 characters of it, as plain text; a line that holds one of the secrets the job was given
+  is dropped. Write a whole sentence in English for the person who installs the app. Without a line the message is
+  "The job page failed". An older YouEye ignores the line, and no `requires:` is needed for it.
 - A job is not a container of the app: backups, the dashboard and the health checks never see it, and an update may
   add or drop one. A job left over from a Control Panel restart is deleted, never started. Its image stays on the box
   while the app is installed, so the next update does not download it again.

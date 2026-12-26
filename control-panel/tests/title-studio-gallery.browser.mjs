@@ -60,7 +60,7 @@ async function withStudio(run) {
   }
 }
 
-test("on a tablet: clicking away closes the gallery, one press on Next below it reaches the icon, whose top bar title fits", { skip, timeout: 60000 }, () =>
+test("on a tablet: clicking away closes the gallery, one press on Next below it reaches the icon", { skip, timeout: 60000 }, () =>
   withStudio(async (browser, origin) => {
       // A tablet: the gallery opens as a panel in the page, under the rows, above Next.
       const page = await browser.newPage({ viewport: { width: 820, height: 1180 } });
@@ -87,44 +87,34 @@ test("on a tablet: clicking away closes the gallery, one press on Next below it 
       await page.mouse.down();
       await page.waitForTimeout(150);
       await page.mouse.up();
-      await page.getByRole("heading", { name: "Now give it an icon." }).waitFor({ timeout: 5000 });
-      // "At its real size": the title next to the icon in a top bar fits its place in the bar.
-      const fit = await page.evaluate(() => {
-        const slot = document.querySelector(".i-topbar-title").getBoundingClientRect();
-        const art = document.querySelector(".i-topbar-title svg").getBoundingClientRect();
-        return { slot: slot.height, art: art.height, top: art.top - slot.top };
-      });
-      assert.ok(fit.art <= fit.slot + 0.5 && fit.top >= -0.5, `the top bar's title fits its place (${JSON.stringify(fit)})`);
+      const heading = page.getByRole("heading", { name: "Pick an icon for Treehouse" });
+      await heading.waitFor({ timeout: 5000 });
+      assert.ok(await heading.evaluate((el) => el === document.activeElement), "the new step's heading has the focus");
       assert.deepEqual(errors, []);
   }));
 
 test("on a phone the preview and Next stay on the screen while the page scrolls", { skip, timeout: 60000 }, () =>
   withStudio(async (browser, origin) => {
-    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const page = await browser.newPage({ viewport: { width: 390, height: 500 }, isMobile: true, hasTouch: true });
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(origin);
-    await page.getByRole("button", { name: /^Next: your icon/ }).click();
-    await page.getByRole("heading", { name: "Now give it an icon." }).waitFor();
-    // Scrolled to the end, the preview is held at the top.
-    const room = await page.evaluate(() => document.documentElement.scrollHeight - innerHeight);
-    assert.ok(room > 200, `the icon step is taller than the phone's screen (${room} px to scroll)`);
-    await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
-    await page.waitForTimeout(300);
-    const preview = await page.evaluate(() => document.querySelector(".t-screen").getBoundingClientRect().top);
-    assert.ok(Math.abs(preview - 8) <= 1, `the preview is held at the top (top ${preview})`);
-    // On a short screen (a phone on its side, or with its keyboard up) Next is held at the bottom.
-    await page.setViewportSize({ width: 390, height: 500 });
-    await page.evaluate(() => scrollTo(0, 0));
-    await page.waitForTimeout(300);
+    await page.getByRole("heading", { name: "Make a name for yourself." }).waitFor();
+    // A short screen: a phone on its side, or with its keyboard up. Next is held at the bottom.
     const where = await page.evaluate(() => ({
       next: document.querySelector(".t-actions").getBoundingClientRect().bottom,
       end: document.querySelector(".w-builder").getBoundingClientRect().bottom,
       screen: innerHeight,
       sideways: document.documentElement.scrollWidth - innerWidth,
     }));
-    assert.ok(where.end > where.screen + 40, `the studio goes on below the short screen (${where.end})`);
+    assert.ok(where.end > where.screen + 100, `the studio goes on below the short screen (${where.end})`);
     assert.ok(Math.abs(where.next - where.screen) <= 1, `Next is held at the bottom (bottom ${where.next} of ${where.screen})`);
     assert.ok(where.sideways <= 0, `nothing sticks out sideways (${where.sideways} px)`);
+    // Scrolled past it, the preview is held at the top.
+    await page.setViewportSize({ width: 390, height: 400 });
+    await page.evaluate(() => scrollTo(0, document.querySelector(".t-screen").getBoundingClientRect().top + 60));
+    await page.waitForTimeout(300);
+    const preview = await page.evaluate(() => document.querySelector(".t-screen").getBoundingClientRect().top);
+    assert.ok(Math.abs(preview - 8) <= 1, `the preview is held at the top (top ${preview})`);
     assert.deepEqual(errors, []);
   }));

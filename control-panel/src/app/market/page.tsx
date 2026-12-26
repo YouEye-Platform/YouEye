@@ -172,13 +172,13 @@ export default function MarketPage() {
     .map((id) => ({ id, apps: unique.filter((app) => (app.category || 'other') === id).sort(byPopularity) }))
     .filter((shelf) => shelf.apps.length > 0);
   const card = (app: MarketApp, size?: 'large') => (
-    <AppCard key={`${app.id}-${app.sourceId ?? ''}`} app={app} installed={isInstalled(app)} tile={categories.tile(app.category)} size={size} />
+    <AppCard key={`${app.id}-${app.sourceId ?? ''}`} app={app} installed={isInstalled(app)} size={size} />
   );
   const rowApp = (app: MarketApp) => (
-    <RowApp key={`${app.id}-${app.sourceId ?? ''}`} app={app} status={statuses[app.id]} tile={categories.tile(app.category)} />
+    <RowApp key={`${app.id}-${app.sourceId ?? ''}`} app={app} status={statuses[app.id]} />
   );
   const trendCard = (app: MarketApp) => (
-    <TrendingCard key={`${app.id}-${app.sourceId ?? ''}`} app={app} status={statuses[app.id]} tile={categories.tile(app.category)} />
+    <TrendingCard key={`${app.id}-${app.sourceId ?? ''}`} app={app} status={statuses[app.id]} />
   );
   const seeAll = (id: string) => { setCategory(id); window.scrollTo({ top: 0 }); };
   // A category: its trending apps as big cards, then the rest of its apps as icons.
@@ -294,8 +294,8 @@ export default function MarketPage() {
                   const busy = installingBundle === b.id;
                   return (
                     <li key={b.id} className="settings-item">
-                      <span className="flex shrink-0 -space-x-2" aria-hidden>
-                        {b.memberApps.map((app) => <span key={app.id} className="rounded-[10px] ring-2 ring-card"><MarketIcon app={app} size={40} tile={categories.tile(app.category)} /></span>)}
+                      <span className="flex shrink-0 gap-1" aria-hidden>
+                        {b.memberApps.map((app) => <MarketIcon key={app.id} app={app} size={32} />)}
                       </span>
                       <span className="settings-item-text">
                         <span className="settings-item-label">{b.name}</span>

@@ -69,9 +69,8 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 	if err = p.verifyContainerIdentities(ctx, record.Inventory, false); err != nil {
 		return err
 	}
-	_, digest, err := p.installedOwners()
-	if err != nil || digest != record.Inventory.AppInventorySHA256 {
-		return fmt.Errorf("app ownership changed during native health preparation")
+	if err = p.verifyAppInventory(record.Inventory, "app ownership changed during native health preparation"); err != nil {
+		return err
 	}
 	if err = p.requireProviderSettled(ctx); err != nil {
 		return err
@@ -116,12 +115,12 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 			if actual.Status != "Running" {
 				return fmt.Errorf("core services must recover before platform health")
 			}
-			if c.Name != "youeye-postgres" && (actual.Config["user.youeye.core-request"] != j.RequestID || actual.Config["boot.autostart"] != "false") {
+			if c.Name != "youeye-postgres" && !coreWriterHeld(j, c, actual.Config) {
 				return fmt.Errorf("core service power ownership changed before health")
 			}
 			continue
 		}
-		if actual.Config["user.youeye.core-request"] != j.RequestID || actual.Config["boot.autostart"] != "false" {
+		if !coreWriterHeld(j, c, actual.Config) {
 			return fmt.Errorf("original platform power hold changed")
 		}
 		if !c.Running {
@@ -178,7 +177,7 @@ func (p NativeCoreCheckpoint) PrepareHealth(ctx context.Context, request string,
 				return err
 			}
 		}
-		if actual.Status != "Running" || actual.Config["user.youeye.core-request"] != j.RequestID || actual.Config["boot.autostart"] != "false" {
+		if actual.Status != "Running" || !coreWriterHeld(j, c, actual.Config) {
 			return fmt.Errorf("platform start remains uncertain; native replay refused")
 		}
 		if (*starts)[index].State == "requested" {

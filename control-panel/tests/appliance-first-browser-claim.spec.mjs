@@ -60,6 +60,14 @@ test('claim and resume are local, origin-bound, CSRF protected, and rate limited
   assert.match(mode, /port === '3000'\) return false/);
 });
 
+test('an account that was made without its answer reaching the page is signed in to on the next try', () => {
+  const client = read('src/components/auth/appliance-claim.tsx');
+  assert.match(client, /if \(!answer\) \{[\s\S]*askBox\('\/api\/appliance\/claim'\)[\s\S]*if \(now\) setState\(now\);[\s\S]*return;\n    \}/);
+  // The answer's body has the same limit: headers alone are no answer.
+  assert.match(client, /60_000\)\.then\(async \(response\) => \(\{ response, body: await response\.json\(\) \}\)\)\.catch\(\(\) => null\)/);
+  assert.match(client, /action: state\.claimed \? 'resume' : 'claim'/);
+});
+
 test('setup session is scoped and setup mutations use a durable single-writer lease', () => {
   const session = read('src/lib/auth/session.ts');
   const middleware = read('src/proxy.ts');
@@ -125,8 +133,9 @@ test('managed onboarding uses automatic readiness and retains protected backup r
 
   assert.match(setup, /SetupReadiness/);
   assert.doesNotMatch(setup, /SetupApplianceUpdate/);
-  // After readiness: new or restore, unless a restart interrupted provisioning.
-  assert.match(setup, /handleReady = useCallback\(\(\) => goToStep\(resumeProvisioning\.current \? 4 : -1\)/);
+  // After readiness: new or restore, unless a restart interrupted provisioning or this server has a name already.
+  assert.match(setup, /const handleReady = useCallback\(\(\) => \{[\s\S]{0,160}goToStep\(resumeProvisioning\.current \? 4 : resumeStep\.current\);/);
+  assert.match(setup, /resumeStep = useRef<-1 \| 0 \| 1>\(-1\)/);
   assert.match(setup, /SetupRestore/);
   // Setup never selects or stages a host System; that source is host-owned.
   assert.equal(existsSync(join(root, 'src/components/setup/SetupApplianceUpdate.tsx')), false);
@@ -146,7 +155,8 @@ test('first-user onboarding is Control Panel-native and has no avatar iframe', (
   assert.match(page, /OnboardingClient/);
   assert.match(client, /ProfileIconPicker/);
   assert.match(client, /\/api\/ui-settings\/onboarding\/complete/);
-  assert.match(client, /\/api\/user\/avatar/);
+  assert.match(client, /usePictureChoice/);
+  assert.match(read('src/components/settings-shell/use-picture-choice.ts'), /fetch\("\/api\/user\/avatar"/);
   assert.doesNotMatch(client, /iframe|postMessage|embed\/avatar/);
   assert.equal(existsSync(join(root, 'src/app/embed/avatar/page.tsx')), false);
   assert.equal(existsSync(join(root, 'src/app/embed/avatar/client.tsx')), false);

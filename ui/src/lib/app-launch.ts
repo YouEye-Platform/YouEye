@@ -18,8 +18,10 @@ export const LAUNCH_KEY = "youeye:app-launch";
 export const RETURN_WITHIN_MS = 10 * 60 * 1000;
 /** Where apps grow from their icon: the phone's width. */
 const PHONE_QUERY = "(max-width: 640px)";
-/** The rounding of an icon (its share of the icon's size) at the start of the grow and the end of the shrink. */
-const ICON_ROUNDING = 0.23;
+/** The rounding of an icon's tile (its share of the icon's size) at the start of the grow and the end of the shrink. */
+const ICON_ROUNDING = 0.24;
+/** The background is solid from this far on; before, it fades, so no box stands behind an icon that has none. */
+const SOLID_FROM = 0.3;
 /** An open that never navigated (a blocked or failed open) takes its overlay away after this long. */
 const STUCK_MS = 6000;
 
@@ -104,6 +106,8 @@ function paint(layer: HTMLElement, mark: HTMLElement | null, iconBox: Box, progr
   // The corners stay round like the icon's as it grows, and square once it fills the screen.
   const radius = ICON_ROUNDING * Math.min(iconBox.width, iconBox.height) * Math.max(0, Math.min(1, 1 - progress));
   layer.style.borderRadius = `${radius / at.sx}px / ${radius / at.sy}px`;
+  const solid = Math.round(100 * Math.max(0, Math.min(1, progress / SOLID_FROM)));
+  layer.style.background = `color-mix(in srgb, var(--background, #fff) ${solid}%, transparent)`;
   // The icon keeps its size while the layer scales, and gives way to the screen near the end.
   if (mark) {
     mark.style.transform = `scale(${1 / at.sx}, ${1 / at.sy})`;

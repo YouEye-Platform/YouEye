@@ -190,12 +190,14 @@ test('the exec PATH is read once per instance for 60 s, and again after a rebuil
 
     const { rebuildContainer } = await import('../src/lib/incus/snapshot');
     await rebuildContainer('app-fixture', { fingerprint: 'f'.repeat(64), reference: 'docker.io/library/example:2' });
+    // The rebuild itself reads the instance (where its root is); what counts is that the next exec reads it again.
+    const rebuilt = reads.length;
     await execShell('app-fixture', 'true');
-    assert.equal(reads.length, 2, 'the rebuild drops it');
+    assert.equal(reads.length, rebuilt + 1, 'the rebuild drops it');
 
     const later = Date.now() + EXEC_PATH_TTL_MS;
     assert.equal(await imageExecPath('app-fixture', () => later), `/opt/app/bin:${STANDARD}`);
-    assert.equal(reads.length, 3, 'read again after 60 s');
+    assert.equal(reads.length, rebuilt + 2, 'read again after 60 s');
   });
 });
 

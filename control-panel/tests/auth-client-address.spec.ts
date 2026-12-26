@@ -317,6 +317,76 @@ test('roles older than 5 minutes (a quiet box) are read again before they are us
   assert.equal(loads, 3);
 });
 
+/** `run` as YouEye ID's own process, which hears of no change. */
+async function asYouEyeId(run: () => Promise<void>): Promise<void> {
+  const saved = { service: process.env.IDENTITY_SERVICE, standalone: process.env.IDENTITY_STANDALONE };
+  process.env.IDENTITY_SERVICE = 'true';
+  process.env.IDENTITY_STANDALONE = 'true';
+  try { await run(); } finally {
+    for (const [name, value] of [['IDENTITY_SERVICE', saved.service], ['IDENTITY_STANDALONE', saved.standalone]] as const) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+}
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+/** What `answer` gives without anything else happening, or 'waited'. */
+const atOnce = <T>(answer: Promise<T>) => Promise.race([answer, settled().then(() => 'waited' as const)]);
+
+test("YouEye ID: past a minute, a peer kept as Caddy waits for the refresh, and an app at Caddy's old address is an app", async () => {
+  await asYouEyeId(async () => {
+    // Caddy moved to another address and a new app got its old one; nothing tells YouEye ID.
+    const moved: PeerRoles = { caddy: new Set(['10.80.3.9']), shared: ROLES.shared };
+    await peerRoles(CADDY, async () => ROLES, Date.now());
+    mock.timers.tick(30_000);
+    assert.equal(await atOnce(peerRoles(CADDY, async () => { throw new Error('not asked'); }, Date.now())), ROLES, 'younger than a minute: at once');
+
+    mock.timers.tick(60_000);
+    const loader = slowLoader(moved);
+    const ten = Array.from({ length: 10 }, () => peerRoles(CADDY, loader.load, Date.now()));
+    assert.equal(await atOnce(ten[0]), 'waited');
+    assert.equal(loader.loads, 1, 'ten requests, one load');
+    // Another peer keeps its answer at once.
+    assert.equal(await atOnce(peerRoles(HOST, loader.load, Date.now())), ROLES);
+    assert.equal(loader.loads, 1);
+    await loader.release();
+    for (const roles of await Promise.all(ten)) {
+      assert.equal(roles, moved);
+      assert.equal(clientAddressFrom(request(CADDY, { 'x-forwarded-for': '203.0.113.9' }), roles), CADDY, "the app's own address, not the header it wrote");
+    }
+  });
+});
+
+test('YouEye ID: Spine silent holds a sign-in 3 s at most, once, and the kept roles answer', async () => {
+  mock.timers.reset();
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-11-23T12:00:00Z') });
+  await asYouEyeId(async () => {
+    await peerRoles(CADDY, async () => ROLES, Date.now());
+    mock.timers.tick(90_000);
+    const silent = slowLoader(null);
+    const first = peerRoles(CADDY, silent.load, Date.now());
+    mock.timers.tick(2_900);
+    assert.equal(await atOnce(first), 'waited');
+    const second = peerRoles(CADDY, silent.load, Date.now());
+    mock.timers.tick(100);
+    assert.equal(await atOnce(first), ROLES, 'the kept roles after 3 s');
+    assert.equal(await atOnce(second), ROLES, 'a later request shares that wait');
+    assert.equal(await atOnce(peerRoles(CADDY, silent.load, Date.now())), ROLES, 'and one after it does not wait again');
+    assert.equal(silent.loads, 1);
+    // Spine refuses at last: still the kept roles, and the next request asks again.
+    await silent.release();
+    assert.equal(await peerRoles(CADDY, async () => null, Date.now()), ROLES);
+  });
+});
+
+test("the Control Panel's own process, which hears of changes, still answers a stale Caddy peer at once", async () => {
+  await peerRoles(CADDY, async () => ROLES, Date.now());
+  mock.timers.tick(90_000);
+  const loader = slowLoader();
+  assert.equal(await atOnce(peerRoles(CADDY, loader.load, Date.now())), ROLES);
+  assert.equal(loader.loads, 1, 'refreshed behind the answer');
+  await loader.release();
+});
+
 test('a change during a refresh: the request waits for the refresh that follows it, one load at a time', async () => {
   const loader = slowLoader();
   const first = peerRoles(CADDY, loader.load, Date.now());

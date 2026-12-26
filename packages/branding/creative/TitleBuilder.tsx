@@ -140,6 +140,7 @@ export function useTitleRows(
 export default function TitleBuilder(props: CreativeProps & { onNameTyped?: () => void }) {
   const t = useBrandingTranslations();
   const { d, theme, onChange, onTheme, onNext, subject = "setup" } = props;
+  const own = subject === "setup" || subject === "greeting" ? null : subject;
   const [localLocks, setLocalLocks] = useState<Locks>({
     identity: false,
     colour: false,
@@ -159,7 +160,7 @@ export default function TitleBuilder(props: CreativeProps & { onNameTyped?: () =
   return (
     <div className="t-builder w-builder" data-builder="title-remix">
       <header className="t-heading">
-        <h2>{subject === "setup" ? t("title.heading") : t(`title.${subject}.heading`)}</h2>
+        <h2>{own ? t(`title.${own}.heading`) : t("title.heading")}</h2>
       </header>
       <div className="t-name-row">
         <NameField
@@ -168,7 +169,7 @@ export default function TitleBuilder(props: CreativeProps & { onNameTyped?: () =
             props.onNameTyped?.();
             onChange(next);
           }}
-          label={subject === "setup" ? t("title.nameLabel") : t(`title.${subject}.nameLabel`)}
+          label={own ? t(`title.${own}.nameLabel`) : t("title.nameLabel")}
         />
         <button
           type="button"
@@ -180,7 +181,7 @@ export default function TitleBuilder(props: CreativeProps & { onNameTyped?: () =
           <Shuffle size={19} />
         </button>
       </div>
-      {subject === "setup" && <p className="t-reassurance">{t("title.reassurance")}</p>}
+      {!own && <p className="t-reassurance">{t("title.reassurance")}</p>}
       <div className="t-screen" ref={screen} data-gallery-safe="" style={{ background: shown[theme].surface }}>
         <button
           type="button"

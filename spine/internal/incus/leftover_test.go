@@ -14,6 +14,7 @@ import (
 type fakeLeftover struct {
 	pool       string
 	instances  []string
+	instance   string   // what Incus answers for app-memos
 	mounts     []string // mountinfo lines, in mount order
 	exists     bool
 	isDir      bool
@@ -53,6 +54,8 @@ func (f *fakeLeftover) host() LeftoverHost {
 				return []byte(f.pool), nil
 			case "/1.0/instances?project=default":
 				return []byte(`["` + strings.Join(f.instances, `","`) + `"]`), nil
+			case "/1.0/instances/app-memos?project=default":
+				return []byte(f.instance), nil
 			}
 			return nil, errors.New("not found")
 		},
@@ -242,5 +245,82 @@ func TestDefaultLeftoverHostIsPlain(t *testing.T) {
 	file.Close()
 	if host.Remove(file.Name()) == nil {
 		t.Fatal("removed a file")
+	}
+}
+
+func stoppedRoot(status string, mounts ...string) *fakeLeftover {
+	return &fakeLeftover{pool: zfsPool, exists: true, isDir: true, mounts: mounts,
+		instance: `{"name":"app-memos","type":"container","status":"` + status + `"}`}
+}
+
+func TestStoppedInstanceRootReleased(t *testing.T) {
+	// What a box shows once the container's monitor process died: stopped, and its own dataset still mounted.
+	f := stoppedRoot("Stopped", mountLine(20, "/", "ext4", "/dev/sda2"),
+		mountLine(31, leftoverPath, "zfs", "default/incus/containers/app-memos"),
+		mountLine(32, leftoverPath+"-copy", "zfs", "default/incus/containers/app-memos-copy"))
+	got, err := ReleaseStoppedInstanceRoot(context.Background(), f.host(), "default", "app-memos")
+	if err != nil || got.State != "released" || got.Unmounted != 1 || len(f.unmounts) != 1 || f.unmounts[0] != leftoverPath {
+		t.Fatalf("got %+v %v unmounts=%v", got, err, f.unmounts)
+	}
+	// The directory is the instance's: it stays. Asked again, there is nothing to do.
+	if len(f.removed) != 0 || len(f.mounts) != 2 {
+		t.Fatalf("removed=%v mounts=%v", f.removed, f.mounts)
+	}
+	if got, err = ReleaseStoppedInstanceRoot(context.Background(), f.host(), "default", "app-memos"); err != nil || got.State != "clean" || len(f.unmounts) != 1 {
+		t.Fatalf("again: %+v %v", got, err)
+	}
+}
+
+func TestStoppedInstanceRootOnlyWhenIncusSaysStopped(t *testing.T) {
+	own := mountLine(31, leftoverPath, "zfs", "default/incus/containers/app-memos")
+	for _, instance := range []string{
+		`{"name":"app-memos","type":"container","status":"Running"}`,
+		`{"name":"app-memos","type":"container","status":"Frozen"}`,
+		`{"name":"app-memos","type":"container","status":"Error"}`,
+		`{"name":"app-memos","type":"container"}`,
+		`{"name":"app-other","type":"container","status":"Stopped"}`,
+		`{"name":"app-memos","type":"virtual-machine","status":"Stopped"}`,
+		`not json`, "",
+	} {
+		f := stoppedRoot("Stopped", own)
+		f.instance = instance
+		_, err := ReleaseStoppedInstanceRoot(context.Background(), f.host(), "default", "app-memos")
+		if refusalStatus(t, err) != http.StatusConflict || len(f.unmounts)+len(f.removed) != 0 {
+			t.Fatalf("%s: err=%v unmounts=%v", instance, err, f.unmounts)
+		}
+	}
+}
+
+func TestStoppedInstanceRootForeignMountUntouched(t *testing.T) {
+	own := mountLine(32, leftoverPath, "zfs", "default/incus/containers/app-memos")
+	for _, mounts := range [][]string{
+		{mountLine(31, leftoverPath, "ext4", "/dev/sdb1")},
+		{mountLine(31, leftoverPath, "zfs", "tank/other")},
+		{mountLine(31, leftoverPath, "ext4", "/dev/sdb1"), own},
+		{own, mountLine(33, leftoverPath+"/rootfs/media", "ext4", "/dev/sdc1")},
+	} {
+		f := stoppedRoot("Stopped", mounts...)
+		_, err := ReleaseStoppedInstanceRoot(context.Background(), f.host(), "default", "app-memos")
+		if refusalStatus(t, err) != http.StatusConflict || len(f.unmounts) != 0 {
+			t.Fatalf("mounts %v: err=%v unmounts=%v", mounts, err, f.unmounts)
+		}
+	}
+}
+
+func TestStoppedInstanceRootStillReadStays(t *testing.T) {
+	f := stoppedRoot("Stopped", mountLine(31, leftoverPath, "zfs", "default/incus/containers/app-memos"))
+	f.unmountErr = errors.New("device or resource busy")
+	_, err := ReleaseStoppedInstanceRoot(context.Background(), f.host(), "default", "app-memos")
+	if refusalStatus(t, err) != http.StatusConflict || !strings.Contains(err.Error(), "busy") || len(f.mounts) != 1 {
+		t.Fatalf("err=%v mounts=%v", err, f.mounts)
+	}
+}
+
+func TestStoppedInstanceRootBadNames(t *testing.T) {
+	f := stoppedRoot("Stopped")
+	for _, c := range []struct{ pool, name string }{{"default", "../app-memos"}, {"default", "a?project=x"}, {"../etc", "app-memos"}, {"", "app-memos"}} {
+		if _, err := ReleaseStoppedInstanceRoot(context.Background(), f.host(), c.pool, c.name); refusalStatus(t, err) != http.StatusBadRequest {
+			t.Fatalf("%q/%q: %v", c.pool, c.name, err)
+		}
 	}
 }

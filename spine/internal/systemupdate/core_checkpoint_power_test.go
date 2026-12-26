@@ -10,6 +10,17 @@ import (
 	"testing"
 )
 
+// unfinishedAppStarts writes the install records of apps whose last start ended with an error.
+func unfinishedAppStarts(t *testing.T, data string, apps ...string) {
+	t.Helper()
+	for _, app := range apps {
+		body := `{"appId":"` + app + `","containers":[{"containerName":"app-` + app + `"}],"lifecycleOperation":{"state":"partial"}}`
+		if err := atomicWrite(filepath.Join(data, "app-"+app, "install.json"), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestCoreHealthPowerPreservesStoppedGuestsAndNeverRepeatsUncertainStarts(t *testing.T) {
 	for _, recovery := range []bool{false, true} {
 		for _, mode := range []string{"normal", "lost-after", "lost-before", "lost-between"} {
@@ -56,9 +67,13 @@ func TestCoreHealthPowerPreservesStoppedGuestsAndNeverRepeatsUncertainStarts(t *
 				starts := map[string]int{}
 				interrupted := false
 				inventory := CoreCheckpointInventory{RequestID: j.RequestID, ManifestSHA256: j.ManifestSHA256, Machine: j.Previous.Machine, Bridge: "incusbr0", IngressPorts: []uint16{80, 443}}
-				_, inventory.AppInventorySHA256, _ = p.installedOwners()
-				for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole", "youeye-pointer"} {
-					c := CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: name != "youeye-pointer"}
+				unfinishedAppStarts(t, data, "memos", "notes")
+				var err error
+				if _, inventory.AppInventorySHA256, err = p.installedOwners(); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"youeye-control", "youeye-id", "youeye-ui", "youeye-postgres", "youeye-caddy", "youeye-pihole", "youeye-pointer", "app-memos", "app-notes"} {
+					c := CoreCheckpointContainer{Name: name, UUID: "fixture-" + name, Running: name != "youeye-pointer" && name != "app-memos"}
 					inventory.Containers = append(inventory.Containers, c)
 					status := "Stopped"
 					if name == "youeye-control" || name == "youeye-id" || name == "youeye-ui" || name == "youeye-postgres" {
@@ -97,7 +112,7 @@ func TestCoreHealthPowerPreservesStoppedGuestsAndNeverRepeatsUncertainStarts(t *
 					case "start":
 						name := args[1]
 						starts[name]++
-						if name == "youeye-pointer" {
+						if name == "youeye-pointer" || name == "app-memos" {
 							t.Fatal("originally stopped guest booted")
 						}
 						if mode != "lost-before" {
@@ -111,7 +126,7 @@ func TestCoreHealthPowerPreservesStoppedGuestsAndNeverRepeatsUncertainStarts(t *
 					t.Fatal("unexpected native power action", args)
 					return nil, nil
 				}
-				err := p.PrepareHealth(ctx, j.RequestID, recovery, false)
+				err = p.PrepareHealth(ctx, j.RequestID, recovery, false)
 				if (err != nil) != (mode == "lost-before" || mode == "lost-between") {
 					t.Fatal(mode, err)
 				}
@@ -124,8 +139,13 @@ func TestCoreHealthPowerPreservesStoppedGuestsAndNeverRepeatsUncertainStarts(t *
 					}
 				}
 				err = p.PrepareHealth(ctx, j.RequestID, recovery, true)
-				if (err != nil) != (mode == "lost-before") || starts["youeye-caddy"] != 1 || starts["youeye-pointer"] != 0 {
+				if (err != nil) != (mode == "lost-before") || starts["youeye-pointer"] != 0 ||
+					(mode != "lost-before" && starts["youeye-caddy"] != 1) || (mode == "lost-before" && len(starts) != 1) {
 					t.Fatal("power effect replayed or uncertainty accepted", err, starts)
+				}
+				// Two apps whose last start ended with an error: the one that ran runs again, the other stays off.
+				if mode != "lost-before" && (starts["app-notes"] != 1 || rows["app-notes"].Status != "Running" || rows["app-memos"].Status != "Stopped") {
+					t.Fatal("an app with an unfinished start is not as it was before the update", starts)
 				}
 				if rows["youeye-caddy"].Config["user.youeye.core-request"] != j.RequestID || rows["youeye-caddy"].Config["boot.autostart"] != "false" {
 					t.Fatal("health startup released maintenance")

@@ -41,6 +41,88 @@ const shared = globalThis as typeof globalThis & { [loginKey]?: Login };
 const login: Login = shared[loginKey] ??= { users: 0 };
 
 /**
+ * How long a question to Pi-hole whose connection was lost is asked again. Its web restarts a moment after some
+ * changes of its DNS settings (and with its container) and closes the connections `fetch` keeps, so for a few
+ * seconds a question can be cut off or refused though nothing is wrong.
+ */
+export const PIHOLE_ASK_AGAIN_MS = 15_000;
+const STATS_ASK_AGAIN_MS = 4_000;
+/** How long a DNS step that must finish (`waitForSeat`) waits while all of Pi-hole's sessions are taken. */
+export const PIHOLE_SEAT_WAIT_MS = 60_000;
+const SEAT_ASK_AGAIN_MS = 5_000;
+const NOT_CONNECTED = new Set(['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+const CUT_OFF = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET']);
+
+/**
+ * The sign-in a request needs first was cut off, refused or not answered: the request itself was not sent yet. Also a
+ * sign-out that was not answered.
+ */
+class PiholeSignInLostError extends Error {
+  constructor(readonly cause: unknown) {
+    super('Pi-hole did not answer the sign-in');
+    this.name = 'PiholeSignInLostError';
+  }
+}
+
+/**
+ * How a request's connection was lost before its answer: `not-connected` (it never reached Pi-hole) or `cut-off` (it
+ * may have). Null for everything else: an HTTP answer, a time limit, a Pi-hole that was already asked long enough.
+ */
+function connectionLost(error: unknown): 'not-connected' | 'cut-off' | null {
+  let current = error as { name?: string; code?: string; cause?: unknown } | undefined;
+  for (let depth = 0; current && depth < 6; depth++) {
+    if (current.name === 'PiholeNotAnsweringError') return null;
+    if (current.name === 'PiholeSignInLostError') return 'not-connected';
+    if (NOT_CONNECTED.has(current.code ?? '')) return 'not-connected';
+    if (CUT_OFF.has(current.code ?? '')) return 'cut-off';
+    current = current.cause as typeof current;
+  }
+  return null;
+}
+
+async function notAnswering(cause: unknown): Promise<Error> {
+  const { PiholeNotAnsweringError } = await import('@/lib/apps/pihole-ready');
+  return new PiholeNotAnsweringError(cause, 'The network shield (Pi-hole) does not answer. '
+    + 'Restart it in Settings → System → Services, then try again.');
+}
+
+/** A page fails at once when all of Pi-hole's sessions are taken; the DNS steps of a removal or a rollback wait. */
+export interface SeatOptions { waitForSeat?: boolean }
+
+/** How long a question is asked again: while its connection is lost, and (`seatUntil`) while no session is free. */
+interface Patience { until: number; seatUntil?: number }
+
+function patience({ waitForSeat }: SeatOptions = {}): Patience {
+  const now = Date.now();
+  return { until: now + PIHOLE_ASK_AGAIN_MS, ...(waitForSeat ? { seatUntil: now + PIHOLE_SEAT_WAIT_MS } : {}) };
+}
+
+/**
+ * `work`, done again while its connection is lost, until `limit.until`; then `PiholeNotAnsweringError`. A connection
+ * that was cut is never used again, so each try gets another one. `repeatCutOff` false: a request that may have
+ * arrived is not sent twice, its error goes to the caller. With `limit.seatUntil`, a Pi-hole whose sessions are all
+ * taken is asked again too (the request itself was not sent); the time for a lost connection starts over after it.
+ */
+async function askAgain<T>(work: () => Promise<T>, limit: Patience, repeatCutOff = true): Promise<T> {
+  for (let wait = 100; ;) {
+    try {
+      return await work();
+    } catch (error) {
+      if ((error as Error)?.name === 'PiholeBusyError' && Date.now() + SEAT_ASK_AGAIN_MS <= (limit.seatUntil ?? 0)) {
+        await new Promise((resolve) => setTimeout(resolve, SEAT_ASK_AGAIN_MS));
+        limit.until = Math.max(limit.until, Date.now() + PIHOLE_ASK_AGAIN_MS);
+        continue;
+      }
+      const lost = connectionLost(error);
+      if (!lost || (lost === 'cut-off' && !repeatCutOff)) throw error;
+      if (Date.now() + wait > limit.until) throw await notAnswering(error);
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      wait = Math.min(wait * 2, 1000);
+    }
+  }
+}
+
+/**
  * Get Pi-Hole container IP
  */
 async function getPiholeIP(): Promise<string> {
@@ -62,22 +144,27 @@ async function authenticate(retried = false): Promise<PiholeSession> {
   const ip = await getPiholeIP();
   const password = await getPiholePassword();
 
-  const response = await fetch(`http://${ip}:80/api/auth`, {
-    signal: AbortSignal.timeout(10_000),
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ password }),
-  });
-
   // Pi-Hole FTL v6 returns HTTP 401 on a wrong password.
   // Older v5 returned 200 with `session.valid:false`. Treat both as
   // "password rejected" and trigger the same recovery path so the
   // self-healing `pihole setpassword` resync works on FTL v6.
-  let data: { session?: { valid?: boolean; sid?: string; csrf?: string; validity?: number; message?: string } } = {};
-  if (response.ok) {
-    data = await response.json();
+  type SignIn = { session?: { valid?: boolean; sid?: string; csrf?: string; validity?: number; message?: string } };
+  let response: Response;
+  let data: SignIn = {};
+  try {
+    response = await fetch(`http://${ip}:80/api/auth`, {
+      signal: AbortSignal.timeout(10_000),
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ password }),
+    });
+    if (response.ok) data = await response.json();
+  } catch (error) {
+    // Asked again by each request that waits for it, within that request's own time (askAgain).
+    if (connectionLost(error) || (error as Error)?.name === 'TimeoutError') throw new PiholeSignInLostError(error);
+    throw error;
   }
   const passwordRejected =
     response.status === 401 || (response.ok && !data.session?.valid);
@@ -172,49 +259,82 @@ async function resyncPiholePassword(ip: string, password: string): Promise<void>
   console.log('[PiHole] Password re-synced via pihole setpassword');
 }
 
-function getSession(): Promise<PiholeSession> {
+/** The shared login. `signal` ends the caller's wait for a sign-in under way, not the sign-in itself. */
+function getSession(ip: string, signal?: AbortSignal | null): Promise<PiholeSession> {
   if (login.session) return Promise.resolve(login.session);
-  return login.pending ??= authenticate().then(session => login.session = session)
-    .finally(() => { login.pending = undefined; });
+  const pending = login.pending ??= authenticate().then(session => login.session = session)
+    .finally(() => { login.pending = undefined; releaseWhenIdle(ip); });
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    signal.addEventListener('abort', abort, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }
 
+/**
+ * Pi-hole restarts its web about a second after a DNS change, just when the login is let go, and keeps its sessions
+ * through the restart: a sign-out that was lost is asked again, else its seat stays taken for half an hour. Signing
+ * out twice is harmless (401: the session is gone).
+ */
 async function signOut(ip: string, session: PiholeSession) {
   try {
-    const response = await fetch(`http://${ip}:80/api/auth`, {
-      method: 'DELETE', signal: AbortSignal.timeout(3000), redirect: 'error',
-      headers: { 'X-FTL-SID': session.sid, 'X-FTL-CSRF': session.csrf },
-    });
-    await response.body?.cancel();
-    if (!response.ok && response.status !== 401) console.warn('[PiHole] Could not release the API session');
+    await askAgain(async () => {
+      const response = await fetch(`http://${ip}:80/api/auth`, {
+        method: 'DELETE', signal: AbortSignal.timeout(3000), redirect: 'error',
+        headers: { 'X-FTL-SID': session.sid, 'X-FTL-CSRF': session.csrf },
+      }).catch((error) => {
+        // No answer in time is a lost connection here.
+        throw (error as Error)?.name === 'TimeoutError' ? new PiholeSignInLostError(error) : error;
+      });
+      await response.body?.cancel();
+      if (!response.ok && response.status !== 401) throw new Error(`HTTP ${response.status}`);
+    }, patience());
   } catch {
-    // The server may be restarting. Its session will expire on its own.
+    // Its session will expire on its own.
     console.warn('[PiHole] Could not release the API session');
   }
 }
 
-export async function piholeRequest<T = unknown>(endpoint: string, options: RequestInit = {}): Promise<T> {
+/** Sign out once nobody has used the login for a second: a burst of reads and writes shares it. */
+function releaseWhenIdle(ip: string): void {
+  if (login.users || !login.session) return;
+  if (login.idle) clearTimeout(login.idle);
+  const session = login.session;
+  // Detach before sending DELETE so a concurrent caller never gets a closing session.
+  login.idle = setTimeout(() => {
+    if (login.users || login.session !== session) return;
+    login.session = undefined;
+    void signOut(ip, session);
+  }, 1000);
+  login.idle?.unref();
+}
+
+/**
+ * One request to Pi-hole's API. A read whose connection was refused, reset or closed before its answer is asked again
+ * until `limit` (PIHOLE_ASK_AGAIN_MS from now); then `PiholeNotAnsweringError`. A write is sent again only when it
+ * never reached Pi-hole, or when it may safely arrive twice (`repeatable`: it sets a value whole, whatever was there).
+ * `once`: sent one time only, whatever becomes of it (its caller asks again). An HTTP error answer is never asked again.
+ */
+export async function piholeRequest<T = unknown>(endpoint: string, options: RequestInit = {},
+  { limit = patience(), repeatable = false, once = false }:
+  { limit?: Patience; repeatable?: boolean; once?: boolean } = {}): Promise<T> {
   const ip = await getPiholeIP();
   if (login.idle) clearTimeout(login.idle);
   login.users++;
+  const read = ['GET', 'HEAD'].includes((options.method ?? 'GET').toUpperCase());
   try {
-    return await sendRequest<T>(ip, endpoint, options, true);
+    const send = () => sendRequest<T>(ip, endpoint, options, true);
+    return once ? await send() : await askAgain(send, limit, read || repeatable);
   } finally {
-    if (--login.users === 0 && login.session) {
-      const session = login.session;
-      // Reuse the login across a burst of reads and writes. Detach before
-      // sending DELETE so a concurrent caller never gets a closing session.
-      login.idle = setTimeout(() => {
-        if (login.users || login.session !== session) return;
-        login.session = undefined;
-        void signOut(ip, session);
-      }, 1000);
-      login.idle?.unref();
-    }
+    login.users--;
+    releaseWhenIdle(ip);
   }
 }
 
 async function sendRequest<T>(ip: string, endpoint: string, options: RequestInit, retry: boolean): Promise<T> {
-  const session = await getSession();
+  const session = await getSession(ip, options.signal);
   const headers: Record<string, string> = {
     Accept: 'application/json',
     ...(options.headers as Record<string, string>),
@@ -270,7 +390,7 @@ export async function getPiholeVersion(timeoutMs = 5_000): Promise<string> {
  * Get Pi-Hole stats summary
  *
  * Pi-Hole FTL v6 serves blocking status at /api/dns/blocking (not in /api/stats/summary),
- * so we fetch both endpoints in parallel.
+ * so we fetch both endpoints in parallel. A page waits for them: a Pi-hole that is away is asked for a few seconds only.
  */
 export async function getStats(): Promise<{
   domainsBlocked: number;
@@ -279,14 +399,15 @@ export async function getStats(): Promise<{
   adsPercentage: number;
   status: string;
 }> {
+  const limit = { until: Date.now() + STATS_ASK_AGAIN_MS };
   const [summaryData, blockingData] = await Promise.all([
     piholeRequest<{
       queries: { total: number; blocked: number; percent_blocked: number };
       gravity: { domains_being_blocked: number };
-    }>('/api/stats/summary'),
+    }>('/api/stats/summary', {}, { limit }),
     piholeRequest<{
       blocking: string;
-    }>('/api/dns/blocking').catch(() => ({ blocking: 'unknown' })),
+    }>('/api/dns/blocking', {}, { limit }).catch(() => ({ blocking: 'unknown' })),
   ]);
 
   return {
@@ -340,7 +461,7 @@ export async function getQueryLog(
 /**
  * Get custom DNS records
  */
-export async function getDNSRecords(): Promise<
+export async function getDNSRecords(options: SeatOptions = {}): Promise<
   Array<{
     ip: string;
     domain: string;
@@ -352,7 +473,7 @@ export async function getDNSRecords(): Promise<
         hosts: string[];
       };
     };
-  }>('/api/config/dns');
+  }>('/api/config/dns', {}, { limit: patience(options) });
 
   // hosts format: "IP domain"
   return (data.config?.dns?.hosts || []).map((entry) => {
@@ -362,26 +483,54 @@ export async function getDNSRecords(): Promise<
 }
 
 /**
+ * One change at a time to what Pi-hole takes only as a whole list: two at once would drop one of them. One queue per
+ * process and `name`, on `globalThis`: Next.js loads this module more than once (instrumentation, where the health
+ * pass runs, and each route bundle, where a domain or address change runs), and two module-local queues would not
+ * wait for each other. A change that failed lets the next one go.
+ */
+function oneAtATime(name: string): <T>(work: () => Promise<T>) => Promise<T> {
+  const key = Symbol.for(name);
+  const queues = globalThis as typeof globalThis & { [key: symbol]: { tail: Promise<unknown> } | undefined };
+  const queue = queues[key] ??= { tail: Promise.resolve() };
+  return (work) => {
+    const run = queue.tail.then(work, work);
+    queue.tail = run.catch(() => undefined);
+    return run;
+  };
+}
+
+const withRecordLists = oneAtATime('youeye.pihole-record-lists');
+
+/**
+ * Read one of Pi-hole's lists of records, change it and write it back, one change at a time. The write is sent once: when
+ * its connection was lost, Pi-hole may have taken it or not, and somebody else (Pi-hole's own page) may have changed
+ * the list meanwhile, so the list is read again and changed from there. A record is never added twice, and nobody
+ * else's is dropped. A list that already is as wanted is not written.
+ */
+function changeRecords(list: 'hosts' | 'cnameRecords', change: (records: string[]) => string[], options?: SeatOptions): Promise<void> {
+  return withRecordLists(() => {
+    const limit = patience(options);
+    return askAgain(async () => {
+      const current = await piholeRequest<{ config: { dns: Record<typeof list, string[]> } }>('/api/config/dns', {}, { limit });
+      const records = current.config?.dns?.[list] || [];
+      const changed = change(records);
+      if (changed.length === records.length) return;
+      await piholeRequest('/api/config/dns', {
+        method: 'PATCH',
+        body: JSON.stringify({ config: { dns: { [list]: changed } } }),
+      }, { once: true });
+    }, limit);
+  });
+}
+
+const withRecord = (entry: string) => (records: string[]) => records.includes(entry) ? records : [...records, entry];
+const withoutRecord = (entry: string) => (records: string[]) => records.filter((record) => record !== entry);
+
+/**
  * Add custom DNS record
  */
 export async function addDNSRecord(ip: string, domain: string): Promise<void> {
-  // First get existing hosts
-  const current = await piholeRequest<{
-    config: { dns: { hosts: string[] } };
-  }>('/api/config/dns');
-
-  const hosts = [...(current.config?.dns?.hosts || []), `${ip} ${domain}`];
-
-  await piholeRequest('/api/config/dns', {
-    method: 'PATCH',
-    body: JSON.stringify({
-      config: {
-        dns: {
-          hosts,
-        },
-      },
-    }),
-  });
+  await changeRecords('hosts', withRecord(`${ip} ${domain}`));
 }
 
 /**
@@ -389,32 +538,16 @@ export async function addDNSRecord(ip: string, domain: string): Promise<void> {
  */
 export async function removeDNSRecord(
   ip: string,
-  domain: string
+  domain: string,
+  options: SeatOptions = {},
 ): Promise<void> {
-  const current = await piholeRequest<{
-    config: { dns: { hosts: string[] } };
-  }>('/api/config/dns');
-
-  const hosts = (current.config?.dns?.hosts || []).filter(
-    (entry) => entry !== `${ip} ${domain}`
-  );
-
-  await piholeRequest('/api/config/dns', {
-    method: 'PATCH',
-    body: JSON.stringify({
-      config: {
-        dns: {
-          hosts,
-        },
-      },
-    }),
-  });
+  await changeRecords('hosts', withoutRecord(`${ip} ${domain}`), options);
 }
 
 /**
  * Get CNAME records
  */
-export async function getCNAMERecords(): Promise<
+export async function getCNAMERecords(options: SeatOptions = {}): Promise<
   Array<{
     domain: string;
     target: string;
@@ -426,7 +559,7 @@ export async function getCNAMERecords(): Promise<
         cnameRecords: string[];
       };
     };
-  }>('/api/config/dns');
+  }>('/api/config/dns', {}, { limit: patience(options) });
 
   // cnameRecords format: "domain,target"
   return (data.config?.dns?.cnameRecords || []).map((entry) => {
@@ -442,25 +575,7 @@ export async function addCNAMERecord(
   domain: string,
   target: string
 ): Promise<void> {
-  const current = await piholeRequest<{
-    config: { dns: { cnameRecords: string[] } };
-  }>('/api/config/dns');
-
-  const cnameRecords = [
-    ...(current.config?.dns?.cnameRecords || []),
-    `${domain},${target}`,
-  ];
-
-  await piholeRequest('/api/config/dns', {
-    method: 'PATCH',
-    body: JSON.stringify({
-      config: {
-        dns: {
-          cnameRecords,
-        },
-      },
-    }),
-  });
+  await changeRecords('cnameRecords', withRecord(`${domain},${target}`));
 }
 
 /**
@@ -468,26 +583,10 @@ export async function addCNAMERecord(
  */
 export async function removeCNAMERecord(
   domain: string,
-  target: string
+  target: string,
+  options: SeatOptions = {},
 ): Promise<void> {
-  const current = await piholeRequest<{
-    config: { dns: { cnameRecords: string[] } };
-  }>('/api/config/dns');
-
-  const cnameRecords = (current.config?.dns?.cnameRecords || []).filter(
-    (entry) => entry !== `${domain},${target}`
-  );
-
-  await piholeRequest('/api/config/dns', {
-    method: 'PATCH',
-    body: JSON.stringify({
-      config: {
-        dns: {
-          cnameRecords,
-        },
-      },
-    }),
-  });
+  await changeRecords('cnameRecords', withoutRecord(`${domain},${target}`), options);
 }
 
 /**
@@ -504,7 +603,7 @@ export async function setBlocking(enabled: boolean, timer?: number): Promise<voi
   await piholeRequest('/api/dns/blocking', {
     method: 'POST',
     body: JSON.stringify(body),
-  });
+  }, { repeatable: true });
 }
 
 /**
@@ -534,10 +633,10 @@ export async function getDomainLists(): Promise<{
 /**
  * Get current custom dnsmasq lines from Pi-Hole config
  */
-async function getDnsmasqLines(): Promise<string[]> {
+async function getDnsmasqLines(until?: number): Promise<string[]> {
   const data = await piholeRequest<{
     config: { misc: { dnsmasq_lines: string[] } };
-  }>('/api/config/misc');
+  }>('/api/config/misc', {}, until === undefined ? {} : { limit: { until } });
   return data.config?.misc?.dnsmasq_lines || [];
 }
 
@@ -564,20 +663,9 @@ export async function getNameAddresses(names: readonly string[]): Promise<Array<
 
 /**
  * One read and write of the dnsmasq lines at a time: the Control Panel is their only writer, and two changes at once
- * (a domain change while the health pass writes the host records) would otherwise drop one of them. One queue per
- * process, on `globalThis`: Next.js loads this module more than once (instrumentation, where the health pass runs,
- * and each route bundle, where a domain or address change runs), and two module-local queues would not wait for
- * each other.
+ * (a domain change while the health pass writes the host records) would otherwise drop one of them.
  */
-const dnsmasqLinesKey = Symbol.for('youeye.pihole-dnsmasq-lines');
-const dnsmasqLinesGlobal = globalThis as typeof globalThis & { [dnsmasqLinesKey]?: { tail: Promise<unknown> } };
-const dnsmasqLinesQueue = dnsmasqLinesGlobal[dnsmasqLinesKey] ??= { tail: Promise.resolve() };
-
-function withDnsmasqLines<T>(work: () => Promise<T>): Promise<T> {
-  const run = dnsmasqLinesQueue.tail.then(work, work);
-  dnsmasqLinesQueue.tail = run.catch(() => undefined);
-  return run;
-}
+const withDnsmasqLines = oneAtATime('youeye.pihole-dnsmasq-lines');
 
 /** How long FTL may take to load a `pihole-FTL --config` change before the write counts as failed. */
 const DNSMASQ_LINES_APPLY_MS = 15_000;
@@ -600,7 +688,7 @@ async function setDnsmasqLines(lines: string[]): Promise<void> {
   const want = JSON.stringify(lines);
   const deadline = Date.now() + DNSMASQ_LINES_APPLY_MS;
   for (;;) {
-    const now = await getDnsmasqLines().catch(() => null);
+    const now = await getDnsmasqLines(deadline).catch(() => null);
     if (now && JSON.stringify(now) === want) return;
     if (Date.now() >= deadline) throw new Error('Pi-hole wrote the DNS lines but has not loaded them');
     await new Promise(resolve => setTimeout(resolve, 500));
@@ -763,6 +851,6 @@ export async function setUpstreamDNS(servers: string[]): Promise<string[]> {
         },
       },
     }),
-  });
+  }, { repeatable: true });
   return data.config?.dns?.upstreams || [];
 }

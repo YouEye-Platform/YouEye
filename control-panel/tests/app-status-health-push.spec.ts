@@ -121,6 +121,7 @@ test('a push gives up after a few seconds instead of waiting for a dashboard tha
 
 function loadHealthChecker(pushDelayMs: number) {
   const events: string[] = [];
+  const loops: Array<() => void> = [];
   const exports: Record<string, any> = {};
   const mocks: Record<string, unknown> = {
     './app-prober': {
@@ -131,7 +132,7 @@ function loadHealthChecker(pushDelayMs: number) {
       lastListedStart: (name: string) => (name === 'youeye-ui' ? '2026-12-18T04:00:00Z' : null),
     },
     './reconciler': { reconcileApps: async () => { events.push('reconcile'); } },
-    '@/lib/health/jittered-timer': { startJitteredLoop: () => () => {} },
+    '@/lib/health/jittered-timer': { startJitteredLoop: (run: () => void) => { loops.push(run); return () => {}; } },
     '@/lib/ui/app-status': {
       observeUIStart: (start: string | null) => { events.push(`ui start ${start}`); },
       pushProbeStatusToUI: async (appId: string) => {
@@ -145,14 +146,19 @@ function loadHealthChecker(pushDelayMs: number) {
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(process.cwd(), 'src/lib/market/health-checker.ts'), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText, {
-    exports, Promise, Map, Date, setTimeout,
+    exports, Promise, Map, Date,
+    // The two seconds between the halves of a periodic check are told, not waited for.
+    setTimeout: (run: () => void, ms: number) => {
+      if (ms !== 2000) return setTimeout(run, ms);
+      events.push('pause'); return setTimeout(run, 0);
+    },
     console: { warn() {}, error() {}, log() {} },
     require(name: string) {
       if (name in mocks) return mocks[name];
       throw Error(`Unexpected import: ${name}`);
     },
   });
-  return { checker: exports as { refreshHealthCheck(): Promise<void>; isHealthCheckInProgress(): boolean }, events };
+  return { checker: exports as { refreshHealthCheck(): Promise<void>; isHealthCheckInProgress(): boolean; startHealthChecker(): void }, events, loops };
 }
 
 test('a health check restarts apps first and tells the drawer afterwards, every app at once', async () => {
@@ -167,4 +173,15 @@ test('a health check restarts apps first and tells the drawer afterwards, every 
   assert.equal(events.length, 9);
   assert.ok(took < 1000, `three 400 ms pushes took ${took} ms: they ran one after another`);
   assert.equal(checker.isHealthCheckInProgress(), false);
+});
+
+test('the periodic check leaves a moment between the health of the apps and their networks, an asked one does not', async () => {
+  const { checker, events, loops } = loadHealthChecker(0);
+  await checker.refreshHealthCheck();
+  assert.deepEqual(events.slice(0, 2), ['backoff', 'reconcile']);
+  events.length = 0;
+  checker.startHealthChecker();
+  loops[0]();
+  while (checker.isHealthCheckInProgress()) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(events.slice(0, 3), ['backoff', 'pause', 'reconcile']);
 });

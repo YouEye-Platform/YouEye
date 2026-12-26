@@ -42,4 +42,4 @@ export const ROUND =
 
 /** The lifted copy of an icon while it is dragged. */
 export const LIFT =
-  "[&>*]:shadow-[0_22px_44px_-10px_#10202c66,0_6px_14px_#10202c2e,inset_0_0_0_0.5px_#00000024] dark:[&>*]:shadow-[0_22px_44px_-10px_#000c,0_6px_14px_#0008]";
+  "drop-shadow-[0_18px_22px_rgba(16,32,44,0.32)] dark:drop-shadow-[0_18px_22px_rgba(0,0,0,0.6)]";

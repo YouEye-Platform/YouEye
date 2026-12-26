@@ -28,12 +28,11 @@ async function panel(hasUserContext: boolean, locale = "en") {
 
 const rows = (html: string) => [...html.matchAll(/data-account-item="([\w-]+)"/g)].map((m) => m[1]);
 
-test("a dashboard user's menu: Timeline, Settings, Show me around, Appearance, Sign out, in that order", async () => {
+test("a dashboard user's menu: Timeline, Settings, Appearance, Sign out, in that order", async () => {
   const html = await panel(true);
-  assert.deepEqual(rows(html), ["timeline", "settings", "walkthrough", "appearance", "sign-out"]);
+  assert.deepEqual(rows(html), ["timeline", "settings", "appearance", "sign-out"]);
   assert.match(html, /href="https:\/\/box\.example\.test\/timeline"/);
   assert.match(html, /href="https:\/\/box\.example\.test\/settings"/);
-  assert.ok(html.includes('href="https://box.example.test/?walkthrough=1"'));
   assert.match(html, />Hi, Test</);
   assert.match(html, /tester@example\.test/);
   assert.match(html, /role="radio" aria-checked="true" data-mode="dark"/);

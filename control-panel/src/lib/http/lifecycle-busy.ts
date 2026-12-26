@@ -22,9 +22,13 @@ function laneHolder(appId?: string): string | null {
 export function busyText(appId?: string): string {
   const holder = laneHolder(appId);
   if (holder) return `${holder}; try again when it finishes.`;
+  return `${otherOperation(appId)}. Try again in a moment.`;
+}
+
+/** Something holds it that is not known to be this app's own; the queue's running job is named, as it may be that. */
+function otherOperation(appId?: string): string {
   const running = appId ? laneHolder() : null;
-  return running ? `Another operation is in progress (${running.charAt(0).toLowerCase()}${running.slice(1)}). Try again in a moment.`
-    : 'Another operation is in progress. Try again in a moment.';
+  return `Another operation is in progress${running ? ` (${running.charAt(0).toLowerCase()}${running.slice(1)})` : ''}`;
 }
 
 export function isLifecycleBusy(error: unknown): boolean {
@@ -59,16 +63,18 @@ export function removalBusyMessage(keepRecorded: boolean | undefined, appId?: st
     }
     return `${holder}; try again when it finishes.`;
   }
+  // Installs and removals of apps take turns, so it is often another app's.
+  const other = otherOperation(appId);
   if (keepRecorded === true) {
-    return 'Another operation on this app is in progress, so this removal did not start. Your choice to keep the data '
+    return `${other}, so this removal did not start. Your choice to keep the data `
       + 'is recorded: a removal of this app that is already running keeps the data it has not deleted yet. Run the '
       + 'removal again in a moment to finish it.';
   }
   if (keepRecorded === false) {
-    return 'Another operation on this app is in progress, so this removal did not start, and your choice to keep the '
+    return `${other}, so this removal did not start, and your choice to keep the `
       + 'data could not be recorded. Try again in a moment.';
   }
-  return 'Another operation on this app is in progress; try again in a moment.';
+  return `${other}. Try again in a moment.`;
 }
 
 /**

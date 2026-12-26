@@ -1,12 +1,11 @@
-// The Icon studio's three rows (Picture, Shape, Colours) and its first ideas, built from Title Studio's own data:
+// What an icon is made of (Picture, Shape, Colours), the first icons made for a name and random others, all built from Title Studio's own data:
 // icons.json, emojiChoices, symbolGroups, iconStyles, palettes and the curated server-name groups.
 import icons from "../lib/icons.json";
 import { palettes, type Design } from "../lib/design";
-import { emojiChoices, iconPalette, iconStyles, symbolGroups } from "../lib/icon-styles";
+import { iconPalette, iconStyles, symbolGroups } from "../lib/icon-styles";
 import { nameRegistry, pick } from "./server-names";
 
 type Icon = Design["icon"];
-export type IconLocks = { picture: boolean; shape: boolean; colour: boolean };
 const has = (s: string) => Object.hasOwn(icons, s);
 
 /* ── Picture ─────────────────────────────────────────────── */
@@ -42,7 +41,8 @@ export function renameDesign(d: Design, name: string): Design {
   if (!letters || letters !== initials(d.name)) return { ...d, name };
   return { ...d, name, icon: { ...d.icon, letters: initials(name) } };
 }
-const skip = new Set(["the", "a", "an", "of", "and"]);
+// Also the words setup puts before a last name ("Los Rivera", "Familie Rivera").
+const skip = new Set(["the", "a", "an", "of", "and", "los", "les", "familie", "семья"]);
 /** The name's first letter, or the first letters of its first two words ("Blue Moon" → "BM"). */
 export function initials(name: string) {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -59,7 +59,7 @@ export function letterIdeas(name: string): string[] {
 }
 /** Symbols that go with the name: words in it (moon, house, fire…), then its group in the curated names. */
 const groupSymbols: Record<string, string[]> = {
-  Space: ["planet", "moon-stars", "rocket", "shooting-star", "star-four", "sparkle", "sun-horizon", "moon"],
+  Space: ["planet", "moon-stars", "rocket", "shooting-star", "star-four", "sun-horizon", "moon"],
   Nature: ["leaf", "tree", "flower-tulip", "butterfly", "bird", "acorn", "plant", "feather"],
   Places: ["house", "house-line", "tent", "door", "key", "armchair", "lamp", "coffee"],
   Playful: ["smiley", "ice-cream", "cookie", "popcorn", "balloon", "confetti", "heart", "game-controller"],
@@ -87,26 +87,10 @@ export function nameSymbols(name: string): string[] {
     }
   }
   const group = Object.entries(nameRegistry).find(([, names]) => (names as readonly string[]).includes(name.trim()))?.[0];
-  out.push(...(groupSymbols[group ?? ""] ?? []), ...symbolGroups.Favourites);
+  // The sparkle is everywhere by now: only for a name that has the word, or for whoever picks it.
+  out.push(...(groupSymbols[group ?? ""] ?? []), ...symbolGroups.Favourites.filter((s) => s !== "sparkle"));
   return out.filter((s, i) => has(s) && out.indexOf(s) === i);
 }
-/** ‹ › on the Picture row steps through: your own picture, letters from the name, symbols for it, then the rest. */
-export function pictureDeck(d: Design): Picture[] {
-  const own = pictureOf(d);
-  const list: Picture[] = [];
-  if (own.kind === "photo") list.push(own);
-  if (d.icon.image && own.kind !== "photo") list.push({ kind: "photo", image: d.icon.image });
-  list.push(...letterIdeas(d.name).map((letters) => ({ kind: "letters" as const, letters })));
-  if (own.kind === "letters") list.push(own);
-  if (own.kind === "emoji") list.push(own);
-  const symbols = [...nameSymbols(d.name), ...Object.values(symbolGroups).flat()];
-  if (own.kind === "symbol") symbols.push(own.symbol);
-  list.push(...symbols.filter((s, i) => symbols.indexOf(s) === i).map((symbol) => ({ kind: "symbol" as const, symbol })));
-  list.push(...emojiChoices.map((emoji) => ({ kind: "emoji" as const, emoji })));
-  const seen = new Set<string>();
-  return list.filter((p) => !seen.has(pictureId(p)) && !!seen.add(pictureId(p)));
-}
-
 /* ── Shape (tile shape, finish, pattern) ─────────────────── */
 export type ShapeOption = { id: string; shape: Icon["shape"]; finish: Icon["finish"]; pattern: Icon["pattern"]; gradient: boolean };
 const shapeList: Omit<ShapeOption, "id">[] = [
@@ -202,21 +186,35 @@ export function madeFor(d: Design): Design[] {
     make(sym(3), shape("squircle-plain-dots"), opts[1]),
   ];
 }
-export function shuffleIcon(d: Design, locks: IconLocks, random = Math.random): Design {
-  let next = d;
-  if (!locks.picture) {
-    const current = pictureId(pictureOf(d));
-    const pool = nameSymbols(d.name).slice(0, 16).filter((s) => `s:${s}` !== current);
-    const letters = { kind: "letters" as const, letters: initials(d.name) };
-    next = withPicture(next, random() < 0.2 && current !== pictureId(letters) ? letters : { kind: "symbol", symbol: pick(pool, random) });
+/** Another icon for the same name: another picture (now and then its letters), shape and colours. */
+export function shuffleIcon(d: Design, random = Math.random): Design {
+  const current = pictureId(pictureOf(d));
+  const pool = nameSymbols(d.name).slice(0, 16).filter((s) => `s:${s}` !== current);
+  const letters = { kind: "letters" as const, letters: initials(d.name) };
+  const pictured = withPicture(d, random() < 0.2 && current !== pictureId(letters) ? letters : { kind: "symbol", symbol: pick(pool, random) });
+  const shape = shapeIndex(d);
+  const shaped = withShape(pictured, pick(shapeOptions.filter((_, n) => n !== shape), random));
+  const colour = colourIndex(d);
+  return withColours(shaped, pick(colourOptions(shaped).filter((_, n) => n !== colour), random));
+}
+export const sameIcon = (a: Design, b: Design) => JSON.stringify(a.icon) === JSON.stringify(b.icon);
+
+/** How many icons the icon page shows side by side. */
+export const ICON_CHOICES = 8;
+/** The icons the page opens with: the one the design has, then the ones made for its name. */
+export function firstChoices(d: Design): Design[] {
+  return [d, ...madeFor(d).filter((idea) => !sameIcon(idea, d))].slice(0, ICON_CHOICES);
+}
+/** The picked icon, then seven that were not among `shown`, each with a picture of its own as long as there are enough. */
+export function otherChoices(picked: Design, shown: readonly Design[], random = Math.random): Design[] {
+  const list = [picked];
+  const pictures = new Set<string>();
+  for (let tries = 0; list.length < ICON_CHOICES; tries++) {
+    const next = shuffleIcon(picked, random);
+    const picture = pictureId(pictureOf(next));
+    if (tries < 300 && (pictures.has(picture) || [...shown, ...list].some((d) => sameIcon(d, next)))) continue;
+    pictures.add(picture);
+    list.push(next);
   }
-  if (!locks.shape) {
-    const i = shapeIndex(d);
-    next = withShape(next, pick(shapeOptions.filter((_, n) => n !== i), random));
-  }
-  if (!locks.colour) {
-    const i = colourIndex(d);
-    next = withColours(next, pick(colourOptions(next).filter((_, n) => n !== i), random));
-  }
-  return next;
+  return list;
 }

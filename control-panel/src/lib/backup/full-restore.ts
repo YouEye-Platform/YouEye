@@ -82,6 +82,7 @@ const RESTORE_CONTAINER_START_ATTEMPTS = 5;
 const RESTORE_CONTAINER_START_DELAY_MS = 1500;
 const RESTORED_PIHOLE_READY_ATTEMPTS = 20;
 const RESTORED_PIHOLE_READY_DELAY_MS = 1000;
+const RESTORED_PIHOLE_READY_MS = 60_000;
 const CORE_VOLUME_MAP_SCHEMA = 'youeye.backup.volume-map.v1';
 const SETUP_RESTORABLE_CORE_VOLUMES = new Set([
   '/var/lib/youeye/config',
@@ -501,18 +502,8 @@ async function clearRestoredAppRegistration(app: RestoredAppInventory): Promise<
     await removeForwardAuth({ hostname: `${app.subdomain}.${app.domain}` });
   }
   if (app.subdomain && app.domain) {
-    const { getCNAMERecords, getDNSRecords, removeCNAMERecord, removeDNSRecord } = await import('../apps/pihole-api');
-    const hostname = `${app.subdomain}.${app.domain}`;
-    for (const record of await getCNAMERecords()) {
-      if (record.domain === hostname) await removeCNAMERecord(record.domain, record.target);
-    }
-    for (const record of await getDNSRecords()) {
-      if (record.domain === hostname) await removeDNSRecord(record.ip, record.domain);
-    }
-    const [cnames, records] = await Promise.all([getCNAMERecords(), getDNSRecords()]);
-    if (cnames.some(record => record.domain === hostname) || records.some(record => record.domain === hostname)) {
-      throw new Error(`Network registration remains for ${app.appId}`);
-    }
+    const { removeAppDNSRecords } = await import('../apps/app-dns');
+    await removeAppDNSRecords(`${app.subdomain}.${app.domain}`);
   }
   // The app has no install record and no container (checked above), so a network it still owns is a leftover;
   // the reinstall allocates its own.
@@ -546,7 +537,9 @@ async function waitForRestoredPiholeAPI(): Promise<void> {
   // Require two spaced reads so a short-lived listener is not treated as ready.
   let consecutive = 0;
   let lastError: unknown;
-  for (let attempt = 0; attempt < RESTORED_PIHOLE_READY_ATTEMPTS; attempt += 1) {
+  // Each read is itself asked again for a while when its connection is lost.
+  const deadline = Date.now() + RESTORED_PIHOLE_READY_MS;
+  for (let attempt = 0; attempt < RESTORED_PIHOLE_READY_ATTEMPTS && Date.now() < deadline; attempt += 1) {
     try {
       await getDNSRecords();
       consecutive += 1;

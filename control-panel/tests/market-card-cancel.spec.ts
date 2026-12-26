@@ -47,7 +47,7 @@ function card() {
     '@/lib/market/home-order': { trendFact: () => null },
     '@/lib/market/popularity-view': { pluralNumber: () => '' },
     '@/components/market/update-blocked': { installBlockedLabel: () => null },
-    '@/components/market/market-parts': { DEFAULT_TILE: {}, MarketIcon: stub, MarketPicture: stub, SourceTag: stub, appHref: () => '/market/app' },
+    '@/components/market/market-parts': { MarketIcon: stub, MarketPicture: stub, SourceTag: stub, appHref: () => '/market/app' },
     '@/components/market/app-queue-status': {
       useAppJob: () => world.job,
       useCancelAppJob: () => async (job: Job) => { world.cancelled.push(job.id); return world.answer; },

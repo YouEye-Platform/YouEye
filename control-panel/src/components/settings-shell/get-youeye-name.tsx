@@ -12,6 +12,8 @@ import { useTranslations } from "next-intl";
 import { Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import SetupNamesVerification from "@/components/setup/SetupNamesVerification";
+import { askBox } from "@/lib/setup/ask-box";
+import { claimStartAnswer, followNamesClaim, settingsClaimStatus } from "@/lib/setup/names-claim";
 import { acceptRegistrationProof, runNamesEnrollment } from "@/lib/youeye-names/popup";
 
 interface NamePreview { name: string; fqdn: string; available: boolean }
@@ -23,12 +25,13 @@ interface Readiness {
 interface Disclosure { terms: { version: string; summary: string } }
 
 async function csrfToken(): Promise<string> {
-  const response = await fetch("/settings/api/auth/csrf", { cache: "no-store" });
+  const response = await askBox("/settings/api/auth/csrf");
   return (await response.json()).csrfToken;
 }
 
 export function GetYouEyeName({ onStarted }: { onStarted: () => void }) {
   const t = useTranslations("settingsServer.network.getName");
+  const setupText = useTranslations("setup");
   const [readiness, setReadiness] = useState<Readiness | null>(null);
   const [disclosure, setDisclosure] = useState<Disclosure | null>(null);
   const [open, setOpen] = useState(false);
@@ -39,10 +42,12 @@ export function GetYouEyeName({ onStarted }: { onStarted: () => void }) {
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [claiming, setClaiming] = useState(false);
+  const [serverAway, setServerAway] = useState(false);
   const [error, setError] = useState("");
   const registered = useRef(false);
   const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
+  const claim = useRef<{ stop: () => void } | null>(null);
+  useEffect(() => () => { request.current?.abort(); claim.current?.stop(); }, []);
 
   useEffect(() => {
     let active = true;
@@ -87,24 +92,32 @@ export function GetYouEyeName({ onStarted }: { onStarted: () => void }) {
   async function start(proof: string, kind?: "verified_setup") {
     const option = options[chosen];
     if (!option || !disclosure) return;
-    setClaiming(true); setError("");
-    try {
-      const response = await fetch("/api/tls/youeye-names/start", {
+    setClaiming(true); setServerAway(false); setError("");
+    claim.current?.stop();
+    // The same as setup's: the start's answer, or what the server says of the claim, whichever comes first.
+    const follower = followNamesClaim({
+      fqdn: option.fqdn,
+      start: async (signal, attempt) => claimStartAnswer(await fetch("/api/tls/youeye-names/start", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": await csrfToken() },
         body: JSON.stringify({
-          name: option.name, fqdn: option.fqdn, termsVersion: disclosure.terms.version, ctAccepted: accepted,
+          name: option.name, fqdn: option.fqdn, termsVersion: disclosure.terms.version, ctAccepted: accepted, attempt,
           ...(kind === "verified_setup" ? { verifiedSetupSession: proof } : { humanVerificationProof: proof }),
         }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || t("startFailed"));
-      onStarted();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("startFailed"));
-    } finally {
-      setClaiming(false);
-    }
+        signal,
+      })),
+      status: async (signal) => settingsClaimStatus(await fetch("/api/tls/youeye-names/status?claim=1", { cache: "no-store", signal })),
+      onAway: setServerAway,
+    });
+    claim.current = follower;
+    const outcome = await follower.done;
+    claim.current = null;
+    // Signed out meanwhile: the page asks for the sign-in and comes back here.
+    if (outcome.kind === "signIn") { window.location.reload(); return; }
+    setClaiming(false);
+    // Another name that this server holds shows on the page just as well.
+    if (outcome.kind === "held" || outcome.kind === "other") onStarted();
+    else setError(outcome.kind === "failed" ? outcome.message : setupText("namesStartLost"));
   }
 
   const reachable = readiness?.reachable === true && readiness.readiness?.installation.canProceedNow !== false;
@@ -152,11 +165,14 @@ export function GetYouEyeName({ onStarted }: { onStarted: () => void }) {
       {checking && option && (
         <div className="mt-4">
           <SetupNamesVerification
-            settings={{ title: t("checkTitle", { fqdn: option.fqdn }), lead: t("checkLead"), verify: t("verify") }}
+            title={t("checkTitle", { fqdn: option.fqdn })}
+            lead={t("checkLead")}
+            verify={t("verify")}
             name={option.name}
             fqdn={option.fqdn}
             useVerifiedSetup={verifiedSetup}
             claiming={claiming}
+            serverAway={serverAway}
             claimError={error}
             onVerified={(proof, kind) => { void start(proof, kind); }}
             onBack={() => { setChecking(false); setError(""); }}

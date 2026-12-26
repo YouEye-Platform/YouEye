@@ -86,9 +86,9 @@ export function shuffleTitle(
     );
   return fitDesign(next);
 }
-export function createStarter(random = Math.random): Design {
+export function createStarter(random = Math.random, name?: string): Design {
   const base = structuredClone(defaultDesign);
-  base.name = randomName("", random);
+  base.name = name || randomName("", random);
   base.icon = { ...base.icon, mode: "monogram", letters: "", rotation: 0 };
   base.light.surface = "#faf9f5";
   base.dark.surface = "#202126";

@@ -221,7 +221,8 @@ func dashboardBridgeCallTo(ctx context.Context, tokenPath, base, method, path st
 		return 0, nil, err
 	}
 	defer response.Body.Close()
-	answer, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	// The consent page's app comes with its pictures inside (data URLs, one for light and one for dark mode).
+	answer, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
 	return response.StatusCode, answer, err
 }
 

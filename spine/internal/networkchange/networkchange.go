@@ -136,9 +136,7 @@ type Manager struct {
 	NewWiFi     func(wifi.Credentials) (wifi.Profile, error)
 	Root        string
 	NetworkFile string
-	// Ports lists the box's network ports (default /sys/class/net).
-	Ports string
-	Now   func() time.Time
+	Now         func() time.Time
 	// NetworkStep runs the boot network step (youeye boot network) on the saved
 	// profile: nil when its checks pass. On a failure the step has already put
 	// its previous network file and last-good profile back.
@@ -188,13 +186,6 @@ func (m *Manager) networkFile() string {
 		return DefaultNetworkFile
 	}
 	return m.NetworkFile
-}
-
-func (m *Manager) ports() string {
-	if m.Ports == "" {
-		return "/sys/class/net"
-	}
-	return m.Ports
 }
 
 // The files an undo puts back: the saved profile, the network file and both
@@ -504,12 +495,10 @@ func (m *Manager) Start(request Request, requestedBy string) (Record, error) {
 			return Record{}, &FieldError{"adapter", "Choose a wired adapter."}
 		}
 		document["adapter_mac"], _ = json.Marshal(mac.String())
-	} else if candidate == nil && setting.Mode == "static" && AnyPort(m.root()) {
-		// A fixed address belongs to one port: the one the box uses now.
-		if mac := portInUse(m.networkFile(), m.ports()); mac != "" {
-			document["adapter_mac"], _ = json.Marshal(mac)
-		}
 	}
+	// A fixed address without a port on a box that may use any of them: the
+	// network step chooses the port and saves it in the profile (network.sh). On
+	// Wi-Fi the wired ports are off until then and can't tell which has the cable.
 	if !wasWiFi && candidate == nil && same(setting, previous) && requestedBy != "console" {
 		return Record{}, &ConflictError{"unchanged", "The box already uses this setting."}
 	}

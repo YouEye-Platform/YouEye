@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1136,36 +1135,17 @@ func containerState(name string) (string, error) {
 }
 
 func containerIPv4(name string) (string, error) {
-	out, err := runWithTimeout(10*time.Second, "incus", "list", "^"+name+"$", "-c", "4", "--format", "csv")
+	ip, err := incusutil.InstanceIPv4(name)
 	if err == nil {
-		if ip := firstIPv4Token(string(out)); ip != "" {
-			return ip, nil
-		}
-	} else {
-		hostIPLog("WARNING: incus list IPv4 lookup for %s failed: %v: %s", name, err, strings.TrimSpace(string(out)))
+		return ip, nil
 	}
+	hostIPLog("WARNING: IPv4 lookup for %s failed: %v", name, err)
 
 	if ip, staticErr := incusutil.GetSystemContainerIP(name); staticErr == nil && ip != "" {
 		return ip, nil
 	}
 
-	if err != nil {
-		return "", fmt.Errorf("incus list IPv4 lookup failed: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return "", fmt.Errorf("incus list returned no IPv4 address for %s", name)
-}
-
-func firstIPv4Token(output string) string {
-	fields := strings.FieldsFunc(output, func(r rune) bool {
-		return r == ',' || r == '\n' || r == '\t' || r == ' ' || r == '(' || r == ')'
-	})
-	for _, field := range fields {
-		ip := net.ParseIP(strings.TrimSpace(field))
-		if ip != nil && ip.To4() != nil {
-			return ip.String()
-		}
-	}
-	return ""
+	return "", err
 }
 
 // migrateControlHostIPEnv writes HOST_IP into the Control Panel's env file (in its folder on the host) and, when
@@ -1356,7 +1336,8 @@ func callCPHostIPMigrate(oldIP, newIP string, force bool) error {
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-Deploy-Secret", deploySecret)
-	response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
+	// The Control Panel itself asks a Pi-hole that is away again for 15 s, for each of the names it writes.
+	response, err := (&http.Client{Timeout: 90 * time.Second}).Do(request)
 	if err != nil {
 		return fmt.Errorf("POST /api/host-ip/migrate: %v", err)
 	}

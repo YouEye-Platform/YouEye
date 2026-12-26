@@ -128,6 +128,9 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   // Household folders: the kinds an app uses (`movies`, `photos`), mounted alone or as places inside a whole space.
   { document: 'app', field: 'folders', since: '0.11.0' },
   { document: 'app', field: 'sidecars[].folders', since: '0.11.0' },
+  // An app that takes files by messages says when it has changes it has not handed over, and when it has none any more.
+  { document: 'app', field: 'opens.files[].message.changed', since: '0.13.0' },
+  { document: 'app', field: 'opens.files[].message.clean', since: '0.13.0' },
 ];
 
 /**

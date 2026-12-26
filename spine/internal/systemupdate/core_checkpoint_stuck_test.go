@@ -334,7 +334,7 @@ func TestCoreCheckpointCommandFailureAfterTheFirstEffectFailsTheStep(t *testing.
 }
 
 // After a checkpoint that stopped at a writer which did not stop, the recovery fence tries again (waiting for Incus
-// between tries) and its last try stops the writer by force. The rest of the recovery then reopens the box on the
+// between tries); an app's writer is stopped by force on every try, YouEye's own on the last. The rest of the recovery then reopens the box on the
 // installed release: the checkpoint is aborted without a restore, and the platform starts again.
 func TestCoreRecoveryFenceRetriesAWriterThatDidNotStop(t *testing.T) {
 	oldPause := coreFenceRetryPause
@@ -354,22 +354,24 @@ func TestCoreRecoveryFenceRetriesAWriterThatDidNotStop(t *testing.T) {
 		startState string // the stuck writer's state when the fence starts (an earlier try left it so)
 		forceBlind bool   // the look after the failed forced stop fails (the container goes down after all)
 	}{
-		{name: "stops on the second try", fails: 1, evidence: "closed on try 2 of 3"},
-		{name: "stopped by force on the last try", fails: -1, forced: 1, evidence: "closed on try 3 of 3"},
+		// A container of YouEye's own is given two tries to stop by itself; an app's is stopped by force on each.
+		{name: "a core part stops on the second try", stuck: "youeye-ui", fails: 1, evidence: "closed on try 2 of 3"},
+		{name: "a core part stopped by force on the last try", stuck: "youeye-ui", fails: -1, forced: 1, evidence: "closed on try 3 of 3"},
+		{name: "an app stopped by force on the first try", fails: -1, forced: 1, evidence: "exact stopped writers"},
 		// A stuck box's case: the checkpoint never activated, so the box opens again with the writer left as it is.
-		{name: "does not stop at all", fails: -1, forceFails: true, forced: 1, evidence: leftOpenEvidence},
-		{name: "left in an error state", fails: -1, forceFails: true, forceState: "Error", forced: 1, evidence: leftOpenEvidence},
+		{name: "does not stop at all", fails: -1, forceFails: true, forced: 3, evidence: leftOpenEvidence},
+		{name: "left in an error state", fails: -1, forceFails: true, forceState: "Error", forced: 3, evidence: leftOpenEvidence},
 		// An earlier try of the fence left it in Error: one more writer to stop on the next try, not a changed box.
-		{name: "already in an error state", fails: -1, forceFails: true, forceState: "Error", startState: "Error", forced: 1, evidence: leftOpenEvidence},
-		{name: "already in an error state, stopped by force", fails: -1, startState: "Error", forced: 1, evidence: "closed on try 3 of 3"},
-		{name: "two writers do not stop", fails: -1, forceFails: true, stuck2: "app-legacy", forced: 2, evidence: leftOpenEvidence},
+		{name: "already in an error state", fails: -1, forceFails: true, forceState: "Error", startState: "Error", forced: 3, evidence: leftOpenEvidence},
+		{name: "already in an error state, stopped by force", fails: -1, startState: "Error", forced: 1, evidence: "exact stopped writers"},
+		{name: "two writers do not stop", fails: -1, forceFails: true, stuck2: "app-legacy", forced: 4, evidence: leftOpenEvidence},
 		// A core part is left open only while it runs: the steps after the fence start and check it.
 		{name: "a core part does not stop", fails: -1, forceFails: true, stuck: "youeye-ui", forced: 1, evidence: leftOpenEvidence},
 		{name: "a core part left in an error state", fails: -1, forceFails: true, forceState: "Error", stuck: "youeye-ui", forced: 1},
 		// The failed forced stop's look fails while the container goes down: the fence then sees it stopped.
 		{name: "a core part that stopped after all", fails: -1, forceFails: true, forceState: "Stopped", forceBlind: true, stuck: "youeye-ui", forced: 1, evidence: leftOpenEvidence},
 		// After activation a restore may follow: it needs closed writers, so the fence still gives up.
-		{name: "does not stop after activation", fails: -1, forceFails: true, activated: true, forced: 1},
+		{name: "does not stop after activation", fails: -1, forceFails: true, activated: true, forced: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -380,11 +382,12 @@ func TestCoreRecoveryFenceRetriesAWriterThatDidNotStop(t *testing.T) {
 			b.stuck2 = tc.stuck2
 			b.begin(j)
 			p := b.checkpoint(m, j)
+			b.forceFails = true // the checkpoint could not stop it by force either
 			if _, err := p.Quiesce(ctx, j); err == nil {
 				t.Fatal("fixture: the stuck container stopped")
 			}
 			// The step failed; the coordinator recovers.
-			b.stopTries, b.fails, b.forceFails, b.forceState, b.forceBlind = 0, tc.fails, tc.forceFails, tc.forceState, tc.forceBlind
+			b.stopTries, b.forced, b.fails, b.forceFails, b.forceState, b.forceBlind = 0, 0, tc.fails, tc.forceFails, tc.forceState, tc.forceBlind
 			if tc.startState != "" {
 				b.rows[stuck].Status = tc.startState
 			}
@@ -659,20 +662,28 @@ func TestCoreWriterStopLetsAnOCIAppFinishFirst(t *testing.T) {
 }
 
 // A stop that Incus reports failed while the container did stop counts as stopped; a container still running after
-// it is an error, stopped by force only on the recovery fence's last try.
+// it is stopped by force when it is an app's; one of YouEye's own is an error, forced only on the recovery fence's
+// last try.
 func TestCoreWriterStopDecidesByTheContainersState(t *testing.T) {
-	b := newStuckBox(t, "app-photos", -1)
+	notices := recordNotices(t)
+	b := newStuckBox(t, "youeye-ui", -1)
 	p := NativeCoreCheckpoint{Capture: b.capture}
-	if err := p.stopWriter(context.Background(), "app-photos"); err == nil || b.forced != 0 {
+	if err := p.stopWriter(context.Background(), "youeye-ui"); err == nil || b.forced != 0 {
 		t.Fatal("a running container counted as stopped, or was forced outside the last try", err, b.forced)
 	}
 	p.forceStop = true
-	if err := p.stopWriter(context.Background(), "app-photos"); err != nil || b.forced != 1 || b.rows["app-photos"].Status != "Stopped" {
+	if err := p.stopWriter(context.Background(), "youeye-ui"); err != nil || b.forced != 1 || b.rows["youeye-ui"].Status != "Stopped" {
 		t.Fatal(err, b.forced)
 	}
+	b = newStuckBox(t, "app-photos", -1)
+	p = NativeCoreCheckpoint{Capture: b.capture}
+	if err := p.stopWriter(context.Background(), "app-photos"); err != nil || b.forced != 1 || b.rows["app-photos"].Status != "Stopped" {
+		t.Fatal("an app that ignores its stop was not stopped by force", err, b.forced)
+	}
+	if strings.Count(notices.text(), "app-photos did not stop") != 1 {
+		t.Fatalf("the forced stop is not one journal line:\n%s", notices.text())
+	}
 	b.rows["app-photos"].Status = "Running"
-	b.forced = 0
-	p.forceStop = false
 	p.Capture = func(ctx context.Context, program string, args ...string) ([]byte, error) {
 		if program == "incus" && args[0] == "stop" {
 			b.rows["app-photos"].Status = "Stopped" // on its way down already

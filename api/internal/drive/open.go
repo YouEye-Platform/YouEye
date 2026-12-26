@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -40,6 +41,8 @@ const (
 	openWopi    = "wopi"
 	openByLink  = "link"
 	openMessage = "message"
+	// openText is a text file open in Drive's own editor: there is no app, and only Drive's page uses the link.
+	openText = "text"
 )
 
 // openSession is one file open in an app.
@@ -61,6 +64,9 @@ type openSession struct {
 	Ended  time.Time `json:"ended,omitzero"`
 	// Saved is the file's version as it was last saved with this token.
 	Saved string `json:"saved,omitempty"`
+	// Asked is whether the app has used the token: it is there, and opening the file. (Drive's own page reads a file that
+	// goes by messages, so it says nothing there.)
+	Asked bool `json:"asked,omitempty"`
 }
 
 // works is whether the token may be used now.
@@ -99,13 +105,22 @@ type openStore struct {
 	// moving are the places being moved away from now (goneFrom), under saving.
 	moving map[string]int
 	// run names this run of Drive: a page that hears another name knows that Drive was away. heard are the locks an app
-	// named in it, by file (wopiOverride).
+	// named in it, by file, and when (wopiOverride).
 	run   string
-	heard map[string]string
+	heard map[string]heardLock
 }
 
-// runHeader tells a page Drive's run when it says that a file is still open.
-const runHeader = "X-Drive-Run"
+type heardLock struct {
+	lock string
+	at   time.Time
+}
+
+// runHeader tells a page Drive's run when it says that a file is still open, and askedHeader ("1") that the app has asked
+// for the file.
+const (
+	runHeader   = "X-Drive-Run"
+	askedHeader = "X-Drive-Asked"
+)
 
 func (d *Drive) opensFile() string    { return filepath.Join(d.StateDir, "open-files.json") }
 func (d *Drive) defaultsFile() string { return filepath.Join(d.StateDir, "open-defaults.json") }
@@ -130,7 +145,7 @@ func (d *Drive) withOpens(do func(s *openStore, now time.Time) bool) {
 			changed = true
 		}
 	}
-	maps.DeleteFunc(s.heard, func(file, _ string) bool { return s.Locks[file].Lock == "" })
+	maps.DeleteFunc(s.heard, func(file string, _ heardLock) bool { return s.Locks[file].Lock == "" })
 	if !changed {
 		return
 	}
@@ -150,7 +165,7 @@ func (d *Drive) loadOpens() {
 	if s.loaded {
 		return
 	}
-	s.loaded, s.run, s.heard = true, newID(), map[string]string{}
+	s.loaded, s.run, s.heard = true, newID(), map[string]heardLock{}
 	if raw, err := os.ReadFile(d.opensFile()); err == nil {
 		if err := json.Unmarshal(raw, s); err != nil {
 			d.log.Warn("the files open in apps are not readable; they are closed", "error", err)
@@ -184,7 +199,8 @@ func tokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// openedBy is the open file a token is for, if the token works now and the person may still open the app. Whether
+// openedBy is the open file a token is for, if the token works now and the person may still open the app (there is none,
+// and no handler, for one open in Drive's own editor). Whether
 // they may still use the file is asked when it is reached (openedFile). An open file whose app is away for now
 // (Config.away) comes back with ok false, and is empty in every other refusal.
 func (d *Drive) openedBy(token string) (openSession, *Handler, Person, bool) {
@@ -203,6 +219,12 @@ func (d *Drive) openedBy(token string) (openSession, *Handler, Person, bool) {
 	}
 	c := d.currentConfig()
 	p, here := c.Person(found.Person)
+	if found.Kind == openText {
+		if !here {
+			return openSession{}, nil, Person{}, false
+		}
+		return found, nil, p, true
+	}
 	h := c.handler(found.App, found.Person)
 	if here && h == nil && c.away(found.App) {
 		return found, nil, Person{}, false
@@ -285,7 +307,7 @@ func (d *Drive) reloadOpens(c *Config) {
 		changed := false
 		for hash, open := range s.Sessions {
 			_, here := c.Person(open.Person)
-			if !here || c.handler(open.App, open.Person) == nil && !c.away(open.App) {
+			if !here || open.Kind != openText && c.handler(open.App, open.Person) == nil && !c.away(open.App) {
 				delete(s.Sessions, hash)
 				changed = true
 			}
@@ -323,9 +345,10 @@ func (d *Drive) saveDefaults() error {
 
 // Opener is an app that opens files, as the pages show it.
 type Opener struct {
-	App  string `json:"app"`
-	Name string `json:"name"`
-	Icon string `json:"icon,omitempty"`
+	App      string `json:"app"`
+	Name     string `json:"name"`
+	Icon     string `json:"icon,omitempty"`
+	IconDark string `json:"icon_dark,omitempty"`
 	// Types are the file types it opens. It is empty while the app has not said yet (Ready false: it is starting).
 	Types map[string]OpenerType `json:"types"`
 	Ready bool                  `json:"ready"`
@@ -343,7 +366,7 @@ const openersWait = time.Second
 
 // openerFor is what an app opens now, as far as it says so before ctx ends.
 func (d *Drive) openerFor(ctx context.Context, h *Handler) Opener {
-	o := Opener{App: h.App, Name: h.Name, Icon: h.Icon, Types: map[string]OpenerType{}, Ready: true}
+	o := Opener{App: h.App, Name: h.Name, Icon: h.Icon, IconDark: h.IconDark, Types: map[string]OpenerType{}, Ready: true}
 	if h.Wopi != nil {
 		found, err := d.discoveries.get(ctx, h, discoveryFresh)
 		if err != nil {
@@ -471,13 +494,14 @@ var (
 	errAppSilent     = &apiError{http.StatusBadGateway, "app_unreachable"}
 )
 
-// handleOpen opens a file of the person's in an app.
+// handleOpen opens a file of the person's in an app, or a text file in Drive's own editor (no app named, Text set).
 func (d *Drive) handleOpen(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path string `json:"path"`
 		App  string `json:"app"`
 		// Mobile asks for the app's pages for phones, when it has its own.
 		Mobile bool `json:"mobile"`
+		Text   bool `json:"text"`
 	}
 	if !decodeBody(w, r, &body) {
 		return
@@ -485,12 +509,15 @@ func (d *Drive) handleOpen(w http.ResponseWriter, r *http.Request) {
 	fsys, p := d.openFor(r)
 	defer fsys.Close()
 	c := d.currentConfig()
-	h := c.handler(body.App, p.ID)
-	if h == nil || c.Web == nil {
+	var h *Handler
+	if !body.Text {
+		h = c.handler(body.App, p.ID)
+	}
+	if h == nil && !body.Text || c.Web == nil {
 		d.fail(w, errAppGone)
 		return
 	}
-	t, _, err := openable(fsys, body.Path)
+	t, info, err := openable(fsys, body.Path)
 	if err != nil {
 		d.fail(w, err)
 		return
@@ -502,10 +529,31 @@ func (d *Drive) handleOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	token := randomToken(32)
 	now := time.Now()
-	s := &openSession{ID: newID(), Person: p.ID, App: h.App, Path: t.display(), Place: t.root.place(t.rel), File: file, Opened: now, Alive: now,
+	s := &openSession{ID: newID(), Person: p.ID, Path: t.display(), Place: t.root.place(t.rel), File: file, Opened: now, Alive: now,
 		Write: mayChange(fsys, body.Path)}
-	out := Opened{ID: s.ID, Name: path.Base(t.rel), Type: fileType(t.rel), App: h.App, AppName: h.Name, Origin: h.origin()}
-	if entry := h.fileEntry(out.Type); entry != nil {
+	out := Opened{ID: s.ID, Name: path.Base(t.rel), Type: fileType(t.rel)}
+	if h != nil {
+		s.App, out.App, out.AppName, out.Origin = h.App, h.App, h.Name, h.origin()
+	}
+	if body.Text {
+		// (Only to change it: Drive's viewer shows it without.)
+		s.Kind = openText
+		switch {
+		case !slices.Contains(textTypes, out.Type):
+			err = errTypeNotOpened
+		case !s.Write:
+			err = errForbidden
+		case info.Size() > textMax:
+			err = errTooLarge
+		default:
+			err = d.lockedFor(*s, "")
+		}
+		if err != nil {
+			d.fail(w, err)
+			return
+		}
+		out.File = "/open/" + token + "/file"
+	} else if entry := h.fileEntry(out.Type); entry != nil {
 		s.Kind = openByLink
 		s.Write = s.Write && entry.Write
 		link := "/open/" + token + "/file"
@@ -595,10 +643,31 @@ func fillHandlerURL(template, link, name, kind string, s *openSession) string {
 }
 
 // handleOpenAlive is the page saying that a file is still open. It also brings back a token that was not heard of for
-// a while (a computer that slept, a Drive that was updated), until openMax.
+// a while (a computer that slept, a Drive that was updated), until openMax. The answer says whether the app has asked for
+// the file yet.
 func (d *Drive) handleOpenAlive(w http.ResponseWriter, r *http.Request) {
 	d.withOpens(func(s *openStore, _ time.Time) bool { w.Header().Set(runHeader, s.run); return false })
-	d.touchOpen(w, r, func(s *openSession, now time.Time) { s.Alive = now })
+	d.touchOpen(w, r, func(s *openSession, now time.Time) {
+		s.Alive = now
+		if s.Asked {
+			w.Header().Set(askedHeader, "1")
+		}
+	})
+}
+
+// appAsked notes that the app has used a file's token.
+func (d *Drive) appAsked(token string, s openSession) {
+	if s.Asked {
+		return
+	}
+	d.withOpens(func(o *openStore, _ time.Time) bool {
+		open := o.Sessions[tokenHash(token)]
+		if open == nil || open.Asked {
+			return false
+		}
+		open.Asked = true
+		return true
+	})
 }
 
 // handleOpenEnd is the page closing a file.

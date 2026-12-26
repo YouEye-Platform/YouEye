@@ -98,7 +98,7 @@ type serveState struct {
 	Disks           []serveDisk    `json:"disks"`
 	DefaultDisk     string         `json:"default_disk,omitempty"`
 	Adapters        []serveAdapter `json:"adapters"`
-	Console         string         `json:"console"`
+	Console         serveConsole   `json:"console"`
 	Progress        *serveProgress `json:"progress,omitempty"`
 	// OfficialChannels are the channels the official source publishes; the
 	// page offers Alpha and Dev only with a repository URL.
@@ -113,6 +113,13 @@ type serveOffline struct {
 	Release string `json:"release"`
 	Text    string `json:"text"`
 	Channel string `json:"channel"`
+}
+
+// serveConsole is the root password chosen so far, in words.
+type serveConsole struct {
+	Summary      string `json:"summary"`
+	RootPassword bool   `json:"root_password"`
+	PasswordSSH  bool   `json:"password_ssh"`
 }
 
 type serveConsoleRequest struct {
@@ -292,7 +299,7 @@ func (s *installerServer) handleState(w http.ResponseWriter, _ *http.Request) {
 	state := serveState{
 		Phase: "loading", MinimumSize: formatBytes(applianceTargetMinBytes),
 		RecommendedSize: formatBytes(applianceRecommendedBytes), Disks: []serveDisk{}, Adapters: []serveAdapter{},
-		Console: consoleAccessSummary(s.console), OfficialChannels: releasecache.OfficialChannels,
+		Console: s.consoleState(), OfficialChannels: releasecache.OfficialChannels,
 	}
 	switch {
 	case !s.loaded:
@@ -427,7 +434,11 @@ func (s *installerServer) handleConsole(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.console = policy
-	writeServeJSON(w, http.StatusOK, map[string]any{"console": consoleAccessSummary(policy), "root_password_set": policy.RootPasswordHash != ""})
+	writeServeJSON(w, http.StatusOK, map[string]any{"console": s.consoleState()})
+}
+
+func (s *installerServer) consoleState() serveConsole {
+	return serveConsole{Summary: rootPasswordSummary(s.console), RootPassword: s.console.RootPasswordHash != "", PasswordSSH: s.console.PasswordSSH}
 }
 
 func (s *installerServer) handleInstall(w http.ResponseWriter, r *http.Request) {
@@ -455,8 +466,8 @@ func (s *installerServer) handleInstall(w http.ResponseWriter, r *http.Request) 
 		writeServeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
-	if err := s.inventory.lookup.verdict(request.Choices.releasePolicy()).refusal(); err != nil {
-		writeServeError(w, http.StatusUnprocessableEntity, err)
+	if verdict := s.inventory.lookup.verdict(request.Choices.releasePolicy()); verdict.refusal() != nil {
+		writeServeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": verdict.Text, "release": verdict})
 		return
 	}
 	config := s.config

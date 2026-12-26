@@ -5,66 +5,75 @@ import { createPortal } from "react-dom";
 import { useTranslations } from "next-intl";
 import { lightFor, placeBubble, type Stop } from "@/lib/walkthrough";
 import { layerFor, measure, picture, surface } from "./targets";
+import { TourButton } from "./tour-button";
 
 type Step = Stop["id"] | null;
 type View = NonNullable<ReturnType<typeof measure>>;
 const reduce = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-export function Walkthrough({ name, isAdmin, unseen }: { name: string; isAdmin: boolean; unseen: boolean }) {
+/** Finished or put away in this document: a Home the router kept from before must not bring the button back. */
+let done = false;
+const CHANNEL = "youeye:walkthrough";
+
+/**
+ * The welcome, which opens by itself at a person's first visit, the tour, and the button that opens it again.
+ * `unseen`: the welcome has not opened yet. `unfinished`: the tour was neither finished nor put away.
+ */
+export function Walkthrough({ name, isAdmin, unseen, unfinished }: {
+  name: string; isAdmin: boolean; unseen: boolean; unfinished: boolean;
+}) {
   const [mode, setMode] = useState<"off" | "tour" | "note">("off");
-  const opener = useRef<HTMLElement | null>(null);
-  const [pointer, setPointer] = useState(true);
+  // At a first visit the welcome comes first; the button is for afterwards.
+  const [button, setButton] = useState(unfinished && !unseen);
+  const mouse = useRef(true);
 
   useEffect(() => {
+    const pointer = () => { mouse.current = true; };
+    const keyboard = () => { mouse.current = false; };
+    window.addEventListener("pointerdown", pointer, true);
+    window.addEventListener("keydown", keyboard, true);
+    return () => {
+      window.removeEventListener("pointerdown", pointer, true);
+      window.removeEventListener("keydown", keyboard, true);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!unseen) setButton(unfinished && !done);
     const url = new URL(location.href);
     const replay = url.searchParams.get("walkthrough") === "1";
+    if (!unseen && !replay) return;
     let cancelled = false;
-    let timer: number;
-    let mouseInput = true;
-    let requested = false;
-    let manualStart = false;
-    const mark = () => fetch("/api/v1/me/walkthrough-seen", { method: "POST", keepalive: true })
-      .then(response => response.ok ? response.json() : null).catch(() => null);
-    const open = (manual: boolean) => {
-      window.clearTimeout(timer);
-      opener.current = manual ? picture() : document.activeElement as HTMLElement | null;
-      setPointer(mouseInput);
+    const timer = window.setTimeout(async () => {
+      if (replay) {
+        url.searchParams.delete("walkthrough");
+        history.replaceState(history.state, "", url);
+      }
+      if (unseen) {
+        // Competing tabs can both have rendered an unseen Home. Only the first write wins.
+        const result = await fetch("/api/v1/me/walkthrough-seen", { method: "POST", keepalive: true })
+          .then(response => response.ok ? response.json() : null).catch(() => null);
+        if (cancelled) return;
+        setButton(unfinished && !done);
+        if (!replay && !result?.first) return;
+      }
       setMode("tour");
-    };
-    const start = () => {
-      manualStart = true;
-      if (unseen && !requested) void mark();
-      requested = true;
-      open(true);
-    };
-    const mouse = () => { mouseInput = true; };
-    const keyboard = () => { mouseInput = false; };
-    window.addEventListener("youeye:walkthrough-start", start);
-    window.addEventListener("pointerdown", mouse, true);
-    window.addEventListener("keydown", keyboard, true);
-    if (unseen || replay) {
-      timer = window.setTimeout(async () => {
-        if (replay) {
-          url.searchParams.delete("walkthrough");
-          history.replaceState(history.state, "", url);
-        }
-        if (unseen) {
-          // Competing tabs can both have rendered an unseen Home. Only the first write wins.
-          requested = true;
-          const result = await mark();
-          if (cancelled || manualStart || (!replay && !result?.first)) return;
-        }
-        open(false);
-      }, replay ? 0 : reduce() ? 300 : 800);
-    }
+    }, replay ? 0 : reduce() ? 300 : 800);
     return () => {
       cancelled = true;
       clearTimeout(timer);
-      window.removeEventListener("youeye:walkthrough-start", start);
-      window.removeEventListener("pointerdown", mouse, true);
-      window.removeEventListener("keydown", keyboard, true);
     };
-  }, [unseen]);
+  }, [unseen, unfinished]);
+
+  useEffect(() => {
+    // Another tab of this browser finished the tour or put its button away.
+    const channel = new BroadcastChannel(CHANNEL);
+    channel.onmessage = () => {
+      done = true;
+      setButton(false);
+    };
+    return () => channel.close();
+  }, []);
 
   useEffect(() => {
     if (mode !== "note") return;
@@ -72,13 +81,29 @@ export function Walkthrough({ name, isAdmin, unseen }: { name: string; isAdmin: 
     return () => clearTimeout(timer);
   }, [mode]);
 
-  if (mode === "off") return null;
-  return createPortal(mode === "note" ? <Reminder close={() => setMode("off")} /> :
-    <Tour name={name} isAdmin={isAdmin} pointer={pointer} finish={skipped => {
-      setMode(skipped ? "note" : "off");
-      const target = opener.current;
-      requestAnimationFrame(() => target?.focus({ preventScroll: true }));
-    }} />, document.body);
+  /** The tour was finished or its button put away: the button goes, here, in other tabs and at the next visit. */
+  function end() {
+    if (unfinished && !done) {
+      void fetch("/api/v1/me/walkthrough-done", { method: "POST", keepalive: true }).catch(() => null);
+      const channel = new BroadcastChannel(CHANNEL);
+      channel.postMessage("done");
+      channel.close();
+    }
+    done = true;
+    setButton(false);
+  }
+  const toPicture = () => requestAnimationFrame(() => picture()?.focus({ preventScroll: true }));
+
+  return <>
+    {button && mode !== "tour" && <TourButton onOpen={() => setMode("tour")} onHide={() => { end(); toPicture(); }} />}
+    {mode !== "off" && createPortal(mode === "note" ? <Reminder close={() => setMode("off")} /> :
+      <Tour name={name} isAdmin={isAdmin} pointer={mouse.current} finish={skipped => {
+        if (!skipped) end();
+        setMode(skipped ? "note" : "off");
+        // The button that opened the tour is away meanwhile, so the focus lands on the picture.
+        toPicture();
+      }} />, document.body)}
+  </>;
 }
 
 function Tour({ name, isAdmin, pointer, finish }: {
@@ -251,8 +276,10 @@ function Reminder({ close }: { close: () => void }) {
     const position = () => {
       const target = picture();
       if (!target) return;
+      // On a phone the button is right above the picture: the note stands clear of both.
+      const own = surface() === "phone" ? document.querySelector("[data-tour-button]") : null;
       const screen = { width: innerWidth, height: innerHeight };
-      positionPanel(panel, placeBubble(lightFor([target.getBoundingClientRect()], screen),
+      positionPanel(panel, placeBubble(lightFor([target, ...(own ? [own] : [])].map(el => el.getBoundingClientRect()), screen),
         { width: panel.offsetWidth, height: panel.offsetHeight }, screen));
     };
     position();

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Drive pages: their saved tests (cases.md). The Go tests of Drive's pages (sign-in, the session that follows YouEye
-# ID's), then the Control Panel specs of Drive's Caddy routes, the settings' errors and the pages' session and uploads,
+# ID's, the sidebar's branches and order), then the Control Panel specs of Drive's Caddy routes, the settings' errors and
+# shared folders, and the pages' session, uploads and sidebar (this one also in a real browser, Playwright's Chromium),
 # and the dashboard's Drive widget. From the repository root:
 #   tests/saved/drive-pages/run
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(git -C "$here" rev-parse --show-toplevel)
 
-(cd "$top/api" && go test ./internal/drive -count=1 -run 'TestWebSignIn|TestWebSessionFollowsYouEyeID')
+(cd "$top/api" && go test ./internal/drive -count=1 -run 'TestWebSignIn|TestWebSessionFollowsYouEyeID|TestFoldersOnly|TestSidebarOrder')
 
 cd "$top/control-panel"
 export CONTROL_PANEL_ROOT=$PWD
@@ -15,7 +16,9 @@ export CONTROL_PANEL_ROOT=$PWD
 node --import tsx --test \
   --test-name-pattern "youeye-api and youeye-drive|youeye-api or youeye-drive|core containers' routes back|containerPresent|meets an Incus error" \
   tests/caddy-managed-reconciliation.spec.ts
-node --import tsx --test tests/drive-settings-errors.spec.ts tests/drive-web-pwa.spec.ts tests/drive-web-session.spec.ts tests/drive-web-upload.spec.ts
+node --import tsx --test tests/drive-settings-errors.spec.ts tests/drive-web-pwa.spec.ts tests/drive-web-session.spec.ts tests/drive-web-upload.spec.ts \
+  tests/drive-web-sidebar.spec.ts tests/drive-settings-shared-folders.spec.ts
+YOUEYE_BROWSER_TEST=1 node --test --test-name-pattern 'sidebar' tests/drive-new-sidebar.browser.mjs
 
 cd "$top/ui"
 node --import tsx --test tests/drive-widget.spec.ts

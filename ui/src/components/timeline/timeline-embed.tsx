@@ -15,15 +15,17 @@
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 
 
-import { ExternalLink, Package } from "lucide-react";
+import { ExternalLink } from "lucide-react";
+import { AppIcon } from "@youeye/branding/app-icon";
 import { UnifiedEmbed } from "@/components/embeds/unified-embed";
-import { resolveLucideIcon } from "@/lib/timeline/icon-map";
 import { safeActionUrl } from "@/lib/notifications/action-url";
 
 // ─── App Meta (passed down from timeline feed) ─────────────────────
 
 export interface AppMetaEntry {
   icon: string | null;
+  icon_dark?: string | null;
+  category?: string | null;
   accent_color: string | null;
   entry_icons: Record<string, string>;
   timeline_cards?: Record<string, { embed_path: string; name: string | null; description: string | null }>;
@@ -68,7 +70,6 @@ function StandardCard({
 }) {
   const translateInterface = useInterfaceTranslations("interface");
 
-  const Icon = meta?.icon ? resolveLucideIcon(meta.icon) : Package;
   const color = meta?.accent_color ?? null;
   const description = entry.data.description as string | undefined;
   const thumbnailUrl = entry.data.thumbnail_url as string | undefined;
@@ -99,7 +100,7 @@ function StandardCard({
 
       <div className="min-w-0 flex-1">
         <div className="mb-1 flex items-center gap-1.5">
-          <Icon className="h-3.5 w-3.5 text-muted-foreground" />
+          <AppIcon id={appSlug} icon={meta?.icon} iconDark={meta?.icon_dark} category={meta?.category} size={16} />
           <span className="text-[11px] capitalize text-muted-foreground">{appSlug}</span>
           <span className="text-[11px] text-muted-foreground">·</span>
           <span className="text-[11px] text-muted-foreground">{actionLabel}</span>

@@ -230,7 +230,7 @@ test('database and application restore failures cannot be reported as success', 
   assert.match(appRestore, /resolveSharedDatabasePasswordFile\(manifest\)/);
   assert.match(appRestore, /validateOwnPostgresStorageContract/);
   assert.match(appRestore, /Restored the encrypted database dump/);
-  assert.match(appRestore, /startTracking\(appId, manifest\.metadata\.name\)/);
+  assert.match(appRestore, /startTracking\(appId, manifest\.metadata\.name, \{ forRestore: true \}\)/);
   assert.match(appRestore, /finishTracking\(appId/);
   assert.match(appRestore, /beginContainerMaintenance\(containers/);
   assert.match(appRestore, /maintenance\.release\(\)/);

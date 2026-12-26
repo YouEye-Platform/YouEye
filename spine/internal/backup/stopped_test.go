@@ -194,7 +194,7 @@ func TestRepositoryIsUnlockedBeforeStoreAndImport(t *testing.T) {
 	mediaID := readyDrive(t)
 	writeTestFile(t, filepath.Join(backupSetsRoot, backupID, "backup-set.json"), "{}")
 
-	err := StoreBackupSet(context.Background(), RepositoryStoreRequest{
+	_, err := StoreBackupSet(context.Background(), RepositoryStoreRequest{
 		MediaID: mediaID, BackupID: backupID, Passphrase: "a recovery key of length", Reason: "scheduled",
 		Source:        BackupSourceIdentity{Schema: "youeye.backup.source.v1", RuntimeKind: "mutable-host", SpineVersion: "0.6.15"},
 		SharedFolders: []string{"media"},
@@ -202,7 +202,7 @@ func TestRepositoryIsUnlockedBeforeStoreAndImport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(loggedLines(t, state), " "); got != "unlock backup check forget snapshots" {
+	if got := strings.Join(loggedLines(t, state), " "); got != "unlock snapshots backup check snapshots" {
 		t.Fatalf("a store ran restic %q, want unlock first", got)
 	}
 	if ids := catalogBackupIDs(mediaMountpoint(mediaID)); len(ids) != 1 || ids[0] != backupID {

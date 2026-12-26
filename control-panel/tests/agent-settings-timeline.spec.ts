@@ -19,7 +19,7 @@ const messages = JSON.parse(readFileSync(path.join(root, 'messages', 'en.json'),
 const key: AgentGrantView = {
   id: '3f1c2b9a-0000-4000-8000-000000000001', kind: 'key', name: 'Home script', clientId: null, software: null,
   scopes: ['timeline:read'], apps: {}, keyHint: 'a1b2', createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z',
-  lastUsedAt: null, expiresAt: null, expired: false, timeline: { mode: 'always', expiresAt: null }, timelineReady: true,
+  lastUsedAt: null, expiresAt: null, expired: false, signedInAt: null, timeline: { mode: 'always', expiresAt: null }, timelineReady: true,
 };
 
 test('a personal key that may read the timeline shows its entries access and its Lately list', () => {

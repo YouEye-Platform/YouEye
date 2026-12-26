@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"github.com/youeye-platform/YouEye/spine/internal/appliance"
 	"github.com/youeye-platform/YouEye/spine/internal/config"
 	"github.com/youeye-platform/YouEye/spine/internal/networkchange"
@@ -116,5 +118,69 @@ func TestNetworkChangeAPI(t *testing.T) {
 		if response := call(route[0], route[1], ``); response.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s %s: %d", route[0], route[1], response.Code)
 		}
+	}
+}
+
+func TestWiFiScansRunOneAtATimeAndNeverDuringAChange(t *testing.T) {
+	server := NewServer("test", config.Default())
+	server.runtimeDetect = func() (appliance.RuntimeStatus, *appliance.Manifest, error) {
+		return appliance.RuntimeStatus{Kind: appliance.RuntimeApplianceImage, ManifestValid: true}, &appliance.Manifest{}, nil
+	}
+	service := &fakeNetworkChangeService{}
+	server.SetNetworkChange(service)
+	var pending error
+	began, finish := make(chan struct{}), make(chan struct{})
+	ready := wifi.Result{State: "ready", Networks: []wifi.Network{{SSID: "Garden", Security: "WPA2", Signal: -50}}}
+	server.wifiScans = &wifiScans{
+		supported: func() bool { return true },
+		pending:   func() error { return pending },
+		scan: func(ctx context.Context) wifi.Result {
+			began <- struct{}{}
+			select {
+			case <-finish:
+				return ready
+			case <-ctx.Done():
+				return wifi.Result{State: "scan-failed"}
+			}
+		},
+	}
+	call := func(method, path, body string) string {
+		response := httptest.NewRecorder()
+		server.mux.ServeHTTP(response, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return response.Body.String()
+	}
+	scan := func() string { return call(http.MethodPost, "/api/appliance/network/scan", `{}`) }
+	const busy = `"state":"busy"`
+
+	first := make(chan string, 1)
+	go func() { first <- scan() }()
+	<-began
+	if answer := scan(); !strings.Contains(answer, busy) {
+		t.Fatalf("a second scan: %s", answer)
+	}
+	finish <- struct{}{}
+	if answer := <-first; !strings.Contains(answer, `"ssid":"Garden"`) {
+		t.Fatalf("the first scan: %s", answer)
+	}
+
+	// A change ends a running scan instead of waiting for it.
+	go func() { first <- scan() }()
+	<-began
+	if answer := call(http.MethodPut, "/api/appliance/network", `{"ipv4":{"mode":"dhcp"},"wifi":{"ssid":"Garden","password":"fixture-only"}}`); !strings.Contains(answer, `"phase":"applying"`) {
+		t.Fatalf("change: %s", answer)
+	}
+	if answer := <-first; !strings.Contains(answer, busy) {
+		t.Fatalf("the ended scan: %s", answer)
+	}
+	pending = networkchange.ErrPending
+	if answer := scan(); !strings.Contains(answer, busy) {
+		t.Fatalf("a scan during a change: %s", answer)
+	}
+	pending = nil
+	go func() { first <- scan() }()
+	<-began
+	finish <- struct{}{}
+	if answer := <-first; !strings.Contains(answer, `"state":"ready"`) {
+		t.Fatalf("a scan after the change: %s", answer)
 	}
 }

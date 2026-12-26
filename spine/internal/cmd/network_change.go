@@ -389,37 +389,23 @@ drops when the address changes: connect to the new one and run
 // ends, then asks to keep it on a terminal.
 func followNetworkChange(cmd *cobra.Command, id string) error {
 	out := cmd.OutOrStdout()
-	shown := ""
-	deadline := time.Now().Add(networkStepTimeout*2 + 5*time.Minute)
-	for time.Now().Before(deadline) {
-		record, err := networkchange.ReadRecord(networkchange.DefaultRoot)
-		if err != nil {
-			return err
+	return boxConsoleChanges().follow(cmd.Context(), id, networkStepTimeout*2+5*time.Minute, func(record networkchange.Record) (bool, error) {
+		switch record.Phase {
+		case networkchange.PhaseChecking:
+			fmt.Fprintln(out, "Checking the new setting…")
+		case networkchange.PhaseMoving:
+			fmt.Fprintf(out, "The new setting works (address %s); moving the box's services…\n", orNone(record.NewAddress))
+		case networkchange.PhaseUndoing:
+			fmt.Fprintf(out, "Putting the previous setting back: %s\n", networkchange.Reason(record.ErrorCode))
+		case networkchange.PhaseKept:
+			output.Success(fmt.Sprintf("Kept: the box now uses %s (address %s).", settingText(record.Requested), orNone(record.NewAddress)))
+		case networkchange.PhaseUndone, networkchange.PhaseFailed:
+			return true, errors.New(strings.TrimSuffix(changeText(record), "."))
+		case networkchange.PhaseWaitingKeep:
+			return true, askKeep(cmd, record)
 		}
-		if record.ID != id {
-			return fmt.Errorf("another network change replaced this one")
-		}
-		if record.Phase != shown {
-			shown = record.Phase
-			switch record.Phase {
-			case networkchange.PhaseChecking:
-				fmt.Fprintln(out, "Checking the new setting…")
-			case networkchange.PhaseMoving:
-				fmt.Fprintf(out, "The new setting works (address %s); moving the box's services…\n", orNone(record.NewAddress))
-			case networkchange.PhaseUndoing:
-				fmt.Fprintf(out, "Putting the previous setting back: %s\n", networkchange.Reason(record.ErrorCode))
-			case networkchange.PhaseKept:
-				output.Success(fmt.Sprintf("Kept: the box now uses %s (address %s).", settingText(record.Requested), orNone(record.NewAddress)))
-				return nil
-			case networkchange.PhaseUndone, networkchange.PhaseFailed:
-				return fmt.Errorf("%s", strings.TrimSuffix(changeText(record), "."))
-			case networkchange.PhaseWaitingKeep:
-				return askKeep(cmd, record)
-			}
-		}
-		time.Sleep(time.Second)
-	}
-	return fmt.Errorf("the change is still running: see youeye network show")
+		return false, nil
+	})
 }
 
 func askKeep(cmd *cobra.Command, record networkchange.Record) error {

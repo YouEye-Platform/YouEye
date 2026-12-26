@@ -377,10 +377,9 @@ func doctorNetworkChecks() []doctorCheck {
 		checks = append(checks, doctorHostDNSCheck(domain, liveIP))
 	}
 
-	piholeOut, piholeErr := doctorRunCommand("incus", "list", "^youeye-pihole$", "--format", "csv", "-c", "4")
-	piholeIP := firstIPv4InText(piholeOut)
-	if piholeErr != nil || piholeIP == "" {
-		return append(checks, doctorCheck{Section: "network", Name: "Pi-hole address", Status: doctorFail, Summary: "could not discover the Pi-hole IPv4 address", Detail: strings.TrimSpace(piholeOut)})
+	piholeIP, piholeErr := instanceIPv4("youeye-pihole")
+	if piholeErr != nil {
+		return append(checks, doctorCheck{Section: "network", Name: "Pi-hole address", Status: doctorFail, Summary: "could not discover the Pi-hole IPv4 address", Detail: piholeErr.Error()})
 	}
 
 	localOut, localErr := doctorIPv4Lookup(domain, piholeIP)

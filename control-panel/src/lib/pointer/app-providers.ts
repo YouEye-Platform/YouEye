@@ -110,7 +110,7 @@ export function appProviderRegistration(appId: string, row: Awaited<ReturnType<t
   if (!row) throw new Error('the app is missing from the dashboard');
   const name = row.name?.trim() ? row.name : null;
   // Change the browser URL when an update replaces the installed image, including in an open provider view.
-  const image = installedAppIconImage(row.icon);
+  const image = installedAppIconImage(row.icon, { id: appId, category: row.category });
   if (image) {
     const version = createHash('sha256').update(image.bytes).digest('hex');
     return { icon: `/settings/api/apps/${encodeURIComponent(appId)}/icon?v=${version}`, name };

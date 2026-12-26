@@ -215,10 +215,14 @@ export async function prepareRetainedAdoption(
     return undefined;
   }
   if (metadata.missingData) throw new Error(incompleteDataMessage(metadata.appId, metadata.missingData));
-  if (config.adoptRetainedData !== true || !config.admissionActorId) {
-    throw new Error('Retained data requires an explicit authenticated owner adoption');
-  }
   const snapshot = await getAdmissionSnapshot(metadata.appId);
+  // Both by name, for the sentence people read (install-tracker.ts sensitivitySafeInstallError).
+  if (snapshot && config.admissionActorId && snapshot.policy.ownerId !== config.admissionActorId) {
+    throw Object.assign(new Error('Only the active app owner may adopt retained data'), { name: 'KeptDataOwnerError' });
+  }
+  if (config.adoptRetainedData !== true || !config.admissionActorId) {
+    throw Object.assign(new Error('Retained data requires an explicit authenticated owner adoption'), { name: 'KeptDataChoiceError' });
+  }
   if (!snapshot || !isActiveRetainedOwner(snapshot.policy, snapshot.principals, config.admissionActorId)) {
     throw new Error('Only the active app owner may adopt retained data');
   }

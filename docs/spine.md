@@ -137,6 +137,7 @@ groups are:
 | `/api/appliance/network` (GET; PUT `{ipv4, keep?}`), `/api/appliance/network/keep`, `/api/appliance/network/undo` (POST) | the box's network setting and its changes ([Network changes](#network-changes)) |
 | `/api/appliance/dns-check` (GET) | whether the home network's DNS servers answer the box's name, compared with a public answer ([youeye-names.md](youeye-names.md#routers-that-block-private-answers)) |
 | `/api/appliance/incus/leftover-instance-path` (POST `{pool, name}`; sealed appliances only, elsewhere 409 `appliance_required`) | an app update's rollback clears what a failed rebuild left mounted at `/var/lib/incus/storage-pools/<pool>/containers/<name>` once Incus has no instance of that name: every mount there of a dataset of that pool's own ZFS pool is unmounted (plain unmounts), then the empty directory is removed (`{state: "absent" \| "removed", path, unmounted}`). Another file system or a mount inside is refused before anything is unmounted, and files left after the unmounts are left as they are: 409 `leftover_refused` with the reason (which says what was done) ([app-update-transactions.md](app-update-transactions.md#how-the-provider-runs-an-update)) |
+| `/api/appliance/incus/stopped-instance-root` (POST `{pool, name}`; sealed appliances only, elsewhere 409 `appliance_required`) | before a container's rebuild: unmounts the root of a container Incus says is stopped, when Incus left it mounted at the same path (`{state: "clean" \| "released", path, unmounted}`; plain unmounts, and the directory stays). 409 `leftover_refused` with the reason for a container that is not stopped, a mount that is not a dataset of that pool, a mount inside, and a root something still reads; no such route (404) on a Spine older than it ([app-update-transactions.md](app-update-transactions.md#how-the-provider-runs-an-update)) |
 | `/api/appliance/incus/rebase` (POST `{name}`; sealed appliances only, elsewhere 409 `appliance_required`) | an app update moves a stopped native app container onto the pinned base image (`youeye-debian`): its root is rebuilt from the image with the app's files carried over, and its devices and volumes stay (`{state: "current" \| "rebased", name, from, to, release}`; `current`: it already runs on it). Refused before any change with 409 `rebase_refused` and the reason: YouEye's own containers (`youeye-*`: the core ones run from OCI images and are never rebased) and an update's copies (`ye-*`), a running container, one not made from a Debian image or not on ZFS, too little space (running out of it before the swap included), a regular user the new root would lose. Any other failure is 500 after the old root was put back, or is put back by the next call ([native-apps.md](native-apps.md#on-the-box), [troubleshooting.md](troubleshooting.md#the-base-image-of-the-system-containers)) |
 | `/api/appliance/images/load` (POST `{path, expect}`; sealed appliances only) | load an OCI image file below `/var/lib/youeye` into Incus ([Images from files](#images-from-files)): `{digest, fingerprint, reused}`; refusals `{code, error}`: 400 `invalid_request` (also a path outside `/var/lib/youeye`, links included), 409 `digest_mismatch`, 422 `invalid_archive`, 507 `no_space` |
 | `/api/core/ui` (POST `{start, restart}`) | make `youeye-ui` from the installed release's dashboard image, or start or restart the one there (its folder changed: the bridge token, the env file the Control Panel or the sign-in settings wrote); `start: false` leaves a new one stopped (a fresh install's dashboard waits for its database) ([Core containers](#core-containers)) |
@@ -271,13 +272,42 @@ What a stopped step leaves is never read as whole by a later run:
   never taken for a restored one. "Was free" means incus answered "not found": an incus that merely failed to
   answer is never a reason to delete;
 - drive store: a snapshot exists only when `restic backup` ended well, and the drive's catalog
-  (`YOUEYE-RECOVERY.json`, below) lists the set only after `restic check` (and, for a scheduled set, the retention)
-  passed; a stopped `forget --prune` is finished by the next one. A restic that was killed outright (power cut,
+  (`YOUEYE-RECOVERY.json`, below) lists the set only after `restic check` passed; a stopped removal of old
+  automatic points (below) is finished by the next scheduled store. A restic that was killed outright (power cut,
   no answer to SIGTERM) leaves its repository lock, with which `check` and `prune` refuse to run: before a store
   or an import Spine runs `restic unlock`, which removes only the locks of processes that are gone;
 - drive import: restic restores into `.importing-*`, removed on every way out; the set gets its name by one rename.
 
 If Spine stops, its socket closes and the wait ends with an error.
+
+**Which automatic recovery points stay on the drive** (`spine/internal/backup/retention.go`). A store of a scheduled set
+first removes the old scheduled points, so a full drive has room for the new one. The drive keeps the last 7 days, 4 ISO
+weeks and 6 months that have a scheduled point, in the household's time zone (`youeye.yaml`; UTC without one). A
+scheduled set holds only the apps that were due, so the newest one of a week may lack the app that is backed up weekly:
+in each of these periods Spine keeps the point that holds the most (core, apps, shared folders and Homes, by the drive's
+list; the newest of equals), then the one that holds the most of what is still missing, until everything backed up in the
+period is in a point that stays. With every app daily that is about 15 points. Manual and pre-restore points always stay
+and are never looked at, and so does a scheduled point whose contents are not known (`record_unread`, or no `source`). An
+app that is no longer backed up keeps its points until they are older than the 6 months.
+
+The order is: list the snapshots and bring the drive's list in line with them; when there is something to remove,
+`restic check` (nothing is removed from a repository that fails it), `restic forget` with exactly the chosen snapshots,
+the list without them, and `restic prune --max-repack-size 0`, which gives the room back (nothing is packed anew, which
+would need room) and can take long: a box that stops then leaves a list that is right. Then `restic backup`, `restic
+check` and the list with the new point. The empty file `.youeye-room-owed` on the drive is there from before the
+`forget` until a prune ended well, and while `restic backup` runs: when either was cut off or failed, the next
+scheduled store prunes even when no point is old. Through 0.12 the rule was restic's own (`--keep-daily 7 --keep-weekly
+4 --keep-monthly 6`, after the backup); restic counts for each set of paths by itself, and every set has its own path,
+so it never removed anything. The first automatic backup with the new rule removes what has gathered.
+
+When old points can't be removed (the repository fails its check, say), the backup goes on and is stored; the answer of
+`POST /api/backup/repository/store` then has `retention_error` beside `status`, a sentence for the owner, and the next
+scheduled store tries again. A set is only begun when the drive has room for all of it, plus 1 % and 64 MB (after a
+prune, when room is owed): restic 0.18 can wait for itself for ever when a drive fills up near the end of a set. When
+it has not, or `restic backup` still finds no space (with under 256 MB free there; what it had written is pruned), the
+store answers 507: "The backup drive is full. Older automatic backups were already removed; use a larger drive or back
+up fewer apps." (for a manual backup, which removes nothing, "The backup drive is full. Use a larger drive or back up
+fewer apps.").
 
 **The drive's list of recovery points** (`YOUEYE-RECOVERY.json`, `spine/internal/backup/catalog.go`) is what Settings →
 Backup lists and what a new box's setup restore offers. It is written to a temporary file that is fsynced, renamed
@@ -294,7 +324,7 @@ set record it holds (`restic dump <snapshot> /<backup-id>/backup-set.json`: apps
 source identity), with `rebuilt_at` set and the check's time as `verified_at`. A snapshot whose record can't be read
 is still listed, with its snapshot time and reason and no apps; one the drive failed to read is marked
 `record_unread` and read again by the next store or rebuild. A
-snapshot whose own store stopped after `backup` (its check or retention failed) is listed by the next store, whose
+snapshot whose own store stopped after `backup` (its check failed) is listed by the next store, whose
 check covers the whole repository. The damaged file is kept beside the list as `YOUEYE-RECOVERY.json.damaged-<time>`.
 When the repository can't be listed either, the store keeps the damaged file aside and fails with the reason (the new
 snapshot stays in the repository; the next store or a rebuild lists it). Each aligned list records the repository's
@@ -785,7 +815,10 @@ restart at any point before the script runs counts as no attempt. What it waits 
 An administrator can choose **Join Wi-Fi** under Settings → System → This machine → Host network.
 The running System must have the wireless service and an adapter. An update alone leaves Ethernet selected.
 The network status includes `wifi_supported`, the transport (`kind`), and the network name (`ssid`) on Wi-Fi.
-`POST /api/appliance/network/scan` lists nearby Personal networks. A Wi-Fi change sends `wifi` with
+`POST /api/appliance/network/scan` lists nearby Personal networks (`state`, `networks`). It runs one scan at a time:
+while another runs, or a network change is unfinished, it answers `"state": "busy"` at once and the caller keeps the
+list it has. A change ends a running scan. After 15 seconds the answer is what was found until then: a radio that is
+connected looks more slowly. A Wi-Fi change sends `wifi` with
 `ssid`, `password` and optional `security` alongside the DHCP setting to Spine. Passwords are write-only.
 Changes involving Wi-Fi require Keep. The dashboard and proxied apps use the new address.
 Direct LAN attachment for Market apps (macvlan) requires Ethernet.
@@ -841,6 +874,29 @@ Before the first admin exists, a change from the box's screen (**N**) takes `fir
 is looking at the network it waits for that look to end (up to two minutes on a Wi-Fi); once the box downloads or sets
 itself up it is refused.
 
+### The network page of the box's screen
+
+`youeye network screen` (hidden, root only) is what the box's screen talks to behind **N**: one JSON object per line on
+its input and output, until the input closes. The first line it writes is `{"schema":"youeye.network-screen.v1",
+"radio":…,"changing":…}` (`changing`: a change runs or waits already, and is reported next). It takes:
+
+| `do` | with | What it does |
+|---|---|---|
+| `scan` | `name`, `security` of the marked network | one look for Wi-Fi networks; the marked one stays in the list |
+| `wifi` | `name`, `security`, `password` | joins a Wi-Fi |
+| `cable` | | the network cable, address by DHCP |
+| `keep`, `undo` | | decides a change that waits |
+
+and answers with `event`s: `networks` (the whole list, and the scan's `state`), `waiting` (the first start is looking at
+the network), `change` (`phase` as above, `address`, `keep_by`, `old_slot_needs_cable`, and at the end a `code` with its
+`message`) and `error` (`code`, `message`). There is no scan while a change runs. When the input closes before a change
+has started, none starts; after that the change goes on by itself. After Keep the first setup is started again, as by the
+text prompts. The Wi-Fi password is in no answer, no log and no argument.
+
+After the claim the screen starts it through `su`, as `nobody`, with the root password on its input. A new field may be
+added on either side and is skipped by the other; anything else needs a new schema, on which the screen opens the text
+prompts.
+
 ### Whichever port has the cable
 
 A box installed from the ISO's own screens without a chosen port has the marker `bootstrap/wired-any-port`. It counts
@@ -855,8 +911,11 @@ profile says it, because an older slot refuses fields it doesn't know.
 - After setup Spine looks every 5 s (`internal/cmd/port_guard.go`): when the port in use has had no link for 30 s and
   another one has, the box moves there, and its services follow as after a network change. Never during a network
   change or a System update, and never on Wi-Fi.
-- A fixed address set without naming a port (Settings, `youeye network set`) goes to the port in use: its hardware
-  address is saved as `adapter_mac`.
+- A fixed address set without naming a port (Settings, `youeye network set`) goes to the port in use while it has a
+  cable, else to the first port with one (a cable moved while the box was on Wi-Fi, or moments ago), else to the port
+  in use. `network.sh` chooses it in the change's check, once the wired ports are on (on Wi-Fi they are held down, and a
+  port that is down can't tell), and saves its hardware address as `adapter_mac` before the check: a kept change is tied
+  to that port, an undone one puts the open profile back.
 - Keeping a fixed address or one port (`N`, Settings) removes the marker.
 
 The record is `bootstrap/network-change.json` (`youeye.network-change.v1`: `id`, `phase` `applying|checking|moving|

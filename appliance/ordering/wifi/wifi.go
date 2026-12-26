@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -171,7 +172,7 @@ func Scan(ctx context.Context) Result {
 		r.State = "scan-failed"
 		return r
 	}
-	out, err := command(ctx, "iw", "dev", r.Adapter, "scan")
+	out, err := scanWhenFree(ctx, r.Adapter, command, 500*time.Millisecond)
 	if err != nil {
 		r.State = "scan-failed"
 		return r
@@ -181,6 +182,40 @@ func Scan(ctx context.Context) Result {
 		r.State = "no-networks"
 	}
 	return r
+}
+
+// radioBusy is iw's exit status for EBUSY: another scan has the radio.
+const radioBusy = 256 - int(syscall.EBUSY)
+
+// scanWhenFree scans, waiting while the radio is busy. The kernel goes on with
+// a scan whose iw was ended, and every other scan and a join would wait for it:
+// it is told to stop too. A radio with a connection goes back to its own channel
+// after each other one, so a look at every channel can outlast the limit: what
+// was found until then counts.
+func scanWhenFree(ctx context.Context, adapter string, command func(context.Context, ...string) (string, error), pause time.Duration) (string, error) {
+	for {
+		out, err := command(ctx, "iw", "dev", adapter, "scan")
+		if err != nil && ctx.Err() != nil {
+			stop, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			command(stop, "iw", "dev", adapter, "scan", "abort")
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				if found, err := command(stop, "iw", "dev", adapter, "scan", "dump"); err == nil && found != "" {
+					return found, nil
+				}
+			}
+			return "", ctx.Err()
+		}
+		var status interface{ ExitCode() int }
+		if err == nil || !errors.As(err, &status) || status.ExitCode() != radioBusy {
+			return out, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(pause):
+		}
+	}
 }
 
 var escaped = regexp.MustCompile(`\\x[0-9A-Fa-f]{2}`)

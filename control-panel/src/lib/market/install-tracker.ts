@@ -26,9 +26,13 @@ import type { InstallEvent } from './types';
 import {
   errorChainText, isTransientImageFetchError, isUnavailableImageError,
 } from '../infrastructure/image-fetch-retry';
+import { isDeployPhase, isDeployReason } from '../infrastructure/deploy-error';
 import { newRequestId } from '../log';
+import { transientDownloadError } from '../releases/transient-error';
 import { isManagedAIRefusal } from './managed-ai-refusal';
 import { SetupStepError } from './setup-output';
+import { sanitiseText } from './safe-text';
+import { jobFailedMessage } from './job-message';
 import { PIHOLE_NOT_ANSWERING_MESSAGE, PIHOLE_STOPPED_MESSAGE } from '../apps/pihole-ready';
 
 interface TrackedInstall {
@@ -53,6 +57,8 @@ interface TrackedInstall {
    * reconciler.ts) and a new install of the app waits for that. Cleared once the cleanup (or a forced removal) is clean.
    */
   cleanupPending?: boolean;
+  /** A restore from a backup runs this install: its cleanup leaves the app's access record, for the same restore again. */
+  forRestore?: boolean;
   abortController?: AbortController;
 }
 
@@ -91,12 +97,16 @@ const GENERIC_INSTALL_ERROR = 'Installation failed; use the supported Health and
 /** Fixed user-facing messages for well-known failure causes. */
 export const PUBLIC_INSTALL_ERRORS = {
   imageNetwork: 'Downloading the app image failed (network/DNS timeout); try again',
+  downloadNetwork: 'Downloading the app failed (network/DNS timeout); try again',
   imageUnavailable: 'The app image is not available from its registry',
   busy: 'Another operation on this app is in progress; try again in a moment',
   cancelled: 'Installation was cancelled',
   boxStarting: 'The box is still starting; try again in a minute',
   piholeStopped: PIHOLE_STOPPED_MESSAGE,
   piholeNotAnswering: PIHOLE_NOT_ANSWERING_MESSAGE,
+  keptDataOwner: 'Another administrator kept the data of this app when it was removed. Only they can install it again and take the data back',
+  keptDataChoice: 'You kept the data of this app when you removed it. Install it in the Market and choose there to use the kept data',
+  setAsideData: 'Data somebody had in this app is set aside, usually because they were removed from YouEye, so the app cannot be installed again. Restoring them within 7 days of the removal hands it back: youeye user restore <user>',
   piholeBusy: 'The network shield (Pi-hole) is busy. Wait a few minutes and try installing the app again.',
 } as const;
 const KNOWN_PUBLIC_ERRORS = new Set<string>(Object.values(PUBLIC_INSTALL_ERRORS));
@@ -150,6 +160,11 @@ export function sensitivitySafeInstallError(error: unknown): string {
     if (['AppNetworkCapacityError', 'AppNetworkOperationConflictError', 'AppNetworkStateError'].includes(current.name)) {
       return sanitiseText(current.message) ?? 'App network preflight failed';
     }
+    // What an earlier installation of the app left (admission/store.ts): fixed words, one with the app's id.
+    if (current.name === 'KeptDataOwnerError') return PUBLIC_INSTALL_ERRORS.keptDataOwner;
+    if (current.name === 'KeptDataChoiceError') return PUBLIC_INSTALL_ERRORS.keptDataChoice;
+    if (current.name === 'SetAsideAppDataError') return PUBLIC_INSTALL_ERRORS.setAsideData;
+    if (current.name === 'AppLeftoversError') return sanitiseText(current.message) ?? GENERIC_INSTALL_ERROR;
     // Fixed words: Pi-hole did not answer within the wait after a boot, was stopped while the box ran, or has not
     // answered for minutes (pihole-ready.ts).
     if (current.name === 'ConfigAccessError') return current.message;
@@ -157,6 +172,15 @@ export function sensitivitySafeInstallError(error: unknown): string {
     if (current.name === 'PiholeBusyError') return PUBLIC_INSTALL_ERRORS.piholeBusy;
     if (current.name === 'PiholeStoppedError') return PUBLIC_INSTALL_ERRORS.piholeStopped;
     if (current.name === 'PiholeNotAnsweringError') return PUBLIC_INSTALL_ERRORS.piholeNotAnswering;
+    // A job's own line for people, checked and cut (job-message.ts); without one, only its name.
+    if (current.name === 'AppJobError') {
+      const { job, personMessage } = current as Error & { job: string; personMessage?: string };
+      return sanitiseText(jobFailedMessage(job, personMessage)) ?? GENERIC_INSTALL_ERROR;
+    }
+    // An app's image file or a native app's package whose download broke off on the way, also on the last try.
+    if (['AppImageFileError', 'MarketNativeArtifactPolicyError'].includes(current.name) && transientDownloadError(current)) {
+      return PUBLIC_INSTALL_ERRORS.downloadNetwork;
+    }
     if (current.name === 'MarketNativeArtifactPolicyError') {
       return sanitiseText(current.message) ?? 'App package preflight failed';
     }
@@ -169,6 +193,9 @@ export function sensitivitySafeInstallError(error: unknown): string {
     || /Installation cancelled by user/.test(text)) {
     return PUBLIC_INSTALL_ERRORS.cancelled;
   }
+  // A container's deployment: the container's name and words from fixed lists (deploy-error.ts), never Incus's text.
+  const deploy = chain.find((current) => current.name === 'DeployError');
+  if (deploy) return sanitiseText(deploy.message) ?? GENERIC_INSTALL_ERROR;
   if (IMAGE_FETCH_CONTEXT.test(text)) {
     if (isUnavailableImageError(error)) return PUBLIC_INSTALL_ERRORS.imageUnavailable;
     if (isTransientImageFetchError(error)) return PUBLIC_INSTALL_ERRORS.imageNetwork;
@@ -204,18 +231,6 @@ function operationPath(appId: string): string {
   return path.join(OPERATIONS_DIR, `${appId}.json`);
 }
 
-function sanitiseText(value: string | undefined, maxLength = 4_096): string | undefined {
-  if (!value) return value;
-  return value
-    // Signed CDN/registry URLs carry credentials in their query (?Expires=…&Signature=…).
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi, '$1')
-    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>]*)[?#][^\s"'<>]*/gi, '$1')
-    .replace(/ye_app_v1_[A-Za-z0-9_-]{43}/g, '[REDACTED]')
-    .replace(/\b(Bearer)\s+[^\s"']+/gi, '$1 [REDACTED]')
-    .replace(/\b(password|token|secret|authorization)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
-    .slice(0, maxLength);
-}
-
 export function sanitiseInstallEvent(event: InstallEvent): InstallEvent {
   let safeUrl = event.errorContext?.url;
   if (safeUrl) {
@@ -235,7 +250,7 @@ export function sanitiseInstallEvent(event: InstallEvent): InstallEvent {
     message: sanitiseText(event.message) ?? '',
     // Arbitrary dependency errors frequently embed response payloads or
     // generated credentials. Withhold them from both SSE and disk.
-    detail: event.detail ? 'Additional diagnostic detail withheld from durable operation history' : undefined,
+    detail: event.detail ? 'More is in the Control Panel log: youeye logs control' : undefined,
     errorContext: event.errorContext ? {
       method: event.errorContext.method,
       statusCode: event.errorContext.statusCode,
@@ -243,6 +258,8 @@ export function sanitiseInstallEvent(event: InstallEvent): InstallEvent {
         ? 'Use the supported Health and repair views for sensitivity-safe diagnostics.'
         : undefined,
       url: safeUrl,
+      ...(isDeployPhase(event.errorContext.phase) ? { phase: event.errorContext.phase } : {}),
+      ...(isDeployReason(event.errorContext.reason) ? { reason: event.errorContext.reason } : {}),
       responseBody: event.errorContext.responseBody ? '[REDACTED]' : undefined,
       resolvedVars: event.errorContext.resolvedVars
         ? Object.fromEntries(Object.keys(event.errorContext.resolvedVars).map((key) => [key, '[REDACTED]']))
@@ -311,7 +328,8 @@ function validateRecord(value: unknown): TrackedInstall {
     || (record.runtimeOwner !== undefined && !/^\d+:\d+$/.test(record.runtimeOwner))
     || (record.containers !== undefined && (!Array.isArray(record.containers)
       || !record.containers.every((name) => typeof name === 'string' && /^[a-z0-9-]+$/.test(name))))
-    || (record.cleanupPending !== undefined && typeof record.cleanupPending !== 'boolean')) {
+    || (record.cleanupPending !== undefined && typeof record.cleanupPending !== 'boolean')
+    || (record.forRestore !== undefined && typeof record.forRestore !== 'boolean')) {
     throw new Error(`Install operation for ${record.appId} is invalid`);
   }
   return record as TrackedInstall;
@@ -335,7 +353,7 @@ function load(appId: string): TrackedInstall | undefined {
   return activeInstalls.get(appId) ?? readPersisted(appId);
 }
 
-export function startTracking(appId: string, appName: string): AbortController {
+export function startTracking(appId: string, appName: string, options: { forRestore?: boolean } = {}): AbortController {
   assertAppId(appId);
   const prior = load(appId);
   if (prior && !prior.done) {
@@ -356,6 +374,7 @@ export function startTracking(appId: string, appName: string): AbortController {
     startedAt: now,
     updatedAt: now,
     runtimeOwner: CURRENT_RUNTIME_OWNER ?? undefined,
+    ...(options.forRestore ? { forRestore: true } : {}),
     abortController,
   };
   persist(install);
@@ -454,14 +473,16 @@ export function recoverInterruptedInstalls(): string[] {
 }
 
 /** The interrupted installs whose leftovers are still to be cleaned up, with the instances each recorded. */
-export function interruptedInstallCleanups(): Array<{ appId: string; containers: string[] }> {
+export function interruptedInstallCleanups(): Array<{ appId: string; containers: string[]; forRestore?: true }> {
   ensureDirectory();
-  const pending: Array<{ appId: string; containers: string[] }> = [];
+  const pending: Array<{ appId: string; containers: string[]; forRestore?: true }> = [];
   for (const entry of readdirSync(OPERATIONS_DIR)) {
     if (!entry.endsWith('.json')) continue;
     const appId = entry.slice(0, -5);
     const install = load(appId)!;
-    if (install.done && install.cleanupPending) pending.push({ appId, containers: install.containers ?? [] });
+    if (install.done && install.cleanupPending) {
+      pending.push({ appId, containers: install.containers ?? [], ...(install.forRestore ? { forRestore: true as const } : {}) });
+    }
   }
   return pending;
 }
@@ -469,6 +490,16 @@ export function interruptedInstallCleanups(): Array<{ appId: string; containers:
 export function isInterruptedInstallCleanupPending(appId: string): boolean {
   const install = load(appId);
   return Boolean(install?.done && install.cleanupPending);
+}
+
+/** That interrupted install was a restore's. Never fails: a record that cannot be read never stops a forced removal. */
+export function isRestoreInstallCleanupPending(appId: string): boolean {
+  try {
+    const install = load(appId);
+    return Boolean(install?.done && install.cleanupPending && install.forRestore);
+  } catch {
+    return false;
+  }
 }
 
 /** The interrupted install's leftovers are gone (its cleanup, or a forced removal, was clean). */

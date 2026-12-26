@@ -20,12 +20,16 @@ func wifiMedia(bundle verifiedApplianceBundle) bool {
 	return err == nil && bundle.ManifestSHA256 != "" && strings.TrimSpace(string(raw)) == bundle.ManifestSHA256
 }
 
+// wifiAction is "join" or "ethernet" (leave the Wi-Fi). The page also asks for
+// "scan", the quiet look (look), and "status".
 type wifiAction struct {
 	Action      string           `json:"action"`
 	Credentials wifi.Credentials `json:"credentials,omitempty"`
+	// Chosen is the network chosen in the list; it stays in it while a scan
+	// does not find it.
+	Chosen wifi.Network `json:"chosen,omitempty"`
 }
 type wifiReply struct {
-	wifi.Result
 	Error      string `json:"error,omitempty"`
 	generation int
 }
@@ -50,9 +54,12 @@ type liveLink struct {
 	needsReset bool
 	phase      string
 	selected   joinedLink
-	scan       func(context.Context) wifi.Result
-	join       func(context.Context, wifi.Credentials, func(string)) (string, error)
-	reset      func() error
+	// networks is the list both screens show; looking ends the running scan.
+	networks wifi.List
+	looking  context.CancelFunc
+	scan     func(context.Context) wifi.Result
+	join     func(context.Context, wifi.Credentials, func(string)) (string, error)
+	reset    func() error
 }
 
 func newLiveLink(bundle verifiedApplianceBundle) *liveLink {
@@ -82,32 +89,85 @@ func resetLive() error {
 	return wifi.Ethernet(ctx)
 }
 func (l *liveLink) status() string { l.mu.Lock(); defer l.mu.Unlock(); return l.phase }
+
+// found is the list as it is.
+func (l *liveLink) found() []wifi.Network {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.networks.Networks()
+}
+
+// look scans for networks beside everything else: it runs only while no action
+// does, changes nothing but the list, and any action or the installation ends
+// it. The answer is the list as it is then; State says what the scan found, or
+// "busy" when there was none.
+func (l *liveLink) look(parent context.Context, chosen wifi.Network) func() wifi.Result {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.phase != "" || l.looking != nil {
+		shown := wifi.Result{State: "busy", Networks: l.networks.Networks()}
+		return func() wifi.Result { return shown }
+	}
+	ctx, end := context.WithTimeout(parent, wifi.ScanLimit)
+	l.looking = end
+	return func() wifi.Result {
+		defer end()
+		found := wifi.Result{State: "busy"}
+		l.radio.Lock()
+		if ctx.Err() == nil {
+			found = l.scan(ctx)
+		}
+		l.radio.Unlock()
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.looking = nil
+		if errors.Is(ctx.Err(), context.Canceled) {
+			found.State = "busy"
+		}
+		l.networks.Merge(found, chosen)
+		return wifi.Result{State: found.State, Networks: l.networks.Networks()}
+	}
+}
+
+// lookingText is what the Wi-Fi page says beside its list, in both installers.
+// A list that is shown stays usable after a scan that failed or found nothing.
+func lookingText(state string, shown int) string {
+	switch {
+	case state == "blocked":
+		return "Wi-Fi is switched off on this machine. Check its wireless switch."
+	case state == "no-radio":
+		return "No Wi-Fi adapter was found."
+	case shown > 0 || state == "ready":
+		return ""
+	case state == "scan-failed":
+		return "Looking for networks did not work. Trying again…"
+	case state == "no-networks":
+		return "No Wi-Fi networks found yet. Still looking…"
+	}
+	return "Looking for networks…"
+}
+
 func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifiReply) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.cancel != nil {
 		l.cancel()
 	}
+	// The radio is taken below, once the scan has let go of it.
+	if l.looking != nil {
+		l.looking()
+	}
 	l.generation++
 	g := l.generation
 	if a.Action == "join" {
 		l.needsReset = true
 	}
-	// Looking for networks leaves a joined one alone.
-	if a.Action != "scan" {
-		l.selected = joinedLink{}
-	}
-	limit := wifi.JoinLimit
-	switch a.Action {
-	case "scan":
-		limit = wifi.ScanLimit
-		l.phase = "scanning"
-	case "join":
+	l.selected = joinedLink{}
+	l.phase = "resetting"
+	if a.Action == "join" {
 		l.phase = "joining"
-	default:
-		l.phase = "resetting"
 	}
-	ctx, cancel := context.WithTimeout(parent, limit)
+	ctx, cancel := context.WithTimeout(parent, wifi.JoinLimit)
 	l.cancel = cancel
 	return g, func() wifiReply {
 		defer cancel()
@@ -133,8 +193,6 @@ func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifi
 		var selected joinedLink
 		var err error
 		switch a.Action {
-		case "scan":
-			reply.Result = l.scan(ctx)
 		case "join":
 			selected.name, err = l.join(ctx, a.Credentials, phase)
 			selected.ssid, selected.security = a.Credentials.SSID, a.Credentials.Security
@@ -155,9 +213,7 @@ func (l *liveLink) begin(parent context.Context, a wifiAction) (int, func() wifi
 				if a.Action == "ethernet" {
 					l.needsReset = false
 				}
-				if a.Action != "scan" {
-					l.selected = selected
-				}
+				l.selected = selected
 			}
 		}
 		l.mu.Unlock()
@@ -184,6 +240,14 @@ func (l *liveLink) bind(c applianceChoices, cfg *installConfig) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.looking != nil {
+		// Only a scan may hold the radio here: end it and wait until it is free.
+		l.looking()
+		l.mu.Unlock()
+		l.radio.Lock()
+		l.radio.Unlock()
+		l.mu.Lock()
+	}
 	if l.phase != "" {
 		return errors.New("Wait for the Wi-Fi to finish.")
 	}
@@ -218,6 +282,13 @@ func (s *installerServer) handleWiFi(w http.ResponseWriter, r *http.Request) {
 	if a.Action == "status" {
 		s.mu.Unlock()
 		writeServeJSON(w, 200, map[string]string{"phase": l.status()})
+		return
+	}
+	if a.Action == "scan" {
+		run := l.look(r.Context(), a.Chosen)
+		s.mu.Unlock()
+		found := run()
+		writeServeJSON(w, 200, map[string]any{"state": found.State, "networks": found.Networks, "text": lookingText(found.State, len(found.Networks))})
 		return
 	}
 	_, run := l.begin(r.Context(), a)

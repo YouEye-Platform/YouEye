@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "../../../packages/branding/app-icon.css";
 /* The shared account menu lives outside this folder, so Tailwind is told to read its classes. */
 @source "../../../packages/account";
 
@@ -479,6 +480,92 @@ html:has([data-youeye-overlay-embed]) body {
   align-items: center;
   gap: 10px;
   animation: ye-tour-fade .2s ease-out;
+}
+/* The small round button that opens the tour again: a corner of the home on a computer, the right end of the page dots'
+   row above the bar on a phone, where no tile ever is. It steps aside while the home is edited. */
+.ye-tour-button {
+  position: fixed;
+  z-index: 20;
+  left: 16px;
+  bottom: 16px;
+  width: 44px;
+  height: 44px;
+  animation: ye-tour-fade .2s ease-out;
+}
+body:has([data-home-editing]) .ye-tour-button { display: none; }
+.ye-tour-button button { cursor: pointer; outline: none; }
+[data-tour-open] {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+[data-tour-open] span {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+}
+[data-tour-open] svg { width: 22px; height: 22px; stroke-width: 1.75; }
+[data-tour-open]:hover span { background: var(--accent); }
+[data-tour-open]:focus-visible span,
+[data-tour-hide]:focus-visible,
+[data-tour-ask]:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+[data-tour-hide] {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: var(--muted-foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  opacity: 0;
+}
+[data-tour-hide]:hover { color: var(--foreground); background: var(--accent); }
+[data-tour-hide] svg { width: 12px; height: 12px; }
+.ye-tour-button:hover [data-tour-hide],
+.ye-tour-button:has(:focus-visible) [data-tour-hide] { opacity: 1; }
+[data-tour-ask] {
+  position: absolute;
+  bottom: 0;
+  left: calc(100% + 8px);
+  height: 44px;
+  padding: 0 16px;
+  white-space: nowrap;
+  border-radius: 12px;
+  font-size: .9375rem;
+  font-weight: 500;
+  color: var(--popover-foreground);
+  background: var(--popover);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 36px rgb(16 32 44 / .16), 0 2px 6px rgb(16 32 44 / .08);
+  animation: ye-tour-fade .15s ease-out;
+}
+/* Nothing to hover with: a finger must not meet an unseen ×. A screen reader or a keyboard still reaches it. */
+@media (hover: none) {
+  [data-tour-hide]:not(:focus-visible) { width: 1px; height: 1px; top: 0; right: 0; overflow: hidden; clip-path: inset(50%); }
+}
+@media (max-width: 640px), (display-mode: standalone) {
+  .ye-tour-button { bottom: calc(78px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 640px) {
+  .ye-tour-button { left: auto; right: 16px; }
+  /* The dots' row is 34px between the bar and the last tiles: the circle keeps clear of both, the touch target fills it. */
+  [data-tour-open] span { width: 38px; height: 38px; }
+  [data-tour-open] svg { width: 20px; height: 20px; }
+  [data-tour-ask] { left: auto; right: calc(100% + 8px); bottom: 5px; }
 }
 @keyframes ye-tour-arrive { from { opacity: 0; transform: translateY(4px); } }
 @keyframes ye-tour-fade { from { opacity: 0; } }

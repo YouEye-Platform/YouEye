@@ -3,6 +3,7 @@
 import { useFormatter, useNow, useTranslations } from "next-intl";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ChevronDown, Loader2 } from "lucide-react";
+import { AppIcon, type AppIconProps } from "@youeye/branding/app-icon";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
@@ -43,32 +44,21 @@ async function fetchRows(): Promise<AppKeyRow[] | null> {
   }
 }
 
-/** The pictures of the person's apps as their app list shows them (a Lucide name or none gives the letter). */
-async function fetchPictures(): Promise<Map<string, string>> {
+type Drawn = Pick<AppIconProps, "icon" | "iconDark" | "customIcon" | "category">;
+
+/** The icons of the person's apps as their app list shows them. */
+async function fetchIcons(): Promise<Map<string, Drawn>> {
   try {
     const response = await fetch(uiSettingsApi("apps/drawer"));
     if (!response.ok) return new Map();
-    const { apps } = await response.json() as { apps?: { id: string; icon?: string | null; custom_icon_url?: string | null }[] };
-    return new Map((apps ?? []).flatMap((app) => {
-      const icon = app.custom_icon_url || app.icon || "";
-      return /^(data:image\/|https?:\/\/|\/)/.test(icon) ? [[app.id, icon] as [string, string]] : [];
-    }));
+    const { apps } = await response.json() as {
+      apps?: { id: string; icon?: string | null; icon_dark?: string | null; custom_icon_url?: string | null; category?: string | null }[];
+    };
+    return new Map((apps ?? []).map((app) => [app.id,
+      { icon: app.icon, iconDark: app.icon_dark, customIcon: app.custom_icon_url, category: app.category }]));
   } catch {
     return new Map();
   }
-}
-
-/** The app's mark: its picture, or its first letter. */
-function AppMark({ name, picture }: { name: string; picture?: string }) {
-  const [broken, setBroken] = useState(false);
-  return (
-    <span aria-hidden="true" className="grid size-9 shrink-0 place-items-center overflow-hidden rounded-lg bg-muted text-[15px] font-semibold text-foreground">
-      {picture && !broken
-        // eslint-disable-next-line @next/next/no-img-element
-        ? <img src={picture} alt="" className="size-9 object-cover" onError={() => setBroken(true)} />
-        : name.charAt(0).toUpperCase()}
-    </span>
-  );
 }
 
 type Change = "make" | "add" | "remove";
@@ -84,7 +74,7 @@ export function AppKeysSection() {
   const format = useFormatter();
   const now = useNow({ updateInterval: 60_000 });
   const [rows, setRows] = useState<AppKeyRow[] | null>(null);
-  const [pictures, setPictures] = useState<Map<string, string>>(new Map());
+  const [icons, setIcons] = useState<Map<string, Drawn> | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState<{ appId: string; change: Change } | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
@@ -109,7 +99,7 @@ export function AppKeysSection() {
       if (apps) setRows(apps);
       else setLoadFailed(true);
     });
-    void fetchPictures().then((found) => { if (live) setPictures(found); });
+    void fetchIcons().then((found) => { if (live) setIcons(found); });
     return () => { live = false; };
   }, []);
   useEffect(() => { if (adding) keyInput.current?.focus(); }, [adding]);
@@ -242,7 +232,8 @@ export function AppKeysSection() {
             return (
               <li key={row.appId}>
                 <div className="settings-item items-start sm:items-center">
-                  <AppMark name={row.name} picture={pictures.get(row.appId)} />
+                  {/* An empty place until the icons are here: a tile first and the app's picture after it would flash. */}
+                  {icons ? <AppIcon id={row.appId} {...icons.get(row.appId)} size={36} /> : <span aria-hidden="true" className="size-9 shrink-0" />}
                   <span className="settings-item-text">
                     <span className="settings-item-label">{row.name}</span>
                     {!isOpen && <span className="settings-item-hint sm:hidden">{shortState(row)}</span>}

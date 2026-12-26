@@ -42,6 +42,7 @@ import {
 } from './installed-apps';
 import { getContainerName, healthCheckMeta } from './engine-helpers';
 import { jobContainerName, jobsFor, jobVolumes, runAppJob, startAroundJobs, AppJobError } from './app-jobs';
+import { jobFailedMessage, jobSecrets } from './job-message';
 import { routeRecords, updateAppRoutes } from './app-routes';
 import { assertContainerNamesAvailable } from './instance-ownership';
 import { applyContainerDevices, updatedAppDevices } from './app-devices';
@@ -901,7 +902,7 @@ async function updateMarketAppLocked(
       preflight.provider.withMigrationRunner(transaction.record(), name, run);
     // Shared folders the release adds (`shared:` on main or a sidecar; update-inventory.ts): their household volumes
     // first, one no app has made yet made empty now (it stays if the update is undone: household storage, deletable in
-    // Settings → Apps → Shared folders). Each container mounts its own before its rebuild, so its image volumes are made
+    // Settings → Drive → Library). Each container mounts its own before its rebuild, so its image volumes are made
     // around them; the restore puts the container's old devices back.
     const addedFolders = preflight.inventory.addedSharedFolders;
     // The ones the app did not use at all before (a sidecar may mount one main already has): said in the result.
@@ -1166,10 +1167,13 @@ async function updateMarketAppLocked(
           owner, job, image: artifact.image, imageFingerprint: localImage(artifact.image).fingerprint,
           command: job.command?.map((word) => resolveVariables(word, ctx)),
           environment: withPlatformVariables(resolveEnvironment(job.environment, ctx), platform, Object.keys(job.environment)),
+          secrets: jobSecrets(manifest, job, ctx),
           volumes: jobVolumes(job, mainVolumes), nic,
         })).catch((error: unknown) => {
-          emit(onEvent, step, totalSteps, 'error', `The job ${job.name} failed`,
-            error instanceof AppJobError && error.output ? `${error.message}\n${error.output}` : error instanceof Error ? error.message : String(error));
+          // `shown`: the job's name, and the app's own line for people, checked and cut (job-message.ts).
+          onEvent({ step, totalSteps, status: 'error', shown: true,
+            message: jobFailedMessage(job.name, error instanceof AppJobError ? error.personMessage : undefined),
+            detail: error instanceof AppJobError && error.output ? `${error.message}\n${error.output}` : error instanceof Error ? error.message : String(error) });
           throw error;
         });
         emit(onEvent, step, totalSteps, 'success', `The job ${job.name} finished`, result.output || undefined);
@@ -1487,6 +1491,7 @@ async function updateMarketAppLocked(
           + `recovery succeeds (youeye app recover ${appId}).`
       : recoveryFailed
         ? 'Update recovery requires attention. Maintenance reservations and checkpoints are retained.'
+        : error instanceof AppJobError ? jobFailedMessage(error.job, error.personMessage)
         : error instanceof Error ? error.message : 'Application update failed.';
     emit(onEvent, step, totalSteps, 'error', message);
     return {

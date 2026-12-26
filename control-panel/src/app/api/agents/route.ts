@@ -8,8 +8,9 @@ import { spineClient } from '@/lib/spine/client';
 export const dynamic = 'force-dynamic';
 
 /**
- * Settings → Keys and access: the signed-in person's AI agents and personal keys, the address agents connect to,
- * whether this box serves it (a YouEye Name), whether the agent server runs, and the apps agents may use as the person.
+ * Settings → Keys and access: the signed-in person's AI agents and personal keys, the address agents connect to
+ * and the box's name, whether this box serves it (a YouEye Name), whether the agent server runs, and the apps agents
+ * may use as the person.
  */
 export async function GET(request: NextRequest) {
   const person = await agentPerson(request);
@@ -24,6 +25,7 @@ export async function GET(request: NextRequest) {
     const shown = server && !person.isAdmin ? { state: server.state } : server;
     return NextResponse.json({
       address: site.resource,
+      siteName: site.name || 'YouEye',
       served,
       admin: person.isAdmin,
       server: shown,

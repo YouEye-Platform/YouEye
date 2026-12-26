@@ -81,6 +81,7 @@ function connectionKeys(world: KeyWorld) {
         world.calls.push(['activate', id]);
         return { bridge: find(id), wiring: { state: 'ok', at: '2026-12-02T11:00:00.000Z' } };
       },
+      deferWhileStopped: async () => undefined,
     },
     './store': {
       getBridge: async (id: string) => find(id),
@@ -240,6 +241,124 @@ test('a key made new, replaced or removed sets up again every connection of that
   // A person removed for good: every connection of theirs that carried their key runs again, to say it has none.
   ran.length = 0;
   assert.deepEqual(await mod.rewireAfterKey(null, ANNA, { activate, carriesKey }), ['a', 'd', 'f', 'g']);
+});
+
+/**
+ * The real manager and connection-keys over one connection, ImmichFrame → Immich: `off` holds the stopped containers,
+ * a lifecycle lock is held by one operation at a time and refuses the next (as outside a person's operation), and an
+ * activation's grant refresh takes until `release` (a slow Incus). `changeKey` is Keys and access: Immich's lock, the
+ * new key, then the connections in the background.
+ */
+function keyChangesOver(bridge: Record<string, unknown>, off: Set<string>) {
+  let stored: Record<string, unknown> | null = structuredClone(bridge);
+  const world = { key: 'key-0' as string | null, wiredWith: [] as Array<string | null>, held: new Set<string>(), refreshes: 0 };
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const lock = async (appId: string, work: () => Promise<unknown>) => {
+    if (world.held.has(appId)) throw Object.assign(new Error('busy'), { name: 'AppLifecycleBusyError' });
+    world.held.add(appId);
+    try { return await work(); } finally { world.held.delete(appId); }
+  };
+  const store = {
+    getBridge: async () => structuredClone(stored),
+    loadBridges: async () => structuredClone(stored ? [stored] : []),
+    getBridgesForApp: async () => structuredClone(stored ? [stored] : []),
+    updateBridge: async (_id: string, changes: Record<string, unknown>) => { stored = { ...stored, ...changes }; return structuredClone(stored); },
+    updateBridgeIf: async (_id: string, decide: (current: Record<string, unknown>) => Record<string, unknown> | null) => {
+      const changes = stored && decide(structuredClone(stored));
+      if (!changes) return null;
+      stored = { ...stored, ...changes };
+      return structuredClone(stored);
+    },
+  };
+  const appOf = (container: string) => container.replace(/^app-/, '');
+  const admission = {
+    isAppHeld: () => false, withAppLifecycle: lock, withUserOperationLockWait: (work: () => unknown) => work(),
+    outsideOperation: (work: () => unknown) => work(),
+  };
+  const manager = load('src/lib/bridges/manager.ts', {
+    './store': store,
+    '../incus/app-network': {
+      withAppNetworkOperationLock: async (_lock: string, _operation: string, work: () => Promise<unknown>) => work(),
+      refreshBridgeAccess: async () => { world.refreshes += 1; await released; return { aclChanged: false, dnsRuleAdded: false }; },
+      SYSTEM_APP_IDS: new Set(),
+    },
+    '../incus/server': {
+      incusRequest: async (_method: string, url: string) => ({
+        type: 'sync',
+        metadata: url.endsWith('/state')
+          ? { status: off.has(appOf(url.split('/')[3])) ? 'Stopped' : 'Running', pid: 7 }
+          : ['immich', 'immichframe'].map((appId) => ({ name: `app-${appId}`, status: off.has(appId) ? 'Stopped' : 'Running' })),
+      }),
+    },
+    '../market/update-admission': admission,
+    '../market/metadata': { readInstallMetadata: async (appId: string) => ({ appId, containers: [{ containerName: `app-${appId}` }] }) },
+    '../market/install-tracker': { describeErrorChainForLog: (error: Error) => error.message },
+    '../market/constants': { CONTAINER_DOMAIN: 'test' },
+    '../market/wire-runner': {
+      runConnectionWiring: async () => {
+        if (off.size) return { ran: false, error: 'Could not wire immichframe → immich' };
+        world.wiredWith.push(world.key);
+        return { ran: true };
+      },
+    },
+    '../apps/intended-restarts': { isIntendedRestart: () => false },
+  });
+  const keys = load('src/lib/bridges/connection-keys.ts', {
+    '../vault/keys': {}, '../market/frozen-manifest': {}, './store': store, './manager': manager,
+    '../market/update-admission': admission, '../market/wire-runner': { connectionCarriesPersonKey: async () => true },
+  });
+  const settle = async () => { for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+  const runs: Array<Promise<unknown>> = [];
+  return {
+    world, manager, settle, release,
+    bridge: () => stored as Record<string, unknown>,
+    changeKey: async (key: string | null) => {
+      await lock('immich', async () => { world.key = key; });
+      runs.push(keys.rewireAfterKey('immich', ANNA));
+      await settle();
+    },
+    finish: async () => { release(); await Promise.all(runs); await settle(); },
+  };
+}
+
+test('a key made, removed and made again while the connected app is off: never busy, and its start wires it once with the newest key', async () => {
+  const off = new Set(['immichframe']);
+  const over = keyChangesOver(record({ person: ANNA, accessMode: 'network', lastWiring: { state: 'ok', at: '2026-12-02T10:00:00.000Z' } }), off);
+  try {
+    await over.changeKey('key-1');
+    await over.changeKey(null);
+    await over.changeKey('key-2');
+    assert.equal(over.world.refreshes, 0, 'nothing is activated for a file that cannot run');
+    assert.deepEqual(over.world.wiredWith, []);
+    const [row] = await over.manager.withWaitingFor([over.bridge()]);
+    assert.equal(row.waitingFor, 'immichframe', 'the connection says which app it waits for');
+    assert.deepEqual([row.rewirePending, row.wiringDeferred, row.lastWiring], [true, true, undefined]);
+    // ImmichFrame starts.
+    off.clear();
+    await over.manager.rewirePendingConnections('immichframe');
+    await over.settle();
+    assert.deepEqual(over.world.wiredWith, ['key-2'], 'its file runs once, with the key as it is now');
+    assert.equal(over.bridge().rewirePending, undefined);
+    await over.manager.rewirePendingConnections('immichframe');
+    await over.settle();
+    assert.equal(over.world.wiredWith.length, 1);
+  } finally { await over.finish(); }
+});
+
+test('a key change with both apps running runs the file at once, and an uninstall\'s mark stays one', async () => {
+  const both = keyChangesOver(record({ person: ANNA, accessMode: 'network' }), new Set());
+  both.release();
+  await both.changeKey('key-1');
+  await both.finish();
+  assert.deepEqual(both.world.wiredWith, ['key-1']);
+  assert.equal(both.bridge().rewirePending, undefined);
+  // Marked by an uninstall that did not complete: wired again under the locks at the start, as before.
+  const marked = keyChangesOver(record({ person: ANNA, accessMode: 'network', rewirePending: true }), new Set(['immichframe']));
+  await marked.changeKey('key-1');
+  await marked.finish();
+  assert.deepEqual([marked.bridge().rewirePending, marked.bridge().wiringDeferred], [true, undefined]);
+  assert.equal(marked.world.refreshes, 0);
 });
 
 test('a connection whose person is gone (removed or turned off) can be taken over by the admin who adds their own key', async () => {

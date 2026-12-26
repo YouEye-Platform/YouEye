@@ -11,6 +11,7 @@ import { HeaderBrand } from "./header-brand";
 import { MobileTabBar } from "./mobile-tab-bar";
 import { Button } from "@/components/ui/button";
 import type { SiteNameStyle } from "@/lib/db/queries/branding";
+import type { DrawnTitle } from "@youeye/branding/drawn-title";
 import Link from "next/link";
 
 interface NavbarProps {
@@ -19,6 +20,8 @@ interface NavbarProps {
   isAdmin: boolean;
   siteName?: string;
   siteNameStyle?: SiteNameStyle | null;
+  /** The title as the server drew it (`drawnDashboardTitle`). */
+  siteNameDrawn?: DrawnTitle | null;
   logoUrl?: string | null;
   showLogo?: boolean;
   /** The phone's home has no header: its pages fill the screen (the bar stays). */
@@ -31,6 +34,7 @@ export function Navbar({
   isAdmin,
   siteName = "",
   siteNameStyle = null,
+  siteNameDrawn = null,
   logoUrl = null,
   showLogo = false,
   hideOnPhone = false,
@@ -42,7 +46,7 @@ export function Navbar({
       <header className={`${hideOnPhone ? "ye-phone-home-hide " : ""}sticky top-0 z-50 flex h-14 items-center justify-between border-b border-border bg-background/95 px-4 backdrop-blur-md max-[640px]:h-12`}>
         <div className="flex items-center gap-3">
           <Link href="/" className="flex items-center gap-2 hover:opacity-80 transition-opacity">
-            <HeaderBrand initial={{ site_name: siteName, site_name_style: siteNameStyle, logo_url: showLogo ? logoUrl : null }} />
+            <HeaderBrand initial={{ site_name: siteName, site_name_style: siteNameStyle, site_name_drawn: siteNameDrawn, logo_url: showLogo ? logoUrl : null }} />
           </Link>
         </div>
 

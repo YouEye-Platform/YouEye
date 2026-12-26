@@ -6,6 +6,7 @@ import { appTargetsIn, driveAclRules } from '../src/lib/drive/container';
 import { OfficePlaces } from '../src/lib/drive/handlers';
 import { emptyDriveSettings } from '../src/lib/drive/settings';
 import type { DriveKeeperApp } from '../src/lib/drive/keeper';
+import { load } from './fixtures/market-world';
 
 const ANNA = '11111111-1111-4111-8111-111111111111';
 const BEN = '22222222-2222-4222-8222-222222222222';
@@ -64,6 +65,14 @@ test('everything answers: the apps by the names the owner gave them, and no prob
   assert.deepEqual(config.apps![0].files!.people, [ANNA, BEN]);
   assert.deepEqual(config.handlers!.map(handler => [handler.app, handler.name, handler.people]), [['office', 'Papers', [ANNA]]]);
   assert.deepEqual(apps.map(app => app.target), [TARGETS.cloud, TARGETS.office, undefined]);
+});
+
+test('Drive gets the icon for dark mode, and keeps it while the dashboard does not answer', async () => {
+  const light = 'data:image/png;base64,iVBORw0KGgo=', dark = 'data:image/png;base64,iVBORw0KGgoAAAA=';
+  const { config } = await pass({ registration: async id => ({ name: NAMES[id], icon: light, iconDark: id === 'media' ? 'tile' : dark }) });
+  const icons = (from: DriveConfig) => [...from.apps!.map(app => [app.id, app.icon, app.icon_dark]), ...from.handlers!.map(({ app, icon, icon_dark }) => [app, icon, icon_dark])];
+  assert.deepEqual(icons(config), [['cloud', light, dark], ['media', light, 'tile'], ['office', light, dark]]);
+  assert.deepEqual(icons((await pass({ registration: silent }, config)).config), icons(config));
 });
 
 test('an app whose manifest or name can not be read stays in Drive as it was, and the pass says so', async () => {
@@ -148,4 +157,44 @@ test('an address that can not be read leaves the app its network rule', async ()
   const rules = driveAclRules('10.0.0.3', '10.0.0.2', '10.0.0.4', '10.0.0.5', [TARGETS.cloud, TARGETS.office]);
   assert.deepEqual(appTargetsIn(rules.egress), [TARGETS.cloud, TARGETS.office]);
   assert.deepEqual(appTargetsIn(undefined), []);
+});
+
+test('the names and icons of 5 and of 100 apps are one database command a pass', async () => {
+  const commands: string[] = [];
+  let exitCode = 0;
+  const { dashboardAppRegistrationsOnce, readDashboardAppRegistration } = load('src/lib/market/app-icon.ts', {
+    './market-format': {},
+    '@/lib/incus/server': { execCommand: async (_name: string, command: string[], options: { wholeStdout?: boolean }) => {
+      commands.push(command.at(-1)!);
+      assert.equal(options.wholeStdout, true, 'a picture is never cut');
+      const only = /WHERE id='([^']+)'/.exec(command.at(-1)!)?.[1];
+      const ids = only ? [only] : Array.from({ length: 100 }, (_, index) => `app${index}`);
+      return { exitCode, stderr: '', stdout: ids.filter(id => id !== 'app3').map(id => `${JSON.stringify({ id, icon: 'cloud', marketIcon: null, name: `My\n${id}` })}\n`).join('') };
+    } },
+  });
+  const many = (count: number) => Array.from({ length: count }, (_, index) => (
+    { appId: `app${index}`, desiredState: 'stopped', storageVolumes: [{ sharedGroup: 'media' }] }));
+  for (const count of [5, 100]) {
+    commands.length = 0;
+    const { apps, problems } = await pass({ installed: async () => many(count) as never, manifest: async () => media as never,
+      registration: dashboardAppRegistrationsOnce() });
+    assert.equal(commands.length, 1, `${count} apps`);
+    assert.deepEqual(problems, []);
+    // Not on the dashboard: by its manifest's name.
+    assert.deepEqual(apps.slice(2, 5).map(app => app.name), ['My\napp2', 'Jellyfin', 'My\napp4']);
+  }
+  // No app needs a name: nothing is read.
+  commands.length = 0;
+  await pass({ installed: async () => [{ appId: 'app1' }] as never, manifest: async () => media as never, registration: dashboardAppRegistrationsOnce() });
+  assert.equal(commands.length, 0);
+  // One app alone, as the icon page asks.
+  assert.equal((await readDashboardAppRegistration('app7')).icon, 'cloud');
+  assert.equal(await readDashboardAppRegistration('app3'), null);
+  assert.match(commands[1], /WHERE id='app3'/);
+  // No answer: each app keeps what Drive knows of it, after one try.
+  exitCode = 2;
+  commands.length = 0;
+  const down = await pass({ installed: async () => many(5) as never, manifest: async () => media as never, registration: dashboardAppRegistrationsOnce() });
+  assert.equal(down.problems.length, 5);
+  assert.equal(commands.length, 1);
 });

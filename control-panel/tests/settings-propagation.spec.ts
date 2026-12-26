@@ -481,15 +481,15 @@ test('a value an older release cut down to the bare language is put right at sta
   // As an address change of an older release left it: the first value naming the locale holds only "en".
   main()['environment.APP_USER'] = 'en';
   main()['environment.APP_LANG'] = 'en';
-  main()['environment.LINK'] = 'en';
+  main()['environment.LINK'] = 'https://memos.box.example/?lang=en';
   db()['environment.DB_LOCALE'] = 'en.UTF-8';
   f.incus.log.length = 0;
   let result = await f.propagation.repairLocaleValues();
   assert.deepEqual(result, { repaired: ['app-memos'], failed: [] });
   assert.equal(main()['environment.APP_USER'], '--user _youeye --language en');
   assert.equal(main()['environment.APP_LANG'], 'en');
-  // A value with the app's own values can't be rendered here: its next update or address change renders it.
-  assert.equal(main()['environment.LINK'], 'en');
+  // One that mixes the language with the app's address, and is whole, is left alone.
+  assert.equal(main()['environment.LINK'], 'https://memos.box.example/?lang=en');
   // No restart now; the restart is owed (the next propagation, the night's zone pass at the latest, does it), and the
   // container that held its values is not marked.
   assert.equal(main()[PENDING], '1');
@@ -554,6 +554,7 @@ test('the repair reads the language under the app lock: a language change that w
       f.incus.instances.get('app-memos-db')!.config['environment.DB_LOCALE'] = 'de.UTF-8';
       return work();
     },
+    mixed: async () => new Map(),
   };
   const result = await f.propagation.repairLocaleValues(deps);
   assert.deepEqual(result, { repaired: [], failed: [] });
@@ -577,6 +578,7 @@ test('the start-up repair tries only the apps that failed again, a limited numbe
     },
     config: async () => ({ 'environment.L': 'xx' }),
     write: async () => undefined,
+    mixed: async () => new Map(),
     lock: async (appId: string, work: () => Promise<unknown>) => {
       if (appId === 'b') throw new Error('App update executor lock is busy');
       return work();

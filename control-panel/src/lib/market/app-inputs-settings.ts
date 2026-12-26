@@ -15,6 +15,7 @@ import {
   appInputStore, inputViews, planInputChange, readStoredInputs, type AppInputStore, type InputView,
 } from './app-inputs';
 import { resolveUpdateTemplate, updateConfigurationContext } from './update-configuration';
+import { ownEnvironment } from '../bridges/environment-base';
 import type { SsoClient } from './setup-context';
 import type { AppManifest, ConfigFileSpec, InstallMetadata, StorageVolumeMeta, VariableContext } from './types';
 
@@ -202,6 +203,7 @@ export async function changeAppInputs(
 
 // ─── The box ──────────────────────────────────────────────
 
+/** Each container's own environment, by its manifest name: a value a connection sets counts as the app's own under it. */
 export async function installedEnvironments(meta: InstallMetadata, manifest: AppManifest): Promise<Record<string, Record<string, string>>> {
   const { incusRequest, incusDownloadFile } = await import('@/lib/incus/server');
   const environments: Record<string, Record<string, string>> = {};
@@ -211,8 +213,7 @@ export async function installedEnvironments(meta: InstallMetadata, manifest: App
     if (spec.type === 'oci') {
       const instance = await incusRequest<{ config?: Record<string, string> }>('GET', `/1.0/instances/${encodeURIComponent(name)}`);
       if (instance.type === 'error') throw new Error(`${name}: ${instance.error || instance.status}`);
-      environments[spec.name] = Object.fromEntries(Object.entries(instance.metadata?.config ?? {})
-        .filter(([key]) => key.startsWith('environment.')).map(([key, value]) => [key.slice('environment.'.length), value]));
+      environments[spec.name] = ownEnvironment(instance.metadata?.config ?? {});
     } else {
       environments[spec.name] = parseEnvFile((await incusDownloadFile(name, `/etc/${name}.env`).catch(() => Buffer.from(''))).toString('utf8'));
     }

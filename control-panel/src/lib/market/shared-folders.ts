@@ -9,6 +9,7 @@ import { appUpdateJournalStore, withAppInventory } from './update-admission';
 import { isAppUpdateExecutorLockBusy } from './update-executor-lock';
 import type { InstallMetadata } from './types';
 import { DRIVE_CONTAINER } from '@/lib/drive/constants';
+import type { DriveRefusal } from '@/lib/drive/refusals';
 import type { FolderNames } from './household-dictionary';
 
 export interface SharedFolder {
@@ -33,7 +34,8 @@ export interface SharedFolder {
 }
 
 export class SharedFolderRefusedError extends Error {
-  constructor(message: string, readonly status = 409) { super(message); this.name = 'SharedFolderRefusedError'; }
+  /** `code`: why, for the page to say in the reader's language (lib/drive/refusals.ts); the message is the command's. */
+  constructor(message: string, readonly status = 409, readonly code?: DriveRefusal) { super(message); this.name = 'SharedFolderRefusedError'; }
 }
 
 /** Next may bundle this module more than once, so match by name, not identity. */
@@ -91,6 +93,12 @@ export function sharedFolderInUse(folder: SharedFolder): string | null {
   return null;
 }
 
+/** The code of what `sharedFolderInUse` says. */
+function inUseCode(folder: SharedFolder): DriveRefusal {
+  if (folder.available === false) return 'storage_not_connected';
+  return folder.apps.length || folder.mountedBy.length ? 'folder_in_use' : 'folder_kept';
+}
+
 /**
  * Deletes a shared folder no app uses, with all its files. Holds the backup operation lock (a backup set, which may
  * be copying the folder, and every restore hold it), then the app inventory (installs, removals and restores hold
@@ -102,7 +110,7 @@ export async function deleteUnusedSharedFolder(name: string): Promise<{ name: st
   try { sharedVolumeName(name); } catch { throw new SharedFolderRefusedError('Shared folder name is invalid', 400); }
   const installing = (): string[] => getAllActiveInstalls().map(install => install.appId).sort();
   if (installing().length) {
-    throw new SharedFolderRefusedError(`An install is running (${installing().join(', ')}); try again when it finishes`);
+    throw new SharedFolderRefusedError(`An install is running (${installing().join(', ')}); try again when it finishes`, 409, 'installing');
   }
   const { withRestoreLock } = await import('@/lib/backup/platform-backup');
   let entered = false;
@@ -110,7 +118,7 @@ export async function deleteUnusedSharedFolder(name: string): Promise<{ name: st
     return await withRestoreLock(() => { entered = true; return deleteUnderOperationLock(name, installing); });
   } catch (error) {
     if (!entered && isAppUpdateExecutorLockBusy(error)) {
-      throw new SharedFolderRefusedError('A backup or restore is running; try again when it finishes');
+      throw new SharedFolderRefusedError('A backup or restore is running; try again when it finishes', 409, 'backup_running');
     }
     throw error;
   }
@@ -119,30 +127,30 @@ export async function deleteUnusedSharedFolder(name: string): Promise<{ name: st
 async function deleteUnderOperationLock(name: string, installing: () => string[]): Promise<{ name: string; sizeBytes: number | null }> {
   return withAppInventory(async () => {
     if (installing().length) {
-      throw new SharedFolderRefusedError(`An install is running (${installing().join(', ')}); try again when it finishes`);
+      throw new SharedFolderRefusedError(`An install is running (${installing().join(', ')}); try again when it finishes`, 409, 'installing');
     }
     const matches = (await listSharedFolders()).filter(candidate => candidate.name === name);
-    if (matches.length === 0) throw new SharedFolderRefusedError(`Shared folder ${name} was not found`, 404);
-    if (matches.length > 1) throw new SharedFolderRefusedError(`Shared folder ${name} is on more than one storage location`);
+    if (matches.length === 0) throw new SharedFolderRefusedError(`Shared folder ${name} was not found`, 404, 'no_such_folder');
+    if (matches.length > 1) throw new SharedFolderRefusedError(`Shared folder ${name} is on more than one storage location`, 409, 'several_storages');
     const [folder] = matches;
     const reason = sharedFolderInUse(folder);
-    if (reason) throw new SharedFolderRefusedError(reason);
+    if (reason) throw new SharedFolderRefusedError(reason, 409, inUseCode(folder));
     const store = appUpdateJournalStore();
     const remove = () => store.withAdmission(async () => {
       if (store.isReserved({ kind: 'volume', scope: folder.pool, name: folder.volume, ownerAppId: 'shared-folders', mutable: true })) {
-        throw new SharedFolderRefusedError(`${name} is held by an unfinished app update`);
+        throw new SharedFolderRefusedError(`${name} is held by an unfinished app update`, 409, 'app_updating');
       }
       // An update may add a shared folder (it makes or finds the folder, then mounts it): while any app update is
       // open, the folder may be about to be used, so none is deleted.
       const updating = (await listInstalledApps()).map(app => app.appId)
         .filter(appId => store.isReserved({ kind: 'app', scope: 'market', name: appId, ownerAppId: appId, mutable: false }));
       if (updating.length) {
-        throw new SharedFolderRefusedError(`An app update is running (${updating.join(', ')}); try again when it finishes`);
+        throw new SharedFolderRefusedError(`An app update is running (${updating.join(', ')}); try again when it finishes`, 409, 'app_updating');
       }
       const { withoutDriveSharedFolder } = await import('@/lib/drive/folders');
       await withoutDriveSharedFolder(folder.name, () => deleteSharedFolderVolume(folder.pool, folder.name)).catch(error => {
         // Drive is being made or replaced (minutes, after a Control Panel update): no wait here, inside the admission.
-        if (error instanceof Error && error.name === 'DriveBusyError') throw new SharedFolderRefusedError(error.message);
+        if (error instanceof Error && error.name === 'DriveBusyError') throw new SharedFolderRefusedError(error.message, 409, 'setting_up');
         throw error;
       });
     });

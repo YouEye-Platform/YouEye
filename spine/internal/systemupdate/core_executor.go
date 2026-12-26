@@ -393,7 +393,8 @@ func (e NativeCoreExecutor) observe(ctx context.Context, j CoreJournal, s CoreSt
 			// its last act; admitting the same request again confirms that
 			// reservation, and cancelling it removes it (ReleaseRefusedCheckpoint).
 			// The request is therefore admitted again, as after a wait that timed
-			// out. A lost recovery-fence admission stays unknown.
+			// out. A lost recovery-fence admission is run
+			// again by the recovery itself (lockSettledRecoveryHealth).
 			a.Active = false
 			a.Result = CoreActionObservation{State: "retryable", Stage: "admission", Code: "admission_cancelled", EffectState: "not-started", Evidence: coreAdmissionWords(s.Name).ended}
 			if err := e.save(s, a); err != nil {

@@ -111,6 +111,7 @@ func webDriveWithIdentity(t *testing.T) (*Drive, *Config, *string, *fakeIdentity
 	c.People[0].Language = "fr"
 	c.People[0].Admin = true
 	c.Apps[0].Icon = "https://home.example.com/icons/jellyfin.png"
+	c.Apps[0].IconDark = "tile"
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +281,8 @@ func TestWebSignIn(t *testing.T) {
 		t.Fatalf("media: %v", media)
 	}
 	apps := me["apps"].([]any)
-	if len(apps) != 1 || apps[0].(map[string]any)["icon"] != "https://home.example.com/icons/jellyfin.png" {
+	if len(apps) != 1 || apps[0].(map[string]any)["icon"] != "https://home.example.com/icons/jellyfin.png" ||
+		apps[0].(map[string]any)["icon_dark"] != "tile" {
 		t.Fatalf("apps: %v", apps)
 	}
 	// Bob is not in the folder named home: he has his Home and media only, and his language is the box's.

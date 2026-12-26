@@ -52,7 +52,7 @@ export const spanOf = (size: PhoneTileSize): Span => {
  *  ones that read as a line); the first is where it starts. */
 export function phoneWidgetSizes(type: string): PhoneTileSize[] {
   switch (type) {
-    case "server-name": return ["4x1"];
+    case "server-name": return ["4x1", "4x2"];
     case "greeting": return ["4x1", "4x2"];
     case "clock": return ["2x2", "4x1", "4x2"];
     case "bookmarks": return ["4x2", "4x4", "2x2"];
@@ -296,7 +296,7 @@ export function resizeTile(pages: PhoneHomePages, key: string, span: SpanOf, row
  * less what no longer exists. Without a saved layout (a phone never arranged, or a box from before the
  * phone's home): the widgets in the desktop's reading order, then every app, from the top.
  * `widgetKeys` are the desktop's widgets in reading order; `appKeys` the person's apps in the app list's
- * order, or null while they are still loading (saved apps then stay).
+ * order, or null while they are still loading (saved apps then stay, but for `never`: what this person can't have).
  */
 export function homePages(
   layout: PhoneHomeLayout | null,
@@ -304,11 +304,12 @@ export function homePages(
   appKeys: string[] | null,
   span: SpanOf,
   rows: number,
+  never: readonly string[] = [],
 ): PhoneHomePages {
   const hidden = new Set(layout?.hidden ?? []);
   const widgetSet = new Set(widgetKeys);
   const appSet = new Set(appKeys ?? []);
-  const known = (s: PhoneHomeSpot) => widgetSet.has(s.key) || (s.key.startsWith("a:") && (appKeys === null || appSet.has(s.key)));
+  const known = (s: PhoneHomeSpot) => widgetSet.has(s.key) || (s.key.startsWith("a:") && (appKeys === null ? !never.includes(s.key) : appSet.has(s.key)));
   const saved = layout ? layout.pages.map((p) => p.filter(known)) : [];
   const onHome = new Set(saved.flat().map((s) => s.key));
   const newWidgets = widgetKeys.filter((k) => !onHome.has(k) && !hidden.has(k));

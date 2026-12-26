@@ -15,6 +15,8 @@ export interface PickerApp {
   id: string;
   name: string;
   icon: string | null;
+  /** Its picture for dark mode, or `tile`. */
+  iconDark?: string;
   /** What it will see of the household folders, and whether it reaches the internet; missing when it sees none. */
   folders?: { view: HouseholdFolderView; internet: boolean };
 }
@@ -52,21 +54,21 @@ export function listOf(answer: PicksAnswer): PickerList {
   return !answer.reason && groups.length > 0 ? { state: 'ready', groups } : { state: 'unavailable' };
 }
 
-/** The picked apps' names in list order, for "2 picked: Immich, Vaultwarden" (an app the list no longer has: its id). */
-export function pickedNames(list: PickerList, picks: readonly string[]): string[] {
-  const names = new Map(list.state === 'ready' ? list.groups.flatMap((group) => group.apps.map((app) => [app.id, app.name] as const)) : []);
-  return orderedPicks(list, picks).map((id) => names.get(id) ?? id);
+/** The picked apps in list order, for their icons, count and names at the bottom (one the list no longer has: its id). */
+export function pickedApps(list: PickerList, picks: readonly string[]): PickerApp[] {
+  const apps = new Map(list.state === 'ready' ? list.groups.flatMap((group) => group.apps.map((app) => [app.id, app] as const)) : []);
+  return orderedPicks(list, picks).map((id) => apps.get(id) ?? { id, name: id, icon: null });
 }
 
 /**
- * What the screen's actions show. The picker stays through the whole step: while setup runs (or the Control Panel
- * restarts after it) only the picked line; once the server is ready, Continue beside it; after a failed step, Try again.
+ * What the screen's actions show beside the picked apps. Continue is there through the whole step: off, with its reason,
+ * while setup runs or the Control Panel restarts after it (`waiting`); after a failed step Try again takes its place.
  */
-export type ProvisioningActions = 'picked-only' | 'continue' | 'retry';
+export type ProvisioningActions = 'waiting' | 'continue' | 'retry';
 
 export function provisioningActions(state: { error: boolean; isComplete: boolean; serverReady: boolean }): ProvisioningActions {
   if (state.error) return 'retry';
-  return state.isComplete && state.serverReady ? 'continue' : 'picked-only';
+  return state.isComplete && state.serverReady ? 'continue' : 'waiting';
 }
 
 /**

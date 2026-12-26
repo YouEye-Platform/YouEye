@@ -3,6 +3,7 @@ import { appServiceCredentials } from './service-credential-store';
 import { runAppCredentialLifecycle, type AppCredentialLifecycleAction } from './service-credential-lifecycle';
 import { publishCredential, probeCredential, markCredentialReady, reconcileRetainedAppCredential } from './service-credential-bridge';
 import { rewriteCredentialEnvironment, assertPrivateCredentialConfig } from './service-credential-runtime';
+import { ENVIRONMENT_PREFIX, ownEnvironment, ownEnvironmentPatch } from '../bridges/environment-base';
 import { probeNativeAppCredential, quiesceAppCredentialRuntime } from './service-credential-probe';
 import { readInstallMetadata, saveInstallMetadata } from '../market/metadata';
 import { readFrozenUpdateManifest } from '../market/frozen-manifest';
@@ -26,11 +27,29 @@ import { waitForIncusOperation } from '../incus/operations';
  * lease (a server restore keeps its kept apps fenced from the moment it stops them until it ends) passes it as
  * `maintenance`: the lease is exclusive, so asking for it again would refuse the caller's own work. The lease then
  * stays the caller's: this function neither marks it failed nor releases it.
+ *
+ * The app's connections through Caddy match its token, so they follow it once the work has let go of its locks (the
+ * refresh takes both apps' locks): a new token gets its routes, a revoked one loses them. A failure there never fails
+ * the key change: it is logged, and the reconcile pass repairs the route.
  */
 export async function operateAppCredential(
   appId: string,
   operation: AppCredentialLifecycleAction,
   options: { maintenance?: ContainerMaintenanceLease } = {},
+) {
+  try {
+    return await operateAppCredentialLocked(appId, operation, options);
+  } finally {
+    await import('../bridges/manager')
+      .then(({ refreshScopedConnections }) => refreshScopedConnections(appId))
+      .catch(() => console.warn(`[credentials] The connections of ${appId} could not follow its key now; the next pass repairs them`));
+  }
+}
+
+async function operateAppCredentialLocked(
+  appId: string,
+  operation: AppCredentialLifecycleAction,
+  options: { maintenance?: ContainerMaintenanceLease },
 ) {
   return withAppLifecycle(appId, () => withAppNetworkOperationLock(appId, `credential:${operation.action}`, async () => {
     const metadata = await readInstallMetadata(appId);
@@ -130,13 +149,19 @@ export async function operateAppCredential(
               if (!data.equals(old)) await incusUploadFile(name, file, data, { mode: '0600' });
               if (!data.equals(await incusDownloadFile(name, file))) throw new Error('Runtime configuration mismatch');
             } else if (Object.keys(replacements).length) {
-              const config = Object.fromEntries(Object.entries(replacements).map(([key, value]) => [`environment.${key}`, value]));
+              const readConfig = async () => {
+                const answer = await incusRequest<{ config?: Record<string, string> }>('GET', `/1.0/instances/${name}`);
+                if (answer.type === 'error') throw new Error('Runtime configuration requires repair');
+                return answer.metadata?.config ?? {};
+              };
+              // The app's own values: a variable a connection sets keeps the connection's, the new one goes under it.
+              const config = ownEnvironmentPatch(await readConfig(),
+                Object.fromEntries(Object.entries(replacements).map(([key, value]) => [ENVIRONMENT_PREFIX + key, value])));
               const changed = await incusRequest('PATCH', `/1.0/instances/${name}`, { config });
               if (changed.type === 'error') throw new Error('Runtime configuration requires repair');
               if (changed.type === 'async' && changed.operation) await waitForIncusOperation(changed.operation, 60);
-              const readback = await incusRequest<{ config: Record<string, string> }>('GET', `/1.0/instances/${name}`);
-              if (readback.type === 'error' || Object.entries(config)
-                .some(([key, value]) => readback.metadata?.config?.[key] !== value)) {
+              const own = ownEnvironment(await readConfig());
+              if (Object.entries(replacements).some(([key, value]) => own[key] !== value)) {
                 throw new Error('Runtime configuration mismatch');
               }
             }

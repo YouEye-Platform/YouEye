@@ -1,15 +1,17 @@
 "use client";
 
 import { useTranslations as useInterfaceTranslations, useFormatter, useTranslations } from "next-intl";
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
-import { Cable, Loader2, Wifi, WifiOff, X } from "lucide-react";
+import { useCallback, useEffect, useId, useReducer, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { Cable, Check, Loader2, Wifi, WifiOff, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   addressOnly, checkIpv4Draft, toSpineIpv4, type Ipv4Draft, type Ipv4Field, type Ipv4Problem,
 } from "@/lib/host-network/ipv4-setting";
 import { changeInProgress, keepSecondsLeft, minutesSeconds, NETWORK_CHANGE_POLL_MS } from "@/lib/host-network/change";
-import type { SpineHostNetworkStatus, SpineNetworkChange, WiFiJoin, WiFiScan } from "@/lib/spine/client";
+import { EMPTY_PICKER, networkKey, pickerText, signalStrength, wifiPicker } from "@/lib/host-network/wifi-list";
+import { lookForWiFi } from "@/lib/host-network/wifi-look";
+import type { SpineHostNetworkStatus, SpineNetworkChange, WiFiJoin, WiFiNetwork, WiFiScan } from "@/lib/spine/client";
 
 /** What the Control Panel's route answers: Spine's status and the box's clock (`now`) for the Keep countdown. */
 export type HostNetworkView = SpineHostNetworkStatus & { now?: string };
@@ -480,69 +482,95 @@ export function HostNetworkCard({ isAdmin = false, initial }: { isAdmin?: boolea
   );
 }
 
-function WiFiForm({ busy, error, onApply, onCancel }: {
+const isTyping = (field: HTMLInputElement | null) => Boolean(field) && (document.activeElement === field || Boolean(field?.value));
+
+async function scanWiFi(): Promise<WiFiScan> {
+  try {
+    const response = await send(`${API}/scan`, "POST", {});
+    return response.ok ? await response.json() as WiFiScan : { state: "scan-failed" };
+  } catch {
+    return { state: "scan-failed" };
+  }
+}
+
+/** The Join Wi-Fi sheet: the networks in range, refreshed by themselves while it is open, and the chosen one's password. */
+export function WiFiForm({ busy, error, onApply, onCancel }: {
   busy: boolean;
   error: string;
   onApply: (event: FormEvent, credentials: WiFiJoin) => void;
   onCancel: () => void;
 }) {
   const t = useTranslations("hostNetwork");
-  const [scanning, setScanning] = useState(false);
-  const [result, setResult] = useState<WiFiScan>();
-  const [ssid, setSSID] = useState("");
-  const [selected, setSelected] = useState(-1);
+  const id = useId();
+  const [picker, change] = useReducer(wifiPicker, EMPTY_PICKER);
+  const name = useRef<HTMLInputElement>(null);
   const password = useRef<HTMLInputElement>(null);
-  const network = result?.networks?.[selected];
+  const { rows, chosen } = picker;
+  const chosenKey = chosen === "hidden" ? "hidden" : chosen ? networkKey(chosen) : "";
+  const text = pickerText(picker);
 
-  async function scan() {
-    if (scanning) return;
-    setScanning(true);
-    setResult(undefined);
-    setSelected(-1);
-    if (password.current) password.current.value = "";
-    try {
-      const response = await send(API + "/scan", "POST", {});
-      setResult(response.ok ? await response.json() : { state: "scan-failed" });
-    } catch {
-      setResult({ state: "scan-failed" });
-    } finally {
-      setScanning(false);
-    }
-  }
+  // A change needs the radio for itself, so nothing is looked for while one is being started.
+  useEffect(() => {
+    if (busy) return;
+    const look = lookForWiFi({
+      scan: scanWiFi,
+      held: () => document.hidden || isTyping(name.current) || isTyping(password.current),
+      onScan: (scan) => change({ scan }),
+      onLooking: (looking) => change({ looking }),
+    });
+    change({ looking: true });
+    const { wake, stop } = look;
+    document.addEventListener("pointerdown", wake);
+    document.addEventListener("keydown", wake);
+    return () => {
+      stop();
+      document.removeEventListener("pointerdown", wake);
+      document.removeEventListener("keydown", wake);
+    };
+  }, [busy]);
+
+  const row = (value: string, label: string, detail: string, next: WiFiNetwork | "hidden") => (
+    <label key={value} className="settings-row settings-row-compact cursor-pointer has-[:focus-visible]:bg-muted/60">
+      <input type="radio" name={`${id}-network`} value={value} checked={chosenKey === value} disabled={busy} className="sr-only"
+        onChange={() => { if (password.current) password.current.value = ""; change({ choose: next }); }} />
+      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+        <span className={chosenKey === value ? "font-medium" : undefined}>{label}</span>
+        {detail && <>{" "}<span className="ml-1 text-[13px] text-muted-foreground">{detail}</span></>}
+      </span>
+      {chosenKey === value && <Check className="size-4 shrink-0 text-primary" aria-hidden="true" />}
+    </label>
+  );
 
   return (
     <form className="space-y-4" onSubmit={(event) => {
       event.preventDefault();
-      if (!password.current || busy || scanning) return;
+      if (!password.current || !chosen || busy) return;
       const value = password.current.value;
       password.current.value = "";
-      onApply(event, { ssid: network?.ssid ?? ssid, security: network?.security ?? "", password: value });
+      onApply(event, chosen === "hidden" ? { ssid: name.current?.value ?? "", security: "", password: value }
+        : { ssid: chosen.ssid, security: chosen.security, password: value });
     }}>
-      <Button type="button" variant="outline" disabled={busy || scanning} onClick={() => void scan()}>{scanning ? t("scanning") : t("scan")}</Button>
-      {result && result.state !== "ready" && <p role="status" className="text-sm">{t(`scanState.${result.state}`)}</p>}
-      {result?.networks?.length ? (
-        <label className="block space-y-1.5">
-          <span className={FIELD_LABEL}>{t("ssid")}</span>
-          <select className="w-full min-w-0 rounded-lg border bg-background p-2" value={selected} disabled={busy}
-            onChange={(event) => { setSelected(Number(event.target.value)); if (password.current) password.current.value = ""; }}>
-            <option value="-1">{t("hidden")}</option>
-            {result.networks.map((n, i) => <option key={i} value={i}>{n.ssid} ({n.security}, {t("strength", { signal: n.signal })})</option>)}
-          </select>
-        </label>
-      ) : null}
-      {!network && <label className="block space-y-1.5">
+      <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground empty:hidden">
+        {text && <>{picker.looking && (text === "looking" || text === "noneYet") && <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />}{t(`look.${text}`)}</>}
+      </p>
+      <div role="radiogroup" aria-label={t("networks")} className="settings-group relative max-h-[min(40dvh,17rem)] overflow-y-auto overscroll-contain">
+        {rows.map((network) => row(networkKey(network), network.ssid,
+          t("networkDetail", { security: network.security, signal: t(`signal.${signalStrength(network.signal)}`) }), { ssid: network.ssid, security: network.security, signal: network.signal }))}
+        {row("hidden", t("hidden"), "", "hidden")}
+      </div>
+      {chosen === "hidden" && <label className="block space-y-1.5">
         <span className={FIELD_LABEL}>{t("ssid")}</span>
-        <Input value={ssid} required disabled={busy} autoComplete="off" spellCheck={false} onChange={(event) => setSSID(event.target.value)} />
+        <Input ref={name} required disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} />
       </label>}
-      <label className="block space-y-1.5">
+      {chosen && <label className="block space-y-1.5">
         <span className={FIELD_LABEL}>{t("wifiPassword")}</span>
         <Input type="password" ref={password} required disabled={busy} autoComplete="new-password" minLength={8} maxLength={63} />
-      </label>
+      </label>}
       <p className="text-sm text-muted-foreground">{t("consequenceDhcp")}</p>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex flex-wrap justify-end gap-2">
         <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>{t("cancel")}</Button>
-        <Button type="submit" disabled={busy || scanning}>{t("join")}</Button>
+        <Button type="submit" disabled={busy || !chosen}>{busy && <Loader2 className="size-4 animate-spin" />}{t("join")}</Button>
       </div>
     </form>
   );

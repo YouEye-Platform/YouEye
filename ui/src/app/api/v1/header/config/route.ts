@@ -36,6 +36,7 @@ import { users } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { checkPermission } from '@/lib/db/queries/permissions';
 import { resolveTitle } from "@youeye/branding/appearance";
+import { drawnHeaderTitle } from "@/lib/drawn-title";
 import { claimsDrive, driveCaller } from "@/lib/drive-pages";
 import { getDrivePages } from "@/lib/db/queries/drive-pages";
 
@@ -173,6 +174,8 @@ export async function GET(request: NextRequest) {
       name: a.name,
       custom_name: a.customName,
       icon: a.icon,
+      icon_dark: a.iconDark,
+      category: a.category,
       custom_icon_url: a.customIconUrl,
       url,
       // In the person's drawer, and its place there (else its place in All apps)
@@ -245,6 +248,8 @@ export async function GET(request: NextRequest) {
     branding: {
       site_name: title.name,
       site_name_style: title.style,
+      // Only the dashboard's own pages draw it; the apps' headers show their own names.
+      ...(isServiceCall ? {} : { site_name_drawn: await drawnHeaderTitle(title, "") }),
       logo_url: branding.site_name_style?.showHeaderLogo === true ? branding.logo_url : null,
       favicon_url: branding.favicon_url,
       accent_color: branding.accent_color,

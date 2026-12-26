@@ -101,8 +101,8 @@ test('rows: Get opens the install dialog, Open the installed app; every item is 
   assert.match(rows, /`\$\{href\}\$\{href\.includes\('\?'\) \? '&' : '\?'\}install=1`/);
   assert.match(rows, /<a href=\{status\.url\} target="_blank" rel="noopener noreferrer" className="market-action"/);
   assert.match(rows, /if \(app\.installBlocked\) return null;/);
-  // An app without screenshots shows its icon on its category's tile.
-  assert.match(rows, /const noShot = <span className="market-card-noshot" style=\{\{ background: \(tile \|\| DEFAULT_TILE\)\.bg \}\}>/);
+  // An app without screenshots shows its icon, larger, on a quiet ground.
+  assert.match(rows, /const noShot = <span className="market-card-noshot"><MarketIcon app=\{app\} size=\{80\} \/><\/span>/);
   // Keyboard: focus scrolls the row to the item; the buttons page through it.
   assert.match(rows, /closest\('\[data-market-item\]'\)/);
   assert.match(rows, /scrollIntoView\(\{ block: 'nearest', inline: 'nearest'/);

@@ -16,8 +16,10 @@ test('the architecture doc says YouEye ID does not wait for a refresh after the 
   const doc = read('../docs/architecture.md');
   const at = doc.indexOf('These roles are kept and refreshed behind the requests every minute.');
   assert.ok(at >= 0, 'the peer roles paragraph is there');
-  const paragraph = doc.slice(at, at + 900);
+  const paragraph = doc.slice(at, at + 1100);
   assert.match(paragraph, /YouEye ID[^.]*(does not|never) hear/, 'YouEye ID is named as not hearing those changes');
+  assert.match(paragraph, /kept as Caddy's[^.]*waits for a refresh once the roles are over a minute old/, 'and when it waits');
+  assert.doesNotMatch(paragraph, /uses roles up to 5 minutes old without waiting/);
 });
 
 test('the IPv6 gate\'s comment does not promise an immediate read after a Control Panel change', () => {

@@ -10,7 +10,7 @@ export type ThemeMode = "light" | "dark" | "system";
 export type AccountSurface = "panel" | "sheet";
 
 export type AccountItem =
-  | { key: "home" | "timeline" | "settings" | "walkthrough"; kind: "link"; href: string }
+  | { key: "home" | "timeline" | "settings"; kind: "link"; href: string }
   | { key: "app-settings"; kind: "link"; href: string; appName: string }
   | { key: "apps" | "edit-home" | "sign-out"; kind: "action" }
   | { key: "notifications"; kind: "slot" }
@@ -58,7 +58,6 @@ export function accountItems({
   if (appSettings?.href && appSettings.name) {
     items.push({ key: "app-settings", kind: "link", href: appSettings.href, appName: appSettings.name });
   }
-  items.push({ key: "walkthrough", kind: "link", href: `${base}/?walkthrough=1` });
   if (surface === "sheet") {
     if (notifications) items.push({ key: "notifications", kind: "slot" });
     if (editHome) items.push({ key: "edit-home", kind: "action" });

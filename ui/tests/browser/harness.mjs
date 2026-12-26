@@ -1,5 +1,5 @@
 // A dashboard surface (the drawer, All apps) on a page of its own in a real browser: the component bundled with
-// esbuild, the dashboard's own Tailwind CSS and fonts, English words, and a fixture API the test answers.
+// esbuild, the dashboard's own Tailwind CSS and fonts, English words (or another `locale`), and a fixture API the test answers.
 // Used by the *.browser.mjs checks; they run with YOUEYE_BROWSER_TEST=1 and the lockfile-pinned Playwright browser.
 // This is not installed acceptance: the box runs the real build.
 import { createRequire } from "node:module";
@@ -29,10 +29,10 @@ async function dashboardCss() {
  * fetches to /api/… (return { status, json } or undefined for 404). Runs `run({ browser, origin, calls })`, where
  * `calls` lists every API request in order ({ method, path, body }).
  */
-export async function withSurface({ source, api }, run) {
+export async function withSurface({ source, api, locale = "en" }, run) {
   const { build } = require("esbuild");
   const { chromium } = require(join(repo, "node_modules/.pnpm/playwright@1.59.1/node_modules/playwright"));
-  const messages = JSON.parse(await readFile(join(ui, "messages/en.json"), "utf8"));
+  const messages = JSON.parse(await readFile(join(ui, `messages/${locale}.json`), "utf8"));
   const compiled = await build({
     stdin: {
       resolveDir: ui, loader: "tsx", contents: `
@@ -41,7 +41,7 @@ export async function withSurface({ source, api }, run) {
         import { NextIntlClientProvider } from "next-intl";
         ${source}
         createRoot(document.getElementById("root")).render(
-          <NextIntlClientProvider locale="en" messages={window.__messages} timeZone="UTC"><Fixture /></NextIntlClientProvider>);
+          <NextIntlClientProvider locale="${locale}" messages={window.__messages} timeZone="UTC"><Fixture /></NextIntlClientProvider>);
       `,
     },
     bundle: true, platform: "browser", format: "iife", write: false, jsx: "automatic", outdir: "out",
@@ -55,14 +55,16 @@ export async function withSurface({ source, api }, run) {
     logLevel: "silent",
   });
   const script = compiled.outputFiles.find((file) => file.path.endsWith(".js")).text;
-  const css = await dashboardCss();
+  // The components' own stylesheets (the title's), as Next adds them to the page.
+  const css = [await dashboardCss(), ...compiled.outputFiles.filter((file) => file.path.endsWith(".css")).map((file) => file.text)].join("\n");
   const calls = [];
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const path = url.pathname;
     if (path === "/app.js") { res.setHeader("Content-Type", "text/javascript"); res.end(script); return; }
     if (path === "/app.css") { res.setHeader("Content-Type", "text/css"); res.end(css); return; }
-    if (path.startsWith("/fonts/") || path.startsWith("/icons/")) {
+    if (path.startsWith("/fonts/") || path.startsWith("/icons/") || path.startsWith("/mytitle/")) {
+      if (path.endsWith(".svg")) res.setHeader("Content-Type", "image/svg+xml");
       try { res.end(await readFile(join(ui, "public", path))); } catch { res.writeHead(404); res.end(); }
       return;
     }
@@ -79,7 +81,7 @@ export async function withSurface({ source, api }, run) {
       return;
     }
     res.setHeader("Content-Type", "text/html");
-    res.end('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+    res.end('<!doctype html><html lang="' + locale + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
       '<link rel="stylesheet" href="/app.css">' +
       `<script>window.__messages=${JSON.stringify(messages).replace(/</g, "\\u003c")}</script></head>` +
       '<body><div id="root"></div><script src="/app.js"></script></body></html>');
@@ -109,4 +111,32 @@ export async function openPage(browser, origin, { width = 1440, height = 900, da
   if (dark) await page.addInitScript(() => document.addEventListener("readystatechange", () => document.documentElement.classList.add("dark"), { once: true }));
   await page.goto(origin + path);
   return { page, errors };
+}
+
+/**
+ * How the app icons under `icons` ({ name: selector of the icon's outer element }) are drawn: whether anything stands
+ * round the picture (a background, border, shadow, clipping), and the colour of a symbol's tile.
+ */
+export async function iconLooks(page, icons) {
+  return page.evaluate((selectors) => Object.fromEntries(Object.entries(selectors).map(([name, selector]) => {
+    const outer = document.querySelector(selector);
+    if (!outer) return [name, null];
+    const clear = (value) => value === "transparent" || /^rgba\(.*, 0\)$/.test(value);
+    const box = (el) => {
+      const style = getComputedStyle(el);
+      return !clear(style.backgroundColor) || style.backgroundImage !== "none" || parseFloat(style.borderTopWidth) > 0
+        || style.boxShadow !== "none" || style.overflow !== "visible" && el.tagName !== "IMG";
+    };
+    const pictures = [...outer.querySelectorAll("img")].filter((el) => getComputedStyle(el).display !== "none");
+    const tile = outer.querySelector(".ye-app-icon-tile");
+    const size = outer.getBoundingClientRect();
+    const inner = (pictures[0] ?? tile)?.getBoundingClientRect();
+    return [name, {
+      boxed: box(outer) || pictures.some(box),
+      pictures: pictures.map((el) => el.getAttribute("src")),
+      padding: pictures[0] ? parseFloat(getComputedStyle(pictures[0]).paddingTop) : 0,
+      tile: tile ? getComputedStyle(tile).backgroundColor : null,
+      fills: !!inner && Math.abs(inner.width - size.width) < 1 && Math.abs(size.width - size.height) < 1,
+    }];
+  })), icons);
 }

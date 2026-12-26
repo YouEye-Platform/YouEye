@@ -191,6 +191,28 @@ test('a release refused for space night after night is told once, as tried again
   assert.deepEqual(history.filter(entry => entry.result === 'failed').map(entry => entry.retry), [true, true]);
 });
 
+test('a release refused because an app\'s last start has not finished names the app, not the disk', async () => {
+  const reason = 'checkpoint preflight refused before any writer was stopped: the last start or stop of navidrome has not finished';
+  const refused = attempt({ request_id: 'auto-25', result: 'failed', phase: 'cancelled', step: 'checkpoint', retry: true, reason });
+  const status = { schema: 'youeye.core-status.v1', managed: true, ...installed('0.7.0') } as const;
+  const { deps, state } = box({ record: record([refused]), status });
+  await syncAutomaticUpdates({ ...deps, appName: async (appId) => ({ navidrome: 'Navidrome' })[appId] ?? 'another app' });
+  assert.match(state.notices[0].message!, /^retryAppBody .*Navidrome/);
+  const busy = box({ record: record([{ ...refused, request_id: 'auto-26', reason: 'checkpoint preflight refused before any writer was stopped: native provider operation remains unsettled' }]), status });
+  await syncAutomaticUpdates(busy.deps);
+  assert.match(busy.state.notices[0].message!, /^retryBody /, 'only a full disk asks for space');
+});
+
+test('the status names the app beside its id', async () => {
+  const { nameUnsettledApp } = await import('../src/lib/updates/unsettled-app');
+  const nameOf = async (appId: string) => appId === 'navidrome' ? 'Navidrome' : 'another app';
+  const status = (steps: object[]) => ({ schema: 'youeye.core-status.v1', managed: true, transaction: { steps } }) as any;
+  const named = await nameUnsettledApp(status([{ name: 'verify-members' }, { name: 'checkpoint', code: 'app_unsettled', app: 'navidrome' }]), nameOf);
+  assert.deepEqual(named.transaction!.steps[1], { name: 'checkpoint', code: 'app_unsettled', app: 'navidrome', app_name: 'Navidrome' });
+  const other = status([{ name: 'checkpoint', code: 'checkpoint_preflight_refused' }]);
+  assert.equal(await nameUnsettledApp(other, nameOf), other);
+});
+
 test('a download that failed says it is tried again; a failure that is not retried says so', async () => {
   const download = attempt({ request_id: 'auto-30', result: 'failed', phase: 'cancelled', step: 'verify-members', retry: true, reason: 'complete selected members did not verify' });
   const retried = box({ record: record([download]), status: { schema: 'youeye.core-status.v1', managed: true, ...installed('0.7.0') } });

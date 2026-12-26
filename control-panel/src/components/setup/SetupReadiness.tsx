@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { FirstRunActions } from '@/components/first-run/first-run';
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { askBox } from "@/lib/setup/ask-box";
 
 /** Normal success advances automatically. Only exceptions interrupt the wizard. */
 export default function SetupReadiness({ onReady }: { onReady: () => void }) {
@@ -15,8 +16,11 @@ export default function SetupReadiness({ onReady }: { onReady: () => void }) {
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
-    void fetch('/api/setup/readiness', { cache: 'no-store' }).then(async (response) => {
-      const result = await response.json();
+    void askBox('/api/setup/readiness').catch(() => {
+      // No answer at all: plain words, not the browser's.
+      throw new Error(interfaceTranslationRef.current("m271f5f0219ba"));
+    }).then(async (response) => {
+      const result = await response.json().catch(() => ({}));
       if (!response.ok || result.ready !== true) throw new Error(result.error || interfaceTranslationRef.current("m49cb3312ae05"));
       if (active) onReady();
     }).catch((cause) => { if (active) setError(cause instanceof Error ? cause.message : interfaceTranslationRef.current("m271f5f0219ba")); });

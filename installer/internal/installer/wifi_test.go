@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -116,11 +117,16 @@ func newTextWiFi(t *testing.T, problem string) *textWiFi {
 func (x *textWiFi) send(key tea.KeyMsg) {
 	var cmd tea.Cmd
 	x.w, cmd = x.w.Update(key)
-	for range 3 {
-		if cmd == nil || !x.w.wireless.busy {
-			return
-		}
+	x.finish(cmd)
+}
+
+// finish lets a running radio action, and the look that follows it, answer.
+func (x *textWiFi) finish(cmd tea.Cmd) {
+	for x.w.wireless.busy && cmd != nil {
 		x.w, cmd = x.w.Update(cmd().(tea.BatchMsg)[0]())
+	}
+	if cmd != nil && x.w.stage == applianceWizardWiFi && x.w.endLook != nil && !x.w.wireless.editing && len(x.w.wireless.list) == 0 && x.w.network != "wifi" {
+		x.w, _ = x.w.Update(cmd())
 	}
 }
 func (x *textWiFi) key(kinds ...tea.KeyType) {
@@ -143,12 +149,12 @@ func TestWiFiText(t *testing.T) {
 	for _, problem := range []string{"blocked", "association", "dhcp", ""} {
 		t.Run("text-"+problem, func(t *testing.T) {
 			x := newTextWiFi(t, problem)
-			x.shows("Step 1 of 6")
+			x.shows("Step 1 of 3")
 			x.key(tea.KeyEnter)
 			if x.w.stage != applianceWizardWiFi {
 				t.Fatalf("no Wi-Fi page without a cable: %v", x.w.stage)
 			}
-			x.shows("Step 2 of 6", "No network cable is plugged in.", "Continue without Wi-Fi")
+			x.shows("Step 2 of 3", "No network cable is plugged in.", "Continue without Wi-Fi")
 			x.key(tea.KeyEnter)
 			if problem == "blocked" {
 				x.text("Home")
@@ -163,15 +169,15 @@ func TestWiFiText(t *testing.T) {
 				t.Fatal("password retained")
 			}
 			if problem == "" {
-				if x.w.stage != applianceWizardRelease || x.w.network != "wifi" {
+				if x.w.stage != applianceWizardReview || x.w.network != "wifi" {
 					t.Fatal("not joined", x.w.inputErr)
 				}
-				x.shows("Step 3 of 6")
+				x.shows("Step 3 of 3")
 				// Back: the page knows the joined network, and Continue keeps it.
 				x.key(tea.KeyEsc)
 				x.shows("Continue with Home", "Choose another network")
-				x.key(tea.KeyEnter, tea.KeyEnter, tea.KeyEnter, tea.KeyEnter)
-				x.shows("Step 6 of 6", "Wi-Fi (Home)")
+				x.key(tea.KeyEnter)
+				x.shows("Step 3 of 3", "Wi-Fi (Home)")
 				x.key(tea.KeyEnter, tea.KeyDown, tea.KeyEnter)
 				if !x.w.done || x.w.config.wifiInterface != "wlan0" {
 					t.Fatal("not installed over Wi-Fi", x.w.inputErr)
@@ -181,11 +187,18 @@ func TestWiFiText(t *testing.T) {
 			if x.w.stage != applianceWizardWiFi || x.w.inputErr == "" {
 				t.Fatal("failure bypassed")
 			}
+			if problem == "blocked" {
+				// The hidden name stays, and only its password is asked again.
+				if !x.w.wireless.password.Focused() {
+					t.Fatal("the password is not asked again")
+				}
+				x.shows("Network name", "Home")
+				x.key(tea.KeyEsc)
+			}
 			x.key(tea.KeyDown, tea.KeyDown, tea.KeyDown, tea.KeyEnter)
-			if x.w.stage != applianceWizardRelease || x.w.network != "dhcp" {
+			if x.w.stage != applianceWizardReview || x.w.network != "dhcp" {
 				t.Fatalf("Continue without Wi-Fi: stage %v network %s %s", x.w.stage, x.w.network, x.w.inputErr)
 			}
-			x.key(tea.KeyEnter, tea.KeyEnter, tea.KeyEnter)
 			x.shows("Set up later on the box's screen")
 			x.key(tea.KeyEnter, tea.KeyDown, tea.KeyEnter)
 			if !x.w.done || x.w.config.wifiInterface != "" {
@@ -204,31 +217,35 @@ func TestACableMakesWiFiOptional(t *testing.T) {
 	x.shows("A network cable is plugged in, so Wi-Fi is optional.")
 	// Back to the drive: with the cable in, the page is no step any more.
 	x.key(tea.KeyEsc)
-	x.shows("Step 1 of 5")
+	x.shows("Step 1 of 2")
 	x.key(tea.KeyEnter)
-	if x.w.stage != applianceWizardRelease {
+	if x.w.stage != applianceWizardReview {
 		t.Fatalf("stage = %v", x.w.stage)
 	}
-	x.shows("Step 2 of 5")
-	// Wi-Fi with a cable in, from the advanced settings.
-	x.key(tea.KeyEnter, tea.KeyEnter, tea.KeyEnter)
-	x.shows("Network cable")
+	x.shows("Step 2 of 2", "Network cable")
+	// Wi-Fi with a cable in, from Advanced options.
 	x.text("a")
+	x.key(tea.KeyDown, tea.KeyDown, tea.KeyDown, tea.KeyEnter)
 	x.key(tea.KeyDown, tea.KeyDown, tea.KeyEnter)
 	if x.w.stage != applianceWizardWiFi || strings.Contains(x.w.View(), "Step ") {
 		t.Fatalf("advanced Wi-Fi:\n%s", x.w.View())
 	}
-	x.key(tea.KeyEnter)
+	// Back is the network page it came from.
+	x.key(tea.KeyEsc)
+	if x.w.stage != applianceWizardNetwork {
+		t.Fatalf("stage = %v", x.w.stage)
+	}
+	x.key(tea.KeyEnter, tea.KeyEnter)
 	x.text("fixture-only")
 	x.key(tea.KeyEnter)
-	if x.w.stage != applianceWizardReview {
+	if x.w.stage != applianceWizardOptions {
 		t.Fatalf("stage = %v %s", x.w.stage, x.w.inputErr)
 	}
-	x.shows("Wi-Fi (Home)", "Step 5 of 5")
+	x.shows("Wi-Fi (Home)")
 	// And back to the cable: the Wi-Fi is left first.
-	x.text("a")
+	x.key(tea.KeyDown, tea.KeyDown, tea.KeyDown, tea.KeyEnter)
 	x.key(tea.KeyUp, tea.KeyUp, tea.KeyEnter)
-	if x.w.stage != applianceWizardReview || x.w.network != "dhcp" || x.w.link.needsReset {
+	if x.w.stage != applianceWizardOptions || x.w.network != "dhcp" || x.w.link.needsReset {
 		t.Fatalf("stage %v network %s: %s", x.w.stage, x.w.network, x.w.inputErr)
 	}
 }
@@ -248,6 +265,175 @@ func TestWiFiEscEndsTheJoinThenLeaves(t *testing.T) {
 	x.key(tea.KeyEsc)
 	if x.w.stage != applianceWizardTarget {
 		t.Fatalf("stage %v", x.w.stage)
+	}
+}
+
+// slowScan is a link whose scan runs until it is ended.
+func slowScan(t *testing.T) (link *liveLink, started chan struct{}, scans *atomic.Int32) {
+	link, started, scans = fixtureLink(t, ""), make(chan struct{}, 8), new(atomic.Int32)
+	link.scan = func(ctx context.Context) wifi.Result {
+		scans.Add(1)
+		started <- struct{}{}
+		<-ctx.Done()
+		return wifi.Result{State: "scan-failed"}
+	}
+	return link, started, scans
+}
+
+var homeCredentials = wifi.Credentials{SSID: "Home", Security: "WPA3", Password: "fixture-only"}
+
+func TestAJoinAndAnInstallationEndTheLook(t *testing.T) {
+	link, started, _ := slowScan(t)
+	looked := make(chan wifi.Result, 2)
+	look := func() {
+		run := link.look(context.Background(), wifi.Network{})
+		go func() { looked <- run() }()
+	}
+	look()
+	<-started
+	if second := link.look(context.Background(), wifi.Network{})(); second.State != "busy" {
+		t.Fatalf("two scans at once: %+v", second)
+	}
+	_, join := link.begin(context.Background(), wifiAction{Action: "join", Credentials: homeCredentials})
+	if reply := join(); reply.Error != "" {
+		t.Fatal("join during a look: ", reply.Error)
+	}
+	if found := <-looked; found.State != "busy" {
+		t.Fatalf("an ended look said %+v", found)
+	}
+	choices := applianceChoices{Network: "wifi", WiFiSSID: "Home", WiFiSecurity: "WPA3"}
+	look()
+	<-started
+	var cfg installConfig
+	if err := link.bind(choices, &cfg); err != nil || cfg.wifiInterface != "wlan0" {
+		t.Fatalf("install during a look: %v", err)
+	}
+	<-looked
+	if !link.radio.TryLock() {
+		t.Fatal("the radio is still in use")
+	}
+}
+
+func TestNoLookDuringAnAction(t *testing.T) {
+	for _, action := range []string{"join", "ethernet"} {
+		link, _, scans := slowScan(t)
+		look := func() {
+			if found := link.look(context.Background(), wifi.Network{})(); found.State != "busy" || scans.Load() != 0 {
+				t.Errorf("a scan during %s: %+v", action, found)
+			}
+		}
+		joinFixture := link.join
+		link.join = func(ctx context.Context, c wifi.Credentials, phase func(string)) (string, error) {
+			look()
+			return joinFixture(ctx, c, phase)
+		}
+		link.reset = func() error { look(); return nil }
+		g, run := link.begin(context.Background(), wifiAction{Action: action, Credentials: homeCredentials})
+		look()
+		if reply := run(); reply.Error != "" || g != link.generation {
+			t.Fatalf("%s: %q, generation %d", action, reply.Error, link.generation)
+		}
+	}
+}
+
+// The page the look belongs to is gone: so is the scan.
+func TestAnAbandonedLookEnds(t *testing.T) {
+	link, started, _ := slowScan(t)
+	ctx, leave := context.WithCancel(context.Background())
+	run := link.look(ctx, wifi.Network{})
+	go func() { <-started; leave() }()
+	if found := run(); found.State != "busy" || link.looking != nil {
+		t.Fatalf("%+v", found)
+	}
+}
+
+func TestTheListIsRefreshedUnderTheCursor(t *testing.T) {
+	x := newTextWiFi(t, "")
+	home, cafe := wifi.Network{SSID: "Home", Security: "WPA3", Signal: -42}, wifi.Network{SSID: "Cafe", Security: "WPA2", Signal: -70}
+	scans, air := 0, []wifi.Network{}
+	x.w.link.scan = func(context.Context) wifi.Result {
+		scans++
+		if len(air) == 0 {
+			return wifi.Result{State: "no-networks"}
+		}
+		return wifi.Result{State: "ready", Networks: air}
+	}
+	var cmd tea.Cmd
+	x.w, cmd = x.w.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	x.shows("Looking for networks…", "Another network (hidden name)", "Continue without Wi-Fi")
+	look := func() {
+		t.Helper()
+		x.w, _ = x.w.Update(cmd())
+		x.w, cmd = x.w.Update(lookDue(x.w.lookSerial))
+	}
+	look()
+	x.shows("No Wi-Fi networks found yet. Still looking…")
+	air = []wifi.Network{home, cafe}
+	look()
+	if row := x.w.rowAtCursor(); !row.network.Same(home) {
+		t.Fatalf("the first networks: cursor on %+v", row)
+	}
+	x.w, _ = x.w.Update(tea.KeyMsg{Type: tea.KeyDown})
+	air = []wifi.Network{{SSID: "New", Security: "WPA2", Signal: -20}, cafe}
+	for range 4 {
+		look()
+	}
+	if row := x.w.rowAtCursor(); !row.network.Same(cafe) || strings.Contains(x.w.View(), "Home") {
+		t.Fatalf("after Home left: cursor on %+v\n%s", row, x.w.View())
+	}
+	// Ten rounds while the password is typed: no scan, nothing lost.
+	x.w, _ = x.w.Update(cmd())
+	x.w, _ = x.w.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	before := scans
+	for _, character := range "fixture-12" {
+		x.text(string(character))
+		x.w, cmd = x.w.Update(lookDue(x.w.lookSerial))
+		if cmd == nil {
+			t.Fatal("the list is not refreshed any more")
+		}
+	}
+	if scans != before || x.w.wireless.password.Value() != "fixture-12" || !x.w.wireless.password.Focused() || x.w.wireless.ssid.Value() != "Cafe" {
+		t.Fatalf("%d scans while typing, password %d characters", scans-before, len(x.w.wireless.password.Value()))
+	}
+	// Leaving the page ends it: a late tick starts nothing.
+	due := lookDue(x.w.lookSerial)
+	x.key(tea.KeyEsc, tea.KeyEsc)
+	if x.w, cmd = x.w.Update(due); cmd != nil || x.w.stage != applianceWizardTarget || scans != before {
+		t.Fatal("looking goes on after the page")
+	}
+}
+
+// A look that began before the network was chosen drops it, and it failed: the
+// network stays, what happened is said, and the next look is not hurried.
+func TestAFailedLookKeepsTheChosenNetwork(t *testing.T) {
+	x := newTextWiFi(t, "")
+	x.key(tea.KeyEnter)
+	home := x.w.rowAtCursor().network
+	x.w, _ = x.w.Update(lookResult{serial: x.w.lookSerial, found: wifi.Result{State: "blocked", Networks: []wifi.Network{{SSID: "Cafe", Security: "WPA2", Signal: -70}}}})
+	x.shows("Cafe", "Home", "Wi-Fi is switched off on this machine.")
+	if row := x.w.rowAtCursor(); row.network != home {
+		t.Fatalf("cursor on %+v, not %+v", row.network, home)
+	}
+	// Back on the page, the networks found before are there at once.
+	x.key(tea.KeyEsc)
+	x.w, _ = x.w.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	x.shows("Home")
+	if strings.Contains(x.w.View(), "Looking for networks") {
+		t.Fatal("the known networks are not enough")
+	}
+}
+
+func TestABlockedAdapterIsLookedAtAgain(t *testing.T) {
+	x := newTextWiFi(t, "blocked")
+	x.key(tea.KeyEnter)
+	x.shows("Wi-Fi is switched off on this machine.")
+	x.w.link = fixtureLink(t, "")
+	var cmd tea.Cmd
+	x.w, cmd = x.w.Update(lookDue(x.w.lookSerial))
+	x.w, _ = x.w.Update(cmd())
+	x.shows("Home")
+	if strings.Contains(x.w.View(), "switched off") {
+		t.Fatal("still said to be switched off")
 	}
 }
 

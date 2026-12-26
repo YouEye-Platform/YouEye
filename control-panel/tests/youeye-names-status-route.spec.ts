@@ -64,11 +64,13 @@ function fixture(options: {
   /** The box's address (default: the name) and whether a certificate is kept for a move to the name. */
   domain?: string;
   kept?: boolean;
+  /** The claim under way, or why the last one failed. */
+  start?: { starting: { name: string; fqdn: string } | null; startError: string | null };
 } = {}) {
   const state = options.state === undefined ? lifecycle() : options.state;
   const session = options.session === undefined ? { isAdmin: true } : options.session;
   const calls = { state: 0, certificate: 0, readiness: 0, terms: 0, dnsCheck: 0 };
-  const api: { GET?: () => Promise<Response>; POST?: (request: unknown) => Promise<Response> } = {};
+  const api: { GET?: (request: unknown) => Promise<Response>; POST?: (request: unknown) => Promise<Response> } = {};
   runInNewContext(code, {
     exports: api,
     require(id: string) {
@@ -90,6 +92,7 @@ function fixture(options: {
           return terms;
         },
       };
+      if (id === '@/lib/youeye-names/provision') return { namesStartStatus: () => options.start ?? { starting: null, startError: null } };
       if (id === '@/lib/youeye-names/kept') return { keptForMove: async () => (options.kept ? { domains: ['quiet-forest.example.test'] } : null) };
       if (id === '@/lib/settings') return { settingsService: { getRaw: async () => ({ setup_completed: true, domain: options.domain ?? 'quiet-forest.example.test' }) } };
       if (id === '@/lib/youeye-names/maintenance') return { runNamesMaintenance: async () => options.maintenance ?? 'checked' };
@@ -107,7 +110,9 @@ function fixture(options: {
     },
   });
   const post = (body: unknown) => api.POST!({ headers: new Headers({ 'X-CSRF-Token': 'csrf' }), json: async () => body });
-  return { get: () => api.GET!(), post, calls, state };
+  /** What the claim's follower asks (`?claim=1`). */
+  const get = (query = '') => api.GET!({ nextUrl: new URL(`https://box.test/api/tls/youeye-names/status${query}`) });
+  return { get: () => get(), claim: () => get('?claim=1'), post, calls, state };
 }
 
 test('Names status excludes provisioning credentials', async () => {
@@ -130,9 +135,23 @@ test('Names status excludes provisioning credentials', async () => {
         lastBrokerContactAt: now, lastHeartbeatAt: null, nextCheckAt: now,
         lastError: { code: 'certificate_pending', requestId: 'request-id', at: now, retryAfterSeconds: 30 },
       },
+      starting: null, startError: null,
       certificateMatches: true, awaitingMove: false, apart: false, moveReady: false, currentTerms: terms, serviceReachable: true, readiness, dnsCheck,
     });
     assert.deepEqual(f.state, protectedBefore, 'status must preserve server-side resumption material');
+});
+
+test('the claim of a Name is told at once, without asking the Names service', async () => {
+  const starting = { name: 'quiet-forest', fqdn: 'quiet-forest.example.test' };
+  const f = fixture({ state: null, start: { starting, startError: null } });
+  assert.deepEqual(await (await f.claim()).json(), { active: false, state: null, starting, startError: null });
+  assert.deepEqual([f.calls.readiness, f.calls.certificate, f.calls.terms, f.calls.dnsCheck], [0, 0, 0, 0]);
+  const failed = fixture({ state: null, start: { starting: null, startError: 'Please wait.' } });
+  assert.equal((await (await failed.get()).json()).startError, 'Please wait.');
+  const held = await (await fixture().claim()).text();
+  assert.equal(JSON.parse(held).state.fqdn, 'quiet-forest.example.test');
+  for (const sentinel of [privateKeySentinel, csrSentinel, futureSecretSentinel]) assert.equal(held.includes(sentinel), false);
+  assert.equal((await fixture({ session: null }).claim()).status, 403);
 });
 
 // The Names status is the Network page's (admins only): a standard user's session is refused like none.
@@ -152,7 +171,7 @@ test('Names status retains inactive state and certificate mismatch behavior', as
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
     active: false, fallback: null, state: null, certificateMatches: false, awaitingMove: false, apart: false, moveReady: false,
-    currentTerms: null, serviceReachable: true, readiness, dnsCheck: null,
+    currentTerms: null, serviceReachable: true, readiness, dnsCheck: null, starting: null, startError: null,
   });
   assert.equal(f.calls.terms, 0);
   assert.equal(f.calls.dnsCheck, 0, 'no name, no DNS check');

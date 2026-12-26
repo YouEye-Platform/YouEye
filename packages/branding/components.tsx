@@ -1,6 +1,7 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import type { Design, Theme, View } from "./lib/design";
 import { supportsText, fontForText } from "./lib/coverage";
+import { withOwnIds } from "./lib/drawn-title";
 import { ensureFont } from "./lib/fonts";
 import { renderSvg } from "./lib/render";
 import { useBrandingTranslations } from "./locale";
@@ -11,6 +12,7 @@ export function Artwork({
   background = false,
   compact = false,
   className = "",
+  drawn,
 }: {
   design: Design;
   theme?: Theme;
@@ -18,12 +20,18 @@ export function Artwork({
   background?: boolean;
   compact?: boolean;
   className?: string;
+  /** This very artwork, drawn by the server (`drawnTitle`): shown as it is, and no font is loaded. */
+  drawn?: string;
 }) {
+  // Drawn from the fonts loaded so far (lib/fonts.ts), which the React Compiler can't see: it would keep the empty
+  // drawing made before they were there.
+  "use no memo";
   const t = useBrandingTranslations();
   const id = useId().replace(/[^a-zA-Z0-9]/g, "");
   const [, refresh] = useState(0);
   const [error, setError] = useState(false);
   useEffect(() => {
+    if (drawn) return;
     let active = true;
     setError(false);
     Promise.all([
@@ -46,7 +54,9 @@ export function Artwork({
     return () => {
       active = false;
     };
-  }, [design.font, design.icon.mode, design.icon.letters, design.name]);
+  }, [design.font, design.icon.mode, design.icon.letters, design.name, !drawn]);
+  const markup = useMemo(() => drawn && withOwnIds(drawn, id), [drawn, id]);
+  if (markup) return <div className={`artwork ${className}`}><div dangerouslySetInnerHTML={{ __html: markup }} /></div>;
   return (
     <div className={`artwork ${className}`} aria-busy={error || undefined}>
       {view !== "icon" &&

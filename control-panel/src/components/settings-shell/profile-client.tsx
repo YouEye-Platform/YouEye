@@ -5,13 +5,14 @@ import { PageHeader } from "./page-header";
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useTranslations } from "next-intl";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, Loader2, Shapes, Upload, X } from "lucide-react";
+import { ChevronRight, Loader2, X } from "lucide-react";
 import { uiSettingsApi } from "./api-base";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { ProfileIconPicker } from "./profile-icon-picker";
+import { currentPicture, usePictureChoice } from "./use-picture-choice";
 import { IDENTITY_PASSWORD_MAX_LENGTH, IDENTITY_PASSWORD_MIN_LENGTH, validateIdentityPassword } from "@/lib/identity/password-policy";
 import { useLatestRef } from "@/lib/use-latest-ref";
 
@@ -41,14 +42,6 @@ function broadcastAvatarUpdate(url: string | null) {
   window.dispatchEvent(new CustomEvent("avatar-updated", { detail: { url } }));
 }
 
-function readAsDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.readAsDataURL(blob);
-  });
-}
-
 const FIELD_LABEL = "text-[13px] font-medium text-muted-foreground";
 // The native textarea styled to the shadcn Input recipe.
 const NATIVE_CONTROL =
@@ -60,6 +53,8 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
 
   const [account, setAccount] = useState<AccountProfile | null>(null);
   const t = useTranslations("settingsYou.profile");
+  const tPicture = useTranslations("profilePicture");
+  const picture = usePictureChoice();
   // The time zone moved to Language & region; it saves through the same profile PATCH, which takes partial bodies.
   const [local, setLocal] = useState<LocalProfile>({ bio: "" });
   const [firstName, setFirstName] = useState("");
@@ -69,9 +64,10 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
-  const [avatarUploading, setAvatarUploading] = useState(false);
-  const [iconPickerOpen, setIconPickerOpen] = useState(false);
-  const [selectedPreset, setSelectedPreset] = useState<string | null>(null);
+  // Whether the picture could be read: an unknown one is said to be so in the picker.
+  const [avatarKnown, setAvatarKnown] = useState(false);
+  const [avatarRemoving, setAvatarRemoving] = useState(false);
+  const [pickingPicture, setPickingPicture] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [passwordBusy, setPasswordBusy] = useState(false);
   const [passwordError, setPasswordError] = useState("");
@@ -83,7 +79,9 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
   const [everywherePassword, setEverywherePassword] = useState("");
   const [everywhereBusy, setEverywhereBusy] = useState(false);
   const [everywhereError, setEverywhereError] = useState("");
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const pictureTitle = useRef<HTMLHeadingElement>(null);
+  const changePicture = useRef<HTMLButtonElement>(null);
+  const pickedBefore = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -96,11 +94,13 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
         const accountData = accountRes.ok ? await accountRes.json() : null;
         const localData = localRes.ok ? await localRes.json() : null;
         if (cancelled) return;
+        const read = currentPicture(accountData, localData);
+        setAvatarKnown(read.known);
+        setAvatarUrl(read.known ? read.url : null);
         if (accountData) {
           setAccount(accountData);
           setFirstName(accountData.firstName || "");
           setLastName(accountData.lastName || "");
-          setAvatarUrl(accountData.avatarUrl || localData?.image || null);
         }
         if (localData) {
           setLocal({
@@ -108,7 +108,6 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
             bio: localData.bio || "",
             image: localData.image || null,
           });
-          if (!accountData?.avatarUrl) setAvatarUrl(localData.image || null);
         }
       } catch (err) {
         if (!cancelled) setError(interfaceTranslationRef.current("m92907d8c7089"));
@@ -126,6 +125,7 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
     const handler = (event: Event) => {
       const detail = (event as CustomEvent).detail as { url?: string | null } | undefined;
       setAvatarUrl(detail?.url || null);
+      setAvatarKnown(true);
     };
     window.addEventListener("avatar-updated", handler);
     return () => window.removeEventListener("avatar-updated", handler);
@@ -176,27 +176,28 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
     }
   }
 
-  async function uploadAvatar(file: File) {
-    setAvatarUploading(true);
+  // The picker opens in place of the button that opens it, so the focus goes with it and comes back.
+  useEffect(() => {
+    if (pickingPicture) pictureTitle.current?.focus();
+    else if (pickedBefore.current) changePicture.current?.focus();
+    pickedBefore.current = pickingPicture;
+  }, [pickingPicture]);
+
+  function openPicker() {
     setError("");
-    try {
-      const preview = await readAsDataUrl(file);
-      const formData = new FormData();
-      formData.append("file", file);
-      const res = await fetch("/api/user/avatar", { method: "POST", body: formData });
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || translateInterface("m41350c4cfc97"));
-      setAvatarUrl(preview);
-      broadcastAvatarUpdate(preview);
-    } catch (err) {
-      setError(translateInterface("m41350c4cfc97"));
-    } finally {
-      setAvatarUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    }
+    picture.begin(avatarKnown ? { known: true, url: avatarUrl } : { known: false }, { start: false });
+    setPickingPicture(true);
+  }
+
+  async function savePicture() {
+    const result = await picture.save();
+    if (!result.ok) return;
+    if (result.url) broadcastAvatarUpdate(result.url);
+    setPickingPicture(false);
   }
 
   async function removeAvatar() {
-    setAvatarUploading(true);
+    setAvatarRemoving(true);
     setError("");
     try {
       const res = await fetch("/api/user/avatar", { method: "DELETE" });
@@ -206,31 +207,7 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
     } catch (err) {
       setError(translateInterface("m551cf24672df"));
     } finally {
-      setAvatarUploading(false);
-    }
-  }
-
-  async function choosePreset(presetId: string) {
-    setSelectedPreset(presetId);
-    setAvatarUploading(true);
-    setError("");
-    try {
-      const res = await fetch("/api/user/avatar", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ presetId }),
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(body.error || translateInterface("m211280022dea"));
-      if (body.url) {
-        setAvatarUrl(body.url);
-        broadcastAvatarUpdate(body.url);
-      }
-      setIconPickerOpen(false);
-    } catch (err) {
-      setError(translateInterface("m211280022dea"));
-    } finally {
-      setAvatarUploading(false);
+      setAvatarRemoving(false);
     }
   }
 
@@ -335,7 +312,7 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
                   {initials}
                 </AvatarFallback>
               </Avatar>
-              {avatarUploading && (
+              {avatarRemoving && (
                 <div className="absolute inset-0 flex items-center justify-center rounded-full bg-black/50">
                   <Loader2 className="size-5 animate-spin text-white" aria-hidden="true" />
                 </div>
@@ -347,33 +324,27 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
                 {isAdmin ? translateInterface("me7d3e769f3f5") : translateInterface("mb512d97e7cbf")}
               </p>
             </div>
-            <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
-              <Button type="button" variant="outline" size="sm" disabled={avatarUploading} onClick={() => fileInputRef.current?.click()}>
-                <Upload className="size-4" aria-hidden="true" />{t("uploadPhoto")}
-              </Button>
-              <Button type="button" variant="outline" size="sm" disabled={avatarUploading} aria-expanded={iconPickerOpen} onClick={() => setIconPickerOpen((open) => !open)}>
-                <Shapes className="size-4" aria-hidden="true" />{t("chooseIcon")}
-              </Button>
-              {avatarUrl && (
-                <Button type="button" variant="ghost" size="sm" disabled={avatarUploading} onClick={removeAvatar}>
-                  {translateInterface("mc3812fc4acb8")}</Button>
-              )}
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                disabled={avatarUploading}
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  if (file) uploadAvatar(file);
-                }}
-              />
-            </div>
+            {!pickingPicture && (
+              <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
+                <Button ref={changePicture} type="button" variant="outline" size="sm" disabled={avatarRemoving} onClick={openPicker}>{tPicture("change")}</Button>
+                {avatarUrl && (
+                  <Button type="button" variant="ghost" size="sm" disabled={avatarRemoving} onClick={removeAvatar}>
+                    {translateInterface("mc3812fc4acb8")}</Button>
+                )}
+              </div>
+            )}
           </div>
-          {iconPickerOpen && (
-            <div className="settings-group p-4">
-              <ProfileIconPicker selectedId={selectedPreset} busy={avatarUploading} onChoose={choosePreset} onClose={() => setIconPickerOpen(false)} />
+          {pickingPicture && (
+            <div className="settings-group" role="group" aria-labelledby="profile-picture-title">
+              <div className="p-4 sm:p-5">
+                <h2 id="profile-picture-title" ref={pictureTitle} tabIndex={-1} className="mb-4 text-[15px] font-semibold outline-none">{tPicture("title")}</h2>
+                <ProfileIconPicker picture={picture} name={firstName || username} />
+                <div className="mt-4 flex flex-wrap justify-end gap-2">
+                  <Button type="button" variant="outline" disabled={picture.saving} onClick={() => setPickingPicture(false)}>{translateInterface("m19766ed6ccb2")}</Button>
+                  <Button type="button" disabled={!picture.picked} onClick={() => void savePicture()}>
+                    {picture.saving && <Loader2 className="size-4 animate-spin" aria-hidden="true" />}{tPicture("use")}</Button>
+                </div>
+              </div>
             </div>
           )}
         </section>
@@ -449,6 +420,20 @@ export function ProfileClient({ userId, username, name, email, isAdmin }: Profil
             </button>
           </div>
           <p role="status" className="settings-note empty:hidden">{passwordMessage}</p>
+        </section>
+
+        <section className="settings-section" aria-label={t("showMeAround")}>
+          <div className="settings-group">
+            {/* The home is the dashboard's page, not one of this app's: a plain link loads it. */}
+            {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+            <a href="/?walkthrough=1" className="settings-row">
+              <span className="min-w-0 flex-1">
+                <span className="block font-medium text-foreground">{t("showMeAround")}</span>
+                <span className="block text-[13px] text-muted-foreground">{t("showMeAroundHint")}</span>
+              </span>
+              <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            </a>
+          </div>
         </section>
 
         {/* Internal identifiers: folded, for support. */}

@@ -78,7 +78,8 @@ test("widgets, widget previews and timeline info cards frame only the app's own 
   const widget = read("src/components/widgets/app-widget.tsx");
   assert.match(widget, /const url = surfaceEmbedUrl\(surface\.app_url, surface\.embed_path\);\s*if \(!url\) \{\s*setError\(/);
   const preview = read("src/components/dashboard/add-widget-dialog.tsx");
-  assert.match(preview, /const embedSrc = surfaceEmbedUrl\(appUrl, embedPath\);/);
+  assert.match(preview, /const url = def \? surfaceEmbedUrl\(def\.app_url, def\.embed_path\) : null;/);
+  assert.match(preview, /live && url \? <UnifiedEmbed url=\{url\}/);
   const card = read("src/components/timeline/timeline-info-card.tsx");
   assert.match(card, /return surfaceEmbedUrl\(match\.surface\.app_url, match\.surface\.embed_path,/);
   assert.match(card, /status === "ready" && !embedUrl\)\) && fallback/);

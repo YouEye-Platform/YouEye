@@ -112,7 +112,7 @@ func (e *coreMediaMismatchError) Error() string {
 		channel += " of " + e.repository
 	}
 	hint := ""
-	if strings.Contains(e.imageVersion, "-dev.") {
+	if strings.Contains(e.imageVersion, "-dev.") && !(e.choosing && e.channel == "dev") {
 		hint = " (for a build named like this one, usually Dev)"
 	}
 	advice := "Turn off, start the installer again and choose"

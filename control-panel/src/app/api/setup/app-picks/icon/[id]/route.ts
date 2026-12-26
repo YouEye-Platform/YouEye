@@ -1,6 +1,6 @@
 /**
  * GET /api/setup/app-picks/icon/<app id>: the icon of a starter app (`lib/setup/starter-apps.ts`) from the box's copy of
- * the official Market, for the setup's picker. Only the claimed owner's setup session; only an app of the list whose
+ * the official Market, for the setup's picker (`?dark=1`: the one for dark mode). Only the claimed owner's setup session; only an app of the list whose
  * Market entry names a picture; anything else is 404.
  */
 import { NextRequest } from 'next/server';
@@ -30,7 +30,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   let bytes: Buffer | null;
   let contentType: string;
   try {
-    const icon = (await readStarterMarket()).apps.find((entry) => entry.id === id)?.icon;
+    const entry = (await readStarterMarket()).apps.find((candidate) => candidate.id === id);
+    const icon = request.nextUrl.searchParams.get('dark') === '1' ? entry?.icon_dark : entry?.icon;
     const named = icon ? fileHashOf(icon) : null;
     if (!icon || !named) return refused(404);
     contentType = named.contentType;

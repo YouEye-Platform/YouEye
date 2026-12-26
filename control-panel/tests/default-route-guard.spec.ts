@@ -13,6 +13,7 @@ import {
   type GuardDeps, type GuardInstance,
 } from '../src/lib/incus/default-route-guard';
 import { runDefaultRouteWatch } from '../src/lib/incus/default-route-watch';
+import { incusEventsLive } from '../src/lib/incus/kept-reads';
 import { clientFrame, instanceOfSource, lifecycleEventOf, parseFrames, watchLifecycleEvents, type LifecycleEvent } from '../src/lib/incus/incus-events';
 
 const peerNic = connectionInterface('qbittorrent');
@@ -504,8 +505,10 @@ test('the watch sweeps when the stream opens and repairs after an instance-start
   const incus = fakeIncus();
   const stop = new AbortController();
   const repaired: string[] = [];
+  let watchedWhile = false;
   incus.deps.exec = async (name) => {
     repaired.push(name);
+    watchedWhile = incusEventsLive(Date.now() + 60_000);
     if (repaired.length >= 4) setTimeout(() => stop.abort(), 10);
     return { exitCode: 0, stdout: '', stderr: '' };
   };
@@ -518,6 +521,9 @@ test('the watch sweeps when the stream opens and repairs after an instance-start
     assert.deepEqual(repaired, ['app-sonarr', 'app-sonarr', 'app-sonarr', 'app-sonarr']);
     // The moment the stream opens is logged: after a reboot it bounds how long the apps' routes stay wrong.
     assert.equal(incus.logs[0], 'watching Incus lifecycle events');
+    // What is kept while the events are watched (kept-reads.ts) is told of the stream's opening and its end.
+    assert.ok(watchedWhile);
+    assert.equal(incusEventsLive(Date.now() + 60_000), false);
   } finally {
     server.close();
     rmSync(dir, { recursive: true, force: true });

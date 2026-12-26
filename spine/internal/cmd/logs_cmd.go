@@ -46,16 +46,17 @@ var (
 )
 
 func incusLogInstances() ([]logInstance, error) {
-	out, err := exec.Command("incus", "list", "--format", "json").Output()
+	// The records alone: `incus list --format json` also gathers every container's state, seconds on a box with many apps.
+	out, err := exec.Command("incus", "query", "/1.0/instances?recursion=1").Output()
 	if err != nil {
-		return nil, fmt.Errorf("incus list: %w", err)
+		return nil, fmt.Errorf("list the containers: %w", err)
 	}
 	var list []struct {
 		Name   string            `json:"name"`
 		Config map[string]string `json:"config"`
 	}
 	if err := json.Unmarshal(out, &list); err != nil {
-		return nil, fmt.Errorf("incus list: %w", err)
+		return nil, fmt.Errorf("list the containers: %w", err)
 	}
 	instances := make([]logInstance, 0, len(list))
 	for _, i := range list {

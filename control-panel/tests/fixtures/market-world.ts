@@ -32,6 +32,7 @@ import * as appInputs from '../../src/lib/market/app-inputs';
 import * as signInRules from '../../src/lib/market/app-format/sign-in';
 import * as appSignIn from '../../src/lib/market/app-sign-in';
 import * as candidateSeen from '../../src/lib/market/auto-update/seen';
+import * as unanswered from '../../src/lib/incus/unanswered';
 import * as imageStoreUse from '../../src/lib/incus/image-store-use';
 import * as appRoutes from '../../src/lib/market/app-routes';
 import * as signsOut from '../../src/lib/market/signs-out';
@@ -89,6 +90,8 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
     if (/(^|\/)auto-update\/seen$/.test(name)) return candidateSeen;
     // Who holds the image store is in-process bookkeeping (the image pruning reads it).
     if (/(^|\/)incus\/image-store-use$/.test(name)) return imageStoreUse;
+    // Whether an error is Incus not answering: a pure reader of its text.
+    if (/(^|\/)incus\/unanswered$/.test(name)) return unanswered;
     // Ports on the box have their own spec (app-ports): the routes here see a box where every port is free.
     if (name === '@/lib/market/app-ports') return portsOnAFreeBox;
     // Away-from-home apps have their own spec (remote-access): the routes here see a box that knows its network.

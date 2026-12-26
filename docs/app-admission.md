@@ -10,8 +10,10 @@ under the install dialog's "Name, address and more" (`accessMode: "owner"` in
 `POST /api/market/install` and `install-url`; CLI and Pointer installs take the
 default). An app whose manifest says `default_access: owner` (0.6.22; an agent
 that acts for one person) starts owner-only instead, in the dialog and for CLI
-and Pointer installs; the administrator can still choose everyone. The choice applies only when the policy is created: a reinstall keeps
-the policy it had, and the dialog does not show the choice then. A policy
+and Pointer installs; the administrator can still choose everyone. The choice applies when the policy
+is created, and again when an app that was removed with its data is installed: that is a new app, of whoever installs
+it. An app that was removed keeping its data comes back with the policy it had, and the dialog does not show the
+choice then ([after a removal](#after-a-removal)). A policy
 created for an app that is already installed (a recovery path) stays
 owner-only. The creation is audited as `install_baseline` with its mode
 (before 0.6.20: `owner_only_baseline`, owner-only); apps installed before
@@ -102,12 +104,14 @@ it.
   choice as the installing administrator once the app is healthy, audited as
   `public_access_at_install`. The manifest default never overrides an
   administrator's earlier policy change for the same installation, on a
-  reinstall from any source too. Apps added by URL or from a file, and bundle
+  reinstall over kept data from any source too. A change made before the app
+  was removed with its data no longer counts. Apps added by URL or from a file, and bundle
   members, start on; when such an install leaves the gate closed although the
   manifest says `public_access: true`, it ends with a warning that says so and
   points to the app's Access settings or `--public-access`.
-- **Reinstall (0.6.20).** A policy outlives an uninstall. On a reinstall
-  the dialog's switch starts from that kept policy (`existingAccess` from
+- **Reinstall over kept data (0.6.20).** The policy of an app removed keeping
+  its data outlives the uninstall (after a removal with its data the dialog
+  offers the choices of a new install). On such a reinstall the dialog's switch starts from that kept policy (`existingAccess` from
   `GET /api/market/app/<id>/retained`), so leaving it alone keeps it, open or
   not; turning it on closes it, turning it off opens it. A reinstall by URL
   changes the policy only when the request carries `publicAccess`
@@ -158,12 +162,12 @@ keeps its own login and gets no bypass.
   needs a YouEye session and admission. The install starts "Only me", as
   everyone let in is the app's admin; "Who may enter" can add others, with a
   line saying they get full admin rights in this app. The app's credentials
-  are not shown. A reinstall, and an install by the CLI or YouEye AI, does
+  are not shown. A reinstall over kept data, and an install by the CLI or YouEye AI, does
   the same: a kept "everyone" no administrator chose becomes "Only me"
   (audited as `public_access_closed_youeye_sign_in`, `at: "install"`), while
   chosen people stay and an install that asks for everyone (`accessMode:
   "all_users"`) keeps it; since 0.10.0 that choice is kept in the policy's
-  `install_baseline` audit row (`chosen: true`), so a later reinstall keeps it
+  `install_baseline` audit row (`chosen: true`), so a later reinstall over kept data keeps it
   too. The install's last message says who may open the app.
 - **Off.** The app installs the old way: its own login, public where the
   manifest says `public_access: true`, no bypass.
@@ -186,7 +190,7 @@ keeps its own login and gets no bypass.
 - **First start of 0.10.0.** Apps reinstalled with YouEye sign-in before
   0.10.0 get the same rule once: the Control Panel's first start on 0.10.0 or
   later narrows an unchosen "everyone" that a reinstall kept (an audit row
-  `retained_data_adopted` or `empty_data_reinstalled`) to "Only me" (audited
+  `retained_data_adopted`, or `empty_data_reinstalled` from before 0.13.0) to "Only me" (audited
   with `at: "start"`); an app never reinstalled is left alone, as an earlier
   install's "everyone" may have been chosen and an update into YouEye sign-in
   already narrowed the rest. The pass is recorded in YouEye ID's
@@ -312,8 +316,18 @@ the lease fields alone, which the UI keeps in memory.
 **At start** (`reconcileInstalledAdmission` in `lib/admission/lifecycle.ts`,
 from `instrumentation.ts`), a Control Panel process sets every app's
 acknowledged revision back to 0 once, so each app answers "pending" until this
-process has bound it again and the UI holds its policy. It then binds the
-installed apps one at a time (`bindInstalledAdmission`, then the app's routes):
+process has bound it again and the UI holds its policy. It gates every app's
+address from one list of the containers (a list Incus does not give ends the
+pass, with nothing bound; it is tried again), then binds the installed apps one
+at a time (`bindInstalledAdmission`, then the app's routes): **the apps that are
+on first**. Once those are through, their projections go to the UI at once and
+people can open them; the stopped apps follow. A running app that another
+operation held is tried again between them. Each app is bound
+from its install record as it is then, read again while the pass holds the
+app: the list of apps was read before the gateway step, which takes seconds. So
+an app the owner started or stopped meanwhile keeps its new state, one removed
+gets no record back, and one whose address changed meanwhile waits for the next
+pass, which gates the new address first.
 
 - An app that fails stays pending alone; the others go through. The failure is
   logged once per app and error, with its step: "[admission] `<app>`: `<step>`
@@ -354,8 +368,8 @@ in their browser:
   `HEAD` asking for `text/html`) gets a page that says so, "You don't have
   access to this app", with the dashboard and a try-again link (`403`,
   `Cache-Control: no-store`); the app's own requests, writes and anything that
-  does not ask for HTML keep `403 {"error":"app_access_denied"}`. An app still
-  waiting for its policy answers `503 {"error":"app_policy_pending"}`.
+  does not ask for HTML keep `403 {"error":"app_access_denied"}`. An app that
+  can't be opened yet asks to wait instead ([below](#an-app-that-is-not-ready-yet)).
 - **YouEye ID** answers a new sign-in, silent or from the consent page, with
   `error=access_denied` and no code. A native app shows its no-access page
   ([native-apps.md](native-apps.md), Sign-in) instead of signing in again.
@@ -369,6 +383,33 @@ in their browser:
   to shut such a session out at once.
 - **Giving the access back** does not revive the kept cookie: it was issued
   before the revocation and stays refused; the person signs in again.
+
+### An app that is not ready yet
+
+In the first minute after a start of YouEye (a System update, a replaced or
+restarted YouEye ID) an app's policy may not be acknowledged yet, or the
+person's session can't be looked up. The gate then asks to wait, and opens
+nothing earlier for it:
+
+- the answer is `503` with `Retry-After: 5` and `Cache-Control: no-store`: as
+  `{"error":"app_policy_pending"}` for the app's own requests and for programs,
+  and for a page a browser opens as a short page, "YouEye is starting", that
+  opens the address again by itself every 5 seconds;
+- it is given to a visitor without a session (or with one that ended) of an app
+  with public access that is not in force yet, to everybody signed in while the
+  policy is not acknowledged, and whenever the app's route, its policy or the session can't be looked
+  up (the database restarts). Until 0.13.0 the first and the last were sent to the
+  sign-in, which also broke programs that use a public app's API;
+- a gated app without a session asks to sign in, as always;
+- an app that is turned off, or held during its own update, is not "starting": its
+  stored policy is `pending`. Everybody signed in, and every visitor of an app with
+  public access, gets the same `503` JSON with `Retry-After: 30`, and a browser the
+  page "This app isn't running", which looks again every 30 seconds;
+- a household member without a session at an app with public access gets the
+  waiting page, no sign-in; the dashboard's sign-in works all along;
+- forward auth keeps "not in force yet" and "pending" for at most 10 seconds,
+  and drops both when the dashboard acknowledges a policy, so the app opens at once
+  (`dropPendingForwardAuthDecisions`).
 
 ## Persistent resources and lifecycle
 
@@ -441,6 +482,33 @@ Reopening a retained policy (reinstall adopting the data) leaves a removed,
 not yet final person's quarantined per-user record quarantined, as it does a
 deleted person's, instead of refusing; Restore hands it back as `active`.
 
+### After a removal
+
+| The app was | Its access record | The next install |
+| --- | --- | --- |
+| removed keeping its data | `retained` | by the application owner only, adopting the data; who may enter stays as it was |
+| removed with its data | `deleted` | by any active administrator, who becomes its owner; it starts with this install's own access choice, nobody chosen before counts, and the administrator's earlier policy changes no longer do either |
+| a first install that failed and was rolled back | `deleted` | as after a removal with its data |
+| an install over kept data that failed | `retained` again | as after a removal keeping its data |
+
+The installation id stays the same in all of them (a backup is restored only onto it); a new `install_baseline` audit
+row with `reinstalled: true` marks where the new app's history starts, and the older rows stay in the log. Until
+0.13.0 an app removed with its data could be installed again only by its former owner, with its old access.
+
+A removal that stopped part way and is finished later (by the background pass, Health's Fix or `--force`) closes the
+record too, once everything else of the app is gone. An access record that an older YouEye left open after such a
+removal or a failed install is closed by the next install, when neither containers, volumes nor a network of that
+installation are left; else the install is refused with "Parts of an earlier `<id>` installation are still on this box
+…" and the command that removes them. A record that is set aside (`quarantined`) is never closed this way.
+
+**A backup from before.** An app backup made before the app was removed with its data can be restored after somebody
+else installed it: the data comes back, the app's present owner and access stay, and the volumes, containers and
+database that were the former owner's become the present owner's (`validateResourceRestore`, `takeOverRestoredVolume`).
+It is still refused when the backup's owner of that data was not the app's owner at the time (the app had been given
+to another administrator before the backup), or when the app was given on after the new install, so its data and the
+app have different owners now. A container, volume or database the backup names and the present records do not know at
+all (an update had dropped it before the removal) comes back as the app's own. Data that belongs to one person is never moved to another.
+
 Keep-data uninstall retains the installation identity, grants and declarations.
 Reopening requires the active application owner's explicit authenticated adoption
 (`adoptRetainedData: true` on the install API), current administrator authority
@@ -451,9 +519,9 @@ data. A declared UUID namespace belonging to a known deleted principal may stay
 quarantined inside an adopted runtime; its ownership, tombstone and denial are
 preserved. This exception cannot reopen an active person's quarantined data,
 an unknown namespace or quarantined app-global/shared resources.
-After explicit delete-data, a fresh reinstall permits deleted declared logical
-namespaces of other known household principals. Tombstoned namespaces remain
-quarantined. Installation reconciles users created while the app was uninstalled,
+After explicit delete-data, a fresh install drops the declarations of what the removal deleted (containers,
+volumes, the database) and writes its own; the namespaces the app reserved for known household principals are active
+again. Tombstoned namespaces remain quarantined. Installation reconciles users created while the app was uninstalled,
 including when a later manifest omits an already-recorded declaration. Foreign
 runtime/volume ownership still requires disposition.
 A fresh install that failed before it became active (`lifecycleState:
@@ -462,15 +530,15 @@ its runtime may be missing or half-created and its volumes may be empty, so
 cleanup verifies only what the failed install itself created
 (`isUnfinishedFreshInstall`, `verifyUnfinishedRuntime`,
 `verifyUnfinishedInstallStorage`). The reconciler retries it with back-off;
-`youeye app remove <id>` does it at once. Identity writes (clients, grants,
+`youeye app remove <id>` does it at once. Its access record is closed with it. Identity writes (clients, grants,
 admission projections) take the identity gate and wait like other user
 operations (`withIdentityLifecycle` in `lib/identity/store.ts`).
 
 Reinstall copies the retained roots, so a failed install cannot delete the
 recovery originals. Native initialization commands are not replayed on adoption.
-After a complete data-deleting uninstall, that owner may reinstall only when
-the deleted physical declarations have no foreign owner. Other cases require
-explicit disposition. Ordinary updates and app rollback preserve newer grants
+After a complete data-deleting uninstall any active administrator may install the app
+([After a removal](#after-a-removal)); anything still set aside in it requires
+explicit disposition first. Ordinary updates and app rollback preserve newer grants
 and identity deletion markers.
 
 Encrypted core backup includes retained-root instance archives, private metadata,

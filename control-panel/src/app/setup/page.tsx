@@ -5,6 +5,7 @@ import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { useLocale, useTranslations } from 'next-intl';
+import { ArrowLeft } from 'lucide-react';
 import {
   type SiteNameStyle,
   DEFAULT_STYLE,
@@ -19,21 +20,25 @@ import SetupServerName, { type TlsChoice } from '@/components/setup/SetupServerN
 import { designSchema } from '@youeye/branding';
 import { TitleStudio, initialDesign, renameDesign, starterDesign } from '@youeye/branding/studio';
 import { Brand } from '@youeye/branding/brand';
-import SetupNamesVerification from '@/components/setup/SetupNamesVerification';
 import SetupNamesStatus from '@/components/setup/SetupNamesStatus';
 import SetupProvisioning from '@/components/setup/SetupProvisioning';
 import SetupAppPicker from '@/components/setup/SetupAppPicker';
 import { useSetupAppPicks, ConfirmPicksError } from '@/components/setup/use-setup-app-picks';
-import { afterSetupCompletes, continueTarget, pickedNames, reloadAfterSetup } from '@/lib/setup/app-picks-view';
+import { afterSetupCompletes, continueTarget, pickedApps, reloadAfterSetup } from '@/lib/setup/app-picks-view';
 import SetupTls from '@/components/setup/SetupTls';
 import SetupDnsExplainer from '@/components/setup/SetupDnsExplainer';
 import { type IconConfig, DEFAULT_ICON_CONFIG } from '@/lib/icon-config';
 import { followSetupProgress, readSetupProgress, SetupProgressError } from '@/lib/setup/progress.mjs';
 import { useLatestRef } from "@/lib/use-latest-ref";
-import { setupStartingTitle } from '@/lib/setup/starter-title';
+import { askBox } from '@/lib/setup/ask-box';
+import {
+  claimStartAnswer, followNamesClaim, setupClaimStatus, type ClaimOutcome, type ClaimStart, type ClaimStatus,
+} from '@/lib/setup/names-claim';
+import { setupStartingTitle, setupWantsStarter } from '@/lib/setup/starter-title';
+import { householdName } from '@/lib/setup/household-name';
 import { Button } from '@/components/ui/button';
 import {
-  FirstRunActions, FirstRunFrame, FirstRunHeader, FirstRunLoading, RESTORE_JOURNEY, SETUP_JOURNEY, type FirstRunStep,
+  FirstRunActions, FirstRunFrame, FirstRunHeader, FirstRunLoading, RESTORE_JOURNEY, SETUP_JOURNEY, stepMotion, type FirstRunStep,
 } from '@/components/first-run/first-run';
 
 // ─── Types ────────────────────────────────────────────────────
@@ -56,6 +61,8 @@ interface SetupStep {
   message?: string;
 }
 
+/** A suggestion is not worth a longer wait. */
+const OWNER_NAME_ANSWER_MS = 5_000;
 const SETUP_COMPLETE_PATH = '/setup-complete';
 const SETUP_RESTART_SETTLE_MS = 2_500;
 const SETUP_READY_POLL_MS = 1_000;
@@ -68,15 +75,28 @@ function delay(ms: number) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// Order: -3=automatic readiness, -2=the browser's language (picked by itself, no screen), -1=new/restore, 0=address (name/TLS), 3=YouEye Names human
-// check (the Names job starts right after it), 1=title, 2=confirm, 4=provisioning, 5=tls (upload only),
-// 6=dns. The title comes after the check so the certificate is issued while the owner designs it.
-type WizardStep = -3 | -2 | -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 'restore';
+/** The server name made from the owner's last name; null (a random one is used) when there is none or no answer. */
+async function suggestedServerName(locale: string): Promise<string | null> {
+  try {
+    const response = await askBox('/api/setup/owner-name', {}, OWNER_NAME_ANSWER_MS);
+    if (!response.ok) return null;
+    const { lastName } = await response.json() as { lastName?: unknown };
+    return typeof lastName === 'string' ? householdName(lastName, locale) : null;
+  } catch {
+    return null;
+  }
+}
+
+// Order: -3=automatic readiness, -2=the browser's language (picked by itself, no screen), -1=new/restore, 0=address
+// (the YouEye Names check and claim are on it; the Names job starts right after the check), 1=title, 2=confirm,
+// 4=provisioning, 5=tls (upload only), 6=dns. The title comes after the address so the certificate is issued while the
+// owner designs it.
+type WizardStep = -3 | -2 | -1 | 0 | 1 | 2 | 4 | 5 | 6 | 'restore';
 
 // Where each wizard step sits in the owner's journey (the step indicator): the readiness check belongs to the start,
-// the YouEye Names check to the address, and the certificate upload to setting up.
+// the certificate upload to setting up.
 const JOURNEY_STEP: Record<WizardStep, FirstRunStep> = {
-  [-2]: 'start', [-3]: 'start', [-1]: 'start', restore: 'restore', 0: 'address', 3: 'address', 1: 'title',
+  [-2]: 'start', [-3]: 'start', [-1]: 'start', restore: 'restore', 0: 'address', 1: 'title',
   2: 'review', 4: 'setUp', 5: 'setUp', 6: 'connect',
 };
 
@@ -93,12 +113,14 @@ export default function SetupPage() {
   const router = useRouter();
   const [step, setStep] = useState<WizardStep>(-2);
   const [loading, setLoading] = useState(true);
+  // The title and its icon are one step; Back from the review comes to the icon.
+  const [titleStage, setTitleStage] = useState<'title' | 'icon'>('title');
   const contentRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { const heading = contentRef.current?.querySelector('h1'); if (heading) { heading.tabIndex = -1; heading.focus(); } }, [step, loading]);
+  useEffect(() => { const heading = contentRef.current?.querySelector('h1, h2'); if (heading instanceof HTMLElement) { heading.tabIndex = -1; heading.focus(); } }, [step, loading, titleStage]);
   const [configError, setConfigError] = useState(false);
   const [languageChecked, setLanguageChecked] = useState(false);
 
-  // Step 0: Server name
+  // Step 0: the address
   const [siteName, setSiteName] = useState('YouEye');
   const [domainSlug, setDomainSlug] = useState('');
   // Not `.local`: that is mDNS, and youeye.local is the box's setup address.
@@ -115,13 +137,14 @@ export default function SetupPage() {
   const [yenName, setYenName] = useState('');
   const [yenFqdn, setYenFqdn] = useState('');
   const [yenTermsVersion, setYenTermsVersion] = useState('');
-  const [yenCtAccepted, setYenCtAccepted] = useState(false);
-  const [yenVerifiedSetup,setYenVerifiedSetup]=useState(false);
-  const [yenReusing, setYenReusing] = useState(false);
   // The name is claimed (the Names job started): locked until released on the address step.
   const [yenLeaseHeld, setYenLeaseHeld] = useState(false);
+  // Claimed on the address step just now: it says "It's yours.", and Continue goes on.
+  const [yenJustClaimed, setYenJustClaimed] = useState(false);
   const [namesClaiming, setNamesClaiming] = useState(false);
   const [namesClaimError, setNamesClaimError] = useState('');
+  // No answer from the server while the claim is followed: the page says so and goes on by itself.
+  const [serverAway, setServerAway] = useState(false);
   const [byoDomain, setByoDomain] = useState('');
   const [byoProviderToken, setByoProviderToken] = useState('');
 
@@ -186,19 +209,22 @@ export default function SetupPage() {
    * A run still executing (the browser was closed mid-run) is followed through
    * its status instead of submitted again.
    * After a failure the wizard starts over so the owner can change choices.
+   * Answers whether there was a run at all. No answer from the server is an error (try again), never "no run".
    */
-  async function detectInterruptedProvisioning(config: SetupConfig) {
+  async function detectInterruptedProvisioning(config: SetupConfig): Promise<boolean> {
     const choice = config.tls_choice || config.extra?.tls_choice;
-    if (!config.domain || !choice) return;
-    const response = await fetch('/api/setup/status', { cache: 'no-store' }).catch(() => null);
-    if (!response?.ok) return;
+    if (!config.domain || !choice) return false;
+    const response = await askBox('/api/setup/status');
+    if (!response.ok) throw new Error(`Setup status answered ${response.status}`);
     const progress = await response.json().catch(() => null) as { state?: string; steps?: Record<string, string>; running?: boolean } | null;
     const steps = progress?.steps ?? {};
     const running = progress?.state === 'pending' && progress.running === true;
     if (!running) {
-      if (progress?.state !== 'pending' || steps.config !== 'done' || Object.values(steps).includes('error')) return;
+      if (progress?.state !== 'pending' || steps.config !== 'done' || Object.values(steps).includes('error')) {
+        return choice !== 'youeye-names' || Object.keys(steps).length > 0;
+      }
       // A provider token is needed again unless its step already finished.
-      if (choice === 'byo-provider' && steps.caddy !== 'done') return;
+      if (choice === 'byo-provider' && steps.caddy !== 'done') return true;
     }
     followRunningSetup.current = running;
     setTlsChoice(choice);
@@ -210,11 +236,32 @@ export default function SetupPage() {
       setByoDomain(config.domain);
     }
     resumeProvisioning.current = true;
+    return true;
+  }
+
+  /**
+   * Before any setup run: a name that is being claimed opens the address step, which follows it, one this server holds
+   * the title step, with the name filled in. Both can be left again: Back reaches "Choose a different name" and Restore.
+   */
+  async function detectClaimedName() {
+    const response = await askBox('/api/setup/names/status');
+    if (!response.ok) return;
+    const status = await setupClaimStatus(response) as ClaimStatus;
+    const name = status.held ?? status.starting;
+    if (!name) return;
+    setTlsChoice('youeye-names');
+    setYenName(name.name);
+    setYenFqdn(name.fqdn);
+    setYenLeaseHeld(Boolean(status.held));
+    resumeStep.current = status.held ? 1 : 0;
+    claimedElsewhere.current = name.fqdn;
   }
 
   async function checkSetupStatus() {
+    setLoading(true);
+    resumeStep.current = -1;
     try {
-      const [res, appearance] = await Promise.all([fetch('/api/setup/config', { cache: 'no-store' }), fetch('/api/setup/branding', { cache: 'no-store' })]);
+      const [res, appearance] = await Promise.all([askBox('/api/setup/config'), askBox('/api/setup/branding')]);
       if (!res.ok) throw new Error(translateInterface("m46a341535604"));
       // After setup the branding is not served here any more (the reload of the ready picker): only the config counts.
       const finished = !appearance.ok && Boolean((await res.clone().json().catch(() => null) as SetupConfig | null)?.setup_completed);
@@ -227,7 +274,7 @@ export default function SetupPage() {
       if (res.ok) {
         const config: SetupConfig = await res.json();
         if (config.setup_completed) {
-          const kept = await fetch('/api/setup/app-picks?list=0', { cache: 'no-store' })
+          const kept = await askBox('/api/setup/app-picks?list=0')
             .then((response) => response.ok ? response.json() : null).catch(() => null);
           if (reloadAfterSetup(kept) === 'setup-complete') {
             router.replace(SETUP_COMPLETE_PATH);
@@ -244,11 +291,11 @@ export default function SetupPage() {
           setLoading(false);
           return;
         }
-        // A saved design or name, else a new random title and its first icon, once (a retry keeps what was typed).
-        const start = setupStartingTitle(
-          { saved: design.success ? design.data : null, configName: config.site_name, starterApplied: starterApplied.current },
-          starterDesign,
-        );
+        // A saved design or name, else a new title and its first icon, once (a retry keeps what was typed): the name
+        // comes from the owner's last name, the look is random.
+        const opening = { saved: design.success ? design.data : null, configName: config.site_name, starterApplied: starterApplied.current };
+        const suggestedName = setupWantsStarter(opening) ? await suggestedServerName(locale) : null;
+        const start = setupStartingTitle({ ...opening, suggestedName }, starterDesign);
         if (start.design) setTitleDesign(start.design);
         if (start.siteName !== undefined) setSiteName(start.siteName);
         starterApplied.current = true;
@@ -271,7 +318,7 @@ export default function SetupPage() {
         if (config.subdomains) {
           setSubdomains(prev => ({ ...prev, ...config.subdomains }));
         }
-        await detectInterruptedProvisioning(config);
+        if (!await detectInterruptedProvisioning(config)) await detectClaimedName();
       }
     } catch {
       setConfigError(true);
@@ -301,13 +348,56 @@ export default function SetupPage() {
 
   const resumeProvisioning = useRef(false);
   const followRunningSetup = useRef(false);
-  const handleReady = useCallback(() => goToStep(resumeProvisioning.current ? 4 : -1), [goToStep]);
+  // Where setup stands with the address (detectClaimedName): being claimed (the address step), held (the title step),
+  // or the start.
+  const resumeStep = useRef<-1 | 0 | 1>(-1);
+  const claimedElsewhere = useRef('');
+
+  const claim = useRef<{ stop: () => void } | null>(null);
+  useEffect(() => () => claim.current?.stop(), []);
+  /** Follow a claim to its end; without `start`, one sent before this page loaded (or by another browser). */
+  const followClaim = useCallback((fqdn: string, start?: (signal: AbortSignal, attempt: string) => Promise<ClaimStart>) => {
+    claim.current?.stop();
+    setNamesClaiming(true);
+    setServerAway(false);
+    setNamesClaimError('');
+    const follower = followNamesClaim({
+      fqdn,
+      start,
+      status: async (signal) => setupClaimStatus(await fetch('/api/setup/names/status', { cache: 'no-store', signal })),
+      onAway: setServerAway,
+    });
+    claim.current = follower;
+    void follower.done.then((outcome: ClaimOutcome) => {
+      claim.current = null;
+      if (outcome.kind === 'signIn') { window.location.assign('/login'); return; }
+      setNamesClaiming(false);
+      if (outcome.kind === 'held' || outcome.kind === 'other') {
+        setYenName(outcome.name);
+        setYenFqdn(outcome.fqdn);
+        setYenLeaseHeld(true);
+        setYenJustClaimed(outcome.kind === 'held');
+      } else {
+        setNamesClaimError(outcome.kind === 'failed' ? outcome.message : t('namesStartLost'));
+      }
+    });
+  }, [t]);
+  const followClaimElsewhere = useCallback((name: { name: string; fqdn: string }) => {
+    setYenName(name.name);
+    setYenFqdn(name.fqdn);
+    followClaim(name.fqdn);
+  }, [followClaim]);
+
+  const handleReady = useCallback(() => {
+    if (!resumeProvisioning.current && resumeStep.current === 0) followClaim(claimedElsewhere.current);
+    goToStep(resumeProvisioning.current ? 4 : resumeStep.current);
+  }, [goToStep, followClaim]);
 
   // Language selection
   const handleLanguageSelect = useCallback(async (code: string) => {
     setSelectedLanguage(code);
     try {
-      const response = await fetch('/api/setup/language', {
+      const response = await askBox('/api/setup/language', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ language: code }),
@@ -343,11 +433,8 @@ export default function SetupPage() {
   // The apps picked on "Setting up your home" (kept by the page, saved as they change, passed on by Continue).
   const appPicks = useSetupAppPicks(step === 4);
   const { confirm: confirmPicks, retryList: retryPickerList } = appPicks;
-  const pickedAppNames = pickedNames(appPicks.list, appPicks.picks);
-  const pickedLine = pickedAppNames.length > 0
-    ? starterText('picked', { count: pickedAppNames.length, names: new Intl.ListFormat(locale, { type: 'conjunction' }).format(pickedAppNames) })
-    : appPicks.list.state !== 'ready' ? undefined
-      : setupComplete && serverReady ? starterText('nothingPicked') : starterText('nothingPickedYet');
+  // Undefined until there is something to say: the list is still being read, or can't be.
+  const picked = appPicks.picks.length > 0 || appPicks.list.state === 'ready' ? pickedApps(appPicks.list, appPicks.picks) : undefined;
 
   const waitForControlPanelReady = useCallback(async () => {
     const startedAt = Date.now();
@@ -435,6 +522,7 @@ export default function SetupPage() {
     messages: {
       failed: interfaceTranslationRef.current("m386238bd5b5a"),
       unknown: t('setupStatusUnknown'),
+      busy: t('setupBusy'),
     },
     onChecking: setSetupChecking,
     onEvent: (event: { step?: string; status?: StepStatus; message?: string }) => {
@@ -485,8 +573,9 @@ export default function SetupPage() {
     setSetupStatusOnlyRetry(false);
     setSetupSteps(initialSetupSteps());
     try {
-      const csrfRes = await fetch('/api/auth/csrf');
-      const { csrfToken } = await csrfRes.json();
+      const csrfToken = await askBox('/api/auth/csrf').then(async (response) => (await response.json()).csrfToken).catch(() => null);
+      // In words: the browser's own ("signal timed out") say nothing to a person.
+      if (typeof csrfToken !== 'string') throw new Error(interfaceTranslationRef.current("macb428772ef9"));
       await followSetupProgress(() => fetch('/api/setup/run', {
         method: 'POST',
         headers: {
@@ -516,7 +605,7 @@ export default function SetupPage() {
     } finally {
       setupRequestInFlight.current = false;
     }
-  }, [siteName, domain, subdomains, nameStyle, brandingRevision, iconConfig, identityName, selectedLanguage, tlsChoice, yenName, byoProviderToken, initialSetupSteps, setupProgressOptions, recordSetupCompletion, recordSetupFailure]);
+  }, [siteName, domain, subdomains, nameStyle, brandingRevision, iconConfig, identityName, selectedLanguage, tlsChoice, yenName, byoProviderToken, initialSetupSteps, setupProgressOptions, recordSetupCompletion, recordSetupFailure, interfaceTranslationRef]);
 
   // A run that is still executing (started before this page loaded): follow its status, never submit it again.
   // If it stops without finishing (the Control Panel restarted), submit it once to resume the unfinished steps.
@@ -541,35 +630,27 @@ export default function SetupPage() {
   }, [initialSetupSteps, setupProgressOptions, recordSetupCompletion, recordSetupFailure, handleRunSetup]);
 
   // Right after the human check (its token is single-use and short-lived):
-  // claim the name and request its certificate, then design the title.
-  const startNamesJob = useCallback(async (proof: string, kind?: 'verified_setup') => {
-    setNamesClaiming(true);
-    setNamesClaimError('');
-    try {
-      const csrfRes = await fetch('/api/auth/csrf');
-      const { csrfToken } = await csrfRes.json();
-      const res = await fetch('/api/setup/names/start', {
+  // claim the name and request its certificate. "Get this address" was pressed with the notice beside it, so the notice
+  // is accepted with the version shown there. The claim is followed, not waited for: its
+  // answer may never reach a phone that was locked meanwhile (followClaim).
+  const startNamesJob = useCallback((proof: string, kind?: 'verified_setup') => {
+    followClaim(yenFqdn, async (signal, attempt) => {
+      const { csrfToken } = await (await askBox('/api/auth/csrf', { signal })).json();
+      return claimStartAnswer(await fetch('/api/setup/names/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
         body: JSON.stringify({
           name: yenName,
           fqdn: yenFqdn,
           termsVersion: yenTermsVersion,
-          ctAccepted: yenCtAccepted,
+          ctAccepted: true,
+          attempt,
           ...(kind === 'verified_setup' ? { verifiedSetupSession: proof } : { humanVerificationProof: proof }),
         }),
-      });
-      if (res.status === 401) { window.location.assign('/login'); return; }
-      const data = await res.json().catch(() => ({})) as { error?: string };
-      if (!res.ok) throw new Error(data.error || t('namesStartFailed'));
-      setYenLeaseHeld(true);
-      goToStep(1);
-    } catch (error) {
-      setNamesClaimError(error instanceof Error ? error.message : t('namesStartFailed'));
-    } finally {
-      setNamesClaiming(false);
-    }
-  }, [yenName, yenFqdn, yenTermsVersion, yenCtAccepted, t, goToStep]);
+        signal,
+      }));
+    });
+  }, [yenName, yenFqdn, yenTermsVersion, followClaim]);
 
   // Start provisioning when we enter step 4
   useEffect(() => {
@@ -599,20 +680,10 @@ export default function SetupPage() {
   );
 
   // Transition wrapper classes
-  const getContentClass = () => {
-    if (transitioning) {
-      return direction === 'forward'
-        ? 'opacity-0 -translate-x-4 transition-all duration-200 motion-reduce:transition-none motion-reduce:transform-none'
-        : 'opacity-0 translate-x-4 transition-all duration-200 motion-reduce:transition-none motion-reduce:transform-none';
-    }
-    // Settled: no translate at all, so the title studio's bottom sheet (position: fixed) stays on the screen's edge.
-    return 'opacity-100 transition-all duration-300 motion-reduce:transition-none';
-  };
-
   return (
-    <FirstRunFrame journey={step === 'restore' ? RESTORE_JOURNEY : SETUP_JOURNEY} current={JOURNEY_STEP[step]} wide={step === 1}>
+    <FirstRunFrame journey={step === 'restore' ? RESTORE_JOURNEY : SETUP_JOURNEY} current={JOURNEY_STEP[step]} wide={step === 1 && titleStage === 'title'}>
       {/* Step content */}
-      <div ref={contentRef} className={getContentClass()} inert={transitioning}>
+      <div ref={contentRef} className={stepMotion(transitioning ? direction : null)} inert={transitioning}>
         {step === -2 && <FirstRunLoading />}
 
         {step === -3 && (
@@ -637,7 +708,6 @@ export default function SetupPage() {
         {step === 0 && (
           <SetupServerName
             siteName={siteName}
-            setSiteName={setSiteName}
             domainSlug={domainSlug}
             setDomainSlug={setDomainSlug}
             tld={tld}
@@ -664,28 +734,43 @@ export default function SetupPage() {
             setYenFqdn={setYenFqdn}
             yenTermsVersion={yenTermsVersion}
             setYenTermsVersion={setYenTermsVersion}
-            yenCtAccepted={yenCtAccepted}
-            setYenCtAccepted={setYenCtAccepted}
-            setYenReusing={setYenReusing}
+            yenLeaseHeld={yenLeaseHeld}
             setYenLeaseHeld={setYenLeaseHeld}
-            setYenVerifiedSetup={setYenVerifiedSetup}
             byoDomain={byoDomain}
             setByoDomain={setByoDomain}
             byoProviderToken={byoProviderToken}
             setByoProviderToken={setByoProviderToken}
-            onNext={() => { setNamesClaimError(''); goToStep(tlsChoice === 'youeye-names' && !yenReusing && !yenLeaseHeld ? 3 : 1); }}
-            onBack={() => goToStep(-1, 'back')}
+            claiming={namesClaiming}
+            justClaimed={yenJustClaimed}
+            serverAway={serverAway}
+            claimError={namesClaimError}
+            onClaimErrorSeen={() => setNamesClaimError('')}
+            onClaiming={followClaimElsewhere}
+            onVerified={startNamesJob}
+            onNext={() => { setNamesClaimError(''); setYenJustClaimed(false); goToStep(1); }}
+            onBack={() => { setYenJustClaimed(false); goToStep(-1, 'back'); }}
           />
         )}
 
         {step === 1 && (
           <div className="space-y-4">
-            {tlsChoice === 'youeye-names' && yenLeaseHeld && <SetupNamesStatus fqdn={yenFqdn} />}
+            {titleStage === 'title' && tlsChoice === 'youeye-names' && yenLeaseHeld && <SetupNamesStatus fqdn={yenFqdn} />}
             <TitleStudio
               design={renameDesign(titleDesign, siteName)}
               onChange={(design) => { setTitleDesign(design); setSiteName(design.name); }}
-              onContinue={() => goToStep(2)}
+              initialStage={titleStage}
+              onStage={setTitleStage}
               onBack={() => goToStep(0, 'back')}
+              iconPage={({ title, lead, picker, back }) => (
+                <section>
+                  <FirstRunHeader title={title} lead={lead} />
+                  {picker}
+                  <FirstRunActions>
+                    <Button type="button" variant="ghost" className="first-run-back gap-2" onClick={back}><ArrowLeft aria-hidden="true" className="h-4 w-4" />{translateInterface("m76900f1bfd16")}</Button>
+                    <Button type="button" className="first-run-primary" onClick={() => goToStep(2)}>{translateInterface("m31fbef162594")}</Button>
+                  </FirstRunActions>
+                </section>
+              )}
             />
           </div>
         )}
@@ -704,22 +789,10 @@ export default function SetupPage() {
               </div>
             </div>
             <FirstRunActions>
-              <Button type="button" variant="ghost" className="first-run-back" onClick={() => goToStep(1, 'back')}>{translateInterface("m76900f1bfd16")}</Button>
+              <Button type="button" variant="ghost" className="first-run-back gap-2" onClick={() => goToStep(1, 'back')}><ArrowLeft aria-hidden="true" className="h-4 w-4" />{translateInterface("m76900f1bfd16")}</Button>
               <Button type="button" className="first-run-primary" onClick={() => goToStep(4)}>{firstRunText('reviewAction', { name: siteName })}</Button>
             </FirstRunActions>
           </section>
-        )}
-
-        {step === 3 && (
-          <SetupNamesVerification
-            name={yenName}
-            fqdn={yenFqdn}
-            useVerifiedSetup={yenVerifiedSetup}
-            claiming={namesClaiming}
-            claimError={namesClaimError}
-            onVerified={(proof, kind) => { void startNamesJob(proof, kind); }}
-            onBack={() => goToStep(0, 'back')}
-          />
         )}
 
         {step === 4 && (
@@ -743,7 +816,7 @@ export default function SetupPage() {
             onComplete={handleProvisioningComplete}
             serverReady={serverReady}
             picker={<SetupAppPicker list={appPicks.list} picks={appPicks.picks} readOnly={appPicks.confirmed || appPicks.attempted || continuing} onToggle={appPicks.toggle} />}
-            pickedLine={pickedLine}
+            picked={picked}
             onContinue={() => { void handleContinue(); }}
             onContinueAnyway={() => { void handleContinue(true); }}
             continuing={continuing}

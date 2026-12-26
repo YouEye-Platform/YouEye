@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, DriveError, type Device, type Listing, type Me, type Restored, type Version, versionURL } from './api';
 import { names, rich, t } from './i18n';
 import { bytes, moment, validName } from './format';
-import { ChevronRight, Download, Folder, Grid3x3, HandHelping, House, PlaceIcon } from './icons';
+import { AppsIcon, ChevronRight, Download, Folder, HandHelping, House, PlaceIcon } from './icons';
 import { appOfPath } from './appfiles';
 import { folderRules, OLDER_DAYS, placeName, takesFiles } from './places';
 import { loadShares, useShares } from './shares';
@@ -10,8 +10,8 @@ import { CopyField, Dialog } from './ui';
 import { codeText, errorText } from './errors';
 
 /** Asks for a name (a new folder, a rename); `onSave` throws a DriveError to show. */
-export function NameDialog({ title, label, initial = '', dots, action, onSave, onClose }: {
-  title: string; label: string; initial?: string; /** The name may start with a dot (an app's folder). */ dots?: boolean; action: string; onSave: (name: string) => Promise<void>; onClose: () => void;
+export function NameDialog({ title, label, initial = '', fresh, dots, action, onSave, onClose }: {
+  title: string; label: string; initial?: string; /** `initial` is a suggestion for something new: saved as it is, too. */ fresh?: boolean; /** The name may start with a dot (an app's folder). */ dots?: boolean; action: string; onSave: (name: string) => Promise<void>; onClose: () => void;
 }) {
   const [value, setValue] = useState(initial);
   const [error, setError] = useState('');
@@ -30,7 +30,7 @@ export function NameDialog({ title, label, initial = '', dots, action, onSave, o
       setError(badName());
       return;
     }
-    if (name === initial) { onClose(); return; }
+    if (name === initial && !fresh) { onClose(); return; }
     setSaving(true);
     try {
       await onSave(name);
@@ -239,7 +239,7 @@ export function PickFolderDialog({ me, title, action, start, apps = false, onPic
         )}
         {dir === null && appsTop && (
           <li><button type="button" onClick={() => setDir(appsTop)}>
-            <Grid3x3 size={18} aria-hidden="true" /><span>{t('apps')}</span><ChevronRight size={16} aria-hidden="true" />
+            <AppsIcon /><span>{t('apps')}</span><ChevronRight size={16} aria-hidden="true" />
           </button></li>
         )}
         {dir !== null && shown === null && <li className="muted pad">{t('loading')}</li>}

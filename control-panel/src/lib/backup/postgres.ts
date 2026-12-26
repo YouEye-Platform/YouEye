@@ -4,6 +4,7 @@ import { beginContainerMaintenance } from '@/lib/maintenance/container-maintenan
 import { runOwnedPostgresBackup } from './owned-postgres-operation';
 import { restoredAppOwnerSessionPolicy } from './postgres-owner-policy';
 import { forgetUIRegistrations } from '@/lib/market/ui-registrations-cache';
+import { requestAppIconsSync } from '@/lib/market/app-icons-sync';
 
 export const PLATFORM_POSTGRES_CONTAINER = 'youeye-postgres';
 export const PLATFORM_POSTGRES_ADMIN = 'youeye';
@@ -235,8 +236,12 @@ export async function replacePlatformDatabase(databaseInput: string, dump: Buffe
       dump,
     });
   } finally {
-    // The dashboard's registrations came back with its database: the reconciler reads them again.
-    if (database === 'youeye_ui') forgetUIRegistrations();
+    // The dashboard's registrations came back with its database: the reconciler reads them again, and the apps' icons
+    // are the backup's until they are sent again.
+    if (database === 'youeye_ui') {
+      forgetUIRegistrations();
+      requestAppIconsSync({ registered: true });
+    }
   }
 }
 

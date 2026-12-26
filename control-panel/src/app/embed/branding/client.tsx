@@ -51,7 +51,7 @@ export function BrandingEmbedClient() {
     finally { setSaving(false); }
   }
   return <main className="p-4 sm:p-6">
-    {design ? <TitleStudio design={design} onChange={setDesign} /> : <p role="status">{status || translateInterface("m46d225580e5b")}</p>}
+    {design ? <TitleStudio subject="server" design={design} onChange={setDesign} /> : <p role="status">{status || translateInterface("m46d225580e5b")}</p>}
     <div className="studio-save-bar mt-4 flex items-center gap-3">
       <Button onClick={() => void save()} disabled={!design || saving}>{saving ? translateInterface("m23e39291d613") : translateInterface("mdec2db9309ac")}</Button>
       {design && branding && design.name !== branding.site_name && <p className="text-sm text-muted-foreground">{t("renameRestartsApps")}</p>}

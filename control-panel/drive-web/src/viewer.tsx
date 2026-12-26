@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type TouchEvent } from 'react';
-import { ChevronLeft, ChevronRight, Download, Ellipsis, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Ellipsis, Pencil, X } from 'lucide-react';
 import { downloadURL } from './api';
 import { extension } from './format';
 import { currentLanguage, t } from './i18n';
 import { neighbour, previewKind, thumbnailURL, type MediaFile } from './media';
 import { Artwork, usePlayback, usePlayerActions } from './player';
 import { useSecondTry } from './second-try';
+import { decoded, encodingOf, TEXT_MAX, type Encoding } from './textfile';
 import { Menu, type MenuItem } from './ui';
-
-const textMax = 1 << 20;
 
 /** The start of an answer, and whether it had more: an app's file whose size isn't known comes whole, not as the part asked for. */
 export async function firstBytes(response: Response, max: number) {
@@ -33,27 +32,9 @@ export async function firstBytes(response: Response, max: number) {
   return { bytes, more };
 }
 
-type Encoding = 'utf-8' | 'utf-16le' | 'utf-16be' | 'windows-1251' | 'windows-1252';
-
-/** Bytes as text; `cut`: they end where the reading stopped, perhaps inside a letter, which is left out. */
-export function decoded(bytes: Uint8Array, encoding: Encoding, cut = false): string {
-  return new TextDecoder(encoding).decode(bytes, { stream: cut });
-}
-
-/**
- * How a text file is written: what its mark says, else UTF-8 where it is that, else the old Windows letters of the
- * page's language (nothing in the file says which).
- */
-export function encodingOf(bytes: Uint8Array, language: string, cut = false): Encoding {
-  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return 'utf-8';
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
-  try {
-    new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: cut });
-    return 'utf-8';
-  } catch {
-    return language === 'ru' ? 'windows-1251' : 'windows-1252';
-  }
+export function encodingName(encoding: Encoding): string {
+  if (encoding.startsWith('utf-16')) return 'UTF-16';
+  return encoding === 'utf-8' ? 'UTF-8' : t(encoding === 'windows-1251' ? 'encodingCyrillic' : 'encodingWestern');
 }
 
 /** A text and, under it, the choice of how to read it: for what is on screen only, nothing is written. */
@@ -62,7 +43,7 @@ export function TextPage({ bytes, cut }: { bytes: Uint8Array; cut: boolean }) {
   const [chosen, setChosen] = useState<Encoding>();
   const encoding = chosen ?? found;
   const text = useMemo(() => decoded(bytes, encoding, cut), [bytes, encoding, cut]);
-  const marked = found.startsWith('utf-16') ? [[found, 'UTF-16']] : [];
+  const marked = found.startsWith('utf-16') ? [found] : [];
   return <>
     <div className="reading">
       {cut && <p className="muted">{t('firstPart')}</p>}
@@ -70,8 +51,7 @@ export function TextPage({ bytes, cut }: { bytes: Uint8Array; cut: boolean }) {
     </div>
     <label className="encoding small muted"><span>{t('encoding')}</span>
       <select className="input" value={encoding} onChange={event => setChosen(event.target.value as Encoding)}>
-        {[...marked, ['utf-8', 'UTF-8'], ['windows-1252', t('encodingWestern')], ['windows-1251', t('encodingCyrillic')]]
-          .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        {[...marked, 'utf-8', 'windows-1252', 'windows-1251'].map(value => <option key={value} value={value}>{encodingName(value as Encoding)}</option>)}
       </select></label>
   </>;
 }
@@ -82,11 +62,11 @@ function PlainText({ file, fail }: { file: MediaFile; fail: () => void }) {
   useEffect(() => {
     const request = new AbortController();
     if (!file.entry.size) return;
-    void fetch(url, { headers: { Range: `bytes=0-${textMax - 1}` }, signal: request.signal })
+    void fetch(url, { headers: { Range: `bytes=0-${TEXT_MAX - 1}` }, signal: request.signal })
       .then(async response => {
         if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/plain')) throw Error();
-        const start = await firstBytes(response, textMax);
-        setRead({ bytes: start.bytes, cut: start.more || file.entry.size > textMax });
+        const start = await firstBytes(response, TEXT_MAX);
+        setRead({ bytes: start.bytes, cut: start.more || file.entry.size > TEXT_MAX });
       }).catch(() => { if (!request.signal.aborted) fail(); });
     return () => request.abort();
   }, [url, fail, file.entry.size]);
@@ -173,11 +153,13 @@ function Content({ file }: { file: MediaFile }) {
 }
 
 /** One file full screen, with the rest of its list (`files`, a folder's or Recent's) before and after it. */
-export function Viewer({ files, current, open, follow, close, items, star }: {
+export function Viewer({ files, current, open, follow, close, items, star, edit }: {
   files: MediaFile[]; current: MediaFile; open: (file: MediaFile) => void; follow: (file: MediaFile) => void;
   close: () => void; items: (file: MediaFile) => Array<MenuItem | 'separator'>;
   /** Its star, where it can have one. */
   star?: (path: string) => React.ReactNode;
+  /** Opens a text file to change it; undefined for one the person may only look at. */
+  edit?: (file: MediaFile) => (() => void) | undefined;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [anchor, setMenu] = useState<{ element: HTMLElement; path: string } | null>(null);
@@ -189,6 +171,8 @@ export function Viewer({ files, current, open, follow, close, items, star }: {
   const { name } = file.entry;
   const menu = anchor?.path === file.path ? anchor.element : null;
   if (anchor && !menu) setMenu(null);
+  // A text Drive shows whole can be changed here, by who may.
+  const change = previewKind(file.entry) === 'text' && file.entry.size <= TEXT_MAX ? edit?.(file) : undefined;
   const index = files.findIndex(item => item.path === file.path);
   const previous = neighbour(files, index, -1);
   const next = neighbour(files, index, 1);
@@ -223,6 +207,7 @@ export function Viewer({ files, current, open, follow, close, items, star }: {
     <div className="viewer-bar">
       <button className="ib" onClick={close} aria-label={t('close')}><X /></button>
       <span className="nm grow" aria-live="polite">{name}</span>
+      {change && <button type="button" className="btn" onClick={() => { close(); change(); }}><Pencil size={16} aria-hidden="true" />{t('edit')}</button>}
       {star?.(file.path)}
       <a className="ib" href={downloadURL(file.path, false, file.entry.id)} download aria-label={t('download')}><Download size={20} /></a>
       <button className="ib" onClick={event => setMenu(menu ? null : { element: event.currentTarget, path: file.path })} aria-haspopup="menu"

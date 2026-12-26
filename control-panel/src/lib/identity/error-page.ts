@@ -28,6 +28,10 @@ const ERROR_COPY: Record<string, ErrorCopy> = {
   app_access_denied: { title: 'm94ef44dffb13', message: 'm654d7d9ab20c' },
   // This link is too long / This link is too long to keep through sign-in. Sign in, then open the link again.
   link_too_long: { title: 'm7d93cc69dab1', message: 'm7490390f4fd3' },
+  // YouEye is starting / This app isn’t ready yet. The page opens it by itself as soon as it is.
+  app_starting: { title: 'mb066c1977aad', message: 'm42fefe805d95' },
+  // This app isn’t running / It is turned off, or being updated. The page opens it by itself as soon as it is back…
+  app_off: { title: 'm3c1f0a9be742', message: 'm8d52e7c4f016' },
   // Something needs attention / Something went wrong completing this request…
   default: { title: 'm709b8bec79cb', message: 'm32b7d7959cc2' },
 };
@@ -70,6 +74,8 @@ export async function renderIdentityErrorPage(opts: {
    * refuses them too): the system fonts are used.
    */
   ownFonts?: boolean;
+  /** The page opens its address again by itself after this many seconds. */
+  reloadSeconds?: number;
 }): Promise<NextResponse> {
   const copy = ERROR_COPY[opts.code] || ERROR_COPY.default;
   const [brand, { locale, direction, t }] = await Promise.all([brandName(), identityPageLanguage(opts.userId ?? null)]);
@@ -84,7 +90,7 @@ export async function renderIdentityErrorPage(opts: {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>${escapeHtml(t("m9f5c0c20c831", { brand }))}</title>
+${opts.reloadSeconds ? `<meta http-equiv="refresh" content="${opts.reloadSeconds}" />\n` : ''}<title>${escapeHtml(t("m9f5c0c20c831", { brand }))}</title>
 <style>
 ${opts.ownFonts === false ? '' : FONT_FACES}
   :root{

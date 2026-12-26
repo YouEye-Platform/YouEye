@@ -12,6 +12,7 @@ import {
   nearestSize,
   pageAfterSwipe,
   parsePhoneHome,
+  phoneWidgetSizes,
   placeInOrder,
   removeTile,
   resizeTile,
@@ -246,6 +247,8 @@ test("a saved layout keeps its places, gains new apps and widgets, and loses wha
   assert.deepEqual(draw(pages), ["abk#\n..##\ne###"]);
   // While the apps load, the saved apps stay where they are (a:gone is the "e" below the first app).
   assert.deepEqual(draw(homePages(layout, ["w:clock"], null, span, ROWS)), ["a.k#\ne.##"]);
+  // Except one this person can't have (the Market for a member): no empty place while the list loads.
+  assert.ok(!homePages(layout, ["w:clock"], null, span, ROWS, ["a:a"]).flat().some((spot) => spot.key === "a:a"));
 });
 
 test("a failed app list leaves the apps unknown, so the saved app tiles stay and a save keeps them", async () => {
@@ -339,4 +342,11 @@ test("the dots' marker follows the pages' scroll offset as they move", async () 
   assert.equal(dotOffset(2 * 390 + 60, 390, 3), 2 * PHONE_DOT_STEP, "never past the last dot");
   assert.equal(dotOffset(-30, 390, 3), 0, "never before the first");
   assert.equal(dotOffset(120, 390, 1), 0, "one page has no marker to move");
+});
+
+test("the server name is a strip, or a Medium tile; a home saved without a size keeps the strip", () => {
+  assert.deepEqual(phoneWidgetSizes("server-name"), ["4x1", "4x2"]);
+  assert.deepEqual(parsePhoneHome({ version: 2, pages: [[{ key: "w:title", row: 0, col: 0 }]], sizes: {}, hidden: [] })!.sizes, {});
+  assert.equal(nearestSize(phoneWidgetSizes("server-name"), 4, 1.2), "4x1");
+  assert.equal(nearestSize(phoneWidgetSizes("server-name"), 4, 1.8), "4x2");
 });

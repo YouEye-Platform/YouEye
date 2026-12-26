@@ -54,11 +54,27 @@ func TestCoreCheckpointInventoryRefusesForeignOrUnsettledWriters(t *testing.T) {
 		}
 		rows[0] = original
 	}
-	if err := atomicWrite(meta, []byte(`{"appId":"notes","containers":[{"containerName":"app-notes"}],"lifecycleOperation":{"state":"partial"}}`), 0600); err != nil {
+	settle := func(state string) error {
+		t.Helper()
+		body := `{"appId":"notes","containers":[{"containerName":"app-notes"}],"lifecycleOperation":{"state":"` + state + `"}}`
+		if err := atomicWrite(meta, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		owners, _, err := p.installedOwners()
+		if err == nil && !owners["app-notes"] {
+			t.Fatal("the app is not owned", owners)
+		}
+		return err
+	}
+	// Ended with an error, whatever its containers do now: they are recorded as they are.
+	if err := settle("partial"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := p.installedOwners(); err == nil {
-		t.Fatal("interrupted app power action admitted")
+	for _, state := range []string{"applying", "", "something newer"} {
+		err := settle(state)
+		if app, ok := AppUnsettled(fmt.Sprint("checkpoint preflight refused before any writer was stopped: ", err)); err == nil || !ok || app != "notes" {
+			t.Fatal("an app power action that goes on was admitted, or its app is not named", state, err)
+		}
 	}
 }
 

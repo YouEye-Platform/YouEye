@@ -9,9 +9,8 @@ import { trendFact } from '@/lib/market/home-order';
 import { pluralNumber } from '@/lib/market/popularity-view';
 import { installBlockedLabel } from '@/components/market/update-blocked';
 import { useAppJob, useCancelAppJob, useWaitingText } from '@/components/market/app-queue-status';
-import { DEFAULT_TILE, MarketIcon, MarketPicture, SourceTag, appHref } from '@/components/market/market-parts';
+import { MarketIcon, MarketPicture, SourceTag, appHref } from '@/components/market/market-parts';
 
-type Tile = { bg: string; fg: string };
 
 /** The app's page with its install dialog open (`?install=1`): where Get leads. */
 export function getHref(app: Pick<MarketApp, 'id' | 'sourceId'>): string {
@@ -82,18 +81,18 @@ export function AppAction({ app, status }: { app: MarketApp; status?: AppStatusI
 }
 
 /**
- * A Trending card: the app's first screenshot (its icon on its category's tile when it has none), then its icon,
+ * A Trending card: the app's first screenshot (its icon when it has none), then its icon,
  * name, one line and one fact ("121K stars · rising fast"), and its action. The name is the link to its page; the
  * whole card answers to it.
  */
-export function TrendingCard({ app, status, tile }: { app: MarketApp; status?: AppStatusInfo; tile?: Tile }) {
+export function TrendingCard({ app, status }: { app: MarketApp; status?: AppStatusInfo }) {
   const translateInterface = useInterfaceTranslations('interface');
   const market = useInterfaceTranslations('marketStore');
   const locale = useLocale();
   const installed = (status?.status ?? 'not-installed') !== 'not-installed';
   const blocked = installed ? null : installBlockedLabel(translateInterface, app);
   const shot = app.detail?.screenshots?.[0];
-  const noShot = <span className="market-card-noshot" style={{ background: (tile || DEFAULT_TILE).bg }}><MarketIcon app={app} size={80} tile={tile} /></span>;
+  const noShot = <span className="market-card-noshot"><MarketIcon app={app} size={80} /></span>;
   const fact = trendFact(app.popularity);
   // The same words as the facts on an app page (`popularity.*`), with a compact number ("121K stars").
   const compact = new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 });
@@ -112,7 +111,7 @@ export function TrendingCard({ app, status, tile }: { app: MarketApp; status?: A
         {shot ? <MarketPicture src={shot.url} fallback={noShot} /> : noShot}
       </span>
       <span className="market-trend-text">
-        <MarketIcon app={app} size={48} tile={tile} />
+        <MarketIcon app={app} size={48} />
         <span className="min-w-0 flex-1">
           <span className="market-card-name">
             <Link href={appHref(app)} className="market-item-link">{app.name}</Link>
@@ -128,13 +127,13 @@ export function TrendingCard({ app, status, tile }: { app: MarketApp; status?: A
 }
 
 /** An app in a category's row: icon, name, one line, and its action. */
-export function RowApp({ app, status, tile }: { app: MarketApp; status?: AppStatusInfo; tile?: Tile }) {
+export function RowApp({ app, status }: { app: MarketApp; status?: AppStatusInfo }) {
   const translateInterface = useInterfaceTranslations('interface');
   const installed = (status?.status ?? 'not-installed') !== 'not-installed';
   const blocked = installed ? null : installBlockedLabel(translateInterface, app);
   return (
     <div className="market-row-app" role="listitem" data-market-item>
-      <MarketIcon app={app} size={56} tile={tile} />
+      <MarketIcon app={app} size={56} />
       <span className="market-row-app-body">
         <span className="min-w-0 flex-1">
           <span className="market-card-name">

@@ -62,6 +62,9 @@ func TestApplianceConsoleFitsEightyByTwentyFour(t *testing.T) {
 		"unclaimed": {kind: "physical", screen: &fakeScreen{vt: 1}, snapshot: applianceConsoleSnapshot{Complete: true, ConsoleUnclaimed: true, IPv4Address: "192.168.1.24",
 			CAFingerprint: strings.TrimSuffix(strings.Repeat("AB:", 32), ":"), OverlayArtifact: "devart-b-1787209999-001", OverlayCommit: "0123456789abcdef",
 			NetworkPhase: "ready", NetworkDetail: "Address 192.168.1.24 from DHCP", ConsolePasswordSSH: true}, err: "network setup failed"},
+		"unfinished": {kind: "physical", screen: &fakeScreen{vt: 1}, snapshot: applianceConsoleSnapshot{Complete: true, SetupUnfinished: true, IPv4Address: "192.168.100.240", LocalName: "youeye-2.local",
+			CAFingerprint: strings.TrimSuffix(strings.Repeat("AB:", 32), ":"), OverlayArtifact: "devart-b-1787209999-001", OverlayCommit: "0123456789abcdef", Domain: "box.example.test",
+			NetworkPhase: "ready", NetworkDetail: "Address 192.168.1.24 from DHCP", ConsolePasswordSSH: true}, err: "network setup failed"},
 		"serial": {kind: "serial", snapshot: full},
 	}
 	for name, model := range states {
@@ -119,7 +122,7 @@ func screenModel(t *testing.T, snapshot applianceConsoleSnapshot) (applianceCons
 	if screen.blanked || screen.unblank != 1 {
 		t.Fatal("the console must turn the screen on at start")
 	}
-	model.now = clock.Now
+	model.now, model.lid = clock.Now, nil
 	model.idleSince = clock.now
 	model.snapshot = snapshot
 	return model, screen, clock
@@ -169,6 +172,7 @@ func TestConsoleScreenTurnsOffOnlyWhenReadyAfterTheSetMinutes(t *testing.T) {
 		"attention":  func() applianceConsoleSnapshot { s := readySnapshot(1); s.NetworkPhase = "needs_attention"; return s }(),
 		"stage":      func() applianceConsoleSnapshot { s := readySnapshot(1); s.Stage = "needs_attention"; return s }(),
 		"unclaimed":  func() applianceConsoleSnapshot { s := readySnapshot(1); s.ConsoleUnclaimed = true; return s }(),
+		"unfinished": func() applianceConsoleSnapshot { s := readySnapshot(1); s.SetupUnfinished = true; return s }(),
 		"installing": {IPv4Address: "192.168.1.24", Stage: "ui", ScreenOffAfter: 1},
 		"change": func() applianceConsoleSnapshot {
 			s := readySnapshot(1)
@@ -185,6 +189,27 @@ func TestConsoleScreenTurnsOffOnlyWhenReadyAfterTheSetMinutes(t *testing.T) {
 		if screen.blanked {
 			t.Errorf("%s: the screen turned off", name)
 		}
+	}
+
+	// S turns it off before setup is finished too, and it stays off. The timer
+	// starts when setup is finished.
+	unfinished := readySnapshot(10)
+	unfinished.SetupUnfinished = true
+	model, screen, clock = screenModel(t, unfinished)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	if model = tickWith(updated.(applianceConsoleModel), unfinished); !screen.blanked {
+		t.Fatal("S must turn the screen off before setup is finished")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	clock.now = clock.now.Add(time.Hour)
+	model = tickWith(updated.(applianceConsoleModel), unfinished)
+	clock.now = clock.now.Add(9 * time.Minute)
+	if model = tickWith(model, readySnapshot(10)); screen.blanked {
+		t.Fatal("the timer must start when setup is finished")
+	}
+	clock.now = clock.now.Add(time.Minute)
+	if tickWith(model, readySnapshot(10)); !screen.blanked {
+		t.Fatal("not blanked 10 minutes after setup was finished")
 	}
 
 	// Ready again after attention: the timer starts from then, not from the start.
@@ -267,6 +292,19 @@ func TestConsoleScreenSKeyAndWaking(t *testing.T) {
 	attention.NetworkPhase = "needs_attention"
 	if model = tickWith(model, attention); screen.blanked {
 		t.Fatal("needs attention did not turn the screen on")
+	}
+	// A finished box that is set up again: its page and QR code are to be seen.
+	model = tickWith(model, readySnapshot(10))
+	model, _ = press(model, 's')
+	again := readySnapshot(10)
+	again.SetupUnfinished = true
+	if model = tickWith(model, again); screen.blanked {
+		t.Fatal("setup beginning again did not turn the screen on")
+	}
+	// S during setup keeps it off.
+	model, _ = press(model, 's')
+	if tickWith(model, again); !screen.blanked {
+		t.Fatal("S during setup did not keep the screen off")
 	}
 }
 

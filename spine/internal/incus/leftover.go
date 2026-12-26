@@ -23,7 +23,7 @@ import (
 const StoragePoolsRoot = "/var/lib/incus/storage-pools"
 
 // LeftoverResult is what ClearLeftoverInstancePath did: "absent" (nothing was at the path) or "removed" (after
-// Unmounted unmounts, the empty directory is gone).
+// Unmounted unmounts, the empty directory is gone); ReleaseStoppedInstanceRoot answers "clean" or "released".
 type LeftoverResult struct {
 	State     string `json:"state"`
 	Path      string `json:"path"`
@@ -107,23 +107,12 @@ func clearLeftoverInstancePath(ctx context.Context, host LeftoverHost, pool, nam
 		return LeftoverResult{}, &LeftoverRefusal{Status: http.StatusConflict, Path: path, Message: fmt.Sprintf(format, args...)}
 	}
 
-	raw, err := host.Query(ctx, "/1.0/storage-pools/"+pool)
+	zpool, err := storagePoolDataset(ctx, host, pool)
 	if err != nil {
 		return refuse("the storage pool %s could not be read: %v", pool, err)
 	}
-	var poolInfo struct {
-		Driver string            `json:"driver"`
-		Config map[string]string `json:"config"`
-	}
-	if err := json.Unmarshal(raw, &poolInfo); err != nil {
-		return refuse("the storage pool %s could not be read: %v", pool, err)
-	}
-	zpool := ""
-	if poolInfo.Driver == "zfs" {
-		zpool = strings.Trim(poolInfo.Config["zfs.pool_name"], "/")
-	}
 
-	raw, err = host.Query(ctx, "/1.0/instances?project=default")
+	raw, err := host.Query(ctx, "/1.0/instances?project=default")
 	if err != nil {
 		return refuse("the instances could not be read: %v", err)
 	}
@@ -152,30 +141,9 @@ func clearLeftoverInstancePath(ctx context.Context, host LeftoverHost, pool, nam
 	if err != nil {
 		return refuse("the host's mounts could not be read: %v", err)
 	}
-	for _, mount := range mounts.inside {
-		return refuse("%s has a mount inside it (%s); nothing was done", path, mount.point)
-	}
-	for _, mount := range mounts.at {
-		if zpool == "" || mount.fstype != "zfs" || !strings.HasPrefix(mount.source, zpool+"/") {
-			return refuse("%s (%s) is mounted at %s and is not a dataset of the storage pool %s; nothing was done",
-				mount.source, mount.fstype, path, pool)
-		}
-	}
-	unmounted := 0
-	for range mounts.at {
-		if err := host.Unmount(path); err != nil {
-			return refuse("unmounting %s failed after %d unmount(s): %v", path, unmounted, err)
-		}
-		unmounted++
-	}
-	if unmounted > 0 {
-		after, err := mountsAt(host, path)
-		if err != nil {
-			return refuse("the host's mounts could not be read after %d unmount(s): %v", unmounted, err)
-		}
-		if len(after.at)+len(after.inside) > 0 {
-			return refuse("%s is still mounted after %d unmount(s)", path, unmounted)
-		}
+	unmounted, err := unmountPoolDatasets(host, mounts, zpool, pool, path)
+	if err != nil {
+		return refuse("%v", err)
 	}
 
 	entries, err := host.ReadDir(path)
@@ -189,6 +157,118 @@ func clearLeftoverInstancePath(ctx context.Context, host LeftoverHost, pool, nam
 		return refuse("%s could not be removed (after %d unmount(s)): %v", path, unmounted, err)
 	}
 	return LeftoverResult{State: "removed", Path: path, Unmounted: unmounted}, nil
+}
+
+// storagePoolDataset is the ZFS dataset an Incus storage pool lives in, or "" when the pool is not on ZFS.
+func storagePoolDataset(ctx context.Context, host LeftoverHost, pool string) (string, error) {
+	raw, err := host.Query(ctx, "/1.0/storage-pools/"+pool)
+	if err != nil {
+		return "", err
+	}
+	var info struct {
+		Driver string            `json:"driver"`
+		Config map[string]string `json:"config"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return "", err
+	}
+	if info.Driver != "zfs" {
+		return "", nil
+	}
+	return strings.Trim(info.Config["zfs.pool_name"], "/"), nil
+}
+
+// unmountPoolDatasets unmounts what is mounted at path (plain unmounts, top first) and says how many it was. Refused
+// before anything is done: a mount inside the path, and one that is not a dataset of the pool.
+func unmountPoolDatasets(host LeftoverHost, mounts pathMounts, zpool, pool, path string) (int, error) {
+	for _, mount := range mounts.inside {
+		return 0, fmt.Errorf("%s has a mount inside it (%s); nothing was done", path, mount.point)
+	}
+	for _, mount := range mounts.at {
+		if zpool == "" || mount.fstype != "zfs" || !strings.HasPrefix(mount.source, zpool+"/") {
+			return 0, fmt.Errorf("%s (%s) is mounted at %s and is not a dataset of the storage pool %s; nothing was done",
+				mount.source, mount.fstype, path, pool)
+		}
+	}
+	unmounted := 0
+	for range mounts.at {
+		if err := host.Unmount(path); err != nil {
+			return unmounted, fmt.Errorf("unmounting %s failed after %d unmount(s): %v", path, unmounted, err)
+		}
+		unmounted++
+	}
+	if unmounted > 0 {
+		after, err := mountsAt(host, path)
+		if err != nil {
+			return unmounted, fmt.Errorf("the host's mounts could not be read after %d unmount(s): %v", unmounted, err)
+		}
+		if len(after.at)+len(after.inside) > 0 {
+			return unmounted, fmt.Errorf("%s is still mounted after %d unmount(s)", path, unmounted)
+		}
+	}
+	return unmounted, nil
+}
+
+// ReleaseStoppedInstanceRoot unmounts the root of a stopped container that Incus left mounted at its path in a storage
+// pool. Incus counts who uses that mount, and lowers the count in a hook that the container's own monitor process
+// runs: when that process dies, the count stays too high until Incus restarts, the root stays mounted while the
+// container is stopped, and every rebuild fails ("Failed to remove ...: device or resource busy"). Only while Incus
+// says the instance is stopped, only datasets of that pool, only plain unmounts (a root something still reads stays
+// as it is). The directory stays: it is the instance's. State "clean": nothing was mounted; "released": it was.
+func ReleaseStoppedInstanceRoot(ctx context.Context, host LeftoverHost, pool, name string) (LeftoverResult, error) {
+	result, err := releaseStoppedInstanceRoot(ctx, host, pool, name)
+	if err != nil {
+		logging.Linef("incus", "", "Root of stopped instance %q in pool %q not released: %v", name, pool, err)
+	} else if result.Unmounted > 0 {
+		logging.Linef("incus", "", "Root of stopped instance %q in pool %q was still mounted: %d unmounted", name, pool, result.Unmounted)
+	}
+	return result, err
+}
+
+func releaseStoppedInstanceRoot(ctx context.Context, host LeftoverHost, pool, name string) (LeftoverResult, error) {
+	if !leftoverInstanceName.MatchString(name) {
+		return LeftoverResult{}, &LeftoverRefusal{Status: http.StatusBadRequest, Message: "invalid instance name"}
+	}
+	if !leftoverPoolName.MatchString(pool) || strings.Contains(pool, "..") {
+		return LeftoverResult{}, &LeftoverRefusal{Status: http.StatusBadRequest, Message: "invalid storage pool name"}
+	}
+	path := filepath.Join(host.PoolsRoot, pool, "containers", name)
+	refuse := func(format string, args ...any) (LeftoverResult, error) {
+		return LeftoverResult{}, &LeftoverRefusal{Status: http.StatusConflict, Path: path, Message: fmt.Sprintf(format, args...)}
+	}
+
+	zpool, err := storagePoolDataset(ctx, host, pool)
+	if err != nil {
+		return refuse("the storage pool %s could not be read: %v", pool, err)
+	}
+	mounts, err := mountsAt(host, path)
+	if err != nil {
+		return refuse("the host's mounts could not be read: %v", err)
+	}
+	if len(mounts.at)+len(mounts.inside) == 0 {
+		return LeftoverResult{State: "clean", Path: path}, nil
+	}
+	// Asked last, right before the unmount.
+	raw, err := host.Query(ctx, "/1.0/instances/"+name+"?project=default")
+	if err != nil {
+		return refuse("the instance %s could not be read: %v", name, err)
+	}
+	var instance struct {
+		Name   string `json:"name"`
+		Status string `json:"status"`
+		Type   string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &instance); err != nil {
+		return refuse("the instance %s could not be read: %v", name, err)
+	}
+	if instance.Name != name || instance.Type != "container" || instance.Status != "Stopped" {
+		return refuse("Incus does not say that the container %s is stopped (%s)", name, instance.Status)
+	}
+	unmounted, err := unmountPoolDatasets(host, mounts, zpool, pool, path)
+	if err != nil {
+		return refuse("%v", err)
+	}
+	return LeftoverResult{State: "released", Path: path, Unmounted: unmounted}, nil
 }
 
 type mountEntry struct{ point, fstype, source string }

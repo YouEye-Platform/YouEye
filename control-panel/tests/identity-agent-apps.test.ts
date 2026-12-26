@@ -148,6 +148,26 @@ test('agents use the apps the person ticked and may open now', { skip: !database
     assert.equal(await agents.agentApps({ credential: tokens.access_token, resource: 'https://other.example/mcp' }), null);
     assert.equal(await agents.agentApps({ credential: 'yek_nothing', resource }), null);
 
+    // `others`: the apps Ann may open that the agent was not given, asked for only by a youeye-api that knows of them.
+    assert.equal('others' in (await agents.agentApps({ credential: tokens.access_token, resource }))!, false, "without others: today's answer");
+    assert.deepEqual((await agents.agentApps({ credential: tokens.access_token, resource, others: true }))?.others, [], 'she gave it every app');
+    await agents.updateAgentGrant(ann, caller!.grantId, { apps: { 'paperless-ngx': 'change', notes: 'read' } });
+    const told = await agents.agentApps({ credential: tokens.access_token, resource, others: true });
+    assert.deepEqual(told?.others, [{ id: 'immich', name: 'Immich' }]);
+    assert.deepEqual(told?.apps.map(app => app.id), ['notes', 'paperless-ngx']);
+    assert.deepEqual((await agents.agentApps({ credential: tokens.access_token, resource, app: 'immich', others: true }))?.others, [{ id: 'immich', name: 'Immich' }]);
+    assert.deepEqual((await agents.agentApps({ credential: tokens.access_token, resource, app: 'notes', others: true }))?.others, [], 'only the app asked about');
+    // An app she may not open now is in neither list.
+    await database.command(`UPDATE admission_policies SET owner_id = '${bob}', revision = revision + 1 WHERE app_id = 'immich';`);
+    await reconciled();
+    assert.deepEqual((await agents.agentApps({ credential: tokens.access_token, resource, others: true }))?.others, []);
+    await database.command(`UPDATE admission_policies SET owner_id = '${ann}', revision = revision + 1 WHERE app_id = 'immich';`);
+    await reconciled();
+    // Without apps:read the agent does not learn of the apps she kept back.
+    await agents.updateAgentGrant(ann, caller!.grantId, { scopes: [] });
+    assert.equal('others' in (await agents.agentApps({ credential: tokens.access_token, resource, others: true }))!, false);
+    await agents.updateAgentGrant(ann, caller!.grantId, { scopes: ['apps:read'], apps: { immich: 'read', 'paperless-ngx': 'change', notes: 'read' } });
+
     // Ann is taken off Immich: refused from the next call, her tick stays.
     await database.command(`UPDATE admission_policies SET owner_id = '${bob}', revision = revision + 1 WHERE app_id = 'immich';`);
     await reconciled();
@@ -202,6 +222,80 @@ test('agents use the apps the person ticked and may open now', { skip: !database
       { immich: 'read', 'paperless-ngx': 'read' });
     assert.deepEqual((await agents.updateAgentGrant(ann, grantId, { apps: { notes: 'read' }, shownApps: [] }))?.apps,
       { immich: 'read', 'paperless-ngx': 'read' });
+
+    // The consent page itself (app/oauth/agent/authorize), asked as the agents ask: what is ticked when it opens.
+    const { GET, POST } = await import('../src/app/oauth/agent/authorize/route');
+    const { NextRequest } = await import('next/server');
+    const { createIdentityToken, SESSION_COOKIE } = await import('../src/lib/identity/tokens');
+    const { getUserById } = await import('../src/lib/identity/store');
+    const { setDashboardTimelineTransport } = await import('../src/lib/identity/agent-timeline-dashboard');
+    setDashboardTimelineTransport(async action => ({ status: 200, json: action === 'status' ? { pinSet: true, epoch: 'e1' } : { status: 'wrong-pin' } }));
+    try {
+      const cookie = `${SESSION_COOKIE}=${await createIdentityToken((await getUserById(ann))!)}`;
+      const connect = async (name: string) => {
+        const id = String((await agents.registerAgentClient({ redirect_uris: ['http://127.0.0.1:33418/callback'], client_name: name })).client_id);
+        const address = (scope?: string) => `https://id.home.example/oauth/agent/authorize?${new URLSearchParams({
+          response_type: 'code', client_id: id, redirect_uri: 'http://127.0.0.1:33418/callback', state: 's', resource,
+          code_challenge: challenge, code_challenge_method: 'S256', ...(scope === undefined ? {} : { scope }),
+        })}`;
+        return { id, address };
+      };
+      const ticks = async (response: Response) => {
+        const html = await response.text();
+        return {
+          status: response.status, html,
+          ticked: [...html.matchAll(/<input type="checkbox" name="(scope|app|app-change|timeline-entries)" value="([^"]+)" checked \/>/g)].map(match => `${match[1]} ${match[2]}`),
+        };
+      };
+      const open = async (address: string) => ticks(await GET(new NextRequest(address, { headers: { cookie } })));
+      const everyApp = ['app immich', 'app notes', 'app paperless-ngx'];
+
+      const cli = await connect('Cursor');
+      const everything = await open(cli.address('apps:read notifications:read timeline:read box:manage'));
+      assert.equal(everything.status, 200);
+      assert.deepEqual(everything.ticked, ['scope apps:read', 'scope notifications:read', ...everyApp], 'every scope asked: no timeline, no box, no changes');
+      assert.match(everything.html, /value="box:manage" \/>/, 'offered to Ann, an admin, unticked');
+      assert.deepEqual((await open(cli.address())).ticked, ['scope apps:read', 'scope notifications:read', ...everyApp], 'nothing asked');
+      assert.deepEqual((await open(cli.address('apps:read'))).ticked, ['scope apps:read', ...everyApp], 'only what it asked for');
+      assert.deepEqual((await open(cli.address('timeline:read'))).ticked, everyApp, 'the timeline alone: hers to tick');
+
+      // After a refused PIN: her own ticks, not the opening ones.
+      const form = (values: string[][]) => new NextRequest(cli.address('apps:read notifications:read timeline:read'), {
+        method: 'POST', headers: { cookie, origin: 'https://id.home.example', 'content-type': 'application/x-www-form-urlencoded', host: 'id.home.example' },
+        body: new URLSearchParams(values),
+      });
+      const refused = await ticks(await POST(form([['decision', 'approve'], ['scope', 'timeline:read'], ['shown-app', 'immich'], ['shown-app', 'notes'],
+        ['shown-app', 'paperless-ngx'], ['app', 'notes'], ['app-change', 'notes'], ['timeline-entries', '1'], ['timeline-pin', '0000'], ['timeline-mode', 'once']])));
+      assert.equal(refused.status, 400);
+      assert.deepEqual(refused.ticked, ['scope timeline:read', 'timeline-entries 1', 'app notes', 'app-change notes']);
+
+      // A repeat: what the grant holds, whatever the agent asks; an app that came later is not ticked by itself.
+      await apps.syncAgentApps([immich, paperless]);
+      await agents.allowAgent({ userId: ann, clientId: cli.id, scopes: ['timeline:read', 'box:manage'], redirectUri: 'http://127.0.0.1:33418/callback',
+        resource, codeChallenge: challenge, apps: { immich: 'read', 'paperless-ngx': 'change' } });
+      const grant = (await agents.listAgentGrants(ann)).find(item => item.clientId === cli.id)!;
+      assert.deepEqual(grant.scopes, ['timeline:read', 'box:manage']);
+      await apps.syncAgentApps([paperless, notes]);
+      assert.deepEqual((await open(cli.address('apps:read notifications:read timeline:read box:manage'))).ticked,
+        ['scope timeline:read', 'app paperless-ngx', 'app-change paperless-ngx'], 'Immich gone, Notes new, the box asked again');
+      await agents.updateAgentGrant(ann, grant.id, { scopes: [], apps: {} });
+      assert.deepEqual((await open(cli.address())).ticked, [], 'she took everything away: nothing comes back by itself');
+
+      // The same program signing in anew registers as another agent: what she took away stays unticked, and what she
+      // gave beyond reading is not ticked for a name anyone can claim.
+      await apps.syncAgentApps([immich, paperless, notes]);
+      await agents.updateAgentGrant(ann, grant.id, { scopes: ['apps:read', 'timeline:read', 'box:manage'], apps: { 'paperless-ngx': 'change' } });
+      const again = await connect('Cursor');
+      const allScopes = 'apps:read notifications:read timeline:read box:manage';
+      assert.deepEqual((await open(again.address(allScopes))).ticked, ['scope apps:read', 'app paperless-ngx']);
+      assert.deepEqual((await open((await connect('Codex')).address(allScopes))).ticked, ['scope apps:read', 'scope notifications:read', ...everyApp], 'another name');
+      // Removed: she starts over with it.
+      await agents.revokeAgentGrant(ann, grant.id);
+      assert.deepEqual((await open(again.address(allScopes))).ticked, ['scope apps:read', 'scope notifications:read', ...everyApp]);
+      await apps.syncAgentApps([immich, paperless, notes]);
+    } finally {
+      setDashboardTimelineTransport(undefined);
+    }
 
     // Bob's personal key: only what he may open.
     const made = await agents.createPersonalKey(bob, { name: 'Script', scopes: [], days: 30, apps: { immich: 'read', 'paperless-ngx': 'change' } });

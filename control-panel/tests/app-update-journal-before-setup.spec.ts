@@ -9,10 +9,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { load } from './fixtures/market-world';
 
-function operations(state: { recoveryError?: Error; records?: any[]; damaged?: any[]; resolve: () => Promise<void> }) {
+function operations(state: { recoveryError?: Error; records?: any[]; damaged?: any[]; resolve: () => Promise<void>;
+  boxReady?: boolean }) {
   const observed: string[] = [];
   const mod = load('src/lib/market/update-operations.ts', {
     './startup-failure': { transient },
+    './box-ready': { boxReady: async () => state.boxReady ?? true },
     './install-tracker': { logOperationFailure: () => {} },
     './update-admission': {
       appUpdateJournalStore: () => ({ read: () => state.records?.[0],
@@ -65,4 +67,12 @@ test('a transport failure during per-app recovery reaches the startup retry loop
   const error = new Error('recovery', { cause: Object.assign(new Error('offline'), { name: 'SpineTransportError' }) });
   await assert.rejects(operations({ records: [{ appId: 'wiki', id: 'one' }], recoveryError: error,
     resolve: async () => {} }).reconcile(), e => e === error);
+});
+
+test('the same failure on a box that is still starting holds nothing: that update is tried again later', async () => {
+  const error = new Error('recovery', { cause: Object.assign(new Error('offline'), { name: 'SpineTransportError' }) });
+  const box = operations({ records: [{ appId: 'wiki', id: 'two' }], recoveryError: error, boxReady: false,
+    resolve: async () => {} });
+  await box.reconcile();
+  assert.deepEqual(box.observed, [], 'no alarm yet');
 });

@@ -38,6 +38,8 @@ function manifestToPreview(manifest: AppManifest): MarketApp {
     description: manifest.metadata.description,
     icon: manifest.metadata.icon,
     iconUrl: manifest.metadata.iconUrl,
+    // Nobody checked its picture for dark mode.
+    iconDarkUrl: 'tile',
     category: manifest.metadata.category,
     integration: manifest.integration,
     version: manifest.version,

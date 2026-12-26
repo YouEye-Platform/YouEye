@@ -1,7 +1,8 @@
 /**
  * The health monitor's memory throttle (src/lib/health/memory-throttle.ts): soft limits on running apps when memory is
- * low, never on an app an operation holds, never under 256 MiB, marked, and cleared by their mark (also after a Control
- * Panel restart, and the unmarked soft limits earlier versions left).
+ * low, never on an app an operation holds or one that serves AI models, never under 256 MiB, marked, lifted when the app
+ * clearly needs more, and cleared by their mark until none is left (also after a Control Panel restart, and the unmarked
+ * soft limits earlier versions left). And the notice, which names the app that uses the most.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -11,14 +12,23 @@ const MIB = 1024 * 1024;
 const meminfo = (availableMB: number, swapFreeMB = 0) =>
   `MemTotal:        3300000 kB\nMemAvailable:   ${availableMB * 1024} kB\nSwapFree:       ${swapFreeMB * 1024} kB\n`;
 
-type Instance = { name: string; status: string; config: Record<string, string>; usage: number };
+type Instance = { name: string; status: string; config: Record<string, string>; usage: number; swap: number };
 
-function fakeBox(instances: Instance[], options: { held?: string[]; refuseList?: () => boolean; refusePatch?: (name: string) => boolean } = {}) {
+interface BoxOptions {
+  held?: string[]; refuseList?: () => boolean; refusePatch?: (name: string) => boolean;
+  /** Apps whose install record provides AI models; or the records cannot be read. */
+  ai?: () => string[];
+  /** The apps' names on this box. */
+  names?: (appId: string) => string | null;
+}
+
+function fakeBox(instances: Array<Omit<Instance, 'swap'> & { swap?: number }>, options: BoxOptions = {}) {
   const held = options.held ?? [];
-  const byName = new Map(instances.map((instance) => [instance.name, instance]));
+  const byName = new Map(instances.map((instance): [string, Instance] => [instance.name, { swap: 0, ...instance }]));
   const patches: string[] = [];
   const logs: string[] = [];
   const notices: string[] = [];
+  const messages: string[] = [];
   let memory = meminfo(4000);
   const deps = {
     wait: async () => undefined,
@@ -30,7 +40,7 @@ function fakeBox(instances: Instance[], options: { held?: string[]; refuseList?:
       const name = decodeURIComponent(path.split('/')[3]);
       const instance = byName.get(name);
       assert.ok(instance, `${name} exists`);
-      if (method === 'GET' && path.endsWith('/state')) return { type: 'sync', metadata: { memory: { usage: instance.usage } } };
+      if (method === 'GET' && path.endsWith('/state')) return { type: 'sync', metadata: { memory: { usage: instance.usage, swap_usage: instance.swap } } };
       if (method === 'PATCH') {
         if (options.refusePatch?.(name)) return { type: 'error', error: 'Incus is busy' };
         for (const [key, value] of Object.entries(body!.config)) {
@@ -44,17 +54,20 @@ function fakeBox(instances: Instance[], options: { held?: string[]; refuseList?:
     },
     meminfo: () => memory,
     busy: (appId: string) => held.includes(appId),
-    notify: async (title: string) => { notices.push(title); },
+    aiApps: async () => new Set(options.ai?.() ?? []),
+    appName: async (appId: string) => options.names?.(appId) ?? null,
+    notify: async (title: string, message: string) => { notices.push(title); messages.push(message); },
     log: (message: string) => logs.push(message),
   };
   return {
-    deps, byName, patches, logs, notices, held,
+    deps, byName, patches, logs, notices, messages, held,
     setMemory: (availableMB: number, swapFreeMB = 0) => { memory = meminfo(availableMB, swapFreeMB); },
     limit: (name: string) => byName.get(name)!.config['limits.memory'],
+    uses: (name: string, usageMiB: number, swapMiB = 0) => Object.assign(byName.get(name)!, { usage: usageMiB * MIB, swap: swapMiB * MIB }),
   };
 }
 
-const app = (name: string, appId: string, usageMiB: number, config: Record<string, string> = {}, status = 'Running'): Instance =>
+const app = (name: string, appId: string, usageMiB: number, config: Record<string, string> = {}, status = 'Running') =>
   ({ name, status, usage: usageMiB * MIB, config: { 'user.youeye.app_id': appId, ...config } });
 
 test('low memory: running apps get a soft limit at their use, never under 256 MiB, with the mark', async () => {
@@ -242,4 +255,212 @@ test('a start clear refused while memory is low: the limits the throttle sets st
   replaced.setMemory(2500);
   await replacedThrottle.check();
   assert.equal(replaced.limit('app-old'), undefined, 'the release clears it by its mark');
+});
+
+test('an app that serves AI models is never limited, whatever it uses', async () => {
+  const box = fakeBox([app('app-ollama', 'ollama', 1400), app('app-ollama-helper', 'ollama', 300), app('app-memos', 'memos', 900)],
+    { ai: () => ['ollama'] });
+  box.setMemory(500);
+  const throttle = createMemoryThrottle(box.deps);
+  await throttle.check();
+  assert.equal(box.limit('app-ollama'), undefined, 'a model that loads is not pushed into swap');
+  assert.equal(box.limit('app-ollama-helper'), undefined, 'none of its containers is');
+  assert.equal(box.limit('app-memos'), '900MiB');
+});
+
+test('install records that cannot be read: nobody is limited in that check, the next one does it', async () => {
+  let unreadable = true;
+  const box = fakeBox([app('app-ollama', 'ollama', 1400), app('app-memos', 'memos', 900)],
+    { ai: () => { if (unreadable) throw new Error('the install records do not answer'); return ['ollama']; } });
+  box.setMemory(500);
+  const throttle = createMemoryThrottle(box.deps);
+  await throttle.check();
+  assert.deepEqual(box.patches, []);
+  assert.deepEqual(box.notices, []);
+  assert.match(box.logs.at(-1)!, /check failed: the install records do not answer/);
+  unreadable = false;
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '900MiB');
+  assert.equal(box.limit('app-ollama'), undefined);
+  assert.deepEqual(box.notices, ['Server memory is low']);
+});
+
+test('a limited app that needs clearly more loses its limit while memory is still low; one that keeps its size keeps it', async () => {
+  const box = fakeBox([
+    app('app-memos', 'memos', 300), app('app-wiki', 'wiki', 300), app('app-photos', 'photos', 2000),
+    { ...app('app-notes', 'notes', 300), swap: 900 * MIB },
+  ]);
+  box.setMemory(500);
+  const throttle = createMemoryThrottle(box.deps);
+  await throttle.check();
+  for (const name of ['app-memos', 'app-wiki', 'app-notes']) assert.equal(box.limit(name), '300MiB', name);
+  await throttle.check();
+  assert.equal(box.limit('app-notes'), '300MiB', 'what it had in swap when it was limited is no growth');
+  box.uses('app-memos', 300, 400);
+  box.uses('app-wiki', 280, 200);
+  box.uses('app-photos', 2000, 400);
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), undefined, '300 to 700 MiB');
+  assert.equal(box.byName.get('app-memos')!.config[MEMORY_THROTTLE_MARK], undefined);
+  assert.equal(box.limit('app-wiki'), '300MiB', '180 MiB more is under 256 MiB');
+  assert.equal(box.limit('app-photos'), '2000MiB', '400 MiB more is under a quarter');
+  assert.equal(box.logs.filter((line) => line.startsWith('lifted the memory limit of app-memos')).length, 1);
+  // It stays free until the box recovers, and is limited again when memory is low again.
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), undefined);
+  assert.equal(box.logs.filter((line) => line.startsWith('lifted')).length, 1);
+  box.setMemory(2500);
+  await throttle.check();
+  box.setMemory(500);
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '300MiB');
+  // What it used the first time is forgotten: only growth since this limit counts.
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '300MiB');
+  assert.deepEqual(box.notices, ['Server memory is low', 'Memory recovered', 'Server memory is low']);
+});
+
+test('a lift Incus refuses at the release is tried again until it is done', async () => {
+  let refusals = 10;
+  const box = fakeBox([app('app-memos', 'memos', 900), app('app-wiki', 'wiki', 400)],
+    { refusePatch: (name) => name === 'app-memos' && box.limit('app-memos') !== undefined && refusals-- > 0 });
+  box.setMemory(500);
+  const throttle = createMemoryThrottle(box.deps);
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '900MiB');
+  box.setMemory(2500);
+  const logged = box.logs.length;
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '900MiB', 'the container is stopping: Incus refuses');
+  assert.equal(box.limit('app-wiki'), undefined);
+  for (let i = 0; i < 9; i++) await throttle.check();
+  assert.equal(box.limit('app-memos'), '900MiB');
+  await throttle.check();
+  assert.deepEqual(Object.keys(box.byName.get('app-memos')!.config), ['user.youeye.app_id'], 'limit and mark are gone');
+  const lines = box.logs.slice(logged).filter((line) => line.includes('app-memos'));
+  assert.equal(lines.length, 2, lines.join('\n'));
+  assert.match(lines[0], /^could not lift the memory limit of app-memos: Incus is busy/);
+  assert.match(lines[1], /^lifted the memory limit of app-memos \(900MiB; memory recovered\)/);
+  assert.deepEqual(box.notices, ['Server memory is low', 'Memory recovered'], 'told once');
+  // Done: nothing is asked of Incus any more.
+  const patches = box.patches.length;
+  await throttle.check();
+  assert.equal(box.patches.length, patches);
+});
+
+test('a refused lift ends with its container, and with a new limit when memory is low again', async () => {
+  let refuse = false;
+  let lists = 0;
+  const box = fakeBox([app('app-memos', 'memos', 900), app('app-wiki', 'wiki', 400)],
+    { refusePatch: () => refuse, refuseList: () => { lists++; return false; } });
+  const throttle = createMemoryThrottle(box.deps);
+  box.setMemory(500);
+  await throttle.check();
+  refuse = true;
+  box.setMemory(2500);
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '900MiB');
+  assert.equal(box.limit('app-wiki'), '400MiB');
+  box.byName.delete('app-wiki');
+  await throttle.check();
+  // Low again: the new limit replaces the old one, and stays while memory is low.
+  refuse = false;
+  box.uses('app-memos', 700);
+  box.setMemory(500);
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '700MiB');
+  await throttle.check();
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '700MiB');
+  box.setMemory(2500);
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), undefined);
+  const before = lists;
+  await throttle.check();
+  assert.equal(lists, before, 'nothing waits any more: Incus is not asked');
+});
+
+test('a stopped container loses its limit while memory is still low', async () => {
+  const box = fakeBox([app('app-memos', 'memos', 900), app('app-wiki', 'wiki', 400)]);
+  box.setMemory(500);
+  const throttle = createMemoryThrottle(box.deps);
+  await throttle.check();
+  box.byName.get('app-memos')!.status = 'Stopped';
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), undefined, 'its next start is not held at its old size');
+  assert.equal(box.byName.get('app-memos')!.config[MEMORY_THROTTLE_MARK], undefined);
+  assert.equal(box.limit('app-wiki'), '400MiB');
+});
+
+test('the notice names the app that uses the most, by its name on this box, once per spell', async () => {
+  const names: Record<string, string> = { ollama: 'Ollama', photos: 'Family photos' };
+  const ai = fakeBox([app('app-memos', 'memos', 900), { ...app('app-ollama', 'ollama', 2277), swap: 1000 * MIB }],
+    { ai: () => ['ollama'], names: (id) => names[id] ?? null });
+  ai.setMemory(500);
+  const throttle = createMemoryThrottle(ai.deps);
+  await throttle.check();
+  await throttle.check();
+  assert.deepEqual(ai.messages, ['Apps are running slower to stay stable. Ollama uses the most: 3.2 GB. Consider closing unused apps or adding more RAM.']);
+
+  // An app's containers count together.
+  const several = fakeBox([app('app-memos', 'memos', 500), app('app-photos', 'photos', 400), app('app-photos-db', 'photos', 300)],
+    { names: (id) => names[id] ?? null });
+  several.setMemory(500);
+  await createMemoryThrottle(several.deps).check();
+  assert.deepEqual(several.messages, ['Apps are running slower to stay stable. Family photos uses the most: 700 MB. Consider closing unused apps or adding more RAM.']);
+
+  // Nobody was limited: the notice is sent all the same, and does not say that apps are slower.
+  const alone = fakeBox([app('app-ollama', 'ollama', 2048)], { ai: () => ['ollama'], names: (id) => names[id] ?? null });
+  alone.setMemory(500);
+  await createMemoryThrottle(alone.deps).check();
+  assert.deepEqual(alone.notices, ['Server memory is low']);
+  assert.deepEqual(alone.messages, ['Ollama uses the most: 2.0 GB. Consider closing unused apps or adding more RAM.']);
+});
+
+test('without a readable name the notice keeps its plain text', async () => {
+  const plain = 'Apps are running slower to stay stable. Consider closing unused apps or adding more RAM.';
+  for (const names of [() => null, () => ' ', () => { throw new Error('the dashboard database did not answer'); }]) {
+    const box = fakeBox([app('app-memos', 'memos', 900)], { names });
+    box.setMemory(500);
+    await createMemoryThrottle(box.deps).check();
+    assert.deepEqual(box.messages, [plain]);
+    assert.equal(box.limit('app-memos'), '900MiB');
+  }
+});
+
+test('a marked limit this run did not set goes while memory is low, also from an app that serves AI models', async () => {
+  // The previous version limited a loading model; Incus refuses to lift it at the start and for a while after.
+  let refusals = 7;
+  const mark = { 'limits.memory': '1400MiB', 'limits.memory.enforce': 'soft', [MEMORY_THROTTLE_MARK]: '1400MiB' };
+  const box = fakeBox([app('app-ollama', 'ollama', 1400, mark), app('app-memos', 'memos', 900)],
+    { ai: () => ['ollama'], refusePatch: (name) => name === 'app-ollama' && refusals-- > 0 });
+  box.setMemory(500);
+  const throttle = createMemoryThrottle(box.deps);
+  for (let i = 0; i < 6; i++) await throttle.check();
+  assert.equal(box.limit('app-ollama'), undefined);
+  assert.equal(box.limit('app-memos'), '900MiB');
+});
+
+test('a marked limit Incus did not lift in the four tries of the start is still tried while memory is fine', async () => {
+  let refusals = 8;
+  const box = fakeBox([app('app-ollama', 'ollama', 1400, { 'limits.memory': '1400MiB', 'limits.memory.enforce': 'soft', [MEMORY_THROTTLE_MARK]: '1400MiB' })],
+    { ai: () => ['ollama'], refusePatch: () => refusals-- > 0 });
+  const throttle = createMemoryThrottle(box.deps);
+  for (let i = 0; i < 12; i++) await throttle.check();
+  assert.equal(box.limit('app-ollama'), undefined);
+  assert.equal(box.logs.filter((line) => line.startsWith('could not lift')).length, 4, 'the later tries are quiet');
+});
+
+test('a limit Incus set although its operation was not seen to end still goes when the app grows', async () => {
+  const box = fakeBox([app('app-memos', 'memos', 300)]);
+  box.setMemory(500);
+  let slow = true;
+  const throttle = createMemoryThrottle({ ...box.deps, wait: async () => { if (slow) { slow = false; throw new Error('no answer in 60 s'); } return undefined; } });
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '300MiB');
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), '300MiB', 'its size is known: it stays');
+  box.uses('app-memos', 300, 400);
+  await throttle.check();
+  assert.equal(box.limit('app-memos'), undefined);
 });

@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { load, root } from './fixtures/market-world';
+import { appFixture } from './fixtures/app-format';
+import { engineWorld } from './fixtures/engine-world';
 import { freeLifecycle } from './fixtures/free-lifecycle';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -62,6 +64,30 @@ test('every member installs as the administrator; kept data is adopted only wher
   const bare: Array<Record<string, unknown>> = [];
   await installer(bare).installBundle(bundle, () => {});
   assert.ok(bare.every((config) => !('admissionActorId' in config) && !('adoptRetainedData' in config)));
+});
+
+test('a member another administrator had removed with its data installs new, as the one who asked for the bundle', async () => {
+  // The engine itself (fixtures/engine-world.ts), first as the other administrator, then through the bundle.
+  const world = engineWorld({ manifest: appFixture({ id: 'mosquitto', name: 'Mosquitto' }) });
+  assert.equal(await world.install('another-administrator'), null);
+  world.state.policy!.state = 'deleted';
+  world.state.metadata = null;
+  world.state.listed = null;
+  world.state.instances.clear();
+  const { installBundle } = load('src/lib/market/bundle-installer.ts', {
+    './household-folders': { previewBundleFolders: async () => [] },
+    './engine': { installApp: (_manifest: unknown, config: Record<string, unknown>, ...rest: unknown[]) =>
+      world.installApp(appFixture({ id: 'mosquitto', name: 'Mosquitto' }), config, ...rest), connectInstalledApp: async () => {} },
+    './install-tracker': { logOperationFailure() {}, sanitiseInstallEvent: (event: unknown) => event, sensitivitySafeInstallError: String },
+    './catalog': { isMarketAppUnavailable: () => false, resolveCatalogApp: async (id: string) => ({ manifest: { metadata: { id, name: id } },
+      reference: { path: `apps/${id}`, repo: 'r', branch: 'main', digest: 'sha256:x' }, source: { id: 'official', name: 'YouEye Market', url: '' } }) },
+    './metadata': { listInstalledApps: async () => [] },
+    '../settings': { settingsService: { getRaw: async () => ({ domain: 'box.example.test' }) } },
+  });
+  const result = await installBundle({ ...bundle, members: ['mosquitto'] }, () => {}, undefined, { admissionActorId: OWNER });
+  assert.deepEqual(result.members.map(({ status, error }: { status: string; error?: string }) => [status, error]), [['installed', undefined]]);
+  assert.equal(world.state.policy?.ownerId, OWNER);
+  assert.equal(world.state.installations, 2);
 });
 
 function route(administrator: string | null, calls: unknown[], atItsTurn: () => string | null = () => administrator) {

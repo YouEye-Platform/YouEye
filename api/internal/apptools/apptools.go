@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -91,7 +92,12 @@ func New(o Options) *Source {
 
 // Tools are the tools of every app the caller's grant reaches now.
 func (s *Source) Tools(ctx context.Context, call *mcp.Call) ([]mcp.Tool, error) {
-	if call == nil || call.Caller == nil || len(call.Caller.Apps) == 0 {
+	if call == nil || call.Caller == nil {
+		return nil, nil
+	}
+	// A call to an app the person did not allow says so, to an agent that may see their apps.
+	hint := call.Want != "" && call.Caller.Has(auth.ScopeAppsRead)
+	if len(call.Caller.Apps) == 0 && !hint {
 		return nil, nil
 	}
 	query := Query{}
@@ -102,6 +108,10 @@ func (s *Source) Tools(ctx context.Context, call *mcp.Call) ([]mcp.Tool, error) 
 			return nil, nil
 		}
 		query.App = app
+		query.Others = hint && call.Caller.Apps[app] == ""
+		if call.Caller.Apps[app] == "" && !hint {
+			return nil, nil
+		}
 	}
 	apps, err := s.catalog.Apps(ctx, call.Caller, query)
 	if err != nil {
@@ -130,10 +140,13 @@ func (s *Source) Tools(ctx context.Context, call *mcp.Call) ([]mcp.Tool, error) 
 		}
 		access, ok := grantAccess(call.Caller, app)
 		if !ok {
+			if query.Others && app.Access == "" {
+				out = append(out, notAllowedTool(call.Want, app))
+			}
 			continue
 		}
 		app.Access = access
-		out = append(out, s.builtinTools(app)...)
+		out = append(out, s.builtinTools(app, call.Want)...)
 		if app.MCP != nil && app.MCP.URL != "" {
 			remote = append(remote, app)
 		}
@@ -145,14 +158,42 @@ func (s *Source) Tools(ctx context.Context, call *mcp.Call) ([]mcp.Tool, error) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			lists[i] = s.remoteTools(ctx, call.Caller, app)
+			lists[i] = s.remoteTools(ctx, call.Caller, app, call.Want)
 		}()
 	}
 	wg.Wait()
 	for _, list := range lists {
 		out = append(out, list...)
 	}
+	// An app's manifest and its own server may name a tool alike: one the caller may use goes before a stand-in for it
+	// (refusedTool), which has no input schema.
+	slices.SortStableFunc(out, func(a, b mcp.Tool) int { return min(len(b.InputSchema), 1) - min(len(a.InputSchema), 1) })
 	return out, nil
+}
+
+// notAllowedTool stands in for a tool of an app the person did not allow this agent to use: the call is refused and
+// says where the person can allow it. Only for an agent that may see the person's apps.
+func notAllowedTool(name string, app App) mcp.Tool {
+	return refusedTool(name, app, "", "not allowed to use "+mcp.Line(appName(app), 60),
+		"This person has not allowed you to use %s. If you need it, ask them to allow it in YouEye: %s. Don't look for another way in.")
+}
+
+// readOnlyTool stands in for a tool that changes things in an app the person lets this agent only read.
+func readOnlyTool(name string, app App) mcp.Tool {
+	return refusedTool(name, app, auth.AppChange, "may only read in "+mcp.Line(appName(app), 60),
+		"This person lets you only read in %s, and this tool changes things. If you need it, ask them to allow changes in YouEye: %s.")
+}
+
+// refusedTool is a tool whose call is refused with text, which names the app and where the person changes the access.
+func refusedTool(name string, app App, access, detail, text string) mcp.Tool {
+	return mcp.Tool{
+		Name: name, App: app.ID, Access: access,
+		Handler: func(_ context.Context, call *mcp.Call, _ json.RawMessage) (*mcp.Result, error) {
+			result := failed(detail, text, mcp.Line(appName(app), 60), call.Caller.AccessPlace())
+			result.Refused = true
+			return result, nil
+		},
+	}
 }
 
 // grantAccess is the access the caller has in app: change only when both the grant and YouEye ID's answer say so.

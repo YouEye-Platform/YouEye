@@ -5,4 +5,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(git -C "$here" rev-parse --show-toplevel)
 cd "$top/installer"
-go test ./internal/installer ./internal/boxscreen -count=1 -run 'BoxScreen|ApplianceConsole|LiveWiFi|Page|Sheet'
+go test ./internal/installer ./internal/boxscreen -count=1 -run 'BoxScreen|BoxNetwork|NetworkProgram|NetworkScreen|TypedText|ApplianceConsole|ConsoleS|LiveWiFi|LaptopLid|Page|Sheet' &
+installer=$!
+cd "$top/spine"
+go test ./internal/cmd -count=1 -run 'NetworkScreen|NetworkConsole'
+cd "$top/appliance/ordering"
+go test ./wifi -count=1 -run 'Scan'
+wait "$installer"

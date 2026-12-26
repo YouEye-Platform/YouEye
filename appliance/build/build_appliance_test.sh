@@ -36,6 +36,8 @@ bash -n \
     "$root/spine/internal/boot/scripts/network.sh" \
     "$root/appliance/scripts/youeye-incus-wait" \
     "$root/appliance/scripts/youeye-incus-wait_test.sh" \
+    "$root/appliance/scripts/youeye-incus-stop" \
+    "$root/appliance/scripts/youeye-incus-stop_test.sh" \
     "$root/spine/internal/boot/scripts/bless.sh" \
     "$root/spine/internal/boot/scripts/setup-gate.sh" \
 	"$root/appliance/scripts/youeye-recovery" \
@@ -484,6 +486,18 @@ if grep -Fq 'incusd waitready' "$root/appliance/systemd/incus.service.d/youeye-a
     fail 'incus.service must not wait for every autostart instance (incusd waitready)'
 fi
 require_text "$build" 'install -D -m 0755 "$source_dir/appliance/scripts/youeye-incus-wait" "$rootfs/usr/local/libexec/youeye-incus-wait"'
+# A restart stops every container, also one asked for while the box starts: youeye-incus-stop.service is up before the
+# daemon and stops after it. Its limit and the other two are the limit of the whole stop, four minutes.
+require_text "$build" 'install -D -m 0755 "$source_dir/appliance/scripts/youeye-incus-stop" "$rootfs/usr/local/libexec/youeye-incus-stop"'
+require_text "$build" 'youeye-appliance-incus-sockets.service youeye-incus-stop.service'
+require_text "$root/appliance/systemd/incus.service.d/youeye-appliance.conf" 'Wants=youeye-incus-stop.service'
+require_text "$root/appliance/systemd/incus.service.d/youeye-appliance.conf" 'TimeoutStopSec=10s'
+require_text "$root/appliance/systemd/youeye-incus-stop.service" 'Before=incus.service'
+require_text "$root/appliance/systemd/youeye-incus-stop.service" 'RemainAfterExit=yes'
+require_text "$root/appliance/systemd/youeye-incus-stop.service" 'RefuseManualStop=yes'
+require_text "$root/appliance/systemd/youeye-incus-stop.service" 'ExecStop=/usr/local/libexec/youeye-incus-stop rest 40'
+require_text "$root/appliance/systemd/incus-startup.service.d/youeye-dependency.conf" 'ExecStop=/usr/local/libexec/youeye-incus-stop ask'
+require_text "$root/appliance/systemd/incus-startup.service.d/youeye-dependency.conf" 'TimeoutStopSec=180s'
 # resume --boot waits for the daemon's readiness in its own process (the watchdog counts `update core` processes).
 if grep -Fq 'ExecStartPre=' "$root/appliance/systemd/youeye-core-update.service"; then
     fail 'youeye-core-update.service must wait for Incus inside update core resume --boot, not in a step before it'
@@ -527,6 +541,18 @@ require_text "$root/spine/internal/boot/scripts/bless.sh" '/usr/lib/systemd/syst
 require_text "$root/spine/internal/boot/scripts/bless.sh" '"$bless_boot_bin" good'
 require_text "$root/spine/internal/boot/scripts/bless.sh" 'youeye.appliance.boot-bless.v1'
 require_text "$root/appliance/systemd/journald.conf.d/20-youeye-appliance.conf" 'SystemMaxUse=256M'
+# Neither the box nor its installer sleeps.
+for setting in HandleLidSwitch HandleLidSwitchExternalPower HandleLidSwitchDocked HandleSuspendKey HandleHibernateKey; do
+    grep -Fxq "$setting=ignore" "$root/appliance/systemd/logind.conf.d/20-youeye-appliance.conf" || fail "logind does not ignore $setting"
+done
+for setting in AllowSuspend AllowHibernation AllowSuspendThenHibernate AllowHybridSleep; do
+    grep -Fxq "$setting=no" "$root/appliance/systemd/sleep.conf.d/20-youeye-appliance.conf" || fail "the box allows $setting"
+done
+for name in logind sleep; do
+    for target in '"$rootfs/usr/lib/systemd' 'config/includes.chroot/usr/lib/systemd'; do
+        require_text "$build" "install -D -m 0644 \"\$source_dir/appliance/systemd/$name.conf.d/20-youeye-appliance.conf\" $target/$name.conf.d/20-youeye-appliance.conf"
+    done
+done
 for file in "$root/appliance/scripts/youeye-recovery" "$root/spine/internal/boot/scripts/network.sh"; do
     if grep -Fq 'openssl pkey' "$file"; then
         fail "release signature verification remains in $file"
@@ -571,6 +597,7 @@ fi
 
 bash "$root/spine/internal/boot/scripts/bless_test.sh"
 bash "$root/appliance/scripts/youeye-incus-wait_test.sh"
+bash "$root/appliance/scripts/youeye-incus-stop_test.sh"
 bash "$root/appliance/scripts/youeye-apply-development-overlay_test.sh"
 bash "$root/spine/internal/boot/scripts/setup-gate_test.sh"
 bash "$root/spine/internal/boot/scripts/first-deploy_test.sh"

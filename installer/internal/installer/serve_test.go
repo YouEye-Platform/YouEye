@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/youeye-platform/YouEye/appliance/ordering/wifi"
 	"github.com/youeye-platform/YouEye/releasecache"
 	"golang.org/x/crypto/ssh"
 )
@@ -158,41 +160,65 @@ func testPublicSSHKey(t *testing.T) string {
 // choices: the transaction ID is the only difference.
 func TestServeAndTextWizardWriteIdenticalAnswers(t *testing.T) {
 	sshKey := testPublicSSHKey(t)
+	key := func(kinds ...tea.KeyType) (keys []tea.KeyMsg) {
+		for _, kind := range kinds {
+			keys = append(keys, tea.KeyMsg{Type: kind})
+		}
+		return keys
+	}
+	type keys = func(press func(...tea.KeyMsg), typeText func(string))
+	// Each row of Advanced options, opened from the first one and left on it.
+	software := func(press func(...tea.KeyMsg), typeText func(string)) {
+		press(key(tea.KeyEnter, tea.KeyRight, tea.KeyUp, tea.KeyTab)...) // custom source, then dev
+		typeText("https://Forge.example.test/owner/YouEye.git")
+		press(key(tea.KeyEnter)...)
+	}
+	ssh := func(press func(...tea.KeyMsg), typeText func(string)) {
+		press(key(tea.KeyDown, tea.KeyEnter, tea.KeyDown)...)
+		typeText(sshKey)
+		press(key(tea.KeyEnter, tea.KeyUp)...)
+	}
+	password := func(press func(...tea.KeyMsg), typeText func(string)) {
+		press(key(tea.KeyDown, tea.KeyDown, tea.KeyEnter, tea.KeySpace, tea.KeyDown, tea.KeySpace, tea.KeyDown)...)
+		typeText("emergency pass")
+		press(key(tea.KeyDown)...)
+		typeText("emergency pass")
+		press(key(tea.KeyDown, tea.KeyEnter, tea.KeyUp, tea.KeyUp)...)
+	}
+	network := func(press func(...tea.KeyMsg), typeText func(string)) {
+		press(key(tea.KeyDown, tea.KeyDown, tea.KeyDown, tea.KeyEnter)...)
+		typeText("aa") // the second port
+		press(key(tea.KeyDown)...)
+		typeText("192.0.2.10/24")
+		press(key(tea.KeyTab)...)
+		typeText("192.0.2.1")
+		press(key(tea.KeyTab)...)
+		typeText("192.0.2.53")
+		press(key(tea.KeyEnter, tea.KeyUp, tea.KeyUp, tea.KeyUp)...)
+	}
+	rootPassword := serveConsoleRequest{RootPassword: true, PasswordSSH: true, Password: "emergency pass", Confirm: "emergency pass"}
 	cases := []struct {
 		name    string
-		keys    func(press func(...tea.KeyMsg), typeText func(string))
+		options []keys
 		choices applianceChoices
+		console serveConsoleRequest
 	}{
+		{name: "defaults", choices: applianceChoices{Disk: "/dev/vda", Network: "dhcp", Channel: "stable"}},
 		{
-			name: "defaults",
-			keys: func(press func(...tea.KeyMsg), _ func(string)) {
-				for range 4 { // disk, software, SSH, console access
-					press(tea.KeyMsg{Type: tea.KeyEnter})
-				}
+			name: "software", options: []keys{software},
+			choices: applianceChoices{Disk: "/dev/vda", Network: "dhcp", Channel: "dev", Repository: "https://Forge.example.test/owner/YouEye.git"},
+		},
+		{name: "SSH key", options: []keys{ssh}, choices: applianceChoices{Disk: "/dev/vda", Network: "dhcp", Channel: "stable", SSHKey: sshKey}},
+		{name: "root password", options: []keys{password}, choices: applianceChoices{Disk: "/dev/vda", Network: "dhcp", Channel: "stable"}, console: rootPassword},
+		{
+			name: "network", options: []keys{network},
+			choices: applianceChoices{
+				Disk: "/dev/vda", AdapterMAC: "02:00:00:00:00:02", Network: "static",
+				Address: "192.0.2.10/24", Gateway: "192.0.2.1", DNS: "192.0.2.53", Channel: "stable",
 			},
-			choices: applianceChoices{Disk: "/dev/vda", Network: "dhcp", Channel: "stable"},
 		},
 		{
-			name: "static network, dev channel, custom repository, SSH key",
-			keys: func(press func(...tea.KeyMsg), typeText func(string)) {
-				press(tea.KeyMsg{Type: tea.KeyEnter})                                                            // disk
-				press(tea.KeyMsg{Type: tea.KeyRight}, tea.KeyMsg{Type: tea.KeyUp}, tea.KeyMsg{Type: tea.KeyTab}) // custom source, then dev
-				typeText("https://Forge.example.test/owner/YouEye.git")
-				press(tea.KeyMsg{Type: tea.KeyEnter})
-				press(tea.KeyMsg{Type: tea.KeyDown})
-				typeText(sshKey)
-				press(tea.KeyMsg{Type: tea.KeyEnter})
-				press(tea.KeyMsg{Type: tea.KeyEnter}) // console access: keep root locked
-				// Advanced: the second port, a fixed address.
-				typeText("aaa")
-				press(tea.KeyMsg{Type: tea.KeyDown})
-				typeText("192.0.2.10/24")
-				press(tea.KeyMsg{Type: tea.KeyTab})
-				typeText("192.0.2.1")
-				press(tea.KeyMsg{Type: tea.KeyTab})
-				typeText("192.0.2.53")
-				press(tea.KeyMsg{Type: tea.KeyEnter})
-			},
+			name: "all four", options: []keys{network, password, ssh, software}, console: rootPassword,
 			choices: applianceChoices{
 				Disk: "/dev/vda", AdapterMAC: "02:00:00:00:00:02", Network: "static",
 				Address: "192.0.2.10/24", Gateway: "192.0.2.1", DNS: "192.0.2.53", Channel: "dev",
@@ -217,7 +243,14 @@ func TestServeAndTextWizardWriteIdenticalAnswers(t *testing.T) {
 					press(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{character}})
 				}
 			}
-			tc.keys(press, typeText)
+			press(key(tea.KeyEnter)...) // the drive
+			if tc.options != nil {
+				typeText("a")
+				for _, option := range tc.options {
+					option(press, typeText)
+				}
+				press(key(tea.KeyEsc)...)
+			}
 			if wizard.stage != applianceWizardReview {
 				t.Fatalf("text wizard stage = %v, want review: %s", wizard.stage, wizard.inputErr)
 			}
@@ -229,7 +262,7 @@ func TestServeAndTextWizardWriteIdenticalAnswers(t *testing.T) {
 			if status, body := h.post("/api/check", tc.choices); status != http.StatusOK {
 				t.Fatalf("check = %d %v", status, body)
 			}
-			if status, body := h.post("/api/console", serveConsoleRequest{}); status != http.StatusOK {
+			if status, body := h.post("/api/console", tc.console); status != http.StatusOK {
 				t.Fatalf("console = %d %v", status, body)
 			}
 			if status, body := h.post("/api/install", serveInstallRequest{Choices: tc.choices, EraseConfirmed: true}); status != http.StatusAccepted {
@@ -249,6 +282,12 @@ func TestServeAndTextWizardWriteIdenticalAnswers(t *testing.T) {
 					t.Fatalf("transaction id = %v", answer["transaction_id"])
 				}
 				delete(answer, "transaction_id")
+				// The hash of a root password has a salt of its own.
+				console := answer["console_access"].(map[string]any)
+				if hash, _ := console["root_password_hash"].(string); validYescryptHash(hash) != tc.console.RootPassword {
+					t.Fatalf("root password = %v", console)
+				}
+				delete(console, "root_password_hash")
 			}
 			if !reflect.DeepEqual(text, web) {
 				t.Fatalf("answers differ:\ntext %v\nweb  %v", text, web)
@@ -436,11 +475,11 @@ func TestServeConsoleAccessHashesTheRootPassword(t *testing.T) {
 		t.Fatalf("mismatch = %d %v", status, body)
 	}
 	status, body := h.post("/api/console", serveConsoleRequest{RootPassword: true, PasswordSSH: true, Password: "emergency pass", Confirm: "emergency pass"})
-	if status != http.StatusOK || !strings.Contains(body["console"].(string), "password SSH") {
+	if status != http.StatusOK || !reflect.DeepEqual(body["console"], map[string]any{"summary": "Set, also for SSH on the local network", "root_password": true, "password_ssh": true}) {
 		t.Fatalf("console = %d %v", status, body)
 	}
 	// Blank fields keep the password chosen before, as in the text wizard.
-	if status, body := h.post("/api/console", serveConsoleRequest{RootPassword: true}); status != http.StatusOK || body["root_password_set"] != true {
+	if status, body := h.post("/api/console", serveConsoleRequest{RootPassword: true}); status != http.StatusOK || !reflect.DeepEqual(body["console"], map[string]any{"summary": "Set", "root_password": true, "password_ssh": false}) {
 		t.Fatalf("keep = %d %v", status, body)
 	}
 	if status, body := h.post("/api/install", serveInstallRequest{Choices: applianceChoices{Disk: "/dev/vda", Network: "dhcp", Channel: "stable"}, EraseConfirmed: true}); status != http.StatusAccepted {
@@ -573,10 +612,21 @@ func TestTheScreensShareTheirSentences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, sentence := range []string{firstStartInternet, wifiIntro(true), wifiIntro(false), "Set up later on the box's screen", " (not plugged in yet)", "Whichever has the cable"} {
+	sentences := []string{
+		firstStartInternet, wifiIntro(true), wifiIntro(false), "Set up later on the box's screen", " (not plugged in yet)", "Whichever has the cable",
+		lookingText("", 0), "Advanced options", "Most people change nothing here.", rootPasswordStored, sshKeySummary(""), "Public key ", "Use ",
+	}
+	for _, option := range optionRows {
+		sentences = append(sentences, option.title)
+	}
+	for _, sentence := range sentences {
 		if !strings.Contains(string(script), sentence) {
 			t.Errorf("installer.js lacks %q", sentence)
 		}
+	}
+	// The same pause between two looks for networks.
+	if pause := fmt.Sprintf("const SCAN_AGAIN = %d;", wifi.ScanAgain.Milliseconds()); !strings.Contains(string(script), pause) {
+		t.Errorf("installer.js lacks %q", pause)
 	}
 }
 

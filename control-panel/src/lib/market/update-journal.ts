@@ -97,7 +97,7 @@ export function updateResourceKey(resource: UpdateResource): string {
     .digest('hex');
 }
 
-export function updateNeedsRecovery(record: AppUpdateRecord): boolean {
+export function updateNeedsRecovery(record: Readonly<AppUpdateRecord>): boolean {
   return !record.cleanupComplete;
 }
 
@@ -219,6 +219,14 @@ const receiptName = /^(?:([a-z0-9][a-z0-9-]{0,62})_)?([^_]+)\.json$/;
 
 export interface DamagedUpdateRecord { file: string; appId?: string }
 
+/** The receipts `look` read, by journal directory and file, and which file each was. */
+type LookedAt = Map<string, { same: string; record: AppUpdateRecord }>;
+const lookedAt = new Map<string, LookedAt>();
+
+function refuseDamaged(damaged: DamagedUpdateRecord[], forApp: string | undefined): void {
+  if (damaged.some(d => forApp === undefined || !d.appId || d.appId === forApp)) fail();
+}
+
 function validTime(value: unknown): boolean {
   return typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) && Number.isFinite(Date.parse(value));
 }
@@ -263,14 +271,15 @@ export class AppUpdateJournalStore {
       const stat = fstatSync(fd);
       if (!stat.isFile() || stat.uid !== process.geteuid?.()
         || (stat.mode & 0o777) !== 0o600 || stat.size > MAX_RECORD_BYTES) fail();
-      const bytes = Buffer.alloc(MAX_RECORD_BYTES + 1);
+      // One byte more than its size: a receipt is replaced as a whole, never grown.
+      const bytes = Buffer.alloc(stat.size + 1);
       let length = 0;
       while (length < bytes.length) {
         const count = readSync(fd, bytes, length, bytes.length - length, null);
         if (count === 0) break;
         length += count;
       }
-      if (length > MAX_RECORD_BYTES) fail();
+      if (length > stat.size) fail();
       const record = validate(JSON.parse(bytes.subarray(0, length).toString('utf8')));
       if (record.id !== id) fail();
       return record;
@@ -279,6 +288,31 @@ export class AppUpdateJournalStore {
 
   /** Every receipt, and the ones that can't be read: by app when the file name says which, else by file only. */
   scan(): { records: AppUpdateRecord[]; damaged: DamagedUpdateRecord[] } {
+    return this.scanWith((file, id) => this.readFile(file, id));
+  }
+
+  /**
+   * `list` for a look that changes nothing: a receipt whose file is still the same one (every write makes a new file)
+   * is not read and checked again. Each app is looked up every 30 seconds, and each look goes through every receipt on
+   * the box. Never change what it returns: `list` is for that.
+   */
+  look(forApp?: string): ReadonlyArray<Readonly<AppUpdateRecord>> {
+    const before = lookedAt.get(this.directory);
+    const now: LookedAt = new Map();
+    const { records, damaged } = this.scanWith((file, id) => {
+      const stat = lstatSync(file, { bigint: true });
+      const same = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode, stat.uid].join(':');
+      const kept = before?.get(file);
+      const record = kept?.same === same ? kept.record : this.readFile(file, id);
+      now.set(file, { same, record });
+      return record;
+    });
+    lookedAt.set(this.directory, now);
+    refuseDamaged(damaged, forApp);
+    return records;
+  }
+
+  private scanWith(read: (file: string, id: string) => AppUpdateRecord): { records: AppUpdateRecord[]; damaged: DamagedUpdateRecord[] } {
     const directory = path.join(this.directory, 'operations');
     privateDirectory(directory);
     const records: AppUpdateRecord[] = [];
@@ -287,7 +321,7 @@ export class AppUpdateJournalStore {
       const match = receiptName.exec(name);
       if (!match || !operationId.test(match[2])) { damaged.push({ file: name }); continue; }
       try {
-        const record = this.readFile(path.join(directory, name), match[2]);
+        const record = read(path.join(directory, name), match[2]);
         if (match[1] && record.appId !== match[1]) damaged.push({ file: name });
         else records.push(record);
       } catch (error) {
@@ -304,14 +338,14 @@ export class AppUpdateJournalStore {
    */
   list(forApp?: string): AppUpdateRecord[] {
     const { records, damaged } = this.scan();
-    if (damaged.some(d => forApp === undefined || !d.appId || d.appId === forApp)) fail();
+    refuseDamaged(damaged, forApp);
     return records;
   }
 
   isReserved(resource: UpdateResource): boolean {
     // Unreadable/partial state is deliberately an admission failure.
     try {
-      const records = this.list(resource.ownerAppId);
+      const records = this.look(resource.ownerAppId);
       if (records.some(r => updateNeedsRecovery(r)
         && r.resources.some(x => updateResourceKey(x) === updateResourceKey(resource)))) return true;
       try {

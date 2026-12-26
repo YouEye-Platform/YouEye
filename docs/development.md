@@ -11,7 +11,7 @@ owner first, with alternatives ([naming rule](#naming-rule)).
 |---|---|---|
 | Go | toolchain `go1.27.5` (`spine/go.mod`, `installer/go.mod`; language `1.26.0`, the lowest the `golang.org/x` modules take) | Go downloads it automatically when the local Go is older |
 | Node | **exactly `v26.15.1`** (`.node-version`) | `scripts/bundle-node-runtime.mjs` (in `control-panel/`, `ui/` and the YouEye-Canvas app template, which pins its own in its `.node-version`) copies the running `node` binary into the package and checks its SHA-256; the build server builds each commit with the Node its `.node-version` names |
-| pnpm | **exactly `12.30.1`** (`packageManager`; pnpm 11 and later read their settings only from `pnpm-workspace.yaml`) | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
+| pnpm | **exactly `12.31.0`** (`packageManager`; pnpm 11 and later read their settings only from `pnpm-workspace.yaml`) | Node builds run `pnpm install --frozen-lockfile --offline` against `YOUEYE_PNPM_STORE_DIR`; fill that store once online with `pnpm fetch --store-dir <dir>` |
 
 ## Building
 

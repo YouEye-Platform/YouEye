@@ -326,6 +326,16 @@ test('failed after the apply phase: rolled back, one notice, a failed history en
   assert.equal(w.state.apps.memos, undefined, 'the failed entry went with its version');
 });
 
+test('rolled back because the box still held a part of the app: the night says to restart the box', async () => {
+  const { w, tick } = world({ results: { memos: [{ kind: 'rolled-back', code: 'runtime-busy' }] } });
+  assert.equal(await tick(), 'rolled-back:memos');
+  assert.equal(w.history[0].result, 'rolled-back');
+  assert.equal(w.state.apps.memos.outcome, 'failed');
+  assert.equal(w.state.apps.memos.code, 'runtime-busy');
+  assert.match(w.state.apps.memos.message, /Restart the box, then update the app again\./);
+  assert.equal(w.notices.length, 1);
+});
+
 test('a busy app is tried again on the next tick; a notice that could not be sent is sent later', async () => {
   const { w, deps, tick } = world({ results: { memos: [{ kind: 'busy' }, { kind: 'rolled-back', code: 'x' }] } });
   assert.equal(await tick(), 'nothing', 'busy: not counted as tried');

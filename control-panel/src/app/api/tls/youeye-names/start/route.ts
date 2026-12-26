@@ -7,8 +7,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
 import { settingsService } from '@/lib/settings';
-import { namesErrorMessage, namesLogReason } from '@/lib/youeye-names/client';
-import { followClaimedNamesJob, followNamesJob, NamesJobError, startNamesJob } from '@/lib/youeye-names/provision';
+import { namesLogReason } from '@/lib/youeye-names/client';
+import { followClaimedNamesJob, followNamesJob, NamesJobError, namesStartFailure, startNamesJob } from '@/lib/youeye-names/provision';
 
 const noStore = { 'cache-control': 'no-store' };
 
@@ -32,6 +32,7 @@ export async function POST(request: NextRequest) {
       ctAccepted: body.ctAccepted,
       humanVerificationProof: body.humanVerificationProof,
       verifiedSetupSession: body.verifiedSetupSession,
+      attempt: body.attempt,
     });
     // Outside the request: the wait outlives this response.
     void followNamesJob().catch((error) => {
@@ -47,6 +48,6 @@ export async function POST(request: NextRequest) {
     if (error instanceof NamesJobError) {
       return NextResponse.json({ error: error.message, code: error.code }, { status: error.status, headers: noStore });
     }
-    return NextResponse.json({ error: namesErrorMessage(error) }, { status: 502, headers: noStore });
+    return NextResponse.json({ error: namesStartFailure(error) }, { status: 502, headers: noStore });
   }
 }

@@ -147,6 +147,65 @@ export function snapResize({
 }
 
 /**
+ * A widget that keeps its shape (the home's title) resized by a corner. `size` is its content at the factor 1 and
+ * `room` the px its box keeps around it, so a box is `size × scale + room`. The corner opposite `side` stays where it
+ * is in `start`; the pointer's way (`dx`, `dy` from where the drag began, at the factor `scale`) counts along the
+ * diagonal. The box stays on the page and between `min` and `max`. Within 8 px it takes its usual size (factor 1),
+ * else the moved corner snaps to the nearest line.
+ * @returns the box, its factor, the lines it snapped to, and whether it has its usual size.
+ */
+export function resizeInProportion({
+  start, side, dx, dy, scale, size, room = 0, area, others = [], free = false, min = 0.5, max = 4, snap = SNAP_PX, gap = GAP_PX,
+}) {
+  const east = side.includes("e");
+  const south = side.includes("s");
+  // The corner that stays, and which way the box grows from it.
+  const x0 = east ? start.x : start.x + start.w;
+  const y0 = south ? start.y : start.y + start.h;
+  const roomX = east ? area.width - x0 : x0;
+  const roomY = south ? area.height - y0 : y0;
+  const hi = Math.min(max, (roomX - room) / size.w, (roomY - room) / size.h);
+  // No room even for the smallest: the smallest, whatever it covers.
+  const hold = (s) => Math.max(min, Math.min(hi, s));
+  const along = ((east ? dx : -dx) * size.w + (south ? dy : -dy) * size.h) / (size.w ** 2 + size.h ** 2);
+  let factor = hold(scale + along);
+  let gx = null;
+  let gy = null;
+  if (!free) {
+    const reach = Math.max(size.w, size.h);
+    if (hold(1) === 1 && Math.abs(factor - 1) * reach <= snap) factor = 1;
+    else {
+      const lx = axisLines("x", start, area, others, gap);
+      const ly = axisLines("y", start, area, others, gap);
+      const w = size.w * factor + room;
+      const h = size.h * factor + room;
+      // Only lines the corner can reach: a factor between the limits.
+      const reachable = (lines, from, length, out) => lines.filter((l) => {
+        const s = ((out ? l.at - from : from - l.at) - room) / length;
+        return s >= min - 1e-9 && s <= hi + 1e-9;
+      });
+      const nx = nearest([{ at: east ? x0 + w : x0 - w, lines: reachable([...lx.lines, ...(east ? lx.before : lx.after)], x0, size.w, east) }], snap);
+      const ny = nearest([{ at: south ? y0 + h : y0 - h, lines: reachable([...ly.lines, ...(south ? ly.before : ly.after)], y0, size.h, south) }], snap);
+      // One line sets the size: the one that changes it least.
+      const byX = nx && (east ? nx.shift : -nx.shift) / size.w;
+      const byY = ny && (south ? ny.shift : -ny.shift) / size.h;
+      if (nx && (!ny || Math.abs(byX) <= Math.abs(byY))) { factor += byX; gx = nx; }
+      else if (ny) { factor += byY; gy = ny; }
+    }
+  }
+  // Four decimals are saved; under half a pixel from the usual size is the usual size.
+  factor = Math.abs(factor - 1) * Math.max(size.w, size.h) < 0.5 && hold(1) === 1 ? 1 : Math.round(factor * 1e4) / 1e4;
+  const w = size.w * factor + room;
+  const h = size.h * factor + room;
+  return {
+    box: { x: east ? x0 : x0 - w, y: south ? y0 : y0 - h, w, h },
+    scale: factor,
+    usual: factor === 1,
+    guides: { x: guide(gx), y: guide(gy) },
+  };
+}
+
+/**
  * A focused widget moved (or, with Shift, resized) 10 px by an arrow key, kept on the page and between `min` and
  * `max` like a drag. `widthOnly` resizes only across.
  */

@@ -13,7 +13,7 @@ test('before setup completes the setup surface serves claim and setup', () => {
     ['/api/auth/csrf', 'GET'], ['/api/auth/login', 'POST'], ['/api/ping', 'GET'], ['/settings/reset-owner', 'GET'],
     ['/api/dns-providers/cloudflare/validate', 'POST'], ['/api/setup/ca-fingerprint', 'GET'],
     ['/api/setup/app-picks', 'GET'], ['/api/setup/app-picks', 'PUT'], ['/api/setup/app-picks/icon/immich', 'GET'],
-    ['/api/setup/app-picks/confirm', 'POST'],
+    ['/api/setup/app-picks/confirm', 'POST'], ['/api/setup/owner-name', 'GET'],
   ]) assert.equal(setupHostAllows(path, method, false), true, `${method} ${path}`);
   for (const path of ['/settings', '/market', '/api/apps', '/identity/login', '/api/ui-settings/language', '/oauth/authorize']) {
     assert.equal(setupHostAllows(path, 'GET', false), false, path);
@@ -38,6 +38,7 @@ test('after setup completes only setup-complete and the owner reset remain', () 
     ['/api/setup/config', 'PUT'], ['/api/setup/names/start', 'POST'], ['/api/setup/restore', 'POST'], ['/api/deploy/infrastructure', 'GET'],
     ['/api/tls/acme', 'POST'], ['/api/tls/youeye-names/preview', 'POST'], ['/api/dns-providers/cloudflare/validate', 'POST'],
     ['/settings', 'GET'], ['/api/apps', 'GET'], ['/api/setup/app-picksx', 'GET'], ['/api/setup/app-picks-other', 'PUT'],
+    ['/api/setup/owner-name', 'GET'],
   ];
   for (const [path, method] of refused) assert.equal(setupHostAllows(path, method, true), false, `${method} ${path}`);
 });

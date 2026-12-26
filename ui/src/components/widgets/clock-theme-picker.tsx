@@ -34,6 +34,9 @@ function ThemeThumbnail({
   onClick: () => void;
 }) {
   const translateInterface = useInterfaceTranslations("interface");
+  const t = useInterfaceTranslations("widgets");
+
+  const name = t(`clockThemes.${theme.id}`);
 
   const timeStyle = useMemo((): CSSProperties => {
     const { time } = theme;
@@ -94,7 +97,8 @@ function ThemeThumbnail({
           ? "border-primary ring-2 ring-primary/30 bg-primary/5"
           : "border-border hover:border-primary/50 bg-card/50 hover:bg-card/80"
       )}
-      title={theme.name}
+      title={name}
+      aria-pressed={isSelected}
     >
       {theme.needsDarkBg && (
         <div className="absolute inset-0 bg-gray-900/90 rounded-lg" />
@@ -116,7 +120,7 @@ function ThemeThumbnail({
 
       <div className="absolute bottom-0.5 left-0 right-0 text-center">
         <span className="text-[8px] text-muted-foreground font-medium leading-none">
-          {theme.name}
+          {name}
         </span>
       </div>
     </button>
@@ -128,6 +132,7 @@ export function ClockThemePicker({
   onSelect,
 }: ClockThemePickerProps) {
   const translateInterface = useInterfaceTranslations("interface");
+  const t = useInterfaceTranslations("widgets");
 
   const [activeCategory, setActiveCategory] = useState<ClockCategory>(() => {
     const selected = CLOCK_PRESETS.find((p) => p.id === selectedThemeId);
@@ -141,23 +146,24 @@ export function ClockThemePicker({
 
   return (
     <div className="space-y-3">
-      <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+      <div className="text-sm font-medium">
         {translateInterface("md5690416736d")}</div>
 
       <div className="flex gap-1 overflow-x-auto pb-1">
         {CLOCK_CATEGORIES.map((cat) => (
           <button
-            key={cat.id}
+            key={cat}
             type="button"
-            onClick={() => setActiveCategory(cat.id)}
+            aria-pressed={activeCategory === cat}
+            onClick={() => setActiveCategory(cat)}
             className={cn(
               "px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors",
-              activeCategory === cat.id
+              activeCategory === cat
                 ? "bg-primary text-primary-foreground"
                 : "bg-muted text-muted-foreground hover:bg-accent hover:text-accent-foreground"
             )}
           >
-            {cat.label}
+            {t(`clockCategories.${cat}`)}
           </button>
         ))}
       </div>

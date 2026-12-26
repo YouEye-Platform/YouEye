@@ -149,9 +149,13 @@ input:disabled { border-color: var(--line); }
 .drive-note.youeye { color: var(--mint-deep); font-weight: 600; }
 .drive.disabled .drive-note { color: var(--muted); }
 
-/* Wi-Fi networks: two rows and a half in sight, so it shows that the list scrolls. */
+/* Wi-Fi networks: two rows and a half in sight, so it shows that the list scrolls. Two columns from the first
+   network on: one that appears later moves none of the others. */
+.options.networks { display: grid; grid-template-columns: 1fr 1fr; }
 .networks { max-height: 13.3rem; overflow-y: auto; padding: 0.4rem; margin: 0 -0.4rem 0.6rem; }
 .networks .option { min-width: 0; }
+.looking { margin: 0 0 0.6rem; }
+.looking:empty { display: none; }
 .status { min-height: 6rem; }
 .networks + .fields { margin-left: 0; }
 
@@ -168,6 +172,16 @@ select, input[type="text"], input[type="password"] {
   background: var(--card);
   color: var(--ink);
 }
+/* The browser's own arrow and frame look foreign beside the other fields. */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 2.6rem;
+  background-image: linear-gradient(45deg, transparent 50%, var(--quiet) 50%), linear-gradient(-45deg, transparent 50%, var(--quiet) 50%);
+  background-position: right 1.45rem center, right 1.05rem center;
+  background-size: 0.42rem 0.42rem;
+  background-repeat: no-repeat;
+}
 input[type="text"] { font-family: var(--mono); font-size: 0.95rem; }
 input::placeholder { color: var(--quiet); }
 select:focus, input[type="text"]:focus, input[type="password"]:focus { border-color: var(--mint-ring); outline: none; box-shadow: var(--ring); }
@@ -177,6 +191,30 @@ select:focus, input[type="text"]:focus, input[type="password"]:focus { border-co
 .review dt { color: var(--muted); }
 .review dd { margin: 0; overflow-wrap: anywhere; }
 .review dd .mono { display: block; color: var(--muted); font-size: 0.82rem; }
+/* Advanced options: one row for each, its present value beside it. */
+.rows { border-top: 1px solid var(--line); }
+.row {
+  display: grid;
+  grid-template-columns: 10rem 1fr;
+  gap: 1.2rem;
+  align-items: baseline;
+  width: 100%;
+  min-height: 3.4rem;
+  padding: 0.85rem 0.9rem;
+  text-align: left;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+}
+.row-title { font-weight: 600; }
+.row-value { color: var(--muted); font-weight: 400; overflow-wrap: anywhere; }
+button.row { padding-right: 2.6rem; position: relative; }
+button.row::after {
+  content: ""; position: absolute; right: 1.2rem; top: 50%; width: 0.5rem; height: 0.5rem; margin-top: -0.3rem;
+  border: solid var(--quiet); border-width: 0 0.14rem 0.14rem 0; transform: rotate(-45deg);
+}
+/* Above the next row, which would cover the ring's lower edge. */
+button.row:focus { border-radius: 0.6rem; z-index: 1; }
 details { margin: 0 0 1rem; border-top: 1px solid var(--line); }
 summary {
   list-style: none;
@@ -234,7 +272,7 @@ button.quiet { border-color: transparent; background: transparent; color: var(--
 .card > button.quiet { margin-left: calc(-1.5rem - 2px); }
 /* The kiosk has no mouse: every focus is a keyboard focus, so the ring always shows. */
 button:focus-visible, button:focus { outline: none; box-shadow: var(--ring); }
-button:disabled { color: var(--quiet); background: var(--page); border-color: var(--line); }
+button:disabled, button[aria-disabled="true"] { color: var(--quiet); background: var(--page); border-color: var(--line); }
 
 /* ---- Progress: the eye watches the bar ------------------------------------------- */
 .watch { display: flex; flex-direction: column; align-items: center; text-align: center; }

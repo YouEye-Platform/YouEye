@@ -7,9 +7,9 @@ import { settingsService } from '@/lib/settings';
 import { isIdentityAdmin } from '@/lib/identity/tokens';
 import {
   AGENT_SCOPE, ADMIN_OFFERED_AGENT_SCOPES, OFFERED_AGENT_SCOPES, agentAuthorizationError, agentRedirectAllowed, agentRedirectMatches, agentSite, allowAgent, getAgentClient,
-  isAgentClientId, isAgentRefusal, listAgentGrants, narrowAgentScopes, type AgentClient,
+  isAgentClientId, isAgentRefusal, listAgentGrants, narrowAgentScopes, type AgentClient, type AgentGrantView,
 } from '@/lib/identity/agents';
-import { offeredAgentApps, offeredAppsUnread } from '@/lib/identity/agent-apps';
+import { offeredAgentApps, offeredAppsUnread, type AgentAppGrants, type OfferedAgentApp } from '@/lib/identity/agent-apps';
 import { AGENT_TIMELINE_ERRORS, agentConsentPage, type ConsentTimeline } from '@/lib/identity/agent-consent';
 import { timelineStatus } from '@/lib/identity/agent-timeline-dashboard';
 import { agentTimelineChoice } from '../../../../../../shared/agent-timeline-seal';
@@ -82,10 +82,24 @@ function signIn(request: NextRequest, externalUrl: string): NextResponse {
   return NextResponse.redirect(`${externalUrl}/identity/login?return_to=${encodeURIComponent(returnUrl.toString())}`);
 }
 
-function ticks(requested: string[]): string[] {
-  // What the agent asked for (of what is offered); everything offered when it asked for none of it.
+/**
+ * What is ticked when the page opens. An agent allowed before: what its grant holds (managing the box is asked again).
+ * A new one: what it asked for (everything offered when it asked for none of it) and every app to read, but never the
+ * timeline (the person ticks that themselves), managing the box or changes in an app.
+ * Agents register anew at every sign-in, so a new one may be one the person knows: when they have an agent of that name
+ * (`sameName`), what they took away from it does not come back by itself. Its name is its own claim, so it never opens
+ * with more ticked than another new agent.
+ */
+function openingTicks(requested: string[], apps: OfferedAgentApp[], before: AgentGrantView | undefined, sameName: AgentGrantView | undefined): {
+  ticked: string[]; apps: AgentAppGrants;
+} {
+  if (before) return { ticked: before.scopes.filter(scope => (OFFERED_AGENT_SCOPES as readonly string[]).includes(scope)), apps: before.apps };
   const asked = narrowAgentScopes(requested, false);
-  return asked.length ? asked : [...OFFERED_AGENT_SCOPES];
+  return {
+    ticked: (asked.length ? asked : [...OFFERED_AGENT_SCOPES])
+      .filter(scope => scope !== AGENT_SCOPE.timelineRead && (!sameName || sameName.scopes.includes(scope))),
+    apps: Object.fromEntries(apps.filter(app => !sameName || Object.hasOwn(sameName.apps, app.id)).map(app => [app.id, 'read' as const])),
+  };
 }
 
 /** The consent page; after a refused timeline answer (`again`), with the person's ticks and what went wrong. */
@@ -99,17 +113,20 @@ async function consentPage(user: IdentityUser, request: AgentRequest, again?: {
     timelineStatus(user.id, 2_000).catch(() => null),
   ]);
   const before = grants.find(grant => grant.kind === 'agent' && grant.clientId === request.client.client_id);
+  // The newest of that name (the list is newest first).
+  const sameName = grants.find(grant => grant.kind === 'agent' && grant.name === request.client.name);
+  const opening = again ?? openingTicks(request.scopes, apps, before, sameName);
   return agentConsentPage({
     agentName: request.client.name,
     user,
     offered: [...OFFERED_AGENT_SCOPES],
     powerful: isIdentityAdmin(user) ? [...ADMIN_OFFERED_AGENT_SCOPES] : [],
-    ticked: again?.ticked ?? ticks(request.scopes),
+    ticked: opening.ticked,
     action: `/oauth/agent/authorize?${request.query}`,
     redirectUri: request.redirectUri,
     siteName: await siteName(),
     apps,
-    appsTicked: again?.apps ?? before?.apps ?? {},
+    appsTicked: opening.apps,
     timeline: { pinSet: pin ? pin.pinSet : null, current: before?.timeline ?? null, ...again?.timeline },
     status: again ? 400 : 200,
   });

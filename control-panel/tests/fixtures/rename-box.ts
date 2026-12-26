@@ -12,6 +12,7 @@ import * as variables from '../../src/lib/market/variables';
 import * as updateConfiguration from '../../src/lib/market/update-configuration';
 import * as urls from '../../src/lib/reconfigure/urls';
 import * as command from '../../src/lib/market/app-format/command';
+import * as environmentBase from '../../src/lib/bridges/environment-base';
 import type { AppManifest } from '../../src/lib/market/types';
 
 const PENDING = 'user.youeye.env-restart-pending';
@@ -158,13 +159,8 @@ export function box(c: Case, manifest: AppManifest = manifestFor(c)) {
       const own = { ...(spec.primary || m.containers.length === 1 ? m.env_mapping ?? {} : {}), ...(spec.environment ?? {}) };
       return !(key in own);
     },
-    writeContainerEnvironment: async (name: string, config: Record<string, string>) => {
-      const current = incus.instances.get(name)!.config;
-      if (Object.entries(config).every(([key, value]) => current[key] === value)) return false;
-      const patched = await server.incusRequest('PATCH', `/1.0/instances/${name}`, { config: { ...config, [PENDING]: '1' } });
-      if (patched.type === 'error') throw new Error(patched.error);
-      return true;
-    },
+    // The real one, over this box's Incus.
+    writeContainerEnvironment: loadSource('lib/market/propagation.ts', (name) => name === '@/lib/incus/server' ? server : {}).writeContainerEnvironment,
     markEnvRestartPending: async (name: string) => {
       const patched = await server.incusRequest('PATCH', `/1.0/instances/${name}`, { config: { [PENDING]: '1' } });
       if (patched.type === 'error') throw new Error(patched.error);
@@ -247,11 +243,12 @@ export function box(c: Case, manifest: AppManifest = manifestFor(c)) {
     '@/lib/market/frozen-manifest': { readFrozenUpdateManifest: async () => frozen.manifest },
     '@/lib/smtp/secrets': { readSmtpPassword: async () => 'smtp-password' },
     '@/lib/identity/issuer': { getAppInternalIdentityBase: () => 'http://id.youeye:3002' },
-    '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.76.0.33', getAppNetworkLease: async () => ({ cidr: '10.76.0.32/27' }) },
+    '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.76.0.33', recordedAppNetwork: async () => ({ cidr: '10.76.0.32/27' }) },
     '@/lib/market/ui-manifest-sync': { syncAppManifestObjectToUI: async () => {} },
     '@/lib/spine/client': { spineClient: { getLanParent: async () => ({ address: '192.168.1.10', prefix: 24 }) } },
     '@/lib/market/setup-runner': { setupFor: () => undefined },
     './urls': urls,
+    '@/lib/bridges/environment-base': environmentBase,
     path: { default: path },
   };
   const resolve = (name: string) => stubs[name] ?? {};
@@ -353,12 +350,15 @@ export function box(c: Case, manifest: AppManifest = manifestFor(c)) {
     client = render.client && structuredClone(render.client);
   }
 
-  /** The box's settings move to `domain` and `siteName`, then the app follows (as reconfigureLocked runs it). */
-  async function rename(from: string, to: string, siteName: string, { settingsMoved = true } = {}) {
+  /** The box's settings move to `domain` and `siteName`, then the app follows (as reconfigureLocked runs it).
+   * `manifestGone`: its installed manifest cannot be read, so the old domain is replaced in what it holds. */
+  async function rename(from: string, to: string, siteName: string, { settingsMoved = true, manifestGone = false } = {}) {
     if (settingsMoved) settings.domain = to;
     settings.siteName = siteName;
-    await reconfigure.updateInstalledApp!(meta, from, to, (message: string) => { throw new Error(message); },
-      [`https://auth.${from}`, `https://auth.${to}`], manifest);
+    if (manifestGone) frozen.manifest = null;
+    await reconfigure.updateInstalledApp!(meta, from, to, (message: string) => {
+      if (!manifestGone || !message.includes('manifest unavailable')) throw new Error(message);
+    }, [`https://auth.${from}`, `https://auth.${to}`], manifestGone ? undefined : manifest);
     // What reconfigureLocked ran on every app after step 11 until the gate of 0.11 found it (step 11b).
     await reconfigure.propagateLanguageToApp?.(meta, settings.language);
   }

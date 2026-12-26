@@ -5,44 +5,12 @@
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useEffect, useState, useCallback, useRef } from "react";
 import { useSearchParams } from "next/navigation";
-import {
-  Server, Box, Cog, Monitor, Database, ShieldCheck, Globe, Shield,
-  LayoutDashboard, Search, BookOpen, StickyNote, Film, CloudSun,
-  Languages, Camera, MessageCircle, Package,
-} from "lucide-react";
-import type { ComponentType } from "react";
+import { AppIcon } from "@youeye/branding/app-icon";
 import { authenticatedFetch } from "@/lib/api-client";
 import { useUpdateBlockedText } from "@/components/market/update-blocked";
 import { refreshAppQueue, useAppJob, useAppQueue, useCancelAppJob, useUpdateStageText, useWaitingText } from "@/components/market/app-queue-status";
 import type { UpdateBlocked } from "@/lib/market/types";
 import { displayAppVersion } from "@/lib/version";
-
-const ICON_MAP: Record<string, ComponentType<{ style?: React.CSSProperties }>> = {
-  Server, Box, Cog, Monitor, Database, ShieldCheck, Globe, Shield,
-  LayoutDashboard, Search, BookOpen, StickyNote, Film, CloudSun,
-  Languages, Camera, MessageCircle, Package,
-};
-
-function toKebabCase(s: string): string {
-  return s.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
-}
-
-function toPascalCase(s: string): string {
-  return s.split("-").map(p => p.charAt(0).toUpperCase() + p.slice(1)).join("");
-}
-
-function resolveIcon(iconName: string): ComponentType<{ style?: React.CSSProperties }> | null {
-  // Try direct PascalCase match first (e.g. "Server", "ShieldCheck")
-  if (ICON_MAP[iconName]) return ICON_MAP[iconName];
-  // Try converting kebab-case to PascalCase (e.g. "cloud-sun" -> "CloudSun")
-  const pascal = toPascalCase(iconName);
-  if (ICON_MAP[pascal]) return ICON_MAP[pascal];
-  // Try converting to kebab then PascalCase
-  const kebab = toKebabCase(iconName);
-  const pascal2 = toPascalCase(kebab);
-  if (ICON_MAP[pascal2]) return ICON_MAP[pascal2];
-  return null;
-}
 
 interface AppInfo {
   id: string;
@@ -50,7 +18,11 @@ interface AppInfo {
   description: string;
   icon: string;
   iconUrl?: string;
+  /** Its picture for dark mode, or "tile". */
+  iconDark?: string;
   category: string;
+  /** Its category in the Market: the colour of its tile. */
+  marketCategory?: string;
   type: string;
   integration?: "native" | "basic";
   containers: Array<{ name: string; status: string; ip?: string }>;
@@ -435,32 +407,6 @@ function RestartOverlay({ name }: { name: string }) {
   );
 }
 
-function AppIconBox({ app, isUserApp, onClick }: { app: AppInfo; isUserApp: boolean; onClick: () => void }) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const Icon = resolveIcon(app.icon);
-  const showImg = app.iconUrl && !imgFailed;
-
-  return (
-    <div style={{
-      width: 36, height: 36, borderRadius: 8,
-      display: "flex", alignItems: "center", justifyContent: "center",
-      overflow: "hidden", flexShrink: 0,
-      cursor: isUserApp ? "pointer" : "default",
-    }} onClick={onClick}>
-      {showImg ? (
-        <img src={app.iconUrl} alt="" style={{ width: 20, height: 20, objectFit: "contain" }}
-          onError={() => setImgFailed(true)} />
-      ) : Icon ? (
-        <Icon style={{ width: 18, height: 18, color: "var(--embed-text-muted)" }} />
-      ) : (
-        <span style={{ fontSize: 16, fontWeight: 700, color: "var(--embed-text-muted)" }}>
-          {app.displayName.charAt(0)}
-        </span>
-      )}
-    </div>
-  );
-}
-
 function AppCard({ app, statuses, confirmId, onUpdate, onCancelConfirm, setupChanged, onCancelSetup, inputsNeeded, onCloseInputs, failedUpdate }: {
   app: AppInfo;
   statuses: Map<string, UpdateStatus>;
@@ -517,7 +463,8 @@ const STATUS_LABELS: Record<string, string> = {
     <div className="embed-card" style={{ marginBottom: 6, padding: "10px 14px" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
         {/* Icon */}
-        <AppIconBox app={app} isUserApp={isUserApp} onClick={handleNavigate} />
+        <AppIcon id={app.id} icon={app.iconUrl || app.icon} iconDark={app.iconDark} category={app.marketCategory} size={36}
+          style={{ cursor: isUserApp ? "pointer" : "default" }} onClick={handleNavigate} />
 
         {/* Info */}
         <div style={{ flex: 1, minWidth: 0, cursor: isUserApp ? "pointer" : "default" }} onClick={handleNavigate}>

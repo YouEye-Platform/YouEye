@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Add widgets and the server name's size: their saved tests (cases.md). The sizes and backgrounds as plain logic, one
+# person's names and icons for apps, then the gallery and the home in a real browser (the lockfile's Playwright
+# Chromium). About two minutes. From the repository root:
+#   tests/saved/widget-gallery/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$(git -C "$here" rev-parse --show-toplevel)/ui"
+
+node --test tests/widget-guides.test.mjs tests/widget-sizes.test.mjs
+node --import tsx --test tests/widget-look.spec.ts tests/apps-surfaces-own-looks.spec.ts tests/home-editing.spec.ts tests/phone-home-layout.spec.ts
+YOUEYE_BROWSER_TEST=1 node --test --test-concurrency=1 tests/widget-gallery.browser.mjs tests/server-name-size.browser.mjs

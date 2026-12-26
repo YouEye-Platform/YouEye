@@ -12,7 +12,6 @@ import { useEffect, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { DRIVE_APP_ICON } from "@/lib/apps/drive-app";
 import { formatDriveBytes, isDriveUsage, type DriveUsage } from "@/lib/drive-address";
-import type { WidgetComponentProps } from "./index";
 
 export type DriveState =
   | { kind: "loading" }
@@ -20,8 +19,6 @@ export type DriveState =
   | { kind: "signed-out"; url: string }
   | { kind: "ready"; url: string; usage: DriveUsage };
 
-/** The gallery draws the widget with these numbers instead of asking Drive. */
-const SAMPLE: DriveUsage = { used_bytes: 12_400_000_000, limit_bytes: 50_000_000_000 };
 /** The space is asked again this often while the home is open. */
 const REFRESH_MS = 5 * 60 * 1000;
 
@@ -53,12 +50,10 @@ export async function readDrive(last: DriveState): Promise<DriveState> {
   }
 }
 
-export function DriveWidget({ settings }: WidgetComponentProps) {
-  const sample = settings?.sample === true;
-  const [state, setState] = useState<DriveState>(sample ? { kind: "ready", url: "", usage: SAMPLE } : { kind: "loading" });
+export function DriveWidget() {
+  const [state, setState] = useState<DriveState>({ kind: "loading" });
 
   useEffect(() => {
-    if (sample) return;
     let active = true;
     let shown: DriveState = { kind: "loading" };
     async function refresh() {
@@ -70,7 +65,7 @@ export function DriveWidget({ settings }: WidgetComponentProps) {
     void refresh();
     const timer = setInterval(() => { void refresh(); }, REFRESH_MS);
     return () => { active = false; clearInterval(timer); };
-  }, [sample]);
+  }, []);
 
   return <DriveTile state={state} />;
 }

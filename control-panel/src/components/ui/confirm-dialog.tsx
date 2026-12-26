@@ -1,6 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
+import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 
 /**
@@ -12,6 +13,7 @@ interface ConfirmDialogProps {
   open: boolean;
   title: string;
   description?: string;
+  /** Both labels default to the common Confirm and Cancel, in the box's language. */
   confirmLabel?: string;
   cancelLabel?: string;
   confirmDisabled?: boolean;
@@ -25,14 +27,15 @@ export function ConfirmDialog({
   open,
   title,
   description,
-  confirmLabel = "Confirm",
-  cancelLabel = "Cancel",
+  confirmLabel,
+  cancelLabel,
   confirmDisabled,
   destructive = false,
   onConfirm,
   onCancel,
   children,
 }: ConfirmDialogProps) {
+  const t = useTranslations("common");
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -48,10 +51,10 @@ export function ConfirmDialog({
         {children && <div className="mt-4 space-y-2.5">{children}</div>}
         <div className="mt-5 flex justify-end gap-2">
           <Button variant="ghost" size="sm" onClick={onCancel}>
-            {cancelLabel}
+            {cancelLabel ?? t("cancel")}
           </Button>
           <Button variant={destructive ? "destructive" : "default"} size="sm" disabled={confirmDisabled} onClick={onConfirm}>
-            {confirmLabel}
+            {confirmLabel ?? t("confirm")}
           </Button>
         </div>
       </div>

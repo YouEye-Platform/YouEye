@@ -77,6 +77,20 @@ export function isPlatformUpdateRefusal(error: unknown): boolean {
   return false;
 }
 
+/**
+ * Why the platform lifecycle was refused, when it was not an update's doing: null while an update owns, is taking or
+ * waits for the platform, or the lifecycle is busy (wait for it); otherwise the error's message (an unreadable,
+ * insecure or invalid reservation, an independent copy owning the platform, a broken lock).
+ */
+export function lifecycleRefusalProblem(error: unknown): string | null {
+  if (isPlatformUpdateRefusal(error)) return null;
+  const name = error instanceof Error ? error.name : '';
+  const message = error instanceof Error ? error.message : String(error);
+  if (name === 'AppLifecycleBusyError' || name === 'AppUpdateExecutorLockBusyError' || message === 'App update executor lock is busy') return null;
+  if (message.startsWith('A System update owns the platform lifecycle')) return null;
+  return message;
+}
+
 /** User-initiated operations wait this long for a lifecycle lock held by someone else. */
 export const USER_OPERATION_LOCK_WAIT_MS = 30_000;
 

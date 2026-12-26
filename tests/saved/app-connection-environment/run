@@ -3,5 +3,6 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git -C "$here" rev-parse --show-toplevel)/control-panel"
 export CONTROL_PANEL_ROOT=$PWD
-exec node --import tsx --test tests/app-network-integration-transaction.spec.ts \
+exec node --import tsx --test "$here"/*.spec.ts \
+  tests/app-network-integration-transaction.spec.ts \
   tests/connection-nic.spec.ts tests/platform-variables.spec.ts tests/scoped-caddy-grants.spec.mjs

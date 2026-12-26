@@ -1,5 +1,5 @@
 /* Additions to Title Studio's style.css: the gallery opens next to its row (panel or bottom sheet),
-   44 px targets on the rows, and the Icon studio (made-for strip, picture library, real-size places). */
+   44 px targets on the rows, and the icon's page (eight side by side) with its parts chosen by hand. */
 
 /* ── Rows: 44 px targets ─────────────────────────────── */
 .mytitle-scope .t-choice-row { grid-template-columns: 44px minmax(0, 1fr) 44px; }
@@ -146,180 +146,106 @@
 .mytitle-scope .t-sheet-footer .t-next { min-width: 140px; min-height: 44px; }
 html.t-sheet-open body { padding-bottom: 55dvh; }
 
-/* ── Icon studio ─────────────────────────────────────── */
-.mytitle-scope .wild-studio.i-wide { max-width: 1300px; }
-.mytitle-scope .i-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 24px; align-items: start; }
-.mytitle-scope .i-builder { max-width: none; margin: 0; }
-.mytitle-scope .i-aside { position: sticky; top: 16px; }
-/* Side by side only when the editor keeps room for its three cards; the first run and Settings have a sidebar. */
-@media (max-width: 1599px) {
-  .mytitle-scope .i-layout { grid-template-columns: minmax(0, 1fr); }
-  .mytitle-scope .i-aside { position: static; }
+/* ── The icon: eight side by side ────────────────────── */
+/* In the page's own colours: in setup, in Settings and in the sheet. */
+.mytitle-scope.i-page { background: none; font-family: inherit; color: inherit; }
+.mytitle-scope.i-page .wild-studio {
+  --w-paper: var(--card);
+  --w-ink: var(--foreground);
+  --w-muted: var(--muted-foreground);
+  --w-line: var(--border);
+  --w-soft: var(--muted);
+  --i-picked: var(--first-run-brand, var(--primary));
+  max-width: 560px;
+  margin: 0;
+  padding: 0;
 }
-.mytitle-scope .i-intro { margin: 8px 0 0; max-width: 60ch; }
+.mytitle-scope.i-page .wild-studio > header { margin: 4px 0 20px; }
+.mytitle-scope.i-page .wild-studio > header h2 { font-size: 20px; line-height: 1.3; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.mytitle-scope.i-page .wild-studio > header h2:focus-visible { outline: none; }
+/* Settings scrolls under its top bar. */
+.mytitle-scope .wild-studio h2 { scroll-margin-top: 96px; }
+.mytitle-scope.i-page .wild-studio > header p { margin-top: 4px; }
 .mytitle-scope .i-art.w-art { height: auto; aspect-ratio: 1; }
 .mytitle-scope .i-art.w-art > .artwork { position: absolute; inset: 0; width: 100%; left: 0; transform: none; }
-.mytitle-scope .i-screen { display: grid; place-items: center; padding: 22px; }
-.mytitle-scope .i-screen > .w-art { width: 100%; height: 190px; --icon-size: 190px; }
-.mytitle-scope .t-choice > .i-row-art.w-art { height: 55px; --icon-size: 55px; }
-@media (max-width: 699px) {
-  .mytitle-scope .t-choice > .i-row-art.w-art { height: 44px; --icon-size: 44px; }
-  .mytitle-scope .i-screen { padding: 22px 12px; }
-  .mytitle-scope .i-screen > .w-art { height: 150px; --icon-size: 150px; }
+.mytitle-scope .i-choices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.mytitle-scope .i-choices button { min-width: 0; padding: 10px; border: 2px solid transparent; border-radius: 12px; }
+.mytitle-scope .i-choices button[aria-checked="true"] { border-color: var(--i-picked); }
+.mytitle-scope .i-under { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; margin-top: 12px; }
+.mytitle-scope .i-under button {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  border-radius: 8px;
+  color: var(--primary);
+  font-size: 15px;
+  font-weight: 500;
 }
-.mytitle-scope .i-madefor { display: grid; gap: 10px; margin-bottom: 18px; }
-.mytitle-scope .i-madefor h3 { margin: 0; font-size: 15px; font-weight: 600; }
-.mytitle-scope .i-madefor small { color: var(--w-muted); font-size: 12.5px; }
-.mytitle-scope .i-ideas { display: flex; gap: 10px; overflow-x: auto; padding: 4px 3px 6px; margin: 0 -3px; scrollbar-width: thin; }
-.mytitle-scope .i-idea {
-  flex: 0 0 72px;
-  width: 72px;
-  height: 72px;
-  padding: 5px;
-  border: 1px solid var(--w-line);
-  border-radius: 18px;
-  background: var(--w-soft);
+.mytitle-scope .i-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 639px) {
+  .mytitle-scope .i-choices { gap: 4px; }
+  .mytitle-scope .i-choices button { padding: 6px; }
 }
-.mytitle-scope .i-idea:hover { border-color: var(--w-muted); }
-.mytitle-scope .i-idea[aria-pressed="true"] { border-color: var(--w-ink); box-shadow: 0 0 0 1px var(--w-ink); }
-.mytitle-scope .i-idea .w-art { width: 100%; }
 
-.mytitle-scope .i-tiles .t-option-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-.mytitle-scope .i-tiles .t-option { padding: 8px; }
+/* ── Its parts, chosen by hand ───────────────────────── */
+.mytitle-scope .i-parts-top {
+  position: sticky;
+  top: -8px;
+  z-index: 2;
+  display: grid;
+  gap: 14px;
+  margin: -8px -20px 12px;
+  padding: 8px 20px 12px;
+  background: var(--w-paper);
+}
+.mytitle-scope .i-both { display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; border: 1px solid var(--w-line); border-radius: 12px; }
+.mytitle-scope .i-both > span { display: grid; place-items: center; padding: 14px; }
+.mytitle-scope .i-both .w-art { width: 88px; }
+.mytitle-scope .i-segments { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 3px; border-radius: 8px; background: var(--w-soft); }
+.mytitle-scope .i-segments button { min-height: 44px; min-width: 0; border-radius: 6px; font-size: 15px; font-weight: 500; }
+.mytitle-scope .i-segments button[aria-pressed="true"] { background: var(--w-paper); box-shadow: 0 0 0 1px var(--w-line); }
+
+.mytitle-scope .i-tiles .t-option-grid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; overflow: visible; }
+.mytitle-scope .i-tiles .t-option { min-width: 0; padding: 8px; }
 .mytitle-scope .i-tiles .t-option .w-art { height: auto; width: min(100%, 64px); margin: 0 auto; background: transparent; }
 .mytitle-scope .i-tiles .t-option > span { justify-content: center; text-align: center; min-height: 34px; }
-.mytitle-scope .i-symbols .t-option-grid,
-.mytitle-scope .t-panel .i-symbols .t-option-grid { grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 8px; }
+.mytitle-scope .i-symbols .t-option-grid { grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); }
 .mytitle-scope .i-symbols .t-option { padding: 5px; border-radius: 12px; }
-.mytitle-scope .i-few .t-option-grid,
-.mytitle-scope .t-panel .i-few .t-option-grid { grid-template-columns: repeat(auto-fill, 76px); }
+.mytitle-scope .i-few .t-option-grid { grid-template-columns: repeat(auto-fill, 76px); }
 .mytitle-scope .i-few .t-gallery-bar { display: none; }
-@media (max-width: 1000px) {
-  .mytitle-scope .t-panel .i-symbols .t-option-grid { grid-template-columns: repeat(8, minmax(0, 1fr)); }
-  .mytitle-scope .t-panel .i-tiles:not(.i-symbols):not(.i-few) .t-option-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-}
-.mytitle-scope .t-sheet .i-tiles .t-option-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.mytitle-scope .t-sheet .i-symbols .t-option-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
-.mytitle-scope .t-sheet .i-few .t-option-grid { grid-template-columns: repeat(auto-fill, 72px); }
+.mytitle-scope.i-page .t-option[aria-pressed="true"] { border-color: var(--i-picked); box-shadow: 0 0 0 1px var(--i-picked); }
 
-.mytitle-scope .i-sources {
-  display: flex;
-  gap: 4px;
-  width: fit-content;
-  max-width: 100%;
-  margin-bottom: 12px;
-  padding: 4px;
-  overflow-x: auto;
-  border-radius: 13px;
-  background: var(--w-soft);
-}
-.mytitle-scope .i-sources button {
-  min-height: 44px;
-  padding: 0 16px;
-  border-radius: 10px;
-  font-size: 14px;
-  font-weight: 500;
-  white-space: nowrap;
-  color: var(--w-muted);
-}
-.mytitle-scope .i-sources button[aria-pressed="true"] { background: var(--w-paper); color: var(--w-ink); box-shadow: 0 1px 3px rgb(20 16 28 / 0.16); }
-.mytitle-scope .i-chips { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; }
+.mytitle-scope .i-sources { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 12px; }
+.mytitle-scope .i-sources button,
 .mytitle-scope .i-chips button {
   min-height: 44px;
   padding: 0 14px;
   border: 1px solid var(--w-line);
   border-radius: 22px;
-  font-size: 13px;
+  font-size: 14px;
   white-space: nowrap;
 }
-.mytitle-scope .i-chips button[aria-pressed="true"] { background: var(--w-ink); border-color: var(--w-ink); color: var(--w-paper); }
-.mytitle-scope .t-sheet .i-chips { flex-wrap: nowrap; overflow-x: auto; margin: 0 -3px; padding: 0 3px 2px; }
+.mytitle-scope .i-chips { display: flex; flex-basis: 100%; gap: 6px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.mytitle-scope .i-chips button { flex: none; border-color: transparent; padding: 0 10px; color: var(--w-muted); }
+.mytitle-scope .i-sources button[aria-pressed="true"] { background: var(--w-ink); border-color: var(--w-ink); color: var(--w-paper); }
+.mytitle-scope .i-chips button[aria-pressed="true"] { background: var(--w-soft); color: var(--w-ink); font-weight: 600; }
 .mytitle-scope .i-entry { display: grid; gap: 10px; }
 .mytitle-scope .i-entry h4 { margin: 6px 0 0; font-size: 13px; font-weight: 600; }
 .mytitle-scope .i-entry > small,
 .mytitle-scope .i-photo small { color: var(--w-muted); font-size: 12.5px; }
-.mytitle-scope .i-entry-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
-.mytitle-scope .i-entry-row .w-name { flex: 1 1 200px; max-width: 360px; }
+.mytitle-scope .i-entry-row .w-name { max-width: 360px; }
+.mytitle-scope .i-entry-row .w-name > span { font-size: 13px; }
 .mytitle-scope .i-entry-row .w-name input { width: 100%; min-height: 44px; font-size: 18px; }
-.mytitle-scope .i-entry-row .t-next { min-height: 44px; }
 .mytitle-scope .i-photo { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 16px; }
 .mytitle-scope .i-photo > div { display: grid; gap: 10px; justify-items: start; }
 .mytitle-scope .i-photo p { margin: 0; color: var(--w-muted); font-size: 14px; }
+.mytitle-scope .i-photo .t-surprise { font-size: 14px; }
 .mytitle-scope .i-photo-tile { width: 104px; padding: 8px; }
 .mytitle-scope .i-photo-tile .w-art { width: 100%; }
-.mytitle-scope .i-error { color: #b03640; }
-.dark .mytitle-scope .i-error { color: #ffb3bd; }
-
-/* ── At its real size ────────────────────────────────── */
-.mytitle-scope .i-places {
-  display: grid;
-  gap: 16px;
-  padding: 18px;
-  border: 1px solid var(--w-line);
-  border-radius: 22px;
-  background: var(--w-paper);
-  color: var(--w-ink);
-}
-.mytitle-scope .i-places h3 { margin: 0; font-size: 15px; font-weight: 600; }
-.mytitle-scope .i-place { margin: 0; display: grid; gap: 6px; }
-.mytitle-scope .i-place figcaption { font-size: 12.5px; color: var(--w-muted); }
-.mytitle-scope .i-at { display: inline-block; flex: none; line-height: 0; }
-.mytitle-scope .i-at .artwork,
-.mytitle-scope .i-at .artwork > div { width: 100%; height: 100%; }
-.mytitle-scope .i-at svg { display: block; width: 100%; height: 100%; }
-.mytitle-scope .i-ghost { display: inline-block; flex: none; border-radius: 4px; background: currentColor; opacity: 0.18; }
-.mytitle-scope .i-tabs { display: flex; align-items: flex-end; gap: 2px; padding: 7px 7px 0; border-radius: 10px 10px 0 0; }
-.mytitle-scope .i-tabs-light { background: #dfe3e8; color: #1f2328; }
-.mytitle-scope .i-tabs-dark { background: #1d1f23; color: #e8eaed; }
-.mytitle-scope .i-tab {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 170px;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: 9px 9px 0 0;
-  font-size: 12.5px;
-}
-.mytitle-scope .i-tab-on { flex: 0 1 170px; }
-.mytitle-scope .i-tabs-light .i-tab-on { background: #fff; }
-.mytitle-scope .i-tabs-dark .i-tab-on { background: #3a3c41; }
-.mytitle-scope .i-tab-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.mytitle-scope .i-tab:not(.i-tab-on) { opacity: 0.75; }
-.mytitle-scope .i-topbar { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 12px; border: 1px solid var(--w-line); border-radius: 12px; }
-.mytitle-scope .i-topbar-title { display: flex; align-items: center; min-width: 0; height: 26px; max-width: 150px; }
-.mytitle-scope .i-topbar-title .artwork,
-.mytitle-scope .i-topbar-title .artwork > div { height: 100%; }
-/* As specific as the artwork's own `width: 100%; height: auto`, which otherwise made a wide title 150 px wide and
-   taller than the bar. */
-.mytitle-scope .i-topbar-title .artwork > div > svg { height: 100%; width: auto; max-width: 150px; }
-.mytitle-scope .i-spacer { flex: 1; }
-.mytitle-scope .i-pill { width: 64px; height: 26px; border-radius: 13px; }
-.mytitle-scope .i-round { width: 28px; height: 28px; border-radius: 50%; }
-.mytitle-scope .i-home {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding: 18px 8px 14px;
-  border-radius: 22px;
-  background: linear-gradient(160deg, #8fb0d8, #e2bfd3);
-}
-.mytitle-scope .i-home-dark { background: linear-gradient(160deg, #21314a, #4a2c44); }
-.mytitle-scope .i-app { display: grid; justify-items: center; gap: 6px; min-width: 0; }
-.mytitle-scope .i-app .i-ghost { border-radius: 14px; background: #fff; opacity: 0.5; }
-.mytitle-scope .i-app small {
-  max-width: 100%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-size: 11.5px;
-  color: #fff;
-  text-shadow: 0 1px 2px rgb(0 0 0 / 0.5);
-}
-.mytitle-scope .i-sizes { display: flex; align-items: flex-end; gap: 24px; }
-.mytitle-scope .i-sizes > span { display: grid; justify-items: center; gap: 6px; }
-.mytitle-scope .i-sizes small { font-size: 12px; color: var(--w-muted); }
+.mytitle-scope .i-photo .i-error { color: #b03640; }
+.dark .mytitle-scope .i-photo .i-error { color: #ffb3bd; }
 
 /* ── Phones: one calm column ─────────────────────────────
    One row of tools, no card inside the page's card, the preview
@@ -329,8 +255,6 @@ html.t-sheet-open body { padding-bottom: 55dvh; }
   .mytitle-scope .wild-studio > .studio-actions { flex-wrap: nowrap; gap: 8px; padding-block: 4px 12px; }
   .mytitle-scope .wild-studio .w-builder { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; overflow: visible; }
   .mytitle-scope .wild-studio .t-reassurance,
-  .mytitle-scope .wild-studio .i-intro,
-  .mytitle-scope .wild-studio .i-madefor small,
   .mytitle-scope .wild-studio .t-actions small { display: none; }
   .mytitle-scope .wild-studio .t-heading { margin-bottom: 14px; }
   .mytitle-scope .wild-studio .t-heading h2 { font-size: 24px; line-height: 1.2; }
@@ -373,9 +297,4 @@ html.t-sheet-open body { padding-bottom: 55dvh; }
   }
   .mytitle-scope .wild-studio .t-actions .t-next,
   .mytitle-scope .wild-studio .t-actions .t-surprise { min-height: 44px; font-size: 14px; padding: 10px 14px; }
-
-  /* At its real size: the browser tab, the phone home screen and the small sizes are enough on a phone. */
-  .mytitle-scope .wild-studio .i-places { gap: 12px; padding: 14px; }
-  .mytitle-scope .wild-studio .i-place:has(.i-tabs-dark),
-  .mytitle-scope .wild-studio .i-place:has(.i-topbar) { display: none; }
 }

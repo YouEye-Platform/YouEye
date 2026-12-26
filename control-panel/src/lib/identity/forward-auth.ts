@@ -19,7 +19,7 @@ export interface ForwardAuthDeps {
   machineCallbacks(installationId: string, host: string): Promise<Array<{ method: string; path: string }>>;
   /** Whether the app's public-access projection is applied. */
   publicAccessApplied(appId: string): Promise<boolean>;
-  /** Verify the identity session cookie; null when it is not a live session. */
+  /** Verify the identity session cookie; null when it is not a live session. Throws when that could not be looked up. */
   identify(token: string): Promise<ForwardAuthIdentity | null>;
   evaluate(appId: string, userId: string): Promise<AdmissionDecision>;
 }
@@ -28,6 +28,10 @@ export type ForwardAuthResult =
   | { kind: 'unknown_route' }
   | { kind: 'pass' }
   | { kind: 'login' }
+  /** Nobody is asked to sign in: the app's public access is not in force yet, or who asks could not be looked up. */
+  | { kind: 'wait' }
+  /** The app is turned off, or held while it is installed or updated: its own policy says so, whoever asks. */
+  | { kind: 'off'; userId?: string }
   | { kind: 'deny'; pending: boolean; userId?: string }
   | { kind: 'allow'; headers: Record<string, string> };
 
@@ -42,7 +46,7 @@ export function matchAdmissionRoute<T extends { pathPrefix: string }>(routes: T[
   return best;
 }
 
-type SessionDecision = { kind: 'login' } | { kind: 'deny'; pending: boolean; userId?: string } | { kind: 'allow'; headers: Record<string, string> };
+type SessionDecision = { kind: 'deny'; pending: boolean; userId?: string } | { kind: 'allow'; headers: Record<string, string> };
 
 type HostRoute = { pathPrefix: string; policy: AdmissionPolicy; gateBypass?: GateBypassRule[] };
 
@@ -75,32 +79,43 @@ export async function checkForwardAuth(
     const plain = route.gateBypass?.length && input.rawPath !== undefined ? bypassablePath(input.rawPath, path) : null;
     if (plain && matchGateBypass(route.gateBypass!, method, plain)) return { kind: 'pass' };
   }
+  // An app open to everyone never sends anybody to the sign-in: while its access is not in force yet (the minute after
+  // a System update), a visitor without a session waits.
+  const off = policy.state !== 'ready';
+  const visitor: ForwardAuthResult = { kind: !policy.publicAccess ? 'login' : off ? 'off' : 'wait' };
   if (policy.publicAccess && policy.state === 'ready'
     && await caches.publicApplied.getOrLoad(policy.appId, () => deps.publicAccessApplied(policy.appId))) {
     return { kind: 'pass' };
   }
 
   const token = input.sessionToken;
-  if (!token) return { kind: 'login' };
+  if (!token) return visitor;
   // The raw cookie never becomes a map key; the policy revision keys out stale grants.
   const sessionKey = createHash('sha256').update(token).digest('hex');
   try {
-    return await caches.decisions.getOrLoad(
+    const decision = await caches.decisions.getOrLoad(
       `${sessionKey}|${host}|${policy.installationId}:${policy.revision}`,
       async (): Promise<SessionDecision> => {
-        const identity = await deps.identify(token);
-        // Token verification folds lookup failures into "no session", so this
-        // outcome is shared with concurrent waiters but never cached.
-        if (!identity) throw new UncachedLogin();
+        // Neither "no session" nor a failed lookup is kept: both are shared with the requests waiting for this one only.
+        const identity = await deps.identify(token).catch((error: unknown) => { throw new SessionUnknown(error); });
+        if (!identity) throw new NoSession();
         const admission = await deps.evaluate(policy.appId, identity.userId);
         if (!admission.allowed) return { kind: 'deny', pending: admission.reason === 'policy_pending', userId: identity.userId };
         return { kind: 'allow', headers: identity.headers };
       },
     ) as SessionDecision;
+    return off && decision.kind === 'deny' && decision.pending ? { kind: 'off', userId: decision.userId } : decision;
   } catch (error) {
-    if (error instanceof UncachedLogin) return { kind: 'login' };
+    if (error instanceof NoSession) return visitor;
+    if (error instanceof SessionUnknown) {
+      console.warn('[identity] A session could not be looked up; the request waits:', error.cause);
+      return { kind: 'wait' };
+    }
     throw error;
   }
 }
 
-class UncachedLogin extends Error {}
+class NoSession extends Error {}
+class SessionUnknown extends Error {
+  constructor(cause: unknown) { super('The session could not be looked up', { cause }); }
+}

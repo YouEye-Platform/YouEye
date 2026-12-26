@@ -34,6 +34,8 @@ test('a stopped app keeps the panel its installed version declares, regardless o
     'next/server': { NextResponse: Response },
     '@/lib/auth': { getSession: async () => ({ isAdmin: true }) },
     '@/lib/incus/server': { incusRequest: async () => ({ metadata: [] }) },
+    '@/lib/incus/container-ip': { runningInstanceAddress: async () => ({ address: null }) },
+    '@/lib/market/app-icons-sync': { iconsOfInstalled: async () => new Map(), darkIconAddress: () => undefined },
     '@/lib/spine/client': { spineClient: { status: async () => null } },
     '@/lib/apps/definitions': { APP_DEFINITIONS: [] },
     '@/lib/releases/installed-release': { installedRelease: async () => null },
@@ -59,7 +61,7 @@ test('a stopped app keeps the panel its installed version declares, regardless o
   };
   const api = {};
   new Function('require', 'exports', route)(name => deps[name], api);
-  const response = await api.GET();
+  const response = await api.GET(new Request('http://box/api/apps/unified'));
   assert.equal(response.status, 200);
   const { apps } = await response.json();
   assert.equal(apps.length, installed.length);

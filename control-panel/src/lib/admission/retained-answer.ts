@@ -40,10 +40,11 @@ async function serverDeps(): Promise<RetainedAnswerDeps> {
 /**
  * What the reinstall dialog says about a kept policy: its mode, whether an install with YouEye sign-in makes it
  * "Only me" (an "everyone" nobody chose), and the people or groups it names, by name (an id no longer known is left
- * out).
+ * out). Null unless the app was removed keeping its data: any other record starts over with this install, so the
+ * dialog offers its own choice.
  */
 async function keptAccess(appId: string, policy: AdmissionPolicy | null, use: RetainedAnswerDeps) {
-  if (!policy) return null;
+  if (policy?.state !== 'retained') return null;
   const base = { publicAccess: policy.publicAccess === true, mode: policy.mode };
   if (policy.mode === 'all_users') return { ...base, onlyMeAtInstall: await use.unchosen(appId) };
   if (policy.mode !== 'users' && policy.mode !== 'groups') return base;
@@ -61,7 +62,7 @@ export async function retainedDataAnswer(appId: string, session: SessionPayload,
   const retained = await use.retained(appId);
   const snapshot = await use.snapshot(appId);
   const policy = snapshot?.policy ?? null;
-  // A reinstall keeps the policy an earlier install left (retained data or not): the install dialog's
+  // A reinstall over kept data keeps its policy: the install dialog's
   // "Only <site> users" switch starts from it, so leaving the switch alone keeps it.
   // Its mode lets the dialog say who keeps access; the dialog's household choice is hidden then.
   const existingAccess = await keptAccess(appId, policy, use);

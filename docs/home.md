@@ -14,12 +14,19 @@ each stop show how many there are. The light follows its target while a stop is 
 moves the tiles, and a Drive tile below the edge of a short screen is scrolled into view first.
 
 Use Next and Back or the right and left arrows to move. **Not now**, **Skip** and Esc leave a brief reminder.
-Choose **Show me around** under your picture to see the walkthrough again. The same menu in Settings,
-the Market and the apps opens Home at `/?walkthrough=1`. The page removes that parameter as it starts.
 
-The dashboard records the first welcome per person in `users.walkthrough_seen_at` through the signed-in,
-same-origin `POST /api/v1/me/walkthrough-seen`. The update sets it for existing people so they can start
-the walkthrough from the menu whenever they want without an automatic invitation.
+After the welcome a small round button with a compass, **Show me around**, opens the tour again: at the bottom left on a
+computer, at the right end of the page dots' row on a phone (`.ye-tour-button` in `globals.css`), where no tile is. It
+stays after Not now, Skip, Esc or a reload, and steps aside while the home is edited. It goes for good when the person
+reaches **Done** or puts it away: the × on hover or with the keyboard, **Hide this** on a long press.
+
+**Show me around** in Settings, Profile opens the tour at any time, for everybody. It leads to `/?walkthrough=1`; the
+page removes that parameter as it starts.
+
+Two times are kept per person, each written once through a signed-in, same-origin `POST`: `users.walkthrough_seen_at`
+when the welcome opens (`/api/v1/me/walkthrough-seen`; only the first of two tabs opens it) and
+`users.walkthrough_done_at` when the tour is finished or its button put away (`/api/v1/me/walkthrough-done`). The update
+that brings a column sets it for the people who were there before, so they get neither the welcome nor the button.
 
 ## Changing it
 
@@ -87,18 +94,43 @@ it; anyone else gets 404 for its address.
 
 ## The widget gallery
 
-A search, tabs for where widgets come from (All widgets, YouEye, and each installed app, with counts) and every
-widget drawn at one scale, so each shows its size on the home in proportion to the others. **On a computer** a
-click adds the widget at the first free place on the home (a notice says so), or drag it from the gallery to where
-it should go. Up to six app widgets run live in the gallery at a time, only while they are on screen. **On a
-phone** each widget shows at its real size, with its sizes (Small, Medium, Large, Strip) to choose from, and Add.
+The widgets stand by app, each app with its icon and name: YouEye's own first, then Drive, then the installed apps by
+name, under the name and icon the person gave them. A search and a row of the apps stay at the top while the list
+scrolls. An app in the row shows only its widgets, **All widgets** shows them all, and a search leaves out the apps
+without a match.
+
+Every widget is drawn as it will look on the home: on the home's own wallpaper, with the same card or none, the same
+text and the same shape. One bigger than its place in the gallery is drawn smaller, never cut; none is drawn above its
+real size. A live wallpaper stands behind them as a still picture, so the gallery runs no second one.
+
+**On a computer** a click adds the widget at the first free place on the home (a notice says so), or drag it from the
+gallery to where it should go. Up to six app widgets run live in the gallery at a time, only while they are on screen;
+until one does, its app's icon and its name stand in its place. **On a phone** each widget shows at its real size, with
+its sizes (Small, Medium, Large, Strip) to choose from, and Add.
+
+## A widget's size and look
+
+**On a computer** a widget is resized by its sides and corners while the home is edited. The **server name** has only
+corners: it gets bigger or smaller in proportion, from half to four times its usual size, and the corner across from
+the one you hold stays where it is. It never gets wider than the window or higher than 60% of the home. Near its usual
+size it takes just that, and the label under it says **Usual size**. With the keyboard: Tab to the widget, the arrows
+move it, Shift and an arrow makes it bigger or smaller.
+
+**On a phone** a widget has set sizes, changed by dragging its sides or tapping its corner. The server name comes as
+a strip and as Medium, where it fills the tile. The size it has on a computer isn't used there.
+
+**Widget settings** (the button on a widget while the home is edited; on a phone only the greeting, the clock and the
+bookmarks have it) offer a background: **None**, **Card** or
+**Colour**. The one chosen is what the home draws now; Save changes only what was changed. The greeting's **Display
+name** says who it greets; empty, it is the first name from the profile.
+
+An app draws its widget's card itself: the home gives an app's widget no background unless one is chosen here.
 
 **Drive** (`ui/src/components/widgets/drive-widget.tsx`) shows the person's Home in [Drive](drive.md) with the space
 used of its limit, and opens Drive's pages. The dashboard asks only where Drive is (`GET /api/v1/drive`: the
 address the Control Panel told it, `https://drive.<domain>`); the numbers come from Drive itself (`GET https://drive.<domain>/api/usage`,
 with Drive's own sign-in, which the browser sends on the box's domain). Before the person has opened Drive once there
-is no Drive sign-in yet, so the widget shows "Open your files" without numbers. The gallery draws it with sample
-numbers.
+is no Drive sign-in yet, so the widget shows "Open your files" without numbers. The gallery draws the person's own, as it does every widget.
 
 ## Live wallpapers and the battery
 
@@ -111,6 +143,20 @@ One frame governor (`ui/src/components/backgrounds/governor.ts`) runs every live
 - reduced motion (the system's setting or Turn off animation) draws one still frame.
 
 Nothing turns a wallpaper off by itself apart from those two settings.
+
+## App icons
+
+An app's icon looks the same everywhere it shows: the drawer, All apps, folders, the home, Settings, the Market, first
+setup, Drive and the sign-in question of an app.
+
+- **A picture stands on its own**, whole and without a box behind it.
+- **An app without a picture** has a white symbol on a tile in its colour: its Market category's, else gray.
+- **In dark mode** an app shows its market's icon for dark mode if there is one. A picture nobody checked against a
+  dark page stands on a light tile there, so a dark logo never disappears: an app added from a file or a link, an icon
+  chosen by hand, and every app while the market has no icons for dark mode at all.
+- **A picture that can't be loaded** gives way to the symbol tile; a dark one to the light picture on its light tile.
+
+Icons follow the Market without a reinstall ([market.md](market.md#pictures)).
 
 ## Your apps installing
 
@@ -135,4 +181,8 @@ here (they have their own pages in Settings).
 | A wallpaper | a painter (`painter.ts`): `frame(t, dt)`, `resize()`, `click(x, y)`; it never listens to events or schedules frames. Register it in `index.ts` and `background-config.ts`, and give it a name and description in every language (`wallpapers.<id>` in `ui/messages/`). |
 | Your own photo | `POST /api/v1/user-assets/upload` with `type=wallpaper` (`ui/src/lib/wallpaper-upload.ts`), served from `/user-assets/<person>/wallpaper-…` to its owner only. |
 | The weather | `GET /api/v1/home/weather` asks the person's Weather app for `current-conditions` at its `/api/inter-app/provide`, with a one-use ticket (`X-YouEye-Inter-App-Ticket`, one minute) that the app redeems at `POST /api/apps/v1/inter-app-ticket` with its app credential to learn whose request it is. An app that does not know the request (`400 Unknown request_type`, or `401` from a Weather that cannot take a ticket) counts as an older Weather. The app is found through Caddy's admin API (`ui/src/lib/caddy-upstreams.ts`). |
+| A widget | `ui/src/components/widgets/`, sizes and settings in `index.ts` there, its words in `ui/messages/` (`widgets.catalog`, read with `widget-text.ts`). `WidgetBody` (`ui/src/components/dashboard/widget-body.tsx`) draws it everywhere: the home, a phone's tile, the gallery and a widget being dragged; don't draw a frame of your own round one. A widget with `autoFit` reports the size its content needs (`onAutoSize`), measured with `ownSize` (never `getBoundingClientRect()`: a preview is scaled and a phone's tile tilts while the home is edited) and in its own font (`fontReady`). |
+| Widget settings saved | `settings` of a row in the person's widgets (`GET`/`PUT /api/v1/widgets`). `backgroundStyle`: `transparent` or missing draws nothing, `default` (and `glass` from older releases) the card, `custom` the colour in `customBackgroundColor` (`widgetBackground`). `titleScale` (server name): 0.5 to 4 times the usual size; missing or anything else is 1, and the usual size is saved as missing. `displayName` (greeting): missing or empty is the profile's first name. A release that doesn't know a field ignores it. |
+| Apps' widgets | `GET /api/v1/apps/surfaces` lists them with the app's name and icons, and, for a signed-in person (not for an app that asks), their own name and icon for the app (`custom_name`, `custom_icon_url`). |
+| App icons | `AppIcon` in `packages/branding/app-icon.tsx` draws every one of them, in the dashboard and the Control Panel; pass it the app's `icon`, `iconDark` (a picture, `tile`, or nothing) and Market category. An app's sign-in question gets the same pieces as an image from `packages/branding/lib/app-icon.ts`; Drive's pages get `icon` and `icon_dark` in Drive's config, a symbol already on its tile, and draw them with their own small `AppIcon` (`control-panel/drive-web/src/icons.tsx`). The dashboard keeps both in `apps.icon` and `apps.icon_dark` (`tile` until the Control Panel says otherwise) and answers them in the drawer's and the launcher's lists. Don't draw an app's icon any other way. |
 | The install row | The Control Panel sends a snapshot of its app queue (`control-panel/src/lib/ui/install-queue.ts`) over the UI bridge to `POST /api/v1/apps/install-queue` (bridge token only; an app's headers with it are refused) on every change of the lane (`onAppLaneChange` in `lib/market/app-queue.ts`: queued, started, ended, held or let go), after an app is removed, and once at its start; a failed send is logged and sent again 30 seconds later (up to ten times), and never touches a job. The snapshot (`youeye.install-queue/1`): install and bundle jobs that wait or run and those that ended in the last hour (an app removed since its install is left out), each with id, app id, name, the Market picture as a data URL under 64 KB (from the official Market; bundles have none), state, place and a short error, plus `blockedBy`. The dashboard keeps the newest one in memory (a snapshot of the same Control Panel run, `bootId`, with a lower `revision` is ignored; one of another run always replaces it; a dashboard restart forgets it until the next change) and `GET` serves it to admins (members 403, `ui/src/app/api/v1/apps/install-queue/route.ts`); `?boot=&revision=` of the snapshot the home has answers `{unchanged: true}` without the pictures. The row (`ui/src/components/dashboard/install-queue-row.tsx`, its view in `ui/src/lib/apps/install-queue.ts`) reads it when the home opens or comes back into view, once more 40 seconds after it opens (picks queued at the hand-off arrive a moment later), and every 5 seconds only while it shows, or after the dashboard restarted while it showed, until the Control Panel has sent the queue again; an older answer than the one it has is ignored; an install that ends sends `youeye:home-apps-changed`, and the phone's home reads its apps again. |

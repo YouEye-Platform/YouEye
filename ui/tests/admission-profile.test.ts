@@ -30,20 +30,20 @@ test('restore preserves private UI bindings and explicit shared consumers across
     groups: [], shares: [], resources: [resource],
   };
   readAdmissionBackup(backup, 'app-a');
-  validateResourceRestore(backup, backup.principals, [resource], []);
+  validateResourceRestore(backup, backup.principals, [resource], [], old);
   assert.throws(() => validateResourceRestore(backup,
-    [{ ...backup.principals[0], uiUserId: uiId }], [resource], []));
+    [{ ...backup.principals[0], uiUserId: uiId }], [resource], [], old));
   assert.throws(() => validateResourceRestore(backup,
-    [{ ...backup.principals[0], deleted: true }], [resource], []));
-  assert.throws(() => validateResourceRestore(backup, backup.principals, [{ ...resource, ownerId: fresh }], []));
-  assert.throws(() => validateResourceRestore(backup, backup.principals, [{ ...resource, enforcement: 'app_native' }], []));
+    [{ ...backup.principals[0], deleted: true }], [resource], [], old));
+  assert.throws(() => validateResourceRestore(backup, backup.principals, [{ ...resource, ownerId: fresh }], [], old));
+  assert.throws(() => validateResourceRestore(backup, backup.principals, [{ ...resource, enforcement: 'app_native' }], [], old));
   const shared = { ...resource, resourceId: 'shared', scope: 'shared' as const,
     identityUserId: null, uiUserId: null, shareId: fresh, consumerIds: [uiId] };
   const share = { id: fresh, key: 'photos', ownerId: old, deleted: false, consumerIds: [uiId] };
   const sharedBackup = { ...backup, resources: [shared], shares: [share] };
   readAdmissionBackup(sharedBackup, 'app-a');
-  validateResourceRestore(sharedBackup, backup.principals, [shared], [share]);
-  assert.throws(() => validateResourceRestore(sharedBackup, backup.principals, [shared], [{ ...share, deleted: true }]));
+  validateResourceRestore(sharedBackup, backup.principals, [shared], [share], old);
+  assert.throws(() => validateResourceRestore(sharedBackup, backup.principals, [shared], [{ ...share, deleted: true }], old));
   assert.throws(() => readAdmissionBackup({ ...sharedBackup, shares: [{ ...share, consumerIds: [] }] }, 'app-a'));
   assert.throws(() => readAdmissionBackup({ ...backup,
     principals: [...backup.principals, { ...backup.principals[0], id: fresh }] }, 'app-a'));

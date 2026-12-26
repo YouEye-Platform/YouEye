@@ -36,7 +36,7 @@ function route(keepRecorded: boolean | undefined, forced = false,
     '@/lib/market/reconciler': { cleanupAppByScan: async () => (outcome.scan ?? busy)() },
     '@/lib/events/emitter': { emitEvent: () => {} },
     '@/lib/market/update-admission': freeLifecycle,
-    '@/lib/market/install-tracker': { logOperationFailure: () => {} },
+    '@/lib/market/install-tracker': { logOperationFailure: () => {}, isRestoreInstallCleanupPending: () => false },
     '@/lib/http/lifecycle-busy': {
       isLifecycleBusy: (error: unknown) => error instanceof Error && error.name === 'AppLifecycleBusyError',
       removalBusyMessage,
@@ -78,7 +78,7 @@ test('a delete-data request refused busy gets the plain answer, with no keepReco
   assert.equal(response.status, 409);
   const body = await response.json();
   assert.equal('keepRecorded' in body, false);
-  assert.equal(body.errors[0], 'Another operation on this app is in progress; try again in a moment.');
+  assert.equal(body.errors[0], 'Another operation is in progress. Try again in a moment.');
 });
 
 test('a delete-data removal a keep request stopped midway says so (code kept_during_removal), for the CLI\'s next step', async () => {
@@ -135,8 +135,11 @@ test('a removal refused while the app\'s own update runs in the queue names it',
   try {
     assert.equal(removalBusyMessage(undefined, 'fixture'), 'The update of Fixture is running; try again when it finishes.');
     assert.match(removalBusyMessage(true, 'fixture'), /^The update of Fixture is running, so this removal did not start\. Your choice to keep the data is recorded\./);
-    // Another app's job is not this app's holder.
-    assert.equal(removalBusyMessage(undefined, 'other'), 'Another operation on this app is in progress; try again in a moment.');
+    // Another app's job may be what holds it (installs and removals take turns): named, not said to be this app's.
+    assert.equal(removalBusyMessage(undefined, 'other'),
+      'Another operation is in progress (the update of Fixture is running). Try again in a moment.');
+    assert.match(removalBusyMessage(true, 'other'),
+      /^Another operation is in progress \(the update of Fixture is running\), so this removal did not start\. Your choice/);
   } finally {
     release();
     await queue.appQueueIdle();

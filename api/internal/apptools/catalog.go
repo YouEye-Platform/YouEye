@@ -66,6 +66,9 @@ type Query struct {
 	App string
 	// Token asks for an access token for apps whose keys come from YouEye ID.
 	Token bool
+	// Others also asks for the apps the person could give the caller but did not: id and name, Access empty. YouEye ID
+	// answers them only to a grant that may see the person's apps (apps:read).
+	Others bool
 }
 
 // Catalog answers which apps a caller's grant reaches now, with their tools.
@@ -86,8 +89,60 @@ type IdentityCatalog struct {
 	Resource func(ctx context.Context) (string, error)
 }
 
+// Access is what a caller may use now, app by app.
+type Access struct {
+	// Given are the apps it may use, each with its access (auth.AppRead or auth.AppChange).
+	Given []App
+	// Others are the apps the person could give it but did not. Known only when OthersKnown: a grant without apps:read
+	// must not learn of them.
+	Others      []App
+	OthersKnown bool
+}
+
 // Apps asks YouEye ID. A credential that is no longer valid reaches no apps.
 func (c IdentityCatalog) Apps(ctx context.Context, caller *auth.Caller, query Query) ([]App, error) {
+	answer, err := c.ask(ctx, caller, query)
+	if answer == nil || err != nil {
+		return nil, err
+	}
+	out := answer.Apps
+	if answer.Others != nil {
+		for _, other := range *answer.Others {
+			out = append(out, App{ID: other.ID, Name: other.Name})
+		}
+	}
+	return out, nil
+}
+
+// Access asks YouEye ID for all the caller may use and, where it may know, what it may not.
+func (c IdentityCatalog) Access(ctx context.Context, caller *auth.Caller) (Access, error) {
+	answer, err := c.ask(ctx, caller, Query{Others: true})
+	if err != nil {
+		return Access{}, err
+	}
+	if answer == nil {
+		return Access{}, auth.ErrInvalid
+	}
+	var out Access
+	for _, app := range answer.Apps {
+		if access, ok := grantAccess(caller, app); ok {
+			out.Given = append(out.Given, App{ID: app.ID, Name: app.Name, Access: access})
+		}
+	}
+	if answer.Others != nil {
+		out.Others, out.OthersKnown = *answer.Others, true
+	}
+	return out, nil
+}
+
+type catalogAnswer struct {
+	Apps []App `json:"apps"`
+	// Others is absent when not asked for, not allowed, or from a YouEye ID that does not know the question.
+	Others *[]App `json:"others"`
+}
+
+// ask is agents.apps; nil when the credential reaches nothing (any more).
+func (c IdentityCatalog) ask(ctx context.Context, caller *auth.Caller, query Query) (*catalogAnswer, error) {
 	if caller == nil || caller.Credential == "" {
 		return nil, nil
 	}
@@ -105,14 +160,12 @@ func (c IdentityCatalog) Apps(ctx context.Context, caller *auth.Caller, query Qu
 	if query.Token {
 		args["token"] = true
 	}
-	var out *struct {
-		Apps []App `json:"apps"`
+	if query.Others {
+		args["others"] = true
 	}
+	var out *catalogAnswer
 	if err := c.Identity.Call(ctx, "agents.apps", &out, args); err != nil {
 		return nil, err
 	}
-	if out == nil {
-		return nil, nil
-	}
-	return out.Apps, nil
+	return out, nil
 }

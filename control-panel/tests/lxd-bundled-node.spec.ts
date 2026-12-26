@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import * as deployError from '../src/lib/infrastructure/deploy-error';
 import ts from 'typescript';
 
 // A Market native app in a system container runs the Node.js its own package carries, where it is (no NodeSource).
@@ -21,7 +22,7 @@ function load(file: string, mocks: Record<string, any>, extra = ''): any {
   const code = ts.transpileModule(readFileSync(path.join(root, file), 'utf8') + extra, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  vm.runInNewContext(code, { exports, console, Buffer, encodeURIComponent, require: (id: string) => mocks[id] ?? (id === 'crypto' ? crypto : {}) });
+  vm.runInNewContext(code, { exports, console, Buffer, encodeURIComponent, require: (id: string) => mocks[id] ?? (id === 'crypto' ? crypto : id === './deploy-error' ? deployError : {}) });
   return exports;
 }
 

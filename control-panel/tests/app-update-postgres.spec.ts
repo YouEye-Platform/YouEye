@@ -6,6 +6,7 @@ import {
   AppUpdatePostgresError, appUpdatePostgresCatalogQuery, appUpdatePostgresStagingBytes, createAppUpdatePostgresProvider,
   type AppUpdatePostgresSecurity,
 } from '../src/lib/market/update-postgres';
+import { timedOutDatabaseCommand } from '../src/lib/incus/unanswered';
 
 function error(code: string) {
   return (e: unknown) => e instanceof AppUpdatePostgresError && e.code === code;
@@ -756,4 +757,71 @@ test('removal accepts only observed absence with excluded writers and never open
   f.runtime.credentialUses[0].state = 'Stopped';
   f.state.failSql = () => true;
   await assert.rejects(f.provider.checkRemovalWriters(false, true), error('execution-failed'));
+});
+
+/** The fixture's exec on a box where each command matching `slow` answers only after `seconds`, or never. */
+function slowBox(f: ReturnType<typeof fixture>, slow: (args: string[], script: string) => boolean, seconds: number) {
+  const exec = f.io.exec;
+  const waited: Array<{ command: string[]; timeout: number }> = [];
+  f.io.exec = async (container, args, options) => {
+    const file = args.at(-1)!;
+    if (slow(args, args.includes('bash') ? f.files.get(file)?.toString() ?? '' : '')) {
+      waited.push({ command: args, timeout: options!.timeout! });
+      if (seconds * 1000 > options!.timeout!) {
+        throw Object.assign(new Error('Exec operation timed out; the command was stopped'), { name: 'ExecTimeoutError' });
+      }
+    }
+    return exec(container, args, options);
+  };
+  return waited;
+}
+
+test('a file command that answers only after 60 seconds on a busy box does not fail the update', async () => {
+  const f = fixture();
+  const waited = slowBox(f, args => ['stat', 'mkdir', 'mv', 'sync', 'rm', 'find'].includes(args[0]), 60);
+  const { f: fence, cp } = await f.checkpoint();
+  assert.ok(cp);
+  assert.ok(waited.length > 5);
+  assert.ok(waited.every(w => w.timeout === 120_000), 'every short file command gets two minutes');
+  assert.equal(fence.originalAllowConnections, true);
+});
+
+test('a command that never answers ends with the timeout code and its name, once, and the back-out reopens the database', async () => {
+  const f = fixture();
+  const { f: fence } = await f.checkpoint();
+  const waited = slowBox(f, (_args, script) => script.includes("'pg_dump'"), Infinity);
+  let failed: unknown;
+  await f.provider.dump(fence).catch((e: unknown) => { failed = e; });
+  assert.ok(error('database-command-timeout')(failed), String(failed));
+  assert.equal(waited.length, 1, 'a command that may still run is never started a second time');
+  const named = timedOutDatabaseCommand((failed as Error).message);
+  assert.equal(named?.command, 'pg_dump');
+  assert.doesNotMatch((failed as Error).message, /fixture|\/|secret|SELECT/, 'no data, path or SQL');
+  // The back-out as before: the database takes connections again, its data untouched.
+  await f.provider.unfence(fence, 'original');
+  assert.equal(f.catalog.allowConnections, true);
+  assert.equal(f.state.dropCount, 0);
+});
+
+test('a short command that never answers, and Incus not answering at all, keep their own codes', async () => {
+  const stalled = fixture();
+  slowBox(stalled, args => args[0] === 'mkdir', Infinity);
+  await assert.rejects(stalled.checkpoint(), (e: unknown) => error('database-command-timeout')(e)
+    && timedOutDatabaseCommand((e as Error).message)?.command === 'mkdir');
+  // `timeout` in the container ended it: exit 124, or 137 when the command had to be killed.
+  for (const exitCode of [124, 137]) {
+    const ended = fixture();
+    const exec = ended.io.exec;
+    ended.io.exec = async (container, args, options) => args[0] === 'timeout' && ended.files.get(args.at(-1)!)!.includes("'pg_dump'")
+      ? { exitCode, stdout: '', stderr: '' } : exec(container, args, options);
+    await assert.rejects(ended.checkpoint(), (e: unknown) => error('database-command-timeout')(e)
+      && timedOutDatabaseCommand((e as Error).message)?.command === 'pg_dump', `exit ${exitCode}`);
+  }
+  // Refused by Incus: the code of the failed command, marked so that a recovery is tried again.
+  const refused = fixture();
+  refused.io.exec = async () => { throw new Error('Socket error: connect ECONNREFUSED 192.0.2.1:8443'); };
+  await assert.rejects(refused.checkpoint(), (e: unknown) => error('execution-failed')(e) || (e as AppUpdatePostgresError).incusNotAnswering);
+  for (const other of [undefined, '', 'App PostgreSQL checkpoint: execution-failed', 'database-command-timeout']) {
+    assert.equal(timedOutDatabaseCommand(other), null);
+  }
 });

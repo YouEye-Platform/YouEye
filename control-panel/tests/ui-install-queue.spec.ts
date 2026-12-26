@@ -78,7 +78,7 @@ function gatedInstalls(gates: Map<string, ReturnType<typeof deferred>>, failing 
 const liveDeps = {
   jobs: () => queue.listAppJobs({ endedSinceMs: INSTALL_QUEUE_ENDED_MS }),
   blockedBy: queue.appQueueBlockedBy,
-  icon: async (appId: string) => appId === 'immich' ? 'data:image/png;base64,AAAA' : null,
+  icon: async (appId: string) => appId === 'immich' ? { icon: 'data:image/png;base64,AAAA', iconDark: 'tile', category: 'media' } : null,
   installed: async () => null,
   now: Date.now,
 };
@@ -103,6 +103,8 @@ test('a snapshot goes to the dashboard when an install is queued, starts and end
     await pusher.idle();
     assert.equal(states(sent.at(-1)), 'immich:running', 'the start was sent');
     assert.equal(sent.at(-1)?.jobs[0].icon, 'data:image/png;base64,AAAA');
+    assert.equal(sent.at(-1)?.jobs[0].iconDark, 'tile', 'the look in dark mode goes along');
+    assert.equal(sent.at(-1)?.jobs[0].category, 'media');
     assert.equal(sent.at(-1)?.jobs[0].name, 'Immich');
 
     queue.enqueueAppJob({ kind: 'install', appId: 'kavita', name: 'Kavita', origin: 'user', request: { appId: 'kavita' } });
@@ -210,7 +212,7 @@ test('the snapshot: installs and bundles only, no cancelled or old ones, the hol
   const snapshot = await installQueueSnapshot({
     jobs: () => jobs,
     blockedBy: () => 'backup',
-    icon: async (appId) => { asked.push(appId); if (appId === 'freshrss') throw new Error('no market'); return `data:image/svg+xml;base64,${appId}`; },
+    icon: async (appId) => { asked.push(appId); if (appId === 'freshrss') throw new Error('no market'); return { icon: `data:image/svg+xml;base64,${appId}` }; },
     installed: async () => null,
     now: () => now,
   });

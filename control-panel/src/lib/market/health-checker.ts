@@ -22,6 +22,12 @@ const lastResults: Map<string, 'healthy' | 'unhealthy' | 'unknown'> = new Map();
 
 const CHECK_INTERVAL_MS = APP_PROBER_DEFAULT_PERIOD_MS;
 
+/**
+ * Between the two halves of a periodic check: the apps' health, then their networks and records. Each is a burst of
+ * work that grows with the running apps; one right after the other took over half a core for a second.
+ */
+const BETWEEN_HALVES_MS = 2_000;
+
 // ─── Public API ───────────────────────────────────────────────
 
 export function getHealthStatus(appId: string): 'healthy' | 'unhealthy' | 'unknown' {
@@ -45,9 +51,10 @@ export function isHealthCheckInProgress(): boolean {
 }
 
 /**
- * Run a full health check across all installed apps.
+ * Run a full health check across all installed apps. The periodic check leaves a moment between its two halves
+ * (`periodic`); one that somebody asked for does not.
  */
-export async function refreshHealthCheck(): Promise<void> {
+export async function refreshHealthCheck(options: { periodic?: boolean } = {}): Promise<void> {
   if (isChecking) return;
 
   isChecking = true;
@@ -63,6 +70,7 @@ export async function refreshHealthCheck(): Promise<void> {
       lastResults.set(result.appId, status);
     }
     await resetHealthyBackoff();
+    if (options.periodic) await new Promise((resolve) => { setTimeout(resolve, BETWEEN_HALVES_MS); });
     await reconcileApps();
 
     lastCheckedAt = new Date().toISOString();
@@ -94,7 +102,7 @@ export function startHealthChecker(): void {
 
   // First check 60–90 s after start (after version-checker at 45s), then every 30 s ±15 %.
   stopBackgroundTimer = startJitteredLoop(() => {
-    refreshHealthCheck().catch((err) => {
+    refreshHealthCheck({ periodic: true }).catch((err) => {
       console.error('[health-checker] Periodic check failed:', err);
     });
   }, { periodMs: CHECK_INTERVAL_MS });

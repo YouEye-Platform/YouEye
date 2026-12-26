@@ -1,5 +1,7 @@
 {
   "walkthrough": {
+    "open": "Rundgang starten",
+    "hide": "Ausblenden",
     "welcome": "Willkommen, {name}",
     "intro": "In {count} Schritten sehen Sie, wo Sie alles finden.",
     "introPending": "Sehen Sie auf einen Blick, wo Sie alles finden.",
@@ -10,7 +12,7 @@
     "next": "Weiter",
     "done": "Fertig",
     "progress": "Schritt {n} von {count}",
-    "note": "Später ansehen? Klicken Sie auf Ihr Bild und dann auf „Rundgang starten“.",
+    "note": "Später ansehen? Sie finden den Rundgang unter Einstellungen, Profil.",
     "ok": "OK",
     "drawerTitle": "Ihre Apps",
     "appsTitle": "Ihre Apps",
@@ -36,9 +38,9 @@
     "bellText": "Die Glocke zeigt Neues aus Ihren Apps.",
     "youTitle": "Sie",
     "pictureTitle": "Sie",
-    "pictureText": "Unter Ihrem Bild finden Sie „Rundgang starten“.",
-    "accountText": "Die Glocke zeigt Neues aus Ihren Apps. Unter Ihrem Bild finden Sie „Rundgang starten“.",
-    "youText": "Benachrichtigungen, Einstellungen, Ihr Konto und „Rundgang starten“."
+    "pictureText": "Ihr Konto. Noch einmal ansehen: Einstellungen, Profil.",
+    "accountText": "Die Glocke zeigt Neues aus Ihren Apps. Noch einmal ansehen: Einstellungen, Profil.",
+    "youText": "Benachrichtigungen, Einstellungen und Ihr Konto. Noch einmal ansehen: Einstellungen, Profil."
   },
   "common": {
     "save": "Speichern",
@@ -92,19 +94,85 @@
   },
   "widgets": {
     "searchPlaceholder": "Im Web suchen...",
-    "serverName": "Servername",
-    "clock": "Uhr",
-    "greeting": "Begrüßung",
     "search": "Suche",
     "timeline": "Zeitachsen-Vorschau",
     "app": "App",
     "unknown": "Unbekanntes Widget: {type}",
     "drive": {
       "title": "Drive",
-      "open": "Ihre Dateien öffnen",
+      "open": "Öffne deine Dateien",
       "usedOf": "{used} von {limit} belegt",
       "used": "{used} belegt",
       "off": "Drive ist auf diesem Server noch nicht verfügbar."
+    },
+    "appWidget": "App-Widget",
+    "catalog": {
+      "server-name": {
+        "name": "Servername",
+        "description": "Der Name deines Servers, in seinem eigenen Schriftzug."
+      },
+      "greeting": {
+        "name": "Begrüßung",
+        "description": "Ein Gruß zur Tageszeit, mit deinem Namen.",
+        "settings": {
+          "displayName": {
+            "label": "Anzeigename",
+            "description": "Der Name im Gruß. Leer gelassen steht dort der Vorname aus deinem Profil."
+          }
+        }
+      },
+      "clock": {
+        "name": "Uhr",
+        "description": "Uhrzeit und Datum.",
+        "settings": {
+          "showSeconds": {
+            "label": "Sekunden anzeigen"
+          },
+          "format24h": {
+            "label": "24-Stunden-Format"
+          }
+        }
+      },
+      "bookmarks": {
+        "name": "Lesezeichen",
+        "description": "Links zu den Seiten, die du oft öffnest, sortiert, wie du magst.",
+        "settings": {
+          "showLabels": {
+            "label": "Beschriftungen anzeigen",
+            "description": "Der Titel jedes Lesezeichens, über seiner Adresse."
+          }
+        }
+      },
+      "drive": {
+        "name": "Drive",
+        "description": "Dein Home in Drive und der belegte Speicherplatz. Öffnet Drive."
+      }
+    },
+    "clockCategories": {
+      "classic": "Klassisch",
+      "minimal": "Minimal",
+      "decorative": "Dekorativ",
+      "animated": "Animiert",
+      "fun": "Verspielt"
+    },
+    "clockThemes": {
+      "gradient": "Standard",
+      "elegant": "Elegant",
+      "luxury": "Luxus",
+      "monochrome": "Einfarbig",
+      "clean": "Schlicht",
+      "brutalist": "Brutalismus",
+      "handwritten": "Handschrift",
+      "calligraphy": "Kalligrafie",
+      "vaporwave": "Vaporwave",
+      "sunset": "Abendrot",
+      "cyberpunk": "Cyberpunk",
+      "neon-pulse": "Neonpuls",
+      "shimmer": "Schimmer",
+      "terminal": "Konsole",
+      "playful": "Fröhlich",
+      "retro": "Retro",
+      "dreamy": "Verträumt"
     }
   },
   "settings": {
@@ -463,14 +531,17 @@
     "pageOf": "Seite {n} von {total}",
     "pageShort": "{n} von {total}",
     "addWidgetHere": "Widget hinzufügen",
-    "widgetKeys": "{name}. Pfeiltasten verschieben es, Umschalt und Pfeiltasten ändern die Größe."
+    "widgetKeys": "{name}. Pfeiltasten verschieben es, Umschalt und Pfeiltasten ändern die Größe.",
+    "usualSize": "Übliche Größe"
   },
   "widgetSettings": {
-    "title": "Einstellungen",
+    "titleNamed": "Einstellungen: {name}",
     "background": "Hintergrund",
-    "default": "Standard",
-    "transparent": "Glas",
-    "custom": "Benutzerdefiniert"
+    "none": "Keiner",
+    "card": "Karte",
+    "color": "Farbe",
+    "pickColor": "Hintergrundfarbe",
+    "close": "Schließen"
   },
   "permissions": {
     "title": "App-Berechtigungen",
@@ -1010,6 +1081,8 @@
       "waiting": "Frage die Wetter-App…",
       "getWeather": "Wetter holen",
       "updateWeather": "Market öffnen",
+      "askToAdd": "Bitte deinen Admin, die Wetter-App hinzuzufügen.",
+      "askToUpdate": "Bitte deinen Admin, die Wetter-App zu aktualisieren.",
       "openWeather": "Wetter öffnen"
     },
     "weatherKinds": {
@@ -1058,7 +1131,7 @@
     "youeye": "YouEye",
     "noMatch": "Kein Widget passt zu „{query}“.",
     "none": "Hier gibt es noch keine Widgets.",
-    "hint": "Jedes Widget ist im Verhältnis zu seiner Größe auf deiner Startseite gezeichnet. Klicke zum Hinzufügen oder zieh es an die gewünschte Stelle.",
+    "hint": "Klicke auf ein Widget, um es hinzuzufügen, oder zieh es an die gewünschte Stelle.",
     "added": "{name} wurde zu deiner Startseite hinzugefügt.",
     "addNamed": "{name} hinzufügen",
     "add": "Hinzufügen",

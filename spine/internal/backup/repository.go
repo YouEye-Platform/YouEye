@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/youeye-platform/YouEye/releasecache"
@@ -206,74 +208,171 @@ func validateBackupSource(source BackupSourceIdentity) error {
 	return nil
 }
 
+// StoreResult is what a store that ended well has to say.
+type StoreResult struct {
+	// RetentionError says why older automatic backups could not be removed; the new set is stored all the same.
+	RetentionError string
+}
+
+// DriveFullError is a drive without room for the set, in the words the owner reads.
+type DriveFullError string
+
+func (e DriveFullError) Error() string { return string(e) }
+
+const (
+	driveFullScheduled DriveFullError = "The backup drive is full. Older automatic backups were already removed; use a larger drive or back up fewer apps."
+	driveFullManual    DriveFullError = "The backup drive is full. Use a larger drive or back up fewer apps."
+)
+
+func driveIsFull(reason, retentionError string) DriveFullError {
+	switch {
+	case retentionError != "":
+		return DriveFullError(string(driveFullManual) + " " + retentionError)
+	case reason == "scheduled":
+		return driveFullScheduled
+	}
+	return driveFullManual
+}
+
+// driveRoom is what restic, which is root, can still write on the drive; known is false when the drive does not say.
+var driveRoom = func(mountpoint string) (bytes int64, known bool) {
+	var room syscall.Statfs_t
+	if err := syscall.Statfs(mountpoint, &room); err != nil {
+		return 0, false
+	}
+	return int64(room.Bfree) * int64(room.Bsize), true
+}
+
+// noDriveRoom tells a drive without room from a full temporary folder of the box, where restic makes its packs: it
+// says the same of both.
+func noDriveRoom(mountpoint string) bool {
+	free, known := driveRoom(mountpoint)
+	return known && free < 256<<20
+}
+
+// setFits says whether the drive has room for all of the set. A restic (0.18) that runs out of room near the end of a
+// set can wait for itself for ever, so one that does not fit is not begun. Sets are encrypted and share no data; restic
+// adds its indexes, and a little for each file.
+func setFits(mountpoint, source string) (bool, error) {
+	free, known := driveRoom(mountpoint)
+	if !known {
+		return true, nil
+	}
+	var size int64
+	err := filepath.WalkDir(source, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() {
+			size += info.Size()
+		}
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("measure the backup set: %w", err)
+	}
+	return free >= size+size/100+64<<20, nil
+}
+
 // StoreBackupSet writes a completed local set to the drive's repository, checks the repository and lists the set
-// in the drive's catalog. restic ends with ctx or at StepCeiling. A restic that is stopped leaves nothing a later
+// in the drive's catalog. A scheduled set first makes room: the automatic backups the drive no longer keeps go
+// (removeOldPoints). restic ends with ctx or at StepCeiling. A restic that is stopped leaves nothing a later
 // run trusts: a snapshot exists only once "backup" has ended well, the catalog lists the set only after "check"
-// (and, for a scheduled set, the retention) passed, and a stopped "forget --prune" is finished by the next one. A
-// snapshot whose own store stopped after "backup" is listed by the next store, whose "check" covers it too.
-func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) error {
+// passed, and what a stopped removal or "backup" left on the drive goes with the next scheduled store. A snapshot whose own store stopped after
+// "backup" is listed by the next store, whose "check" covers it too.
+func StoreBackupSet(ctx context.Context, request RepositoryStoreRequest) (StoreResult, error) {
+	var result StoreResult
 	if !validBackupID(request.BackupID) {
-		return fmt.Errorf("invalid backup identifier")
+		return result, fmt.Errorf("invalid backup identifier")
 	}
 	if len(request.Passphrase) < 12 {
-		return fmt.Errorf("backup passphrase is required")
+		return result, fmt.Errorf("backup passphrase is required")
 	}
 	if err := validateBackupSource(request.Source); err != nil {
-		return err
+		return result, err
 	}
 	if len(request.SharedFolders) > 64 {
-		return fmt.Errorf("too many shared folders")
+		return result, fmt.Errorf("too many shared folders")
 	}
 	for _, group := range request.SharedFolders {
 		if !incusNamePattern.MatchString(group) {
-			return fmt.Errorf("invalid shared folder name")
+			return result, fmt.Errorf("invalid shared folder name")
 		}
 	}
 	if len(request.HomeFolders) > 1000 {
-		return fmt.Errorf("too many Home folders")
+		return result, fmt.Errorf("too many Home folders")
 	}
 	for _, person := range request.HomeFolders {
 		if !personPattern.MatchString(person) {
-			return fmt.Errorf("invalid Home folder name")
+			return result, fmt.Errorf("invalid Home folder name")
 		}
 	}
 	source := filepath.Join(backupSetsRoot, request.BackupID)
 	if !pathWithin(backupSetsRoot, source) {
-		return fmt.Errorf("backup source escaped protected set directory")
+		return result, fmt.Errorf("backup source escaped protected set directory")
 	}
 	if info, err := os.Stat(source); err != nil || !info.IsDir() {
-		return fmt.Errorf("completed backup set was not found")
+		return result, fmt.Errorf("completed backup set was not found")
 	}
 	// The ceiling starts before the mount, so the drive commands count inside it.
 	ctx, cancel := stepContext(ctx)
 	defer cancel()
 	media, err := MountMedia(request.MediaID)
 	if err != nil {
-		return err
+		return result, err
 	}
 	repository := repositoryPath(media.Mountpoint)
 	defer markStoreRunning(media.Mountpoint)()
 	if err := ensureRepository(ctx, repository, request.Passphrase); err != nil {
-		return err
+		return result, err
 	}
 	reason := request.Reason
 	if reason != "scheduled" {
 		reason = "manual"
 	}
+	if reason == "scheduled" {
+		if err := removeOldPoints(ctx, media.Mountpoint, repository, request.Passphrase, request.BackupID); err != nil {
+			if ended := stepEnded(ctx); ended != nil {
+				return result, ended
+			}
+			// The backup matters more: without it every later try would write a whole set in vain.
+			result.RetentionError = fmt.Sprintf("Older automatic backups could not be removed from the drive: %v", err)
+		}
+	}
+	fits, err := setFits(media.Mountpoint, source)
+	if err == nil && !fits && roomIsOwed(media.Mountpoint) {
+		_ = giveRoomBack(ctx, media.Mountpoint, repository, request.Passphrase)
+		if ended := stepEnded(ctx); ended != nil {
+			return result, ended
+		}
+		fits, err = setFits(media.Mountpoint, source)
+	}
+	if err != nil {
+		return result, err
+	}
+	if !fits {
+		return result, driveIsFull(reason, result.RetentionError)
+	}
+	// What a "backup" that is cut off, or fails, has written is of no use.
+	owed := roomIsOwed(media.Mountpoint)
+	oweRoom(media.Mountpoint)
 	cmd := resticCommand(ctx, repository, request.Passphrase, "backup", "--host", "youeye", "--tag", "youeye-v1", "--tag", "backup-id:"+request.BackupID, "--tag", "reason:"+reason, filepath.Base(source))
 	cmd.Dir = filepath.Dir(source)
 	if output, err := stepOutput(ctx, cmd, false); err != nil {
-		return fmt.Errorf("write encrypted recovery point: %w: %s", err, strings.TrimSpace(string(output)))
+		if stepEnded(ctx) == nil && strings.Contains(string(output), "no space left on device") && noDriveRoom(media.Mountpoint) {
+			_ = giveRoomBack(ctx, media.Mountpoint, repository, request.Passphrase)
+			return result, driveIsFull(reason, result.RetentionError)
+		}
+		return result, fmt.Errorf("write encrypted recovery point: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	if !owed {
+		_ = os.Remove(roomOwedPath(media.Mountpoint))
 	}
 	if output, err := stepOutput(ctx, resticCommand(ctx, repository, request.Passphrase, "check"), false); err != nil {
-		return fmt.Errorf("verify encrypted recovery point: %w: %s", err, strings.TrimSpace(string(output)))
+		return result, fmt.Errorf("verify encrypted recovery point: %w: %s", err, strings.TrimSpace(string(output)))
 	}
-	if reason == "scheduled" {
-		if output, err := stepOutput(ctx, resticCommand(ctx, repository, request.Passphrase, "forget", "--tag", "reason:scheduled", "--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "6", "--prune"), false); err != nil {
-			return fmt.Errorf("apply recovery-point retention: %w: %s", err, strings.TrimSpace(string(output)))
-		}
-	}
-	return listStoredPoint(ctx, media.Mountpoint, repository, request, reason)
+	return result, listStoredPoint(ctx, media.Mountpoint, repository, request, reason)
 }
 
 // listStoredPoint lists a stored and checked set in the drive's list, and flushes the drive. A list that was lost or

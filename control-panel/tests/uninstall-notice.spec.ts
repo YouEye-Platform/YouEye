@@ -34,7 +34,7 @@ test('the uninstall answer\'s connectionsLeft is read safely, one entry per app'
 
 test('the uninstall section shows the leftovers before leaving, and leaves at once without any', () => {
   const source = readFileSync(path.join(root, 'src/components/market/app-management.tsx'), 'utf8');
-  assert.match(source, /const left = connectionsLeftFrom\(outcome\);\s*if \(left\.length > 0 \|\| outcome\?\.missingData\) \{\s*setMissingData\(outcome\?\.missingData\);\s*setConnectionsLeft\(left\);\s*setPending\(false\);\s*onLeft\?\.\(\);\s*return;\s*\}\s*if \(onRemoved\) onRemoved\(\);\s*else router\.push\('\/settings\/apps'\);/);
+  assert.match(source, /const stillListed = connectionsLeftFrom\(outcome\);\s*if \(stillListed\.length > 0 \|\| outcome\?\.missingData\) \{\s*setMissingData\(outcome\?\.missingData\);\s*setConnectionsLeft\(stillListed\);\s*setPending\(false\);\s*onLeft\?\.\(\);\s*return;\s*\}\s*if \(onRemoved\) onRemoved\(\);\s*else router\.push\('\/settings\/apps'\);/);
   assert.match(source, /missingData && <IncompleteData missing=\{missingData\}/);
   assert.match(source, /role="status"[\s\S]*?t\('uninstall\.done', \{ app: app\.name \}\)[\s\S]*?t\('uninstall\.leftIn', \{ app: app\.name, other: left\.name \?\? left\.appId \}\)[\s\S]*?t\('uninstall\.leftSomewhere', \{ app: app\.name \}\)[\s\S]*?t\('uninstall\.backToApps'\)/);
 });

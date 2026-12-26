@@ -1,7 +1,7 @@
 /**
  * NotificationItem: one notification as a card at the full width of the menu, the phone's sheet or the page.
  *
- * A small header drawn by YouEye (the app's icon in its colour, its name or "YouEye", the time it came, a dot while
+ * A small header drawn by YouEye (the app's icon, its name or "YouEye", the time it came, a dot while
  * it is new, More and ×), outside anything the app draws (attribution), and below it the body at the full width:
  * the app's own embed when the server gave it a `surface` (only an app's own notification), else the plain body
  * (title, bold while new, message, action link). Clicking the card opens its action; Delete or Backspace clears a
@@ -10,12 +10,11 @@
 
 "use client";
 
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, MoreHorizontal, X, XCircle } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
+import { AppIcon } from "@youeye/branding/app-icon";
 import { prefersReducedMotion, releaseVelocity, settle, spring, type PointerSample } from "@youeye/motion";
-import { resolveLucideIcon } from "@/lib/timeline/icon-map";
-import { YOUEYE_SYMBOL_DATA_URL } from "@/lib/youeye-symbol";
 import { cardTime } from "@/lib/notifications/days";
 import { YOUEYE_GROUP } from "@/lib/notifications/surface";
 import { safeActionUrl } from "@/lib/notifications/action-url";
@@ -24,6 +23,8 @@ import { NotificationSurfaceEmbed } from "./notification-surface-embed";
 export interface NotificationAppMeta {
   name?: string;
   icon: string | null;
+  icon_dark?: string | null;
+  category?: string | null;
   accent_color: string | null;
 }
 
@@ -71,25 +72,9 @@ interface NotificationItemProps {
   timeZone?: string;
 }
 
-/** The app's mark: its icon, white on its colour; YouEye's own symbol for YouEye. */
-function AppMark({ group, meta }: { group: string; meta?: NotificationAppMeta }) {
-  if (group === YOUEYE_GROUP) {
-    // eslint-disable-next-line @next/next/no-img-element -- a data URL, nothing to optimise
-    return <img src={YOUEYE_SYMBOL_DATA_URL} alt="" className="size-[18px] shrink-0" />;
-  }
-  const accent = meta?.accent_color && /^#[0-9a-fA-F]{6}$/.test(meta.accent_color) ? meta.accent_color : undefined;
-  const style: CSSProperties | undefined = accent ? { background: accent } : undefined;
-  const icon = meta?.icon ?? null;
-  const isImage = !!icon && /^(https?:|\/|data:image\/)/.test(icon);
-  const Icon = resolveLucideIcon(isImage ? null : icon);
-  return (
-    <span aria-hidden className="grid size-[18px] shrink-0 place-items-center overflow-hidden rounded-[5px] bg-primary text-white" style={style}>
-      {isImage
-        // eslint-disable-next-line @next/next/no-img-element -- the app's own icon address
-        ? <img src={icon} alt="" className="size-[18px] object-cover" />
-        : <Icon className="size-3" strokeWidth={2.2} />}
-    </span>
-  );
+/** The app's mark: its own icon; YouEye's symbol for YouEye. */
+function GroupIcon({ group, meta }: { group: string; meta?: NotificationAppMeta }) {
+  return <AppIcon id={group} icon={meta?.icon} iconDark={meta?.icon_dark} category={meta?.category} size={18} />;
 }
 
 export function NotificationItem({
@@ -236,7 +221,7 @@ export function NotificationItem({
 
   const header = (
     <header className="flex min-h-[26px] items-center gap-1.5 text-[12px] text-muted-foreground">
-      <AppMark group={group} meta={meta} />
+      <GroupIcon group={group} meta={meta} />
       <b className="truncate font-semibold text-foreground">{appName}</b>
       <span aria-hidden>·</span>
       <time dateTime={new Date(notif.createdAt).toISOString()} className="shrink-0 tabular-nums">{timeText}</time>

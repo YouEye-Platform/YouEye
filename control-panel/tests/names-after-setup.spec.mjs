@@ -32,7 +32,7 @@ function startRoute({ admin = true, setupCompleted = true, fail = null } = {}) {
 
 test('an admin starts the Names job after setup; the box keeps its address', async () => {
   const { POST, calls } = startRoute();
-  const body = { name: 'calm-river', fqdn: 'calm-river.ui.bingo', termsVersion: '3', ctAccepted: true, humanVerificationProof: 'p'.repeat(40) };
+  const body = { name: 'calm-river', fqdn: 'calm-river.ui.bingo', termsVersion: '3', ctAccepted: true, humanVerificationProof: 'p'.repeat(40), attempt: 'a1'.repeat(16) };
   const response = await POST(request(body));
   assert.equal(response.status, 200);
   assert.deepEqual({ ...calls.start[0] }, { ...body, verifiedSetupSession: undefined });
@@ -151,8 +151,8 @@ test('Settings → Network offers a name to a box without one, and the move once
 
 test('the setup address step offers the home address when YouEye Names can\'t be reached', () => {
   const address = read('src/components/setup/SetupServerName.tsx');
-  assert.match(address, /!yenReadiness\.reachable && <p[^>]*>\{t\('yenOfflineNote'\)\}/);
-  assert.match(address, /!yenReadiness\.reachable && !reusing && !lease && \([\s\S]{0,200}selectOwn\('selfsigned'\)[\s\S]{0,120}yenUseHomeAddress/);
+  assert.match(address, /unavailable = yenReadiness !== null && \(!yenReadiness\.reachable \|\|/);
+  assert.match(address, /\) : unavailable \? \([\s\S]{0,200}selectOwn\('selfsigned'\)[\s\S]{0,120}yenUseHomeAddress/);
   const english = JSON.parse(read('messages/en.json'));
   assert.match(english.setup.yenOfflineNote, /Settings → Network/);
   assert.ok(english.settingsServer.network.getName.title);

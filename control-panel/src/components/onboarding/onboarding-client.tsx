@@ -1,13 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ImagePlus, Loader2 } from "lucide-react";
+import { ArrowLeft, Loader2 } from "lucide-react";
 import { Brand } from "@youeye/branding/brand";
 import { validTimelineSecret } from "../../../../shared/timeline-secret";
-import { useTranslations as useInterfaceTranslations } from "next-intl";
+import { useTranslations, useTranslations as useInterfaceTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ProfileIconPicker } from "@/components/settings-shell/profile-icon-picker";
+import { readCurrentPicture, usePictureChoice } from "@/components/settings-shell/use-picture-choice";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { randomBrowserUUID } from "@/lib/browser-random";
 import { FirstRunActions, FirstRunFrame, FirstRunLoading, PERSONAL_JOURNEY, type FirstRunStep } from "@/components/first-run/first-run";
@@ -20,14 +21,15 @@ export function OnboardingClient({ name }: { name: string }) {
   const translateInterface = useInterfaceTranslations("interface");
   const interfaceTranslationRef = useLatestRef(translateInterface);
 
-  const uploadRef = useRef<HTMLInputElement>(null);
+  const tPicture = useTranslations("profilePicture");
+  const picture = usePictureChoice();
+  const beginPicture = useLatestRef(picture.begin);
   const heading = useRef<HTMLHeadingElement>(null);
   const requestId = useRef<string | null>(null);
   const [backward, setBackward] = useState(false);
   const [step, setStep] = useState<Step>("welcome");
   const [branding, setBranding] = useState<{ site_name: string; site_name_style?: { mytitle?: unknown } } | null>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [selectedIcon, setSelectedIcon] = useState<string | null>(null);
   const [choice, setChoice] = useState<boolean | null>(null);
   const [pin, setPin] = useState("");
   const [repeatPin, setRepeatPin] = useState("");
@@ -49,6 +51,11 @@ export function OnboardingClient({ name }: { name: string }) {
     } catch (cause) { setError(cause instanceof Error ? cause.message : interfaceTranslationRef.current("m6ac2382ef63e")); }
   }, [interfaceTranslationRef]);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    let here = true;
+    void readCurrentPicture().then((current) => { if (here) beginPicture.current(current, { start: true }); });
+    return () => { here = false; };
+  }, [beginPicture]);
   const snapshotReady = snapshot !== null;
   useEffect(() => { heading.current?.focus(); }, [step, snapshotReady]);
   useEffect(() => {
@@ -64,26 +71,9 @@ export function OnboardingClient({ name }: { name: string }) {
     return () => window.clearTimeout(timer);
   }, [navigationPending]);
   function go(next: Step) { if (!busy && !navigationPending) { const order: Step[] = ["welcome", "icon", "timeline", "review", "done"]; setNavigationPending(true); setBackward(order.indexOf(next) < order.indexOf(step)); setError(""); setStep(next); } }
-  async function savePreset(presetId: string) {
+  async function savePicture() {
     if (busy || navigationPending) return;
-    setBusy(true); setError("");
-    try {
-      const res = await fetch("/api/user/avatar", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ presetId }) });
-      if (!res.ok) throw new Error(translateInterface("mbb83bb94fd81"));
-      setSelectedIcon(presetId);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : translateInterface("mbb83bb94fd81")); }
-    finally { setBusy(false); }
-  }
-  async function uploadPhoto(file: File) {
-    if (busy || navigationPending) return;
-    setBusy(true); setError("");
-    try {
-      const body = new FormData(); body.append("file", file);
-      const res = await fetch("/api/user/avatar", { method: "POST", body });
-      if (!res.ok) throw new Error(translateInterface("mafc0b07d75e9"));
-      setSelectedIcon(null);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : translateInterface("m33a052b33c3d")); }
-    finally { setBusy(false); }
+    if ((await picture.save()).ok) go("timeline");
   }
   function review(enabled: boolean) {
     if (busy || navigationPending) return;
@@ -146,14 +136,9 @@ export function OnboardingClient({ name }: { name: string }) {
           <FirstRunActions><Button className="first-run-primary gap-2" onClick={() => go("icon")} disabled={navigationPending}>{translateInterface("m31fbef162594")}</Button></FirstRunActions>
         </div>}
         {step === "icon" && <div>
-          <header className="first-run-header"><h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m0fa1be2c2372")}</h1><p className="first-run-lead">{translateInterface("m2b30dc5a7e6a")}</p></header>
-          <div className="first-run-body">
-            <ProfileIconPicker selectedId={selectedIcon} onChoose={(id) => void savePreset(id)} busy={busyOrMoving} />
-            <input ref={uploadRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadPhoto(file); event.target.value = ""; }} />
-            <div><Button variant="outline" className="gap-2" onClick={() => uploadRef.current?.click()} disabled={busyOrMoving}><ImagePlus className="h-4 w-4" />{translateInterface("m32258ba63e80")}</Button></div>
-            {errorNote}
-          </div>
-          <FirstRunActions>{back("welcome", busyOrMoving)}<Button className="first-run-primary gap-2" onClick={() => go("timeline")} disabled={busyOrMoving}>{translateInterface("m31fbef162594")}</Button></FirstRunActions>
+          <header className="first-run-header"><h1 ref={heading} tabIndex={-1} className="first-run-title">{tPicture("title")}</h1><p className="first-run-lead">{tPicture("lead")}</p></header>
+          {picture.choices ? <ProfileIconPicker picture={picture} name={name} disabled={navigationPending} /> : <FirstRunLoading />}
+          <FirstRunActions>{back("welcome", busyOrMoving || picture.saving)}<Button className="first-run-primary gap-2" onClick={() => void savePicture()} disabled={busyOrMoving || !picture.choices}>{picture.saving && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />}{translateInterface("m31fbef162594")}</Button></FirstRunActions>
         </div>}
         {step === "timeline" && <div>
           <header className="first-run-header"><h1 ref={heading} tabIndex={-1} className="first-run-title">{translateInterface("m71d08801313d")}</h1><p className="first-run-lead">{translateInterface("m759072fc5d13")}</p></header>

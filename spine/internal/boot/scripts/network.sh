@@ -176,7 +176,7 @@ selector=$(jq -r '.adapter_mac // ""' "$profile")
 wired_ports=$($ip_bin -j link show | jq -r --arg selector "$selector" '
   [.[] |
     select(.ifname != "lo") |
-    select((.ifname | test("^(wl|incusbr|lxdbr|docker|virbr|veth|br-|fwbr|tap|tun)")) | not) |
+    select((.ifname | test("^(wl|yeapp|incusbr|lxdbr|docker|virbr|veth|br-|fwbr|tap|tun)")) | not) |
     select((.link_type // "ether") != "bridge") |
     select($selector == "" or ((.address // "") | ascii_downcase) == $selector) |
     .ifname] | sort | .[]
@@ -189,6 +189,9 @@ done)
 interface=$(printf '%s\n' "$wired_ports" | head -n 1)
 any_port=false
 if [ -e "$any_port_marker" ] && [ "$mode" = dhcp ] && [ -z "$selector" ]; then any_port=true; fi
+# A fixed address asked for without a port, on a box that may use any of them.
+any_port_fixed=false
+if [ -e "$any_port_marker" ] && [ "$mode" = static ] && [ -z "$selector" ] && [ "$network_run" = change ]; then any_port_fixed=true; fi
 if [ "$network_run" = port ] && [ "$any_port" = false ]; then exit 0; fi
 if [ -z "$interface" ]; then
     write_status needs_attention no_adapter "No supported wired Ethernet adapter was found" 1 0
@@ -218,6 +221,12 @@ port_linked() {
 
 port_addressed() {
     $ip_bin -4 -j addr show dev "$1" 2>/dev/null | jq -e 'any(.[].addr_info[]?; .scope == "global" and .local != "")' >/dev/null 2>&1
+}
+
+# A port's hardware address, when the profile can name the port by it.
+port_address() {
+    $ip_bin -j link show | jq -r --arg name "$1" '.[] | select(.ifname == $name) | (.address // "") | ascii_downcase |
+        select(. != "00:00:00:00:00:00" and test("^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$"))'
 }
 
 # Writes the network file for $interface and makes systemd-networkd use it.
@@ -341,8 +350,49 @@ choose_port() {
     fi
 }
 
+# A fixed address belongs to one port: the one the network file names when it
+# has a cable, else the first with one, else the named one. Its hardware address
+# is saved in the profile before the check. Chosen here and not when the change
+# is saved: on Wi-Fi the wired ports are off, and a port that is off can't tell
+# whether a cable is in.
+choose_fixed_port() {
+    write_spare_file
+    used=$(sed -n 's/^Name=//p' "$network_file" 2>/dev/null | head -n 1)
+    if ! printf '%s\n' "$wired_ports" | grep -Fqx -- "${used:-.}"; then used=; fi
+    linked=
+    waited=0
+    limit=$port_seconds
+    while :; do
+        if [ -n "$used" ] && port_linked "$used"; then linked=$used; break; fi
+        first=
+        for port in $wired_ports; do
+            if port_linked "$port" && [ -n "$(port_address "$port")" ]; then first=$port; break; fi
+        done
+        # Ports just switched on see their cables one after the other: the
+        # named one gets a moment more.
+        if [ -n "$first" ] && [ -z "$linked" ] && [ "$limit" -gt $((waited + 4)) ]; then limit=$((waited + 4)); fi
+        linked=$first
+        if [ "$waited" -ge "$limit" ]; then break; fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    interface=${linked:-${used:-$interface}}
+    selector=$(port_address "$interface")
+    if [ -z "$selector" ]; then return 0; fi
+    jq --arg mac "$selector" '.adapter_mac = $mac' "$profile" > "${profile}.tmp"
+    chmod 0600 "${profile}.tmp"
+    mv -f "${profile}.tmp" "$profile"
+    sync -f "$(dirname "$profile")"
+    # The port left behind gives its address back.
+    if [ -n "$used" ] && [ "$used" != "$interface" ]; then
+        apply_network_file
+        $networkctl_bin reconfigure "$used" || true
+    fi
+}
+
 applied=
 if [ "$any_port" = true ]; then choose_port; fi
+if [ "$any_port_fixed" = true ]; then choose_fixed_port; fi
 if [ "$network_run" = port ]; then
     if port_linked "$interface" && port_addressed "$interface"; then
         keep_last_good

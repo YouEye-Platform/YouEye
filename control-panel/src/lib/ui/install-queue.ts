@@ -18,7 +18,7 @@ const BRIDGE_TOKEN_PATH = '/etc/youeye/ui-bridge-token';
 export const INSTALL_QUEUE_PUSH_TIMEOUT_MS = 5000;
 /** Ended installs stay in the row this long (the dashboard drops them past it too). */
 export const INSTALL_QUEUE_ENDED_MS = 60 * 60_000;
-/** A picture larger than this (as a data URL) is left out: the tile shows the app's first letter. */
+/** A picture larger than this (as a data URL) is left out: the row shows a tile in the app's colour. */
 export const INSTALL_QUEUE_ICON_MAX = 64 * 1024;
 const ERROR_MAX = 300;
 const PUSH_AFTER_MS = 250;
@@ -32,6 +32,10 @@ export interface InstallQueueJob {
   name: string;
   /** A data URL of the Market picture, under 64 KB; absent without one. */
   icon?: string;
+  /** The same for dark mode, or `tile` (the picture on a light tile there); absent, the picture as it is. */
+  iconDark?: string;
+  /** The app's Market category: its tile's colour. */
+  category?: string;
   state: InstallQueueState;
   /** A waiting job's place: 1 = next. */
   position?: number;
@@ -52,11 +56,13 @@ export interface InstallQueueSnapshot {
   jobs: InstallQueueJob[];
 }
 
+export type InstallQueueIcon = Pick<InstallQueueJob, 'icon' | 'iconDark' | 'category'>;
+
 export interface InstallQueueDeps {
   jobs(): AppJobView[];
   blockedBy(): AppQueueBlock | null;
-  /** The app's Market picture as a data URL, or null. */
-  icon(appId: string): Promise<string | null>;
+  /** How the Market draws the app: its pictures as data URLs and its category; null when it doesn't list it. */
+  icon(appId: string): Promise<InstallQueueIcon | null>;
   /** The ids of the installed apps, or null when they are not known (then nothing is left out). */
   installed(): Promise<ReadonlySet<string> | null>;
   now(): number;
@@ -86,7 +92,7 @@ export async function installQueueSnapshot(deps: InstallQueueDeps): Promise<Inst
     const error = job.state === 'failed' ? shortError(job) : undefined;
     shown.push({
       id: job.id, kind: job.kind as 'install' | 'bundle', appId: job.appId, name: job.name,
-      ...(icon ? { icon } : {}),
+      ...icon,
       state: job.state as InstallQueueState,
       ...(job.position !== undefined ? { position: job.position } : {}),
       queuedAt: job.queuedAt,
@@ -101,18 +107,27 @@ export async function installQueueSnapshot(deps: InstallQueueDeps): Promise<Inst
 
 // ─── Sending ──────────────────────────────────────────────
 
-const icons = new Map<string, string | null>();
+const icons = new Map<string, InstallQueueIcon | null>();
 
-async function marketIcon(appId: string): Promise<string | null> {
+async function marketIcon(appId: string): Promise<InstallQueueIcon | null> {
   if (icons.has(appId)) return icons.get(appId) ?? null;
-  const [{ officialMarketIconFile }, { fileHashOf }, { readInstallIconPicture }, { OFFICIAL_MARKET_SOURCE_ID }] = await Promise.all([
+  const [{ officialMarketIcon }, { fileHashOf }, { readInstallIconPicture }, { OFFICIAL_MARKET_SOURCE_ID }] = await Promise.all([
     import('@/lib/market/catalog'), import('@/lib/market/market-format'), import('@/lib/market/market-store'), import('@/lib/market/source'),
   ]);
-  const file = await officialMarketIconFile(appId);
-  const named = file ? fileHashOf(file) : null;
-  const bytes = file && named ? await readInstallIconPicture(OFFICIAL_MARKET_SOURCE_ID, file) : null;
-  const url = bytes && named ? `data:${named.contentType};base64,${bytes.toString('base64')}` : null;
-  const kept = url && url.length <= INSTALL_QUEUE_ICON_MAX ? url : null;
+  const picture = async (file: string | undefined): Promise<string | undefined> => {
+    const named = file ? fileHashOf(file) : null;
+    const bytes = file && named ? await readInstallIconPicture(OFFICIAL_MARKET_SOURCE_ID, file) : null;
+    const url = bytes && named ? `data:${named.contentType};base64,${bytes.toString('base64')}` : undefined;
+    return url && url.length <= INSTALL_QUEUE_ICON_MAX ? url : undefined;
+  };
+  const listed = await officialMarketIcon(appId);
+  const icon = await picture(listed?.icon);
+  // A dark picture that can't be sent: the light one on a light tile.
+  const iconDark = !icon || !listed?.dark ? undefined
+    : listed.dark === 'tile' ? 'tile' : await picture(listed.dark).catch(() => undefined) ?? 'tile';
+  const kept = listed && {
+    ...(icon ? { icon } : {}), ...(iconDark ? { iconDark } : {}), ...(listed.category ? { category: listed.category } : {}),
+  };
   icons.set(appId, kept);
   return kept;
 }

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# An app update cut off by a power loss, recovered at the next start: its saved tests (cases.md). The Control Panel's
+# recovery with a stand-in for the app and a clock of its own; a few seconds. From the repository root:
+#   tests/saved/app-update-recovery/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/app-update-recovery-retry.spec.ts \
+  tests/app-update-recovery-shared-database.spec.ts

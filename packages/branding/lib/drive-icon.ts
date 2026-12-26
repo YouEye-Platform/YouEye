@@ -1,0 +1,3 @@
+/** Drive's icon as text, `icons/drive.svg` copied unchanged, so it draws anywhere without a request. */
+export const DRIVE_ICON_SVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">\n  <title>Drive</title>\n  <path d=\"M28 76a24 24 0 0 1 24-24h46a24 24 0 0 1 17 7l17 17h72a24 24 0 0 1 24 24v84a24 24 0 0 1-24 24H52a24 24 0 0 1-24-24z\" fill=\"#2F6FDE\"/>\n  <path d=\"M28 120a24 24 0 0 1 24-24h152a24 24 0 0 1 24 24v64a24 24 0 0 1-24 24H52a24 24 0 0 1-24-24z\" fill=\"#5B9BFF\"/>\n</svg>\n";
+export const DRIVE_ICON_DATA_URL = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(DRIVE_ICON_SVG)}`;

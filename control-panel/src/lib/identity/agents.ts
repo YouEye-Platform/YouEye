@@ -5,8 +5,9 @@ import {
   type IdentityUser,
 } from './store';
 import { getIdentityConfig } from './config';
+import { settingsService } from '@/lib/settings';
 import { createAccessToken, isIdentityAdmin, signAgentAccessToken, verifyAgentAccessToken } from './tokens';
-import { agentAppsChange, agentAppsChangeSql, narrowAgentApps, offeredAppsUnread, usableAgentApps, type AgentAppGrants, type AgentAppTool } from './agent-apps';
+import { agentAppsChange, agentAppsChangeSql, narrowAgentApps, offeredAgentApps, offeredAppsUnread, usableAgentApps, type AgentAppGrants, type AgentAppTool } from './agent-apps';
 import {
   AGENT_TIMELINE_ONCE_HOURS, agentTimelineChoice, newSealKey, openSealKey, sealKeyFromPrivate, storeSealKey, type AgentTimelineMode, type SealKey,
 } from '../../../../shared/agent-timeline-seal';
@@ -132,11 +133,14 @@ export interface AgentSite {
   issuer: string;
   /** The box's domain (apps live at https://<app>.<domain>). */
   host: string;
+  /** The box's own name, one line; '' when it has none or it cannot be read now. */
+  name: string;
 }
 
 async function agentSiteHere(): Promise<AgentSite> {
   const config = await getIdentityConfig();
-  return { resource: `https://${config.domain}/mcp`, issuer: config.issuer, host: config.domain };
+  const raw = await settingsService.getRaw().catch(() => null);
+  return { resource: `https://${config.domain}/mcp`, issuer: config.issuer, host: config.domain, name: cleanLabel(raw?.site_name, 80) };
 }
 export const agentSite = identityOperation('agents.site', agentSiteHere);
 
@@ -622,7 +626,8 @@ export async function credentialGrant(input: { credential: string; resource: str
     ),
     touched AS (
       UPDATE identity_agent_grants SET last_used_at = now()
-      WHERE id IN (SELECT id::uuid FROM found) AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')
+      WHERE id IN (SELECT id::uuid FROM found) AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute'
+        OR last_used_at < (SELECT max(k.used_at) FROM identity_agent_codes k WHERE k.grant_id = identity_agent_grants.id))
       RETURNING 1
     )`, 'SELECT * FROM found');
   if (!grant) return null;
@@ -634,7 +639,7 @@ export async function credentialGrant(input: { credential: string; resource: str
  * A bearer credential presented to `resource` (youeye-api passes the address it serves): an agent's access token or
  * a personal key. Null when it is not valid here. The grant is read each time and its scopes decide (not the token's
  * `scope`, which says what the grant held when the token was made): a removal, a narrowed or a widened scope holds
- * from the next call. Its last use is noted at most once a minute.
+ * from the next call. Its last use is noted at most once a minute, and at its first call after a sign-in.
  */
 async function checkAgentCredentialHere(input: { credential: string; resource: string }): Promise<AgentCaller | null> {
   const found = await credentialGrant(input);
@@ -678,9 +683,13 @@ export interface AgentAppUse {
  * The apps the grant behind `credential` may use now (youeye-api, at each call): those it was given, that are
  * installed with tools for agents, and that the person may open now (the app's access rules are asked each time, so
  * an app the person was taken off is refused from the next call). `app`: only that one. `token`: also a YouEye ID
- * token as the person for an app signed in to that way. Null when the credential is not valid here (as agents.check).
+ * token as the person for an app signed in to that way. `others`: also the apps offered to this person that the grant
+ * does not hold (`others`, id and name), only when the grant holds apps:read: without it the agent must not learn of
+ * apps the person kept back. Null when the credential is not valid here (as agents.check).
  */
-async function agentAppsHere(input: { credential: string; resource: string; app?: unknown; token?: unknown }): Promise<{ apps: AgentAppUse[] } | null> {
+async function agentAppsHere(input: {
+  credential: string; resource: string; app?: unknown; token?: unknown; others?: unknown;
+}): Promise<{ apps: AgentAppUse[]; others?: { id: string; name: string }[] } | null> {
   const caller = await checkAgentCredentialHere({ credential: input?.credential, resource: input?.resource });
   if (!caller) return null;
   const only = typeof input.app === 'string' ? input.app : null;
@@ -695,7 +704,11 @@ async function agentAppsHere(input: { credential: string; resource: string; app?
     }
     answer.push(use);
   }
-  return { apps: answer };
+  if (input.others !== true || !caller.scopes.includes(AGENT_SCOPE.appsRead)) return { apps: answer };
+  const others = (await offeredAgentApps(caller.subject))
+    .filter(app => !Object.hasOwn(caller.apps, app.id) && (!only || app.id === only))
+    .map(app => ({ id: app.id, name: app.name }));
+  return { apps: answer, others };
 }
 export const agentApps = identityOperation('agents.apps', agentAppsHere);
 
@@ -772,6 +785,12 @@ export interface AgentGrantView {
   lastUsedAt: string | null;
   expiresAt: string | null;
   expired: boolean;
+  /**
+   * When this agent last finished a sign-in the person allowed (its code exchanged for tokens), as far as YouEye ID
+   * still knows (about an hour); null otherwise, and for a personal key. Settings → Connect an agent waits for it:
+   * neither an edit of the grant nor an Allow whose answer never reached the agent changes it.
+   */
+  signedInAt: string | null;
   /** What it may read of the person's timeline entries now (lib/identity/agent-timeline.ts); null: counts only. */
   timeline: { mode: AgentTimelineMode; expiresAt: string | null } | null;
   /**
@@ -786,6 +805,8 @@ const grantView = (ended?: string) => `g.id::text AS id, g.kind, g.name, g.clien
   NULLIF(concat_ws(' ', c.software_id, c.software_version), '') AS software,
   g.scopes, g.apps, g.key_hint AS "keyHint", g.created_at AS "createdAt", g.updated_at AS "updatedAt",
   g.last_used_at AS "lastUsedAt", g.expires_at AS "expiresAt", (g.expires_at IS NOT NULL AND g.expires_at <= now()) AS expired,
+  (SELECT max(k.used_at) FROM identity_agent_codes k WHERE k.grant_id = g.id
+    AND EXISTS (SELECT 1 FROM identity_agent_refresh_tokens f WHERE f.family_id = k.family_id)) AS "signedInAt",
   (SELECT json_build_object('mode', t.mode, 'expiresAt', t.expires_at) FROM identity_agent_timeline t
     WHERE t.grant_id = g.id AND (t.expires_at IS NULL OR t.expires_at > now())${ended ? ` AND t.grant_id NOT IN (SELECT grant_id FROM ${ended})` : ''}) AS timeline,
   CASE WHEN g.kind = 'key' THEN g.seal IS NOT NULL

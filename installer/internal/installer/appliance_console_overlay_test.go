@@ -167,6 +167,16 @@ func TestApplianceConsoleNetworkSetupBeforeAndAfterClaim(t *testing.T) {
 	if claimed.snapshot.ConsoleUnclaimed || !strings.Contains(claimed.View(), "sudo youeye-installer network") || press(claimed) != nil {
 		t.Fatalf("a claimed box without a root password must use sudo on tty2: %+v", claimed.snapshot)
 	}
+	// The first account protects N, whether setup is finished or not.
+	settings := filepath.Join(root, "youeye.yaml")
+	t.Setenv("YOUEYE_CONSOLE_SETTINGS", settings)
+	if err := os.WriteFile(settings, []byte("setup_completed: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unfinished := write(`{"schema":"youeye.console-access.v1","password_ssh":false,"claimed":true,"accounts":[{"user_id":"u1","username":"anna","uid":2001,"admin":true,"locked":false}]}`)
+	if !unfinished.snapshot.SetupUnfinished || unfinished.networkSetup() != consoleNothing || press(unfinished) != nil {
+		t.Fatalf("a claimed box in setup must not open network setup: %+v", unfinished.snapshot)
+	}
 	// Claimed stays claimed even when no admin account can sign in.
 	lost := write(`{"schema":"youeye.console-access.v1","password_ssh":false,"claimed":true,"root_password_hash":"$argon2id$future","accounts":[{"user_id":"u1","username":"anna","uid":2001,"admin":true,"locked":true}]}`)
 	if lost.snapshot.ConsoleUnclaimed || lost.snapshot.ConsoleRootPassword || press(lost) != nil {

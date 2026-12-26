@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
@@ -8,6 +9,7 @@ import { SpineAPIError, spineClient } from '../spine/client';
 import { releaseCacheFetch } from './cache';
 import { canonicalReleaseRepository, releaseAssetURL, uniqueJSON, validReleaseTag } from './core-release';
 import { loadProductBlob, productBlobWithinLimit, productAssetURL, verifyProductRelease, type VerifiedProductRelease } from './product-release';
+import { ReleaseHostUnavailable, transientDownloadError } from './transient-error';
 
 /**
  * The box's channel index (`youeye.channel.v1`) names the current release of
@@ -62,7 +64,8 @@ export function releaseHTTPError(status: number, url: string): Error {
   const host = (() => { try { return new URL(url).host; } catch { return url; } })();
   if (status === 403 || status === 429) return new ReleaseHostRateLimited(`HTTP ${status} from ${host}`);
   if (status === 404) return new ReleaseFileNotFound(`Release file not found: ${url}`);
-  return new Error(`Release host ${host} returned HTTP ${status}`);
+  const message = `Release host ${host} returned HTTP ${status}`;
+  return [502, 503, 504].includes(status) ? new ReleaseHostUnavailable(message) : new Error(message);
 }
 
 export function isReleaseRateLimited(error: unknown): boolean {
@@ -297,16 +300,49 @@ export async function resolveChannelProduct(product: string, options: ProductRes
   return entry ? resolveChannelEntry(product, entry, options.fetch) : null;
 }
 
+/** The waits before each further try of a file whose download broke off on the way (`transientDownloadError`). */
+export const RELEASE_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000] as const;
+
+/** Tests: the clock of the tries. */
+export interface ReleaseRetryClock { sleep: (ms: number) => Promise<void>; now: () => number }
+const realClock: ReleaseRetryClock = { sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }), now: Date.now };
+
 /**
  * Stream one release file to a new local file, counting and hashing on the way,
  * so memory use stays bounded whatever the file's size. The caller checks the
  * returned size and digest. A large file gets time in proportion to its size
- * (at least 256 KiB/s) on top of the usual two minutes.
+ * (at least 256 KiB/s) on top of the usual two minutes. A download that broke
+ * off on the way starts again from nothing, up to four times and within that
+ * same time.
  */
 export async function downloadReleaseFileTo(url: string, path: string, maximumBytes: number,
   fetchImpl: typeof fetch = releaseCacheFetch,
-  timeoutMs = 120_000 + Math.ceil(maximumBytes / (256 * 1024)) * 1000): Promise<{ bytes: number; sha256: string }> {
-  const body = await openReleaseDownload(url, maximumBytes, fetchImpl, timeoutMs);
+  timeoutMs = 120_000 + Math.ceil(maximumBytes / (256 * 1024)) * 1000,
+  clock: ReleaseRetryClock = realClock): Promise<{ bytes: number; sha256: string }> {
+  const deadline = clock.now() + timeoutMs;
+  for (let attempt = 0; ; attempt += 1) {
+    let writing = false;
+    try {
+      const body = await openReleaseDownload(url, maximumBytes, fetchImpl, Math.max(1, deadline - clock.now()));
+      writing = true;
+      return await writeReleaseFile(url, body, path, maximumBytes);
+    } catch (error) {
+      const delay = RELEASE_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || !transientDownloadError(error) || clock.now() + delay >= deadline) throw error;
+      // Only what this try wrote: a file that was there before is refused (`wx`), and that is no broken download.
+      if (writing) await rm(path, { force: true });
+      console.warn(`[releases] The download of ${url} broke off (${describeCode(error)}); trying again in ${delay / 1000} s`);
+      await clock.sleep(delay);
+    }
+  }
+}
+
+function describeCode(error: unknown): string {
+  const cause = (error as { cause?: { code?: unknown } }).cause;
+  return String((error as { code?: unknown }).code ?? cause?.code ?? 'connection lost');
+}
+
+async function writeReleaseFile(url: string, body: ReadableStream<Uint8Array>, path: string, maximumBytes: number): Promise<{ bytes: number; sha256: string }> {
   const hash = createHash('sha256');
   let total = 0;
   const counted = new Transform({

@@ -188,6 +188,14 @@ in containers on Data. See [spine.md](spine.md).
    After an update, `youeye-core-update.service` continues a retained update (`youeye update core resume --boot`).
 5. `youeye-appliance-bless.service` (`youeye boot bless`) marks the boot healthy, so an image trial is kept.
 
+A restart or shutdown stops every container first, also when the box had not finished starting:
+`incus-startup.service` has the daemon stop all instances (`youeye-incus-stop ask`; each gets 30 s, then it is
+killed; an operation still open, such as an export, gets 20 s to end first). A daemon that is still starting apps is not asked, since it learns that a container has ended only once it
+has started them all. When the daemon is gone, `youeye-incus-stop.service` stops whatever still runs
+(`youeye-incus-stop rest 40`): all at once, apps killed after 30 s and databases after 40 s. The whole stop is limited
+to four minutes and normally takes well under one; `journalctl -b -1 -u incus-startup -u youeye-incus-stop` says how
+it went.
+
 **Start order.** Incus starts the containers with `boot.autostart` in two groups: first those with neither
 `boot.autostart.priority` nor `boot.autostart.delay`, a few at a time; then the others one by one, highest priority
 first, ties by name. The Control Panel writes the priority by role (`lib/apps/autostart-order.ts`): an app's database
@@ -350,8 +358,10 @@ app and YouEye ID in `X-Forwarded-For`. The fix came in two releases:
   These roles are kept and refreshed behind the requests every minute. A request waits for a refresh when they are
   over 5 minutes old, for a peer no role knows, at most every 5 seconds (Caddy restarted with a new address), and,
   in the Control Panel only, after a network or Caddy change the Control Panel makes (an app install or removal).
-  YouEye ID runs apart and does not hear of those changes: it uses roles up to 5 minutes old without waiting. Such a
-  wait reads networks not read before for at most 3 seconds: the roles then go without the rest (partial, read again 5 seconds later, the
+  YouEye ID runs apart and does not hear of those changes: a request from an address it kept as Caddy's, which an app
+  may have got since, waits for a refresh once the roles are over a minute old. That wait is at most 3 seconds and
+  shared between requests; when Spine does not answer, the kept roles are used up to 5 minutes. Other peers do not
+  wait before then. A load reads networks not read before for at most 3 seconds: the roles then go without the rest (partial, read again 5 seconds later, the
   last shared addresses kept), and while they are partial a peer no role knows gets no address of its own. The
   networks come from the kept network reads (`lib/incus/kept-networks.ts`:
   the list of names, each network read once), never Incus's whole recursive list, which costs Incus about a second
@@ -398,6 +408,16 @@ Control Panel adds them per app (`addSystemProxyDevices` in `app-network.ts`):
 | `:2375` | Spine's Docker API stand-in (not a proxy device: Spine listens there itself) | the app has `exec:` (0.6.21 on) |
 
 The variables apps get for these are in [app-environment.md](app-environment.md).
+
+**A doorway whose core service is not there yet.** The network pass (`reconcileAppNetworks`, every 30 s) checks each
+app's doorways, and Caddy's way to it, with the rest of its network. A core container that is missing, not running, without an address, or
+being created, started or stopped (as after a System update, while YouEye ID is replaced) says nothing against the app.
+Since 0.13.0 the pass tells this apart by the container's state and its unfinished operations in Incus
+(`PlatformContainerNotReadyError`), checks everything else of the app's network in the same pass (DNS, NAT, the other
+doorways, the egress ACL), stops nothing, and connects the app on a later pass. When apps have waited for the same core
+service for more than 5 minutes, Health shows one warning that names it ("Apps wait for YouEye ID (sign-in)"), which closes by itself. An
+app whose own isolation can't be verified is still stopped, with a critical issue, also in such a pass. Until 0.13.0 the
+missing core service counted as that: the app was stopped and stayed off.
 
 **The Docker API stand-in (`exec:`).** An app whose manifest lists sidecars under `exec:` (Nod) runs commands
 in them through `${exec.docker_host}`. Spine (`spine/internal/appexec`) binds `<gateway>:2375` for that app only

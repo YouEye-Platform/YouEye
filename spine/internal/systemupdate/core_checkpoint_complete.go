@@ -122,13 +122,13 @@ func (p NativeCoreCheckpoint) releaseCompletedOnce(ctx context.Context, request 
 	if err = p.verifyContainerIdentities(ctx, record.Inventory, false); err != nil {
 		return "", err
 	}
-	_, digest, err := p.installedOwners()
-	if err != nil || digest != record.Inventory.AppInventorySHA256 {
-		return "", fmt.Errorf("application ownership changed before platform release")
+	if err = p.verifyAppInventory(record.Inventory, "application ownership changed before platform release"); err != nil {
+		return "", err
 	}
 	if err = p.requireProviderSettled(ctx); err != nil {
 		return "", err
 	}
+	leftOpen := recovered && coreFenceLeftOpen(j)
 	// Verify all identities and ownership before any setting changes. Power is
 	// not a condition: see ReleaseCompleted. A kept container had no setting
 	// changed and no hold (verifyContainerIdentities checked it carries none).
@@ -144,7 +144,9 @@ func (p NativeCoreCheckpoint) releaseCompletedOnce(ctx context.Context, request 
 			continue
 		}
 		owner := actual.Config["user.youeye.core-request"]
-		if owner != j.RequestID && !(record.CompletionState != "" && owner == "" && coreOriginalAutostart(actual.Config, c)) {
+		// No label with its own autostart: released already by an earlier run of this release, or a container the
+		// recovery fence could neither stop nor hold (coreWriterHeld).
+		if owner != j.RequestID && !(owner == "" && (record.CompletionState != "" || leftOpen) && coreOriginalAutostart(actual.Config, c)) {
 			return "", fmt.Errorf("container power hold is not owned by this release")
 		}
 		if !coreOriginalAutostart(actual.Config, c) && actual.Config["boot.autostart"] != "false" {

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The Wi-Fi list that refreshes itself, in both installers and in Settings, and the installer's short path: their saved
+# tests (cases.md). From the repository root:
+#   tests/saved/wifi-networks/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+(cd "$top/appliance/ordering" && go test ./wifi -count=1)
+(cd "$top/installer" && go test ./internal/installer -count=1 \
+  -run 'WiFi|Look|List|Refus|Release|Review|Advanced|NetworkPage|Identical|ShareTheirSentences')
+node --test "$top/installer/internal/installer/testdata/installer-navigation.test.mjs"
+(cd "$top/spine" && go test ./internal/api -count=1 -run 'TestWiFiScans|TestNetworkChangeAPI')
+
+cd "$top/control-panel"
+node --import tsx --test tests/host-network-change.spec.ts
+if node -e 'require("../node_modules/.pnpm/playwright@1.59.1/node_modules/playwright").chromium
+  .launch({ args: ["--no-sandbox"] }).then((browser) => browser.close(), () => process.exit(1))' 2>/dev/null; then
+  YOUEYE_BROWSER_TEST=1 node --import tsx --test tests/wifi-networks.browser.mjs
+  node --test "$here/installer-page.browser.mjs"
+else
+  echo "no Playwright browser here: the tests in a browser are skipped"
+fi

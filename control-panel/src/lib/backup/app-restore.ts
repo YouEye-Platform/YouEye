@@ -301,6 +301,8 @@ async function restoreAppOnce(
     const admissionPath = path.join(stagingDir, 'admission.json');
     if (!existsSync(admissionPath)) throw new Error('Backup is missing versioned admission ownership metadata');
     const admissionBackup = await validateAppAdmissionRestore(JSON.parse(await readFile(admissionPath, 'utf8')), appId);
+    // (A YouEye ID from before does not say: it accepted no other owner.)
+    const takenOver = admissionBackup.takenOver ?? [];
     const restoredIntent = readAppRestoreIntent(backedUpInstallMeta, admissionBackup.policy, await getAdmissionPolicy(appId));
     // Database restore must use the exact secret filename that reinstall reads.
     // The backed-up registration carries the app's frozen source; the model is rebuilt from it.
@@ -456,8 +458,18 @@ async function restoreAppOnce(
     const runtimeInstances = Object.fromEntries(
       incusRecovery.runtimes
         .filter((runtime) => runtime.type === 'lxd' && runtime.archive_path)
-        .map((runtime) => [runtime.name, { archivePath: runtime.archive_path!, pool: 'default' }]),
+        .map((runtime) => {
+          const owner = takenOver.find((resource) => resource.resourceId === `runtime:${runtime.name}`)?.to;
+          return [runtime.name, { archivePath: runtime.archive_path!, pool: 'default', ...(owner ? { dataOwnerId: owner } : {}) }];
+        }),
     );
+    // Somebody else installed the app after it was removed with its data: what comes back is theirs.
+    for (const volume of createdRecoveryStorage) {
+      const owner = takenOver.find((resource) => resource.resourceId === `volume:${volume.name}`);
+      if (!owner) continue;
+      const { takeOverRestoredVolume } = await import('@/lib/market/storage');
+      await takeOverRestoredVolume(volume, { appId, installationId: admissionBackup.policy.installationId, from: owner.from, to: owner.to });
+    }
 
     // ── Step 4: Restore volumes before reinstall ───────────
     // The installer reads restored secrets and configuration while creating
@@ -569,7 +581,7 @@ async function restoreAppOnce(
     };
 
     // Run the install engine — it handles container creation, config files, etc.
-    const installAbortController = startTracking(appId, manifest.metadata.name);
+    const installAbortController = startTracking(appId, manifest.metadata.name, { forRestore: true });
     try {
       // Old runtime exports can contain the source's env secret. Retire both
       // current authorities and prepare a fresh destination installation first.

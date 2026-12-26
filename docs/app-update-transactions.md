@@ -332,6 +332,16 @@ PostgreSQL) download the same way before their stop (`system-updater.ts`). Both 
 until the update ends, so the pruning never deletes an image between the lookup and the rebuild, or the previous
 image before a way back has run.
 
+Right before the rebuild (an app's, a System container's or a database move's) the Control Panel has Spine unmount the
+container's root if it is still mounted (`POST /api/appliance/incus/stopped-instance-root`). Incus counts who uses that
+mount and lowers the count in a stop hook that the container's own monitor process runs. When that process died (killed,
+or the box ran out of memory), the count stays too high until Incus restarts: the root stays mounted while the container
+is stopped, and Incus fails the rebuild with "Error deleting storage volume: Failed to remove '`<path>`': device or
+resource busy". Spine unmounts only while Incus says the container is stopped, only that pool's own datasets, and never
+by force. When it can't (an older Spine, or something still reads the root), the rebuild runs as before; if it fails this
+way the update is rolled back with the code `runtime-busy`, by hand and at night with the advice to restart the box
+([troubleshooting.md](troubleshooting.md#an-app-update-says-a-part-of-the-app-was-still-in-use)).
+
 1. Persist the frozen recovery plan. Turn off app autostart and add an ingress denial owned by the operation.
 2. Stop every container cleanly in stop order, the database last. Fence a database in the shared PostgreSQL and
    prove no one else writes to it.
@@ -455,6 +465,21 @@ pending. Check its status or retry recovery."
 (cleanup, access reconciliation) is `committed-post-update-failed`. The status's `reopened` tells the two apart. Every
 failure, including recovery at Control Panel start, logs its cause.
 
+**When the box is not ready for the recovery at a start.** After a power loss on a box with many apps, Incus can take
+minutes to answer and to start every container, the web server's and the platform database's too. Before each try the
+Control Panel takes one quick look at the box (`lib/market/box-ready.ts`, 5 seconds at most): Incus answers and has no
+container left to start, Caddy's admin address answers, and `youeye-postgres`, where it exists, runs and takes
+connections. A try that fails after a look that said no raises no issue, whatever failed. After a look that said yes only
+Incus being too busy counts: it refused, dropped or never answered a request (`incusNotAnswering` in
+`lib/incus/unanswered.ts`), or an operation did not end in its time. The app stays blocked by its operation, the rest of
+the start goes on, and the same recovery runs again in the background once Incus answers and has started its
+containers: after 30 seconds, then 1, 2, 4 and 8 minutes (`RECOVERY_RETRY_DELAYS_MS` in
+`lib/market/update-operations.ts`). While another operation holds the app or a System update the platform, it asks
+again every 30 seconds, for up to an hour, without using up a try. The issue is raised when the last try fails, or at
+once when a try fails for another reason. A recovery or a removal the owner asks for meanwhile wins. The issue names
+the retry first ("Press Retry recovery in Settings → Apps, or run youeye app recover <app>."), and removing the app
+while keeping its data only for when that fails again.
+
 ## Databases
 
 ### A database the app runs itself
@@ -556,6 +581,7 @@ Refusals for databases, storage and stops, with their messages from `lib/market/
 |---|---|---|
 | `writer-stop-timeout` | a container did not stop within its timeout while the update quiesced the app, and the app was brought back | "Update not started: `<container>` did not stop in time. Nothing was changed." (the provider's message, naming the container) |
 | `recovery_required` | an update failed (for any reason, a stop timeout included) and its rollback could not be verified | "The update failed and the app could not be brought back: it stays in maintenance and its recovery points are kept. Retry recovery (youeye app recover <app>); the cause is in the Control Panel log." |
+| `database-command-timeout` | a command on the app's database in the platform's PostgreSQL got no answer in time (120 seconds for the commands that only handle files): the box was too busy | "The box was too busy: `<command>` on the app's database did not finish within `<N>` seconds. The update was rolled back: the app runs its previous version. Try again later." ("The update was not started." when nothing had begun) |
 | `postgres-runtime-change-excluded` | the new version changes the image of the app's own database container without `database.engine_upgrade`, or renames or retypes it | "Update not possible in place: the new version changes the app's own database engine without declaring how to move its data. Nothing was changed." |
 | `database-move-unsupported` | the new version moves the app's own database (`engine_upgrade: dump-restore`), and PGDATA is not on a writable data volume of the database container's own, or the new version changes `POSTGRES_USER` or `PGDATA` | "Update not possible in place: the new version moves the app's own database to a new engine, and this installation's database can't be moved automatically (see the Control Panel log). Nothing was changed." |
 | `database-engine-downgrade`, `database-extension-missing` | the new image's PostgreSQL is an older major, or lacks an extension a database uses; found in the move's `check` (or `initialize`) stage, before anything is emptied, and rolled back | the refusal itself (it names the majors or the extensions), then "The update was rolled back: the app runs its previous version, its database unchanged." |

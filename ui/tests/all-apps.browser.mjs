@@ -10,7 +10,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { skip, withSurface, openPage } from "./browser/harness.mjs";
+import { skip, withSurface, openPage, iconLooks } from "./browser/harness.mjs";
 
 const SHOTS = "/tmp/ye538-allapps-shots";
 
@@ -227,8 +227,9 @@ async function gap(page, leftKey, rightKey) {
 test("All apps", { skip, timeout: 420_000 }, async (t) => {
   mkdirSync(SHOTS, { recursive: true });
   await withSurface({ source, api }, async ({ browser, origin, calls }) => {
-    const fresh = async ({ more = 0, ...options } = {}) => {
+    const fresh = async ({ more = 0, ...options } = {}, change = null) => {
       reset();
+      change?.();
       for (let i = 0; i < more; i++) box.apps.push(app(`extra${i}`, `Extra ${i}`, 20 + i, { icon: logo("#64748b", disc) }));
       calls.length = 0;
       const opened = await openPage(browser, origin, options);
@@ -837,6 +838,38 @@ test("All apps", { skip, timeout: 420_000 }, async (t) => {
       await page.mouse.up();
       await settle(page, 700);
       await done(opened);
+    });
+
+    await t.test("one look for the icons: pictures stand bare, symbols on a filled tile, light and dark, phone and computer", async () => {
+      const drive = app("platform-drive", "Drive", 20, { icon: "HardDrive", platform: true, url: "https://drive.box.example.test/" });
+      const night = logo("#e5e7eb", disc);
+      for (const [width, height] of [[390, 844], [1280, 800]]) for (const dark of [false, true]) {
+        const opened = await fresh({ width, height, mobile: width === 390, path: dark ? "/?dark=1" : "/" }, () => {
+          box.apps.push(drive);
+          Object.assign(box.apps.find((each) => each.id === "vaultwarden"), { icon_dark: night });
+          Object.assign(box.apps.find((each) => each.id === "actual"), { icon_dark: "tile" });
+        });
+        const { page } = opened;
+        const looks = await iconLooks(page, Object.fromEntries(["vaultwarden", "actual", "notes", "platform-drive", "platform-settings"]
+          .map((id) => [id, `${tileSel(`a:${id}`)} [data-plate]`])));
+        const at = `${width} px, ${dark ? "dark" : "light"}`;
+        // Vaultwarden has a second picture for the dark; Drive is known by its id.
+        assert.deepEqual([looks.vaultwarden.boxed, looks.vaultwarden.fills, looks.vaultwarden.padding], [false, true, 0], `Vaultwarden is bare: ${at}`);
+        assert.deepEqual(looks.vaultwarden.pictures, [dark ? night : logo("#1f2937", disc)], `Vaultwarden's picture for the theme: ${at}`);
+        assert.deepEqual([looks["platform-drive"].boxed, looks["platform-drive"].fills, looks["platform-drive"].pictures.length], [false, true, 1], `Drive is bare: ${at}`);
+        // Nobody has checked Actual Budget's picture for the dark: a light tile there, bare in the light.
+        assert.equal(looks.actual.boxed, dark, `Actual Budget: ${at}`);
+        assert.ok(dark ? looks.actual.padding > 3 : looks.actual.padding === 0);
+        for (const id of ["notes", "platform-settings"]) {
+          assert.match(looks[id].tile, /^rgb\(/, `${id} has a filled tile: ${at}`);
+          assert.deepEqual([looks[id].boxed, looks[id].fills, looks[id].pictures.length], [false, true, 0], `${id}: only the tile: ${at}`);
+        }
+        // A folder keeps its own soft plate; the pictures on it are bare and small.
+        const mini = await iconLooks(page, { sonarr: '[data-mini][data-flip-key="m:sonarr"]' });
+        assert.deepEqual([mini.sonarr.boxed, mini.sonarr.fills], [false, true], `on a folder: ${at}`);
+        await shot(page, `40-icons-${width}-${dark ? "dark" : "light"}`);
+        await done(opened);
+      }
     });
 
     await t.test("dark", async () => {

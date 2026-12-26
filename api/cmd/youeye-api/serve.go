@@ -53,18 +53,23 @@ func serve(ctx context.Context, args []string) error {
 	identity := auth.Identity{Base: identityURL, Token: readToken(identityToken), HTTP: &http.Client{Timeout: 10 * time.Second}}
 	site := auth.NewSiteCache(identity, 30*time.Second)
 
+	resource := func(ctx context.Context) (string, error) {
+		s, err := site.Get(ctx)
+		return s.Resource, err
+	}
+	// The person's apps, as YouEye ID lets this caller use them: the apps' tools, the introduction, whoami.
+	catalog := apptools.IdentityCatalog{Identity: identity, Resource: resource}
+
 	mcpServer := &mcp.Server{
 		Name:    "youeye",
 		Version: version,
-		Instructions: "Tools for the person's own YouEye box: who they are, their apps, their notifications and their " +
-			"timeline (its entries only when the person allowed this agent to read them), " +
-			"and the tools of the apps the person allowed this agent to use (named <app>__<tool>). " +
-			"Everything runs as the person who connected this agent, with their own key for each app; " +
-			"a tool that changes things is offered only where the person allowed changes. An admin's agent that may " +
-			"manage the box also installs, updates, starts and stops apps, reads their logs, starts backups and tries " +
-			"app drafts; removing an app, updating YouEye, and installing or updating an app nobody checked (added by " +
-			"address, a draft) or one with setup files wait until the person allows it on the box (check_request tells " +
-			"the outcome).",
+		Instructions: tools.Introduction{
+			Access: catalog,
+			SiteName: func(ctx context.Context) (string, error) {
+				s, err := site.Get(ctx)
+				return s.Name, err
+			},
+		}.Text,
 		Log: log,
 	}
 	mcpServer.Add(tools.New(tools.Backends{
@@ -74,19 +79,11 @@ func serve(ctx context.Context, args []string) error {
 			s, err := site.Get(ctx)
 			return s.Host, err
 		},
-		Resource: func(ctx context.Context) (string, error) {
-			s, err := site.Get(ctx)
-			return s.Resource, err
-		},
+		Resource: resource,
+		Access:   catalog,
 	}))
 	mcpServer.Add(apptools.New(apptools.Options{
-		Catalog: apptools.IdentityCatalog{
-			Identity: identity,
-			Resource: func(ctx context.Context) (string, error) {
-				s, err := site.Get(ctx)
-				return s.Resource, err
-			},
-		},
+		Catalog: catalog,
 		Vault:   apptools.Vault{Dir: vaultDir},
 		Log:     log,
 		Version: version,

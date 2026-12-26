@@ -23,6 +23,7 @@ test("saved personal/shared titles refresh headers and widgets without reloading
   const personal = new Map();
   let failSave = false;
   let delayedHeader = null;
+  let headerFails = false;
   let releaseAppearance;
   const initialAppearance = new Promise(resolve => { releaseAppearance = resolve; });
   const compiled = await build({
@@ -78,6 +79,7 @@ test("saved personal/shared titles refresh headers and widgets without reloading
       return;
     }
     if (path.includes("header/config")) {
+      if (headerFails) { json({}, 502); return; }
       const title = resolveTitle(shared, personal.get(user));
       const payload = { branding: { site_name: title.name, site_name_style: title.style, logo_url: null },
         user: { username: user, email: `${user}@example.invalid`, is_admin: true }, theme: { mode: "light" } };
@@ -178,6 +180,23 @@ test("saved personal/shared titles refresh headers and widgets without reloading
     release();
     await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
     assert.equal(await title(page).getAttribute("aria-label"), "Latest shared");
+
+    // A design this version can't read is the plain name, on the home too: shown, not waited for for good.
+    const before = shared;
+    shared = { ...shared, site_name: "From a newer version", site_name_style: { ...style, mytitle: { version: 999 } } };
+    const fresh = await alice.newPage();
+    await fresh.goto(origin);
+    await fresh.waitForFunction(() => document.querySelector("#widget h1")?.textContent === "From a newer version"
+      && !document.querySelector("#widget .invisible"), null, { timeout: 5000 });
+    // A dashboard that does not answer: the header says what the page is.
+    headerFails = true;
+    await fresh.reload();
+    await fresh.waitForFunction(() => document.querySelector("#settings-header header a")?.textContent.includes("Settings"), null, { timeout: 5000 });
+    headerFails = false;
+    await fresh.evaluate(() => dispatchEvent(new Event("focus")));
+    await fresh.waitForFunction(() => document.querySelector("#settings-header header a")?.textContent.includes("From a newer version"), null, { timeout: 5000 });
+    await fresh.close();
+    shared = before;
 
     // A plain white title on Settings' and the dashboard's own background: the text colour in light, its own in dark.
     const painted = (selector) => page.locator(`${selector} span`, { hasText: /^Plain title$/ }).first()

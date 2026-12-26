@@ -140,3 +140,28 @@ test('omitted folders restore empty and policy changes preserve the existing vol
   assert.equal(volumes.get(models.name).contents, '');
   assert.equal(volumes.get(data.name).contents, 'personal');
 });
+
+test('a restored volume of the app\'s former owner becomes the present owner\'s, and nobody else\'s does', async () => {
+  const { load } = await import('./fixtures/market-world');
+  const config = { 'user.youeye.kind': 'app', 'user.youeye.app_id': 'notes', 'user.youeye.installation_id': 'inst-1', 'user.youeye.data_owner_id': 'user-a' };
+  const volume = { name: 'ye-app-notes-data', description: 'Notes', config: { ...config, 'security.shifted': 'true' } as Record<string, string> };
+  const writes: unknown[] = [];
+  const storage = load('src/lib/market/storage.ts', {
+    './update-admission': { withAppLifecycle: (_: string, work: () => unknown) => work() },
+    '../incus/operations': { waitForIncusOperation: async () => {} },
+    '../incus/server': { incusRequest: async (method: string, _path: string, data: any) => {
+      if (method === 'PUT') { writes.push(data); Object.assign(volume, data); }
+      return { metadata: volume };
+    } },
+  });
+  const place = { pool: 'default', name: volume.name };
+  const binding = { appId: 'notes', installationId: 'inst-1', from: 'user-a', to: 'user-b' };
+  for (const wrong of [{ appId: 'other' }, { installationId: 'inst-2' }, { from: 'user-c' }]) {
+    await assert.rejects(storage.takeOverRestoredVolume(place, { ...binding, ...wrong }), /foreign or unresolved/);
+  }
+  assert.deepEqual(writes, []);
+  await storage.takeOverRestoredVolume(place, binding);
+  assert.equal(volume.config['user.youeye.data_owner_id'], 'user-b');
+  assert.equal(volume.config['security.shifted'], 'true');
+  assert.equal(volume.description, 'Notes');
+});

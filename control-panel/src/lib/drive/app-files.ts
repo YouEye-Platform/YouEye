@@ -7,6 +7,7 @@ import type { AppManifest, InstallMetadata } from '@/lib/market/types';
 import { variableReferences } from '@/lib/market/app-format/variables';
 import type { DriveAppFiles } from './config';
 import type { DriveAppTarget } from './container';
+import type { InstanceRound } from '@/lib/incus/instance-round';
 
 /** What Drive's config says of an app's files (the people are added by the keeper). */
 export function driveFilesSummary(drive: DriveDeclaration, appName: string): Omit<DriveAppFiles, 'people'> {
@@ -77,12 +78,20 @@ export function renderDriveDeclaration(drive: DriveDeclaration, person: { sub: s
   return walk(drive, false) as DriveDeclaration;
 }
 
-/** Where Drive reaches an app's own files: its main container on the app's network, at its web port. */
-export async function driveAppTarget(meta: InstallMetadata, manifest: AppManifest): Promise<DriveAppTarget | undefined> {
+/** The app's main container, and the web port its manifest names. */
+export async function driveAppContainer(meta: InstallMetadata, manifest: AppManifest): Promise<{ container: string; port: number } | undefined> {
   const main = manifest.containers.find(spec => spec.primary) ?? manifest.containers[0];
   if (!main?.port) return undefined;
-  const [{ setupContainers }, { appContainerAddress }] = await Promise.all([
-    import('@/lib/market/setup-context'), import('@/lib/incus/app-network')]);
-  const address = await appContainerAddress(setupContainers(manifest, meta)[main.name], meta.appId, 'eth0', { allowStopped: true });
+  return { container: (await import('@/lib/market/setup-context')).setupContainers(manifest, meta)[main.name], port: main.port };
+}
+
+/** Where Drive reaches an app's own files: its main container on the app's network, at its web port. `round`: a pass's
+ * list of the containers (incus/instance-round.ts), when it asks for many apps. */
+export async function driveAppTarget(meta: InstallMetadata, manifest: AppManifest, round?: InstanceRound): Promise<DriveAppTarget | undefined> {
+  const main = await driveAppContainer(meta, manifest);
+  if (!main) return undefined;
+  const { appContainerAddress } = await import('@/lib/incus/app-network');
+  const address = await appContainerAddress(main.container, meta.appId, 'eth0',
+    { allowStopped: true, ...(round ? { round } : {}) });
   return { app: meta.appId, address, port: main.port };
 }

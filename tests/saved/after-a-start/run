@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The minutes after a box starts: its saved tests (cases.md). The Control Panel specs of a start asked for while Incus
+# still starts the apps, of start-up passes that meet an app its owner just changed, and of the automatic start.
+# From the repository root:
+#   tests/saved/after-a-start/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/unfinished-start.spec.ts tests/household-folders.spec.ts tests/watchdog-start.spec.ts \
+  tests/app-reconciler.spec.ts tests/app-reconciler-start-order.spec.ts tests/start-route-repair.spec.ts \
+  tests/admission-reconcile-noop.spec.ts

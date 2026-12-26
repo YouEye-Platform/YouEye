@@ -31,6 +31,8 @@ function fixture() {
     // Apps whose update is unfinished: the set leaves them out.
     unfinished: new Set<string>(['photos']),
     runs: [] as string[][],
+    // Why old automatic backups could not be removed from the drive.
+    retentionError: undefined as string | undefined,
     config: {
       enabled: true, mediaId: 'drive-1', recoveryKeyStored: true, selectedApps: ['memos', 'photos'],
       schedule: { core: { frequency: 'daily', time: '03:00' }, defaultApp: { frequency: 'daily' }, overrides: {} },
@@ -47,7 +49,8 @@ function fixture() {
       state.runs.push(options.selectedAppIds);
       const skipped = options.selectedAppIds.filter(appId => state.unfinished.has(appId));
       return { apps: options.selectedAppIds.filter(appId => !skipped.includes(appId)),
-        skippedApps: skipped.map(appId => ({ appId, reason: 'unfinished app update (run youeye app recover)' })) };
+        skippedApps: skipped.map(appId => ({ appId, reason: 'unfinished app update (run youeye app recover)' })),
+        retentionError: state.retentionError };
     } },
     '@/lib/spine/client': { spineClient },
     './backup-config': load('src/lib/backup/backup-config.ts', { '@/lib/spine/client': { spineClient } }),
@@ -119,5 +122,33 @@ test('an app no longer selected for backup is no longer waited for', async () =>
   // The owner stops backing up photos; the next run (memos due again the next day) no longer names it.
   f.state.config.selectedApps = ['memos'];
   await f.scheduler.checkScheduledBackup(new Date(due.getTime() + 24 * 60 * 60_000));
+  assert.equal(f.state.config.lastError, undefined);
+});
+
+test('old backups that could not be removed are named, the backup counts as done, and a run that removes them clears it', async () => {
+  const f = fixture();
+  f.state.unfinished.clear();
+  // As Settings saves the schedule: every app with its frequency.
+  f.state.config.schedule.overrides = { memos: { frequency: 'daily' }, photos: { frequency: 'daily' } };
+  const due = new Date('2026-12-04T12:00:00Z');
+  due.setHours(3, 5, 0, 0);
+  const reason = 'Older automatic backups could not be removed from the drive: the drive has errors';
+  f.state.retentionError = reason;
+  await f.scheduler.checkScheduledBackup(due);
+  assert.equal(f.state.config.lastError, reason);
+  assert.equal(f.state.config.schedule.core.last_run, due.toISOString());
+  assert.equal(f.state.config.schedule.overrides.memos?.last_run, due.toISOString());
+  await f.scheduler.checkScheduledBackup(new Date(due.getTime() + 60_000));
+  assert.equal(f.state.runs.length, 1, 'nothing is due');
+
+  // Beside an app the set left out, both are said.
+  const next = new Date(due.getTime() + 24 * 60 * 60_000);
+  f.state.unfinished.add('photos');
+  await f.scheduler.checkScheduledBackup(next);
+  assert.match(f.state.config.lastError, /^photos was not backed up: .* has ended\. Older automatic backups could not be removed/);
+
+  f.state.unfinished.clear();
+  f.state.retentionError = undefined;
+  await f.scheduler.checkScheduledBackup(new Date(next.getTime() + 24 * 60 * 60_000));
   assert.equal(f.state.config.lastError, undefined);
 });

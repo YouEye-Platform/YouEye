@@ -612,6 +612,28 @@ test('a pre-0.6.9 receipt keeps its name through later writes', () => temporary(
   resumed.release();
 }));
 
+test('every failed recovery names the retry first, then the removal that keeps the data', async () => {
+  const { recoveryMessage } = await import('../src/lib/market/update-operations');
+  const record = (cause?: string, more = {}) => ({ appId: 'paperless-ngx', steps: [],
+    ...(cause ? { recoveryFailures: [{ at: new Date().toISOString(), cause }] } : {}), ...more }) as any;
+  const retry = 'Press Retry recovery in Settings → Apps, or run youeye app recover paperless-ngx.';
+  for (const [cause, why] of [
+    ['start', /could not be started from its state before the update/], ['restore', /saved state .* could not be restored/],
+    ['cleanup', /could not finish reopening the app/], ['fence', /could not confirm that .* stopped safely/],
+    [undefined, /interrupted update of paperless-ngx could not be verified/],
+  ] as const) {
+    const text = recoveryMessage(record(cause));
+    assert.match(text, why);
+    assert.ok(text.includes(retry), text);
+    const removal = text.indexOf('youeye app remove paperless-ngx --keep-data');
+    if (cause) assert.ok(removal > text.indexOf(retry), 'the removal comes after the retry');
+    else assert.equal(removal, -1);
+    assert.ok(text.length < 450, `${text.length} characters`);
+  }
+  // A removal that has begun can only be finished.
+  assert.doesNotMatch(recoveryMessage(record('start', { removalRequestedAt: new Date().toISOString() })), /Retry recovery/);
+});
+
 test('only a failed recovery admits removal and releases reservations after verified cleanup', async t => {
   const { removeAfterFailedRecovery } = await import('../src/lib/market/update-removal');
   const { AppUpdateTransaction } = await import('../src/lib/market/update-transaction');
@@ -712,3 +734,37 @@ test('restart completes either verified removal after the install record disappe
     restarted.create(input).release();
   }
 });
+
+test('looking up 100 apps reads each unchanged receipt once, and any other write, mode or file is seen at once', () => temporary(directory => {
+  const store = new AppUpdateJournalStore(directory);
+  const app = (name: string): UpdateResource => ({ kind: 'app', scope: 'market', name, ownerAppId: name, mutable: false });
+  const lease = prepared(store);
+  let reads = 0;
+  const parse = JSON.parse;
+  JSON.parse = ((...args: Parameters<typeof parse>) => { reads++; return parse(...args); }) as typeof parse;
+  try {
+    // Every look builds its own store, as the app checks do.
+    for (let index = 0; index < 100; index++) assert.equal(new AppUpdateJournalStore(directory).isReserved(app(`app${index}`)), false);
+    assert.equal(new AppUpdateJournalStore(directory).isReserved(app('fixture')), true);
+    assert.equal(reads, 1);
+    // `list` is for a caller that may change what it gets.
+    assert.notEqual(store.list('fixture')[0], store.list('fixture')[0]);
+    assert.equal(store.look('fixture')[0], store.look('fixture')[0]);
+  } finally { JSON.parse = parse; }
+  lease.transition('applying');
+  assert.equal(store.look('fixture')[0].phase, 'applying');
+  // Without its reservation directories the receipt alone still says so.
+  lease.release();
+  const [name] = readdirSync(path.join(directory, 'operations'));
+  const file = path.join(directory, 'operations', name);
+  chmodSync(file, 0o644);
+  assert.throws(() => store.look('fixture'), /corrupt or insecure/);
+  assert.equal(store.isReserved(app('fixture')), true);
+  chmodSync(file, 0o600);
+  assert.equal(store.look('fixture').length, 1);
+  writeFileSync(file, '{', { mode: 0o600 });
+  assert.throws(() => store.look('fixture'), /corrupt or insecure/);
+  assert.equal(store.look('other').length, 0);
+  rmSync(file);
+  assert.deepEqual(store.look('fixture'), []);
+}));

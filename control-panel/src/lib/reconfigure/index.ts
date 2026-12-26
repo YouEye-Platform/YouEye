@@ -108,7 +108,8 @@ import {
 } from '@/lib/youeye-names/certificate';
 import { configurePointerForPlatform } from '@/lib/infrastructure/deployer';
 import { identityConfigFromSettings } from '@/lib/identity/config';
-import { withAppLifecycle, withContainerLifecycle } from '@/lib/market/update-admission';
+import { ENVIRONMENT_BASE_PREFIX, environmentBaseValue, ownEnvironment } from '@/lib/bridges/environment-base';
+import { outsideOperation, withAppLifecycle, withContainerLifecycle } from '@/lib/market/update-admission';
 import { changePointerIdentity, IdentityRecoveryIncompleteError } from '@/lib/pointer/identity-rename';
 import { transitionPointerIdentity } from '@/lib/pointer/identity-transition';
 import { IDENTITY_PORT, identityContainer } from '@/lib/identity/location';
@@ -487,7 +488,8 @@ export async function updateContainerEnvFile(
 
 /**
  * Replace the old domain in a container's Incus `environment.*` config keys: only for an app whose installed manifest
- * is gone, as `updateContainerEnvFile`. Returns true when changed.
+ * is gone, as `updateContainerEnvFile`; the app's own values under its connections' (`environment-base.ts`) in the same
+ * write, so a disconnect gives it the new address. Returns true when changed.
  */
 async function updateContainerEnvConfig(
   containerName: string,
@@ -504,6 +506,11 @@ async function updateContainerEnvConfig(
     if (key.startsWith('environment.') && typeof value === 'string' && (value.includes(oldDomain) || value.includes(identityOrigins?.[0] || '\0'))) {
       const next = replacePlatformUrls(value, oldDomain, newDomain, identityOrigins);
       if (next !== value) updates[key] = next;
+    }
+    if (key.startsWith(ENVIRONMENT_BASE_PREFIX) && value) {
+      const own = environmentBaseValue(value);
+      const next = own === undefined ? own : replacePlatformUrls(own, oldDomain, newDomain, identityOrigins);
+      if (next !== own) updates[key] = JSON.stringify(next);
     }
   }
 
@@ -1070,7 +1077,7 @@ export function manifestUsesLocale(manifest: AppManifest): boolean {
     || (manifest.configFiles ?? []).some((file) => usesLocale(file.template));
 }
 
-/** The env values (and entrypoint) a container holds now, and whether it still owes a restart after an earlier write. */
+/** The app's own env values (and entrypoint) a container holds now, a connection's value never among them, and whether it still owes a restart after an earlier write. */
 async function heldEnvironment(render: InputRender): Promise<{ env: Record<string, string>; entrypoint?: string; pending: boolean }> {
   const { ENV_RESTART_PENDING } = await import('@/lib/market/propagation');
   const instance = await incusRequest<{ config?: Record<string, string> }>('GET', `/1.0/instances/${encodeURIComponent(render.containerName)}`);
@@ -1078,8 +1085,7 @@ async function heldEnvironment(render: InputRender): Promise<{ env: Record<strin
   const config = instance.metadata?.config ?? {};
   let env: Record<string, string>;
   if (render.type === 'oci') {
-    env = Object.fromEntries(Object.entries(config).filter(([key]) => key.startsWith('environment.'))
-      .map(([key, value]) => [key.slice('environment.'.length), value]));
+    env = ownEnvironment(config);
   } else {
     const { parseEnvFile } = await import('@/lib/market/app-inputs-settings');
     const { incusDownloadFile } = await import('@/lib/incus/server');
@@ -1267,6 +1273,46 @@ export async function applyLanguageToApp(appId: string, locale: string): Promise
 
 // ─── TLS Target Handling ──────────────────────────────────
 
+/** The connected DNS provider and its token; throws what is missing. */
+async function savedProvider() {
+  const config = await getByoDnsProviderConfig();
+  if (config?.mode !== 'byo-provider') {
+    throw new Error('No DNS provider is connected — choose the self-signed option or connect a provider first.');
+  }
+  if (config.provider !== 'cloudflare') throw new Error(`Unsupported DNS provider: ${config.provider}`);
+  const token = await readProviderToken(config.connectionId);
+  if (!token) throw new Error('DNS provider token is not available');
+  return { config, token };
+}
+
+/**
+ * Why a change to `domain` with the connected DNS provider cannot start (none connected, the name's form or zone, no
+ * answer): the step's line and the rest of the error; null when it can. Writes nothing at the provider.
+ */
+async function providerRefusal(domain: string): Promise<{ line: string; reason: string } | null> {
+  const said = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/\.$/, '');
+  let saved: Awaited<ReturnType<typeof savedProvider>>;
+  try { saved = await savedProvider(); } catch (error) { return { line: said(error), reason: `${said(error)}.` }; }
+  let why: string;
+  try {
+    normalizeDomainInput(domain);
+    const validation = await validateDnsProvider({ provider: saved.config.provider, domain, token: saved.token, writeTest: false });
+    if (validation.ok && validation.zone) return null;
+    why = said(validation.error || 'its check of the name failed');
+  } catch (error) {
+    why = said(error);
+  }
+  const line = `The connected DNS provider cannot take ${domain}`;
+  return { line, reason: `${line} (${why}). Choose a self-signed certificate for it, or another name.` };
+}
+
+/** A change past its first stage that the DNS provider stops can only be finished: the error says how. */
+function stoppedAtProvider(domain: string, error: unknown): Error {
+  const reason = (error instanceof Error ? error.message : String(error)).replace(/\.$/, '');
+  return new Error(`${reason}. The change to ${domain} is not finished. To finish it without the DNS provider, `
+    + `make the same change again with a self-signed certificate (youeye domain set ${domain} --tls selfsigned)`, { cause: error });
+}
+
 /**
  * Apply the TLS target for the new domain. Runs AFTER Caddy routes/subjects are
  * swapped (setDomain resets policies to the internal issuer, so external-cert
@@ -1301,14 +1347,8 @@ async function applyTlsTarget(
   }
 
   if (target === 'provider') {
-    const providerConfig = await getByoDnsProviderConfig();
-    if (providerConfig?.mode !== 'byo-provider') {
-      throw new Error('No DNS provider is connected — choose the self-signed option or connect a provider first.');
-    }
+    const { config: providerConfig, token } = await savedProvider().catch((error: unknown) => { throw stoppedAtProvider(newDomain, error); });
     onEvent({ step: 'dns_provider', status: 'running', message: 'Updating DNS provider records...' });
-    const token = await readProviderToken(providerConfig.connectionId);
-    if (!token) throw new Error('DNS provider token is not available');
-    if (providerConfig.provider !== 'cloudflare') throw new Error(`Unsupported DNS provider: ${providerConfig.provider}`);
     const validation = await validateDnsProvider({
       provider: providerConfig.provider,
       domain: newDomain,
@@ -1316,7 +1356,7 @@ async function applyTlsTarget(
       writeTest: true,
     });
     if (!validation.ok || !validation.zone) {
-      throw new Error(validation.error || 'DNS provider validation failed');
+      throw stoppedAtProvider(newDomain, new Error(validation.error || 'DNS provider validation failed'));
     }
     await saveByoDnsProviderConfig({
       ...providerConfig,
@@ -1778,16 +1818,15 @@ async function reconfigureLocked(
     const providerConfig = await getByoDnsProviderConfig();
     tlsTarget = providerConfig?.mode === 'byo-provider' ? 'provider' : 'selfsigned';
   }
-  // A DNS provider takes fewer names than the box does (lib/dns-providers/domain.ts: a top label of letters only).
-  // Its own check runs here, before a new change moves anything: the TLS step asks the provider past the first stage,
-  // and would refuse the name there on every run.
+  // A new change asks the connected DNS provider before it moves anything: whether it takes the name at all
+  // (lib/dns-providers/domain.ts: a top label of letters only) and has its zone. The TLS step asks again past the first
+  // stage, where a name it cannot serve would be refused on every run. An unfinished change goes on to that step.
   if (domainChanged && !pending && tlsTarget === 'provider') {
-    try {
-      normalizeDomainInput(newDomain);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`The address change did not start. The connected DNS provider cannot take ${newDomain} (${reason}). `
-        + 'Choose a self-signed certificate for it, or another name.');
+    onEvent({ step: 'preflight', status: 'running', message: `Asking the DNS provider about ${newDomain}...` });
+    const refusal = await providerRefusal(newDomain);
+    if (refusal) {
+      onEvent({ step: 'preflight', status: 'error', message: refusal.line });
+      throw new Error(`The address change did not start. ${refusal.reason}`);
     }
   }
 
@@ -2098,8 +2137,11 @@ async function reconfigureLocked(
     // Connect files that use another app's address (`${peer.public_url}`) run again with the new one, now that every
     // app's record holds it: links and network connections alike, at once or at their app's start. Best-effort.
     try {
-      const { markConnectionsForAddressChange } = await import('@/lib/bridges/manager');
+      const { markConnectionsForAddressChange, refreshScopedConnections } = await import('@/lib/bridges/manager');
       const connections = await markConnectionsForAddressChange();
+      // Connections through Caddy hold the other app's address in their record. As nobody's operation (this change's
+      // own holds are not lent to it), and awaited, so its Caddy write never meets the ones below.
+      await outsideOperation(() => refreshScopedConnections());
       const { markLinksForAddressChange } = await import('@/lib/bridges/link-manager');
       const links = await markLinksForAddressChange();
       if (connections.length + links.length > 0) {

@@ -11,17 +11,11 @@ import { csrfToken } from "@/components/keys-access/agent-access-shared";
 import { tightRoom, type BackupRoom } from "@/lib/drive/backup-room";
 import { driveChangeFailed, refusalReason } from "@/lib/drive/refusals";
 import { PageHeader } from "./page-header";
+import {
+  DriveLibrarySection, deleteSharedFolder, useFolderUse,
+  type FolderLevel, type FolderMembers, type FolderToDelete, type Names, type SharedSpace,
+} from "./drive-library-section";
 import { DriveVersionsSection, type DriveVersionsOverview } from "./drive-versions-section";
-
-type FolderMembers = "everyone" | "admins" | string[];
-type FolderLevel = "view" | "edit";
-type Names = Partial<Record<string, string>>;
-interface LibraryFolder { id: string; names: Names; members: FolderMembers; level: FolderLevel; apps: string[] }
-interface SharedSpace {
-  group: string; members: "everyone" | string[]; sizeBytes: number | null; apps: string[]; available?: boolean;
-  /** A space of the Library: its names, and its folders. */
-  names?: Names; folders?: LibraryFolder[];
-}
 
 /** GET /settings/api/drive (lib/drive/service.ts driveOverview): sizes and names, never anyone's files. */
 interface DriveOverview {
@@ -43,6 +37,9 @@ interface DriveOverview {
   /** The installed apps that open files (absent from an older Control Panel's answer). */
   openWith?: Array<{ app: string; name: string; on: boolean; office: boolean; types: string[] }>;
 }
+
+/** Drive's settings not read after this long: the shared folders are shown without them. */
+const SLOW_MS = 6_000;
 
 const GB = 1000 ** 3;
 /** The limits offered, in GB; "none" is no limit. */
@@ -72,6 +69,13 @@ export function folderChange(editing: Extract<Editing, { kind: "folder" }>): { m
 
 type Translate = (key: string, values?: Record<string, string>) => string;
 
+type Phase = "loading" | "ready" | "failed";
+
+/** What the page shows after a read that failed: a quiet one leaves what is there, but a page still waiting stops. */
+export function phaseAfterFailure(now: Phase, quiet: boolean): Phase {
+  return quiet && now !== "loading" ? now : "failed";
+}
+
 /** What the page says when a change fails, in the words of what was done, with why when the server said so. */
 export function changeFailedText(editing: Editing, failure: unknown, t: Translate, why: Translate): string {
   const reason = refusalReason(failure, why);
@@ -79,6 +83,10 @@ export function changeFailedText(editing: Editing, failure: unknown, t: Translat
     const { name } = editing;
     if (editing.kind === "deleteHome") return reason ? t("deleteFailedReason", { name, reason }) : t("deleteFailed", { name });
     return reason ? t("backupDeleteFailedReason", { name, reason }) : t("backupDeleteFailed", { name });
+  }
+  if (editing.kind === "deleteFolder") {
+    const folder = editing.folder.name;
+    return reason ? t("folderDeleteFailedReason", { folder, reason }) : t("folderDeleteFailed", { folder });
   }
   return saveFailedText(failure, t, why);
 }
@@ -157,19 +165,25 @@ type Editing =
   | { kind: "folder"; id: string; name: string; who: "everyone" | "admins" | "chosen"; chosen: string[]; level: FolderLevel;
     /** As it was when it was opened: only what changed is sent, the rest keeps following its default. */
     was: { members: FolderMembers; level: FolderLevel } }
-  | { kind: "deleteHome"; person: string; name: string };
+  | { kind: "deleteHome"; person: string; name: string }
+  | { kind: "deleteFolder"; folder: FolderToDelete };
 
 /**
  * Settings → Drive: how much space each person's Home has (and new people get), who can see each Library folder and
- * who can change it, and who may use each other shared folder in Drive. Admins see sizes and names, never what is in anyone's files: Drive's API gives them nothing more.
+ * who can change it, and who may use each other shared folder in Drive; a folder nothing uses is deleted here, also
+ * while Drive's settings can't be read. Admins see sizes and names, never what is in anyone's files: Drive's API gives them nothing more.
  */
 export function DriveAdminClient() {
   const t = useTranslations("driveAdmin");
   const why = useTranslations("driveRefusals");
+  const household = useTranslations("householdFolders");
   const locale = useLocale();
   const format = useBytes();
   const [data, setData] = useState<DriveOverview | null>(null);
-  const [phase, setPhase] = useState<"loading" | "ready" | "failed">("loading");
+  const [phase, setPhase] = useState<Phase>("loading");
+  const use = useFolderUse();
+  // Drive's settings failed or take long: the shared folders are listed without them until they are there.
+  const [alone, setAlone] = useState(false);
   const [editing, setEditing] = useState<Editing | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -189,11 +203,19 @@ export function DriveAdminClient() {
       if (id !== request.current) return;
       setData(overview);
       setPhase("ready");
+      setAlone(false);
     } catch {
-      if (id === request.current && !quiet) setPhase("failed");
+      if (id !== request.current) return;
+      setPhase(now => phaseAfterFailure(now, quiet));
+      setAlone(true);
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    if (phase !== "loading") return;
+    const slow = setTimeout(() => setAlone(true), SLOW_MS);
+    return () => clearTimeout(slow);
+  }, [phase]);
 
   const nameOf = (id: string) => {
     const person = data?.people.find(entry => entry.id === id);
@@ -210,8 +232,6 @@ export function DriveAdminClient() {
     return here.length ? list(here.map(nameOf)) : t("nobody");
   };
   const named = (names: Names | undefined, fallback: string) => names?.[locale] || names?.en || fallback;
-  const spaces = data?.shared.filter(space => space.folders?.length) ?? [];
-  const plain = data?.shared.filter(space => !space.folders?.length) ?? [];
 
   async function save() {
     if (!editing) return;
@@ -241,14 +261,21 @@ export function DriveAdminClient() {
           await driveChange(`/folders/${encodeURIComponent(editing.id)}`, "PATCH", change);
           setNotice(t("folderSaved", { folder: editing.name }));
         }
+      } else if (editing.kind === "deleteFolder") {
+        await deleteSharedFolder(editing.folder.group);
+        setNotice(t("folderDeleted", { name: editing.folder.name }));
+        await use.reload();
       } else {
         await driveChange(`/homes/${encodeURIComponent(editing.person)}`, "DELETE");
         setNotice(t("homeDeleted", { name: editing.name }));
       }
       setEditing(null);
-      await load();
+      // Read apart when Drive's settings aren't there: the list stays while they are asked for again.
+      await load(phase !== "ready");
     } catch (failure) {
       setError(changeFailedText(editing, failure, t, why));
+      // Something may use it by now: its row says what.
+      if (editing.kind === "deleteFolder") void use.reload();
     } finally {
       setBusy(false);
     }
@@ -291,6 +318,25 @@ export function DriveAdminClient() {
   const active = data?.homes.filter(home => home.state === "active") ?? [];
   const kept = data?.homes.filter(home => home.state !== "active") ?? [];
 
+  const library = (
+    <DriveLibrarySection shared={phase === "ready" && data ? data.shared : null} use={use.folders} useLoaded={use.loaded}
+      format={format} membersLine={membersLine} onRetry={() => void use.reload()}
+      onManageFolder={(folder, title) => {
+        setError("");
+        setEditing({ kind: "folder", id: folder.id, name: title, level: folder.level,
+          who: Array.isArray(folder.members) ? "chosen" : folder.members,
+          chosen: Array.isArray(folder.members) ? folder.members
+            : folder.members === "everyone" ? data?.people.map(person => person.id) ?? [] : [],
+          was: { members: folder.members, level: folder.level } });
+      }}
+      onManageShared={space => {
+        setError("");
+        setEditing({ kind: "members", group: space.group, everyone: space.members === "everyone",
+          chosen: space.members === "everyone" ? data?.people.map(person => person.id) ?? [] : space.members });
+      }}
+      onDelete={folder => { setError(""); setNotice(""); setEditing({ kind: "deleteFolder", folder }); }} />
+  );
+
   return (
     <div className="space-y-6">
       <PageHeader title={t("title")} description={t("description")} />
@@ -303,11 +349,13 @@ export function DriveAdminClient() {
       {phase === "failed" && (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-[.875rem] border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">
           <span>{t("loadFailed")}</span>
-          <Button size="sm" variant="outline" onClick={() => { setPhase("loading"); void load(); }}>{t("retry")}</Button>
+          <Button size="sm" variant="outline" onClick={() => { setPhase("loading"); void load(); void use.reload(); }}>{t("retry")}</Button>
         </div>
       )}
       {error && !editing && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
       {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
+
+      {phase !== "ready" && alone && !!use.folders?.length && library}
 
       {phase === "ready" && data && (
         <>
@@ -399,78 +447,7 @@ export function DriveAdminClient() {
             </section>
           )}
 
-          <section aria-labelledby="drive-shared-heading">
-            <h2 id="drive-shared-heading" className="mb-1 text-[15px] font-semibold">{t("library")}</h2>
-            <p className="mb-3 text-sm text-muted-foreground">{t("libraryDescription")}</p>
-            {!data.shared.length && <p className="text-sm text-muted-foreground">{t("noLibrary")}</p>}
-            <div className="space-y-5">
-              {spaces.map(space => {
-                const name = named(space.names, space.group);
-                return (
-                  <div key={space.group}>
-                    <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 px-1">
-                      <h3 className="text-sm font-medium">{name}</h3>
-                      {space.available === false ? <span className="text-[13px] text-destructive">{t("spaceNotConnected")}</span>
-                        : <span className="text-[13px] text-muted-foreground tabular-nums">{format(space.sizeBytes)}</span>}
-                    </div>
-                    <ul className="settings-group">
-                      {space.folders!.map(folder => {
-                        const title = named(folder.names, folder.id);
-                        return (
-                          <li key={folder.id} className="flex min-h-[3.25rem] min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5">
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-[15px] font-medium">{title}</p>
-                              <p className="text-[13px] text-muted-foreground">
-                                {folder.members === "admins" ? membersLine(folder.members)
-                                  : t("libraryLine", { people: membersLine(folder.members), level: t(folder.level === "view" ? "canView" : "canEdit") })}
-                                {folder.apps.length > 0 && <>, {t("usedBy", { apps: list(folder.apps) })}</>}
-                              </p>
-                            </div>
-                            <Button variant="ghost" size="sm" aria-label={t("manageNamed", { folder: title })}
-                              onClick={() => {
-                                setError("");
-                                setEditing({ kind: "folder", id: folder.id, name: title, level: folder.level,
-                                  who: Array.isArray(folder.members) ? "chosen" : folder.members,
-                                  chosen: Array.isArray(folder.members) ? folder.members
-                                    : folder.members === "everyone" ? data.people.map(person => person.id) : [],
-                                  was: { members: folder.members, level: folder.level } });
-                              }}>{t("manage")}</Button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                );
-              })}
-              {plain.length > 0 && (
-                <div>
-                  {spaces.length > 0 && <h3 className="mb-2 px-1 text-sm font-medium">{t("shared")}</h3>}
-                  <ul className="settings-group">
-                    {plain.map(folder => (
-                      <li key={folder.group} className="flex min-h-[3.25rem] min-w-0 flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5">
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-[15px] font-medium">{folder.group}</p>
-                          <p className="text-[13px] text-muted-foreground">
-                            {folder.available === false ? membersLine(folder.members)
-                              : t("folderLine", { people: membersLine(folder.members), size: format(folder.sizeBytes) })}
-                            {folder.apps.length > 0 && <>, {t("usedBy", { apps: list(folder.apps) })}</>}
-                          </p>
-                          {folder.available === false && <p className="text-[13px] text-destructive">{t("notConnected")}</p>}
-                        </div>
-                        <Button variant="ghost" size="sm" aria-label={t("manageNamed", { folder: folder.group })}
-                          onClick={() => {
-                            setError("");
-                            setEditing({ kind: "members", group: folder.group, everyone: folder.members === "everyone",
-                              chosen: folder.members === "everyone" ? data.people.map(person => person.id) : folder.members });
-                          }}>{t("manage")}</Button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-            <p className="mt-3 px-1 text-sm text-muted-foreground">{t("sharedFoot")}</p>
-          </section>
+          {library}
 
           {data.versions && (
             <DriveVersionsSection versions={data.versions} format={format}
@@ -511,11 +488,16 @@ export function DriveAdminClient() {
           : editing?.kind === "default" ? t("defaultTitle")
             : editing?.kind === "members" ? t("membersTitle", { folder: editing.group })
               : editing?.kind === "folder" ? t("folderTitle", { folder: editing.name })
+              : editing?.kind === "deleteFolder" ? t("deleteFolderTitle", { name: editing.folder.name })
               : editing?.kind === "deleteHome" ? t("deleteHomeTitle", { name: editing.name }) : ""}
-        description={editing?.kind === "deleteBackup" ? t("backupConfirm", { name: editing.name }) : editing?.kind === "deleteHome" ? t("deleteHomeDescription") : undefined}
-        confirmLabel={editing?.kind === "deleteBackup" ? t("backupDelete") : editing?.kind === "deleteHome" ? t("deleteHome") : t("save")}
+        description={editing?.kind === "deleteBackup" ? t("backupConfirm", { name: editing.name }) : editing?.kind === "deleteHome" ? t("deleteHomeDescription")
+          : editing?.kind === "deleteFolder" ? [t("deleteFolderDescription", { name: editing.folder.name,
+            size: editing.folder.sizeBytes === 0 ? t("folderEmpty") : format(editing.folder.sizeBytes) }),
+            ...(editing.folder.folders ? [household("deleteFolders", { folders: editing.folder.folders })] : [])].join(" ") : undefined}
+        confirmLabel={editing?.kind === "deleteBackup" ? t("backupDelete") : editing?.kind === "deleteHome" ? t("deleteHome")
+          : editing?.kind === "deleteFolder" ? t("deleteFolder") : t("save")}
         cancelLabel={t("cancel")}
-        destructive={editing?.kind === "deleteHome" || editing?.kind === "deleteBackup"}
+        destructive={editing?.kind === "deleteHome" || editing?.kind === "deleteBackup" || editing?.kind === "deleteFolder"}
         confirmDisabled={busy || (editing?.kind === "members" && !editing.everyone && !anyHere(editing.chosen))
           || (editing?.kind === "folder" && editing.who === "chosen" && !anyHere(editing.chosen))}
         onConfirm={() => void save()}

@@ -65,11 +65,12 @@ type Member struct {
 
 // MeApp is an app that uses folders the person sees.
 type MeApp struct {
-	ID    string   `json:"id"`
-	Name  string   `json:"name"`
-	Icon  string   `json:"icon,omitempty"`
-	URL   string   `json:"url,omitempty"`
-	Roots []string `json:"roots"`
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Icon     string   `json:"icon,omitempty"`
+	IconDark string   `json:"icon_dark,omitempty"`
+	URL      string   `json:"url,omitempty"`
+	Roots    []string `json:"roots"`
 	// Files is the app's own files' folder under the apps folder (Me.AppsRoot), when the person may see them.
 	Files *MeAppFiles `json:"files,omitempty"`
 }
@@ -112,7 +113,9 @@ type Me struct {
 		// TimeMachine: the person has a Time Machine disk Drive serves now.
 		TimeMachine bool `json:"time_machine,omitempty"`
 	} `json:"connect"`
-	TrashDays int `json:"trash_days"`
+	// Sidebar is the person's own order of the sidebar (two empty lists: the usual one).
+	Sidebar   sidebarOrder `json:"sidebar"`
+	TrashDays int          `json:"trash_days"`
 	// MaxPiece is the largest upload piece Drive takes.
 	MaxPiece int64 `json:"max_piece"`
 	// Header is the dashboard's header for the person (theme, name, picture, unread count); null when the dashboard
@@ -154,6 +157,7 @@ func (d *Drive) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	me.Language = pageLanguage(p, web)
 	me.CSRF = rp.session.CSRF
+	me.Sidebar = d.sidebar.of(p.ID)
 	me.SiteName, me.Dashboard = web.SiteName, web.Dashboard
 	me.TrashDays = int(TrashKeep / (24 * time.Hour))
 	me.MaxPiece = MaxUploadPiece
@@ -269,7 +273,7 @@ func (d *Drive) handleMe(w http.ResponseWriter, r *http.Request) {
 		folders[a.ID] = name
 	}
 	for _, a := range c.Apps {
-		app := MeApp{ID: a.ID, Name: a.Name, Icon: a.Icon, URL: a.URL, Roots: append([]string{}, worksIn[a.ID]...)}
+		app := MeApp{ID: a.ID, Name: a.Name, Icon: a.Icon, IconDark: a.IconDark, URL: a.URL, Roots: append([]string{}, worksIn[a.ID]...)}
 		for _, g := range a.Folders {
 			if root, ok := visible[g]; ok {
 				app.Roots = append(app.Roots, root)

@@ -1,16 +1,13 @@
 /**
  * The widget gallery's arithmetic, as plain logic (tested without a browser).
  *
- * - One scale for every widget in the gallery, so a clock is drawn smaller than a forecast exactly as on
- *   the home: the largest at which the widest widget fits the panel, at most 0.72.
+ * - How large each widget is drawn in the panel: its size on the home, made smaller only where it must be, on half a
+ *   row when it stays readable there, else on a whole one.
  * - The first free place on the home for a widget added by a click.
  * - The phone's sizes for a widget (small 2×2, medium 4×2, large 4×4, strip 4×1).
  */
 
 import { phoneWidgetSizes, type PhoneTileSize } from "@/lib/phone-home";
-
-/** The largest scale a widget is drawn at in the gallery. */
-export const MAX_GALLERY_SCALE = 0.72;
 
 /** Sizes are in percent of the home, as saved (`width`, `height`). */
 export interface PercentSize {
@@ -18,14 +15,25 @@ export interface PercentSize {
   height: number;
 }
 
-/**
- * The one scale for the whole gallery: the widest widget (at the home's width in pixels) fits `avail`
- * pixels, and nothing is drawn larger than 0.72 of its size on the home.
- */
-export function galleryScale(sizes: readonly PercentSize[], homeWidth: number, avail: number): number {
-  const widest = Math.max(0, ...sizes.map((s) => (s.width / 100) * homeWidth));
-  if (!(widest > 0) || !(avail > 0)) return MAX_GALLERY_SCALE;
-  return Math.min(MAX_GALLERY_SCALE, avail / widest);
+/** A preview is drawn at most this high (px). */
+export const MAX_PREVIEW_HEIGHT = 200;
+/** The wallpaper kept free around a preview in its tile (px, each side). */
+export const PREVIEW_MARGIN = 12;
+/** Between two tiles in a row (px). */
+export const PREVIEW_GAP = 12;
+/** A widget goes on half a row when it is drawn there at this scale or more. */
+const HALF_ROW_SCALE = 0.7;
+
+/** The scale of a widget of `size` px in a tile `tile` px wide: never above its real size. */
+export function previewScale(size: { width: number; height: number }, tile: number): number {
+  if (!(size.width > 0) || !(size.height > 0)) return 1;
+  return Math.max(0, Math.min(1, (tile - 2 * PREVIEW_MARGIN) / size.width, MAX_PREVIEW_HEIGHT / size.height));
+}
+
+/** Half a row or a whole one for a widget of `size` px in a panel `panel` px wide, and its scale there. */
+export function previewPlace(size: { width: number; height: number }, panel: number): { half: boolean; scale: number } {
+  const half = previewScale(size, (panel - PREVIEW_GAP) / 2);
+  return half >= HALF_ROW_SCALE ? { half: true, scale: half } : { half: false, scale: previewScale(size, panel) };
 }
 
 /** A widget on the home: its top-left corner and size, in percent. */

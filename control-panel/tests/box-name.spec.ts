@@ -37,6 +37,16 @@ test('the header of Settings and the Market says the box\'s name, or what the pa
   assert.match(await header('Kitchen', { page: 'Market' }), />Kitchen</);
 });
 
+test('until the name is known the title\'s place is empty, and the link around it still has a name', async () => {
+  const { HeaderTitle } = await import('../src/components/control-surface/control-header');
+  const html = renderToStaticMarkup(createElement(NextIntlClientProvider, { locale: 'en', messages: messages('en'), timeZone: 'UTC' },
+    createElement(HeaderTitle, { branding: undefined, page: 'Market' })));
+  assert.equal(html, '<span class="block h-9"><span class="sr-only">Home</span></span>');
+  const unanswered = renderToStaticMarkup(createElement(NextIntlClientProvider, { locale: 'en', messages: messages('en'), timeZone: 'UTC' },
+    createElement(HeaderTitle, { branding: undefined, page: 'Market', unknown: true })));
+  assert.match(unanswered, />Market</, 'a dashboard that does not answer leaves the page its own name');
+});
+
 test('the header\'s title can be read in light and dark; a colour that can be read stays', async () => {
   const at = (html: string, name: string) => html.match(new RegExp(`${name}:([^;"]+)`))?.[1];
   const sides = async (style: object) => {

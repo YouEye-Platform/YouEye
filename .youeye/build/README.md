@@ -47,7 +47,7 @@ Spine's ldflags and the Control Panel's and UI's `version.json` carry the line a
 the tree, and `build-inputs.json` trees and sha256 only. The one exception is the
 image's internal identity (`image_version` in the image manifests;
 see `appliance/build/README.md`). Node
-builds require pnpm `12.30.1` and always use `--frozen-lockfile`; there is no
+builds require pnpm `12.31.0` and always use `--frozen-lockfile`; there is no
 unlocked dependency fallback. Entrypoints build only. They never sign, publish,
 or accept credentials.
 

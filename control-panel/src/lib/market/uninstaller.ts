@@ -299,6 +299,9 @@ async function uninstallAppSteps(
       }
     }
     if (options.recovery) metadata.cleanupPending = true;
+    // Whose removal this is, before anything goes: the clean-up that finishes one cut half-way reads it.
+    if (options.preserveAdmission) metadata.removalForRestore = true;
+    else delete metadata.removalForRestore;
     metadata.serviceCredentialState = 'pending';
     metadata.enabled = false;
     metadata.desiredState = 'stopped';
@@ -537,10 +540,13 @@ async function uninstallAppSteps(
   }
 
   // 4. Remove Pi-Hole DNS entries for app subdomain
+  let dnsStepFailed = false;
   if (metadata.subdomain && metadata.domain) {
     try {
-      await removePiholeDNSForApp(metadata.subdomain, metadata.domain);
+      const { removeAppDNSRecords } = await import('../apps/app-dns');
+      await removeAppDNSRecords(`${metadata.subdomain}.${metadata.domain}`);
     } catch (error) {
+      dnsStepFailed = true;
       errors.push(cleanupFailure(appId, 'Pi-Hole DNS cleanup or verification failed', error));
     }
   }
@@ -671,7 +677,8 @@ async function uninstallAppSteps(
     metadata.databaseName || appId,
     metadata.storageVolumes ?? [],
     dropDb,
-    keepData
+    keepData,
+    dnsStepFailed,
   );
 
   if (!verification.containerRemoved
@@ -743,38 +750,6 @@ export async function deregisterAppFromUI(appId: string, keepData = false): Prom
   }
 }
 
-// ─── Pi-Hole DNS Cleanup ──────────────────────────────────
-
-/**
- * Remove Pi-Hole CNAME records that point to an app subdomain.
- * Apps typically have a CNAME: subdomain.domain → control-panel container IP.
- */
-async function removePiholeDNSForApp(subdomain: string, domain: string): Promise<void> {
-  const { getCNAMERecords, removeCNAMERecord, getDNSRecords, removeDNSRecord } = await import('../apps/pihole-api');
-
-    // Remove CNAME records matching the app subdomain
-    const hostname = `${subdomain}.${domain}`;
-    const cnameRecords = await getCNAMERecords();
-    for (const record of cnameRecords) {
-      if (record.domain === hostname) {
-        await removeCNAMERecord(record.domain, record.target);
-      }
-    }
-
-    // Remove A records matching the app subdomain
-    const dnsRecords = await getDNSRecords();
-    for (const record of dnsRecords) {
-      if (record.domain === hostname) {
-        await removeDNSRecord(record.ip, record.domain);
-      }
-    }
-    const [remainingCNAMEs, remainingRecords] = await Promise.all([getCNAMERecords(), getDNSRecords()]);
-    if (remainingCNAMEs.some((record) => record.domain === hostname)
-      || remainingRecords.some((record) => record.domain === hostname)) {
-      throw new Error('app DNS records remain after cleanup');
-    }
-}
-
 // ─── Shared PostgreSQL ────────────────────────────────────
 
 async function dropSharedPostgresDatabase(databaseName: string, databaseUser: string, keep: () => Promise<boolean>,
@@ -828,7 +803,8 @@ async function verifyUninstall(
   databaseName?: string,
   storageVolumes: StorageVolumeMeta[] = [],
   droppedDb?: boolean,
-  keptData?: boolean
+  keptData?: boolean,
+  dnsStepFailed = false,
 ): Promise<UninstallVerification> {
   const warnings: string[] = [];
 
@@ -875,11 +851,10 @@ async function verifyUninstall(
   let dnsRemoved = true;
   if (subdomain && domain) {
     try {
-      const { getCNAMERecords, getDNSRecords } = await import('../apps/pihole-api');
+      const { hasAppDNSRecords } = await import('../apps/app-dns');
       const hostname = `${subdomain}.${domain}`;
-      const [cnames, records] = await Promise.all([getCNAMERecords(), getDNSRecords()]);
-      dnsRemoved = !cnames.some((record) => record.domain === hostname)
-        && !records.some((record) => record.domain === hostname);
+      // The DNS step has just waited for a Pi-hole seat in vain: not a second minute here.
+      dnsRemoved = !await hasAppDNSRecords(hostname, { waitForSeat: !dnsStepFailed });
       if (!dnsRemoved) warnings.push(`Pi-Hole records for ${hostname} still exist`);
     } catch (error) {
       dnsRemoved = false;

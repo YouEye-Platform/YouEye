@@ -3,10 +3,8 @@ package networkchange
 import (
 	"encoding/json"
 	"errors"
-	"net"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 // anyPortName marks a box that may use whichever wired port has the cable. The
@@ -95,47 +93,4 @@ func forgetAnyPort(root string) error {
 		return err
 	}
 	return nil
-}
-
-// portInUse is the hardware address of the wired port the network file names,
-// else of the first wired port with a cable ("" when there is none). ports is
-// /sys/class/net.
-func portInUse(networkFile, ports string) string {
-	raw, _ := os.ReadFile(networkFile)
-	for _, line := range strings.Split(string(raw), "\n") {
-		if name, ok := strings.CutPrefix(strings.TrimSpace(line), "Name="); ok {
-			if mac := portMAC(ports, name); mac != "" {
-				return mac
-			}
-		}
-	}
-	entries, _ := os.ReadDir(ports)
-	for _, entry := range entries {
-		carrier, _ := os.ReadFile(filepath.Join(ports, entry.Name(), "carrier"))
-		if strings.TrimSpace(string(carrier)) != "1" {
-			continue
-		}
-		if mac := portMAC(ports, entry.Name()); mac != "" {
-			return mac
-		}
-	}
-	return ""
-}
-
-// portMAC is a wired port's hardware address ("" for anything else).
-func portMAC(ports, name string) string {
-	if name != filepath.Base(name) || !strings.HasPrefix(name, "en") && !strings.HasPrefix(name, "eth") {
-		return ""
-	}
-	for _, wireless := range []string{"wireless", "phy80211"} {
-		if _, err := os.Stat(filepath.Join(ports, name, wireless)); err == nil {
-			return ""
-		}
-	}
-	raw, _ := os.ReadFile(filepath.Join(ports, name, "address"))
-	mac, err := net.ParseMAC(strings.TrimSpace(string(raw)))
-	if err != nil || len(mac) != 6 || mac[0]&1 != 0 {
-		return ""
-	}
-	return mac.String()
 }

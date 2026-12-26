@@ -56,11 +56,18 @@ async function getContainerStatus(name: string): Promise<string> {
   return ((meta.status as string) ?? 'unknown').toLowerCase();
 }
 
+/**
+ * How long a change of a container may take to be answered. In the first minutes after the box starts, Incus holds it
+ * until it has started the box's apps (43 to 56 s with 20 of them).
+ */
+const CHANGE_ANSWER_MS = 90_000;
+
 async function setBootAutostart(name: string, enabled: boolean): Promise<void> {
   const resp = await incusRequest<Record<string, unknown>>(
     'PATCH',
     `/1.0/instances/${encodeURIComponent(name)}`,
     { config: { 'boot.autostart': enabled ? 'true' : 'false' } },
+    { timeout: CHANGE_ANSWER_MS },
   );
   if (resp.status_code === 404 || resp.error_code === 404) {
     throw new Error(`Container ${name} does not exist`);
@@ -88,7 +95,7 @@ async function changeContainerState(
     'PUT',
     `/1.0/instances/${encodeURIComponent(name)}/state`,
     { action, force, timeout: 45 },
-    { timeout: 90_000 },
+    { timeout: CHANGE_ANSWER_MS },
   );
   assertIncusOK(resp, `Failed to ${action} ${name}`);
   await waitForIncusOperation(resp, 90, `${action[0].toUpperCase()}${action.slice(1)} of ${name}`);
@@ -290,6 +297,85 @@ export async function controlInstalledApp(
   // The owner's start gives automatic starts a fresh count after a crash loop.
   if ((action === 'start' || action === 'restart') && !options.automatic) appReconciler().resetCrashLoop(appId.toLowerCase());
   return withAppLifecycle(appId.toLowerCase(), () => controlInstalledAppLocked(appId, action, actor, options));
+}
+
+/**
+ * A start or restart that never finished on record: it failed, or the Control Panel stopped in the middle. The app was
+ * not turned off since.
+ */
+export function startUnfinished(meta: InstallMetadata): boolean {
+  const operation = meta.lifecycleOperation;
+  return !!operation && operation.state !== 'completed' && operation.desiredState === 'running'
+    && meta.enabled !== false && meta.desiredState !== 'stopped' && meta.lifecycleState !== 'installing';
+}
+
+/**
+ * Finish such a start once every container of the app runs (Incus or the reconcile queue started it after all). It is
+ * a start like any other, so all that follows one happens too (YouEye AI, web access, a URL change that waited), but
+ * a running container is not touched. false: nothing to finish. Throws while another operation holds the app, and when
+ * a step fails: the start then stays unfinished.
+ */
+export async function completeUnfinishedStart(appId: string): Promise<boolean> {
+  return withAppLifecycle(appId, async () => {
+    const meta = await readInstallMetadata(appId);
+    if (!meta || !startUnfinished(meta)) return false;
+    const containers = normalizeContainers(meta);
+    if (containers.length === 0) return false;
+    for (const container of containers) {
+      if (await getContainerStatus(container.name) !== 'running') return false;
+    }
+    try {
+      const result = await controlInstalledApp(appId, 'start', meta.lifecycleOperation!.actor, { automatic: true });
+      if (result.operationState !== 'completed') throw new Error(result.error ?? 'the start could not be finished');
+      return true;
+    } catch (error) {
+      // The containers' part is done, but not what follows it (YouEye ID or YouEye AI still starts): the next look
+      // tries again.
+      const now = await readInstallMetadata(appId);
+      if (now?.lifecycleOperation?.state === 'completed') await finishLifecycleOperation(now, error);
+      throw error;
+    }
+  }, { automatic: true });
+}
+
+/** A stop that never finished on record, of an app that is still meant to be off. */
+export function stopUnfinished(meta: InstallMetadata): boolean {
+  const operation = meta.lifecycleOperation;
+  return !!operation && operation.state !== 'completed' && operation.desiredState === 'stopped'
+    && (meta.enabled === false || meta.desiredState === 'stopped') && meta.lifecycleState !== 'installing';
+}
+
+/** The containers were asked to stop, and not all of them did. */
+export class StopNotFinishedError extends Error {
+  override name = 'StopNotFinishedError';
+}
+
+/**
+ * Finish such a stop: the same stop again, asked by who asked it and for the reason it had. A container that is off
+ * already is not touched. false: nothing to finish. Throws while another operation holds the app, and when the stop
+ * fails again (`StopNotFinishedError` once it reached the containers).
+ */
+export async function completeUnfinishedStop(appId: string): Promise<boolean> {
+  return withAppLifecycle(appId, async () => {
+    const meta = await readInstallMetadata(appId);
+    if (!meta || !stopUnfinished(meta)) return false;
+    const result = await controlInstalledApp(appId, 'stop', meta.lifecycleOperation!.actor, { automatic: true, refusedPlace: meta.refusedPlace });
+    if (result.operationState !== 'completed') throw new StopNotFinishedError(result.error ?? 'the stop could not be finished');
+    return true;
+  }, { automatic: true });
+}
+
+/**
+ * A start or stop still "applying" on record although nothing holds the app: the Control Panel stopped in the middle.
+ * It says so from now on, so a System update no longer waits for its end. Throws while an operation holds the app.
+ */
+export async function endInterruptedOperation(appId: string): Promise<boolean> {
+  return withAppLifecycle(appId, async () => {
+    const meta = await readInstallMetadata(appId);
+    if (meta?.lifecycleOperation?.state !== 'applying') return false;
+    await finishLifecycleOperation(meta, new Error(`the last ${meta.lifecycleOperation.action} was interrupted before it finished`));
+    return true;
+  }, { automatic: true });
 }
 
 async function controlInstalledAppLocked(

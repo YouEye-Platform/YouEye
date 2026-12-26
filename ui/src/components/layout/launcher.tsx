@@ -33,7 +33,7 @@ import {
   type Apps, type Arrangement, type DrawerData, type LauncherApp, type Pin as DrawerPin, type TidyHow,
 } from "./all-apps/model";
 import { createSaveQueue, fetchDrawer } from "./all-apps/api";
-import { AppPlate, FolderPlate } from "./all-apps/app-icon";
+import { AllAppsIcon, FolderPlate } from "./all-apps/app-icon";
 import { Tile, type TileZone } from "./all-apps/tile";
 import { Menu, type MenuAnchor, type MenuEntry } from "./all-apps/menu";
 import { Message, type MessageState } from "./all-apps/message";
@@ -639,7 +639,7 @@ export function Launcher({ embedded = false, onClose, surface, onDrawerSearch }:
       const state = appState(app!.status);
       stateLine = state.kind === "ready" ? undefined : t(`state.${state.kind}`);
       dim = !state.openable;
-      plate = <AppPlate app={app!} size={size} />;
+      plate = <AllAppsIcon app={app!} size={size} />;
       label = [app!.name, app!.new && t("tile.new"), pinned && t("tile.inDrawer"), stateLine].filter(Boolean).join(", ");
     }
     const name = folder ? folder.name : app!.name;

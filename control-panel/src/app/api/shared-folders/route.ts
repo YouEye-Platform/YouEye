@@ -5,7 +5,8 @@
  *      whose kept data still counts it and its household access (`householdAccess`: ready, running with the files
  *      looked at so far, pending (no pass asked for yet), waiting for an app to run, failed with why, removing,
  *      remove-pending, off, unavailable). One on storage that isn't connected has `available: false` and no access.
- * POST /api/shared-folders  { action: 'delete', name, confirm: true }: deletes a folder nothing uses, with its files.
+ * POST /api/shared-folders  { action: 'delete', name, confirm: true }: deletes a folder nothing uses, with its files. A
+ *      refusal says why in `error`, and most in `code` too (lib/drive/refusals.ts), which Settings → Drive words.
  * POST /api/shared-folders  { action: 'access', name, remove?: boolean }: gives the household group access to every
  *      file in the folder again now (each folder gets it once on its own; this is for files an app set its own
  *      permissions on since), or with remove takes it off and keeps it off.
@@ -48,9 +49,11 @@ export async function POST(request: NextRequest) {
   try {
     return NextResponse.json({ deleted: await withUserOperationLockWait(() => deleteUnusedSharedFolder(name)) });
   } catch (error) {
-    if (isSharedFolderRefused(error)) return NextResponse.json({ error: error.message }, { status: error.status });
+    if (isSharedFolderRefused(error)) {
+      return NextResponse.json({ error: error.message, ...(error.code ? { code: error.code } : {}) }, { status: error.status });
+    }
     if (error instanceof AppLifecycleBusyError || isAppUpdateExecutorLockBusy(error)) {
-      return NextResponse.json({ error: 'Apps are being installed, removed or restored; try again when that finishes' }, { status: 409 });
+      return NextResponse.json({ error: 'Apps are being installed, removed or restored; try again when that finishes', code: 'apps_busy' }, { status: 409 });
     }
     return NextResponse.json({ error: `Could not delete ${name}: ${error instanceof Error ? error.message : error}` }, { status: 500 });
   }

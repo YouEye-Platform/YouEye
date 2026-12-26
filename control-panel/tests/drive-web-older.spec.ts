@@ -29,7 +29,7 @@ const me: Me = {
   apps: [], connect: { domain: 'box.example.test', smb: '', windows: '', webdav: '', login: 'anna' }, trash_days: 30, max_piece: 1,
 };
 const none: Me = { ...me, places: places.map(entry => ({ ...entry, versions: undefined })) };
-const props = (who: Me = me, phone = false): ViewProps => ({ me: who, phone, go: () => {}, toast: () => {}, tick: 0, onConnect: () => {} });
+const props = (who: Me = me, phone = false): ViewProps => ({ me: who, phone, go: () => {}, toast: () => {}, tick: 0, onConnect: () => {}, files: { openers: null, open: () => {}, openIn: () => {}, look: () => {}, edit: () => {}, created: () => {} } });
 const file: Entry = { name: 'Letter.txt', dir: false, size: 1200, modified: '2026-12-02T10:00:00Z' };
 const dir: Entry = { name: 'Trips', dir: true, size: 0, modified: '2026-12-02T10:00:00Z', items: 3 };
 const version = (at: string, more: Partial<Version> = {}): Version => ({ at, time: '2026-12-02T11:00:00Z', dir: false, size: 900, modified: '2026-12-01T09:30:00Z', ...more });
@@ -90,7 +90,7 @@ test('a folder as it was: what is gone since is said, each item can be brought b
     assert.match(row('Letter.txt'), /<a class="(fn|prow-main)" href="\/api\/versions\/download\?path=%2Fhome%2FLetter\.txt&amp;at=drive-20261202-1100"/);
     // While the folder as it is now can't be read, nothing is said to be gone.
     assert.doesNotMatch(list(true, phone, null), /Not in this folder now/);
-    assert.doesNotMatch(html, /Rename|Move|Delete|Upload|New folder/);
+    assert.doesNotMatch(html, /Rename|Move|Delete|Upload|New(<svg| folder)/);
   }
   assert.equal(list(true, false).match(/Restore<\/button>/g)?.length, 2);
   assert.doesNotMatch(list(false, false), /Restore/);
@@ -132,7 +132,7 @@ test('the Trash and Connect your computer say it, where there are older versions
 
 test('the words are there in every language', () => {
   for (const code of ['no_versions', 'no_version']) assert.notEqual(codeText(code), codeText('other'), code);
-  const keys = Object.keys(catalogs.en).filter(key => /older|asItWas|ToNow$|restoring|restoredBeside|versionRestored|notThereNow|winVersions|(download|restore)From/i.test(key));
+  const keys = Object.keys(catalogs.en).filter(key => /(?<!f)older|asItWas|ToNow$|restoring|restoredBeside|versionRestored|notThereNow|winVersions|(download|restore)From/i.test(key));
   assert.ok(keys.length > 20);
   for (const [language, words] of Object.entries(catalogs)) {
     for (const key of keys) {

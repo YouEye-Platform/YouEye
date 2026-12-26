@@ -9,6 +9,7 @@
 "use client";
 
 import { Brand } from "@youeye/branding/brand";
+import { designSchema, fitDesign, type Design } from "@youeye/branding";
 
 import { useEffect, useState, useMemo, type CSSProperties } from "react";
 import { useTranslations } from "next-intl";
@@ -17,20 +18,29 @@ import { cn } from "@/lib/utils";
 
 interface GreetingWidgetProps {
   settings?: {
+    /** The person's first name from their profile (never saved). */
     name?: string;
+    /** The name they want instead; empty or missing: the profile's. */
+    displayName?: string;
     greetingPreset?: string;
     mytitle?: unknown;
   };
 }
 
 /** Returns a translation key for the time-appropriate greeting */
-function getGreetingKey(): string {
+export function getGreetingKey(): string {
   const hour = new Date().getHours();
   if (hour < 5) return "goodNight";
   if (hour < 12) return "goodMorning";
   if (hour < 17) return "goodAfternoon";
   if (hour < 21) return "goodEvening";
   return "goodNight";
+}
+
+/** The saved title for the words the greeting says now, in a font that can draw them; null when none is saved. */
+export function greetingDesign(mytitle: unknown, words: string): Design | null {
+  const saved = designSchema.safeParse(mytitle);
+  return saved.success ? fitDesign({ ...saved.data, name: words }) : null;
 }
 
 /** Build inline styles from a preset's CSS definition */
@@ -86,14 +96,15 @@ export function GreetingWidget({ settings }: GreetingWidgetProps) {
     return () => clearInterval(interval);
   }, []);
 
-  const name = settings?.name || t("defaultName");
+  const name = (typeof settings?.displayName === "string" && settings.displayName.trim()) || settings?.name || t("defaultName");
   const presetId = settings?.greetingPreset ?? "default";
   const preset = useMemo(() => getGreetingPreset(presetId), [presetId]);
   const style = useMemo(() => buildPresetStyle(preset), [preset]);
 
   const greeting = t(greetingKey);
+  const words = `${greeting}, ${name}`;
 
-  if (settings?.mytitle) return <div className="flex h-full items-center justify-center"><Brand design={settings.mytitle} name={`${greeting}, ${name}`} className="greeting-studio-title" /></div>;
+  if (settings?.mytitle) return <div className="flex h-full items-center justify-center"><Brand design={greetingDesign(settings.mytitle, words) ?? settings.mytitle} name={words} className="greeting-studio-title" /></div>;
 
   // Terminal format: "> Good morning, name_" with blinking cursor
   if (preset.terminalFormat) {

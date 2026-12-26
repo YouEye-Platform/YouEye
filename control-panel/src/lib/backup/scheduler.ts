@@ -140,7 +140,8 @@ export async function checkScheduledBackup(now = new Date()): Promise<void> {
 	}
 	// An app the owner no longer backs up is no longer waited for.
 	for (const appId of leftOut.keys()) if (!(config.selectedApps ?? []).includes(appId)) leftOut.delete(appId);
-	await saveResult(config, now.toISOString(), held, leftOutError());
+	// Old backups that stay on the drive are said too, although this one is done.
+	await saveResult(config, now.toISOString(), held, [leftOutError(), set.retentionError].filter(Boolean).join(' '));
     lastFailureAt = 0;
   } catch (error) {
     lastFailureAt = Date.now();

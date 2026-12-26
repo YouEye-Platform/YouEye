@@ -108,14 +108,14 @@ func TestStoreListsTheHomesTheSetHolds(t *testing.T) {
 		MediaID: mediaID, BackupID: backupID, Passphrase: testRecovery, Reason: "manual", Source: testSource(),
 		SharedFolders: []string{}, HomeFolders: []string{"../" + testPerson},
 	}
-	if err := StoreBackupSet(context.Background(), request); err == nil || !strings.Contains(err.Error(), "invalid Home folder name") {
+	if _, err := StoreBackupSet(context.Background(), request); err == nil || !strings.Contains(err.Error(), "invalid Home folder name") {
 		t.Fatalf("a bad person id was stored: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(state, "log")); !os.IsNotExist(err) {
 		t.Fatal("a refused store ran restic")
 	}
 	request.HomeFolders = []string{testPerson}
-	if err := StoreBackupSet(context.Background(), request); err != nil {
+	if _, err := StoreBackupSet(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
 	if points := readCatalog(mediaMountpoint(mediaID)).Backups; len(points) != 1 || strings.Join(points[0].HomeFolders, ",") != testPerson {

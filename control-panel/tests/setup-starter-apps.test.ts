@@ -38,7 +38,7 @@ test('a Market without kavita drops only kavita; the rest keep the list order', 
   assert.deepEqual(list.groups.flatMap((group) => group.apps.map((app) => app.id)), STARTER_APP_IDS.filter((id) => id !== 'kavita'));
   assert.deepEqual(skipped, ['kavita']);
   const immich = list.groups[0].apps[0];
-  assert.deepEqual(immich, { id: 'immich', name: 'Name of immich', icon: `h/files/${'a'.repeat(64)}.svg` });
+  assert.deepEqual(immich, { id: 'immich', name: 'Name of immich', icon: `h/files/${'a'.repeat(64)}.svg`, iconDark: 'tile' });
 });
 
 test('a group whose apps are all gone goes too', async () => {

@@ -14,7 +14,7 @@ import {
 import { loadApp } from '../src/lib/market/app-format/compile';
 import { FIELDS_SINCE, type FieldSince } from '../src/lib/market/app-format/since';
 import {
-  MARKET_LIMITS, fileHashOf, readMarketAppBundle, readMarketIndex, readMarketPointer, sha256Hex,
+  MARKET_LIMITS, darkIconOf, fileHashOf, hasDarkIcons, readMarketAppBundle, readMarketIndex, readMarketPointer, sha256Hex,
 } from '../src/lib/market/market-format';
 import { PIN, appDocument } from './fixtures/app-format';
 
@@ -550,6 +550,63 @@ test('popularity.json gives the apps it names a score, a trend and their facts; 
   refused(root, /popularity\.json: apps\.alpha\.pulls_source: pulls need pulls_source/);
   put(root, 'popularity.json', '{"fetched": "2026-12-01"');
   refused(root, /popularity\.json: not JSON/);
+});
+
+test('an icon for dark mode beside the app\'s files goes into its index entry, and nothing of the app changes', (t) => {
+  const root = fixture(t);
+  const before = buildMarket(root, OPTIONS);
+  const indexOf = (market: BuiltMarket) => readMarketIndex(market.files.get(readMarketPointer(market.files.get('market.json')!).index.path)!);
+  assert.ok(indexOf(before).apps.every((app) => app.icon_dark === undefined));
+  assert.equal(hasDarkIcons(indexOf(before)), false);
+  assert.equal(darkIconOf(indexOf(before).apps[0], false), 'tile', 'a market without any: a light tile, so no logo vanishes');
+
+  put(root, 'apps/alpha/icon-dark.png', PNG);
+  writeProvenance(root);
+  const market = buildMarket(root, OPTIONS);
+  assert.deepEqual(verifyFiles((file) => market.files.get(file) ?? null), []);
+  const index = indexOf(market);
+  const alpha = index.apps.find((app) => app.id === 'alpha')!;
+  const beta = index.apps.find((app) => app.id === 'beta')!;
+  assert.match(alpha.icon_dark!, /^h\/files\/[a-f0-9]{64}\.png$/);
+  assert.equal(fileHashOf(alpha.icon_dark!)!.sha256, sha256Hex(PNG));
+  assert.ok(market.files.has(alpha.icon_dark!));
+  assert.equal('icon_dark' in beta, false);
+  assert.equal(hasDarkIcons(index), true);
+  assert.equal(darkIconOf(alpha, true), alpha.icon_dark);
+  assert.equal(darkIconOf(beta, true), undefined, 'the market has them, this app needs none');
+  // The app's own file and its digest are the same, so no box sees an update.
+  assert.deepEqual(alpha.bundle, indexOf(before).apps.find((app) => app.id === 'alpha')!.bundle);
+  assert.deepEqual(json(market, alpha.bundle!.path).files, json(before, alpha.bundle!.path).files);
+  // A box that cannot use the value keeps the app; a box before the field drops it unread (z.object).
+  const raw = json(market, readMarketPointer(market.files.get('market.json')!).index.path);
+  raw.apps.find((app: { id: string }) => app.id === 'alpha').icon_dark = 'https://example.org/icon.png';
+  const odd = readMarketIndex(JSON.stringify(raw)).apps.find((app) => app.id === 'alpha')!;
+  assert.equal(odd.icon_dark, undefined);
+  assert.equal(odd.icon, alpha.icon);
+
+  // Checked like any picture, plus: one of three types, only one, small enough for a box to keep, beside the app's own icon.
+  writeProvenance(root, ['apps/alpha/icon-dark.png']);
+  refused(root, /apps\/alpha\/icon-dark\.png: picture has no record in asset-provenance\.json/);
+  put(root, 'apps/alpha/icon-dark.svg', SVG('white'));
+  writeProvenance(root);
+  refused(root, /apps\/alpha: icon-dark\.png, icon-dark\.svg: an app has one icon for dark mode/);
+  rmSync(path.join(root, 'apps/alpha/icon-dark.svg'));
+  put(root, 'apps/alpha/icon-dark.png', Buffer.alloc(512 * 1024 + 1, 1));
+  writeProvenance(root);
+  refused(root, /apps\/alpha: icon-dark\.png: 524289 bytes, more than the 524288 allowed/);
+  put(root, 'apps/alpha/icon-dark.png', '');
+  writeProvenance(root);
+  refused(root, /apps\/alpha: icon-dark\.png: the file is empty/);
+  rmSync(path.join(root, 'apps/alpha/icon-dark.png'));
+  put(root, 'apps/alpha/icon-dark.jpg', PNG);
+  writeProvenance(root);
+  refused(root, /apps\/alpha: icon-dark\.jpg: the icon for dark mode is icon-dark\.svg, icon-dark\.png, icon-dark\.webp/);
+  rmSync(path.join(root, 'apps/alpha/icon-dark.jpg'));
+  rmSync(path.join(root, 'apps/beta/icon.svg'));
+  put(root, 'apps/beta/icon-dark.svg', SVG('white'));
+  put(root, 'apps/beta/youeye-app.yaml', yaml(appDocument({ id: 'beta', name: 'Beta', listing: listing('Beta', { icon_file: undefined }) })));
+  writeProvenance(root);
+  refused(root, /apps\/beta: icon-dark\.svg: an icon for dark mode needs the app's own icon \(listing\.icon_file\)/);
 });
 
 function resolveMarketRoot(): string | null {

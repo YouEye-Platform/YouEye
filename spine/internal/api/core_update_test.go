@@ -279,6 +279,20 @@ func TestCoreStatusShowsWhyACancelledOrRolledBackRequestStopped(t *testing.T) {
 		t.Fatal(evidence)
 	}
 
+	// An app's last start or stop goes on: the step names the app, for Settings.
+	if got := status.Steps[1]; got["code"] == "app_unsettled" || got["app"] != "" {
+		t.Fatal(got)
+	}
+	s, receipt, target, digest = coreStatusFixture(t)
+	coreStatusJournal(t, s, receipt, target, digest, "cancelled", map[string][2]string{
+		"verify-members": {"succeeded", "verified"},
+		"checkpoint":     {"failed", "checkpoint preflight refused before any writer was stopped: the last start or stop of navidrome has not finished"},
+	}, nil)
+	status, body = readCoreStatusTransaction(t, s)
+	if got := status.Steps[1]; got["name"] != "checkpoint" || got["code"] != "app_unsettled" || got["app"] != "navidrome" {
+		t.Fatal(body)
+	}
+
 	// Rolled back after an uncertain apply-cp: steps is the recovery graph, and
 	// the apply step that stopped the update is reported with its reason.
 	s, receipt, target, digest = coreStatusFixture(t)

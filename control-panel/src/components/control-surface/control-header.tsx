@@ -15,7 +15,7 @@ import { YouEyeButton } from "@/components/control-surface/youeye-button";
 import { BarTab, CORNER_BUTTON_CLASS, FLOATING_BAR_CLASS } from "@/components/control-surface/tab-parts";
 import { AppsSheet, type AppsSheetKind } from "@/components/control-surface/apps-sheet";
 import { applyThemeMode, THEME_MODE_EVENT, type ThemeMode } from "@/lib/theme";
-import type { SiteNameStyle } from "@/lib/wordart-presets";
+import type { HeaderBranding } from "@/lib/ui/header-title";
 import { headerTitle } from "@youeye/branding/page-title";
 import { subscribeAppearanceChanges } from "@youeye/branding/appearance-events";
 import { isDrawerSearchShortcut } from "../../../../shared/drawer-shortcut";
@@ -26,14 +26,12 @@ interface ControlHeaderProps {
   hasUserContext?: boolean;
   /** What the page is, shown on a box nobody named; Settings when not given. */
   page?: string;
+  /** The title as the page was made (`headerBranding`), until the header's config has come; null when it wasn't there in time. */
+  initial?: HeaderBranding | null;
 }
 
 interface HeaderConfig {
-  branding?: {
-    site_name?: string;
-    site_name_style?: SiteNameStyle | null;
-    logo_url?: string | null;
-  };
+  branding?: Partial<HeaderBranding>;
   user?: {
     name?: string | null;
     username?: string | null;
@@ -168,18 +166,26 @@ function PlatformOverlayFrame({
   );
 }
 
-/** The header's title: the box's own name, or what the page is on a box nobody named. */
-export function HeaderTitle({ branding, page }: Pick<HeaderConfig, "branding"> & { page?: string }) {
+/**
+ * The header's title: the box's own name, or what the page is on a box nobody named. Until the name is known it is an
+ * empty space as high as a title (the link to Home around it keeps a name for screen readers); when the dashboard
+ * can't say it (`unknown`), what the page is.
+ */
+export function HeaderTitle({ branding, initial, page, unknown = false }: Pick<HeaderConfig, "branding"> & Pick<ControlHeaderProps, "initial" | "page"> & { unknown?: boolean }) {
   const t = useTranslations("settings");
+  const shell = useTranslations("shell");
+  if (!branding && !unknown) return <span className="block h-9"><span className="sr-only">{shell("home")}</span></span>;
   const title = headerTitle(branding?.site_name, branding?.site_name_style ?? null, page ?? t("title"));
-  return <SiteName name={title.name} style={title.style} onPage />;
+  return <SiteName name={title.name} style={title.style} drawn={[branding?.site_name_drawn, initial?.site_name_drawn]} onPage />;
 }
 
-export function ControlHeader({ username, isAdmin, hasUserContext = true, page }: ControlHeaderProps) {
+export function ControlHeader({ username, isAdmin, hasUserContext = true, page, initial = null }: ControlHeaderProps) {
   const translateInterface = useInterfaceTranslations("interface");
   const shell = useTranslations("shell");
   const locale = useLocale();
   const [config, setConfig] = useState<HeaderConfig | null>(null);
+  /** The dashboard was asked and did not answer. */
+  const [unanswered, setUnanswered] = useState(false);
   /** The phone's app list sheet: the bar's Search and All apps, and Apps in YouEye's sheet. */
   const [appsSheet, setAppsSheet] = useState<AppsSheetKind | null>(null);
   const [appsSheetMode, setAppsSheetMode] = useState<"light" | "dark">("light");
@@ -221,13 +227,13 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true, page }
     }
 
     const res = await fetch(bridgeApi("header/config"), { cache: "no-store" });
-    if (!res.ok) return;
+    if (!res.ok) throw new Error(`header/config: ${res.status}`);
     const data = await res.json();
     if (request === configRequest.current) setConfig(data);
   }, [hasUserContext, isAdmin, username]);
 
   useEffect(() => {
-    const refresh = () => { void loadConfig().catch(() => {}); };
+    const refresh = () => { void loadConfig().catch(() => setUnanswered(true)); };
     refresh();
     const unsubscribe = subscribeAppearanceChanges(refresh);
     return () => { unsubscribe(); configRequest.current++; };
@@ -396,7 +402,8 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true, page }
   const email = config?.user?.email || username;
   const avatarUrl = config?.user?.avatar_url || null;
   const headerIsAdmin = config?.user?.is_admin ?? isAdmin;
-  const logoUrl = config?.branding?.logo_url ?? null;
+  const branding = config?.branding ?? initial ?? undefined;
+  const logoUrl = branding?.logo_url ?? null;
   const unreadCount = config?.notifications?.unread_count ?? 0;
   const themeMode = config?.theme?.mode ?? "system";
 
@@ -469,7 +476,7 @@ export function ControlHeader({ username, isAdmin, hasUserContext = true, page }
         <div className="flex items-center gap-3">
           <Link href="/" className="flex items-center gap-2 transition-opacity hover:opacity-80">
             {logoUrl && <img src={logoUrl} alt="" className="h-6 w-6 object-contain" />}
-            <HeaderTitle branding={config?.branding} page={page} />
+            <HeaderTitle branding={branding} initial={initial} page={page} unknown={unanswered} />
           </Link>
         </div>
 

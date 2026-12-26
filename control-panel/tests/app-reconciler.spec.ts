@@ -129,7 +129,7 @@ function box() {
 }
 
 /** The real prober with every dependency replaced; `withAppLifecycle` must never be reached. */
-function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: boolean } = {}) {
+function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: boolean; healthCheck?: object; starts?: () => number } = {}) {
   const calls = { lifecycle: 0, incusWrites: 0, healthy: 0, statuses: [] as string[], requests: [] as string[] };
   const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(), 'src/lib/market/app-prober.ts'), 'utf8');
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -139,11 +139,12 @@ function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: 
     enabled: !f.world.stopIntent, desiredState: f.world.stopIntent ? 'stopped' : 'running',
     containers: [
       { name: 'db', containerName: 'app-memos-db', type: 'oci' },
-      { name: 'main', containerName: 'app-memos', type: 'oci', primary: true, port: 5230, healthCheck: { type: 'http', retries: 1 } },
+      { name: 'main', containerName: 'app-memos', type: 'oci', primary: true, port: 5230, healthCheck: options.healthCheck ?? { type: 'http', retries: 1 } },
     ],
   });
   runInNewContext(code, {
     exports: api, console, Date: { now: f.clock.now, parse: Date.parse }, AbortSignal,
+    setTimeout: (run: () => void, ms: number) => f.clock.setTimer(run, ms), clearTimeout: f.clock.clearTimer,
     async fetch() {
       await f.clock.sleep(options.httpMs ?? 0);
       if (options.httpOk === false || f.containers.get('app-memos') !== 'Running') throw new Error('connection refused');
@@ -163,8 +164,8 @@ function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: 
       if (id.endsWith('app-reconciler')) return {
         shouldSuppressAppRecovery: (m: any) => m.enabled === false || m.desiredState === 'stopped',
         appReconciler: () => ({
-          request(appId: string, kind: 'start' | 'restart', reason: string) {
-            calls.requests.push(kind); f.reconciler.request(appId, kind, reason);
+          request(appId: string, kind: 'start' | 'restart', reason: string, startTimeMs?: number) {
+            calls.requests.push(kind); f.reconciler.request(appId, kind, reason, startTimeMs);
           },
           observeHealthy(appId: string) { calls.healthy += 1; f.reconciler.observeHealthy(appId); },
         }),
@@ -182,7 +183,9 @@ function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: 
         async incusRequest(method: string, route: string) {
           if (method !== 'GET') { calls.incusWrites += 1; throw new Error('the prober changed a container'); }
           if (route === '/1.0/instances?recursion=1') {
-            return { metadata: [...f.containers].map(([name, status]) => ({ name, status })) };
+            return { metadata: [...f.containers].map(([name, status]) => ({
+              name, status, ...(options.starts ? { last_used_at: new Date(options.starts()).toISOString() } : {}),
+            })) };
           }
           return { metadata: { status: f.containers.get(route.split('/')[3]) } };
         },
@@ -193,6 +196,7 @@ function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: 
       if (id === './health') return { tcpAccepts: async () => assert.fail('an app with an HTTP check is not checked by TCP') };
       if (id.endsWith('container-maintenance')) return { isContainerMaintenanceActive: () => false };
       if (id.endsWith('storage')) return { inspectAppStorage: async () => ({ available: true }) };
+      if (id.endsWith('agents/app-catalog')) return { agentCatalogAppHealthy() {} };
       if (id.endsWith('intended-restarts')) return { isIntendedRestart: (appId: string) => isIntendedRestart(appId, f.clock.now()) };
       throw new Error(`Unexpected dependency ${id}`);
     },
@@ -570,7 +574,7 @@ test('three automatic starts in five minutes pause the container; ten minutes ru
   await crash(); await crash(); await crash();
   assert.equal(f.starts.length, 3);
   assert.deepEqual(f.events.filter(event => event.type === 'crash-loop'),
-    [{ type: 'crash-loop', appId: 'memos', container: 'app-memos', starts: 3 }]);
+    [{ type: 'crash-loop', appId: 'memos', container: 'app-memos', starts: 3, minutes: 5 }]);
   await crash();
   assert.equal(f.starts.length, 3, 'paused');
   f.reconciler.operation('memos', 'end');
@@ -600,7 +604,7 @@ test('restarts the prober asks for count as automatic starts: three in five minu
   await unhealthy(); await unhealthy(); await unhealthy();
   assert.equal(f.restarts.length, 3);
   assert.deepEqual(f.events.filter(event => event.type === 'crash-loop'),
-    [{ type: 'crash-loop', appId: 'memos', container: 'app-memos', starts: 3 }]);
+    [{ type: 'crash-loop', appId: 'memos', container: 'app-memos', starts: 3, minutes: 5 }]);
   await unhealthy();
   assert.equal(f.restarts.length, 3, 'a restart of a paused container is not done');
   // Starts and restarts share one count, and the watchdog's start is paused by it as well.
@@ -641,7 +645,7 @@ test('a restart that failed after starting a dependency counts that start, and r
   assert.equal(f.events.filter(event => event.type === 'failed').length, 3);
   assert.equal(f.events.filter(event => event.type === 'restarted').length, 0);
   assert.deepEqual(f.events.filter(event => event.type === 'crash-loop'),
-    [{ type: 'crash-loop', appId: 'memos', container: 'app-memos-db', starts: 3 }]);
+    [{ type: 'crash-loop', appId: 'memos', container: 'app-memos-db', starts: 3, minutes: 5 }]);
 });
 
 test('an app that runs but never gets healthy keeps its crash-loop issue: only a healthy probe clears it', async () => {
@@ -950,4 +954,41 @@ test('a crash loop says what happens next: automatic starts paused, one more try
     assert.match(source, /are paused; one more try 10 minutes after the last (start|restart)/, file);
   }
   assert.equal(CRASH_LOOP_CLEAR_MS, 10 * 60_000);
+});
+
+test('an app that runs and never answers is paused after three restarts, however long its starts may take', async () => {
+  // Every start gets its time, so the restarts are that much further apart than the five minutes of a crash loop.
+  for (const [timeout, minutes] of [[undefined, 12], [300_000, 21], [600_000, 36]] as const) {
+    const f = box();
+    f.clock.t = Date.parse('2026-12-24T08:00:00Z');
+    const from = f.clock.t;
+    const p = prober(f, {
+      httpOk: false, starts: () => f.restarts.at(-1) ?? from,
+      healthCheck: { type: 'http', retries: 3, ...(timeout ? { timeout } : {}) },
+    });
+    const paused = () => f.events.find(event => event.type === 'crash-loop');
+    while (!paused() && f.clock.t - from < 60 * 60_000) {
+      const round = p.probe();
+      await f.clock.advance(30_000);
+      await round;
+      f.watchdogTick();
+    }
+    assert.equal(f.restarts.length, 3, `${timeout}: three restarts, then a pause`);
+    assert.ok(f.clock.t - from <= minutes * 60_000, `${timeout}: paused after ${(f.clock.t - from) / 60_000} minutes`);
+    const start = timeout ?? 120_000;
+    assert.ok(f.restarts.every((at, i) => at - (f.restarts[i - 1] ?? from) >= start), 'each start got its time');
+  }
+});
+
+test('restarts far apart with a healthy app in between are no crash loop', async () => {
+  const f = box();
+  f.clock.t = 60_000;
+  for (let i = 0; i < 4; i++) {
+    f.reconciler.request('memos', 'restart', 'L3 failed', 600_000);
+    await f.clock.advance(60_000);
+    f.reconciler.observeHealthy('memos');
+    await f.clock.advance(6 * 60_000);
+  }
+  assert.equal(f.restarts.length, 4);
+  assert.equal(f.events.filter(event => event.type === 'crash-loop').length, 0);
 });
