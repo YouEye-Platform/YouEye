@@ -49,6 +49,13 @@ test('an update that adds a shared folder says the app now uses it, before the i
     /^Update not started: a shared folder .* not connected\. Connect it and try again\. Nothing was changed\.$/);
 });
 
+test('a refused proxy address says why and what to do; the code alone still says what happened', () => {
+  const error = "demo needs the exact address of YouEye's reverse proxy on its own network, and it could not be confirmed: the reverse proxy is not running. "
+    + 'Check that the reverse proxy runs (Settings → System → Services), then try again. The app was not changed.';
+  assert.equal(resultFailureMessage({ errorCode: 'proxy-address-unavailable', error }, null), error);
+  assert.match(resultFailureMessage({ errorCode: 'proxy-address-unavailable' }, null), /^Update not started: the address of YouEye's reverse proxy/);
+});
+
 test('a stop that timed out names its container and says nothing was changed, even though the operation was rolled back', () => {
   const operation = { id: 'op', rolledBack: true };
   const refused = 'Update not started: app-immich-postgres did not stop in time. Nothing was changed.';
@@ -99,8 +106,8 @@ test('a recovery that failed is never reported as "Nothing was changed"', () => 
   const updater = readFileSync(new URL('../src/lib/market/updater.ts', import.meta.url), 'utf8');
   const failure = updater.slice(updater.indexOf('const recoveryFailed ='), updater.indexOf('await stagedNativeArtifacts.cleanup()'));
   assert.match(failure, /const recoveryFailed = !!record && !committed && !record\.rollbackVerifiedAt;/);
-  assert.ok(failure.indexOf(": recoveryFailed ? 'recovery_required'") > 0
-    && failure.indexOf(": recoveryFailed ? 'recovery_required'") < failure.indexOf("'code' in error"), 'before the error\'s own code');
+  assert.ok(failure.indexOf(": recoveryFailed && !startsAgain ? 'recovery_required'") > 0
+    && failure.indexOf(": recoveryFailed && !startsAgain ? 'recovery_required'") < failure.indexOf("'code' in error"), 'before the error\'s own code');
 });
 
 /** The real update handler over a stubbed updater: `operation` is what the app's update record says once it returned. */
@@ -359,4 +366,41 @@ test('an update whose old container the box still held says to restart the box; 
   assert.doesNotMatch(busy, /made\/up/);
   const other = resultFailureMessage({ errorCode: undefined, error: 'Rebuild failed', operationId: 'op' }, operation);
   assert.doesNotMatch(other, /Restart the box/);
+});
+
+test('an update that changed nothing and whose app is started again in the background says so, with its own reason', () => {
+  const operation = { id: 'op', rolledBack: false, committed: false, recoveryRequired: true, recovering: true };
+  const again = 'The app is not back yet: YouEye starts it again by itself within a few minutes.';
+  const refused = 'Update not started: app-wiki did not stop in time. Nothing was changed.';
+  assert.equal(resultFailureMessage({ errorCode: 'writer-stop-timeout', error: refused, operationId: 'op' }, operation), `${refused} ${again}`);
+  assert.equal(resultFailureMessage({ error: 'secret detail', operationId: 'op' }, operation), `Update not started. Nothing was changed. ${again}`);
+  // The tries ended without it: the owner has to act.
+  assert.match(resultFailureMessage({ errorCode: 'writer-stop-timeout', error: refused, operationId: 'op' }, { ...operation, recovering: false }), /stays in maintenance/);
+});
+
+test('youeye app update says that too, in its stream and its answer, and sends nobody to a recovery that already runs', async () => {
+  const refused = 'Update not started: app-wiki did not stop in time. Nothing was changed.';
+  const again = `${refused} The app is not back yet: YouEye starts it again by itself within a few minutes.`;
+  const result = { success: false, errorCode: 'writer-stop-timeout', error: refused, operationId: 'op' };
+  const operation = { id: 'op', pending: true, committed: false, rolledBack: false, recoveryRequired: true, recovering: true };
+  const error = console.error;
+  console.error = () => {};
+  try {
+    const handler = updateHandler(result, operation);
+    const answer = await handler.json();
+    assert.deepEqual([answer.status, answer.body.status, answer.body.code, answer.body.message], [409, 'pending', 'operation_pending', again]);
+    const last = (await handler.stream()).at(-1);
+    assert.deepEqual([last.stage, last.code, last.message], ['pending', undefined, again]);
+    // The tries ended without it, the recovery itself failed, or the operation is another update's: the owner has to act.
+    for (const [ended, record] of [[result, { ...operation, recovering: false }], [{ ...result, errorCode: 'recovery_required' }, operation],
+      [result, { ...operation, id: 'another' }]]) {
+      const required = updateHandler(ended, record);
+      const body = (await required.json()).body;
+      assert.deepEqual([body.status, body.code], ['pending', 'recovery_required']);
+      assert.match(body.message, /youeye app recover immich/);
+      assert.equal((await required.stream()).at(-1).code, 'recovery_required');
+    }
+  } finally {
+    console.error = error;
+  }
 });

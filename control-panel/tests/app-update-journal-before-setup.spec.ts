@@ -21,7 +21,7 @@ function operations(state: { recoveryError?: Error; records?: any[]; damaged?: a
         scan: () => ({ records: state.records ?? [], damaged: state.damaged ?? [] }), prune: () => false }),
       withAppLifecycle: () => { throw state.recoveryError ?? new Error('no recovery expected'); },
     },
-    './update-transaction': {}, './update-provider': {}, '../pointer/release-metadata': {}, './update-release-metadata': {},
+    './update-transaction': { updateChangedNothing: () => false }, './update-provider': {}, '../pointer/release-metadata': {}, './update-release-metadata': {},
     '@/lib/health/issues': {
       resolveIssue: async () => state.resolve(),
       observeIssue: async (issue: { id: string }) => {

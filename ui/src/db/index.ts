@@ -449,6 +449,40 @@ async function initSchema() {
     // Per-app wordart presets
     await queryClient`ALTER TABLE wordart_presets ADD COLUMN IF NOT EXISTS app_id TEXT`;
 
+    // Apps' notifications into YouEye. Older builds ignore the tables.
+    await queryClient`
+      CREATE TABLE IF NOT EXISTS app_notify (
+        app_id TEXT PRIMARY KEY,
+        token_hash TEXT,
+        enabled BOOLEAN NOT NULL,
+        audience TEXT NOT NULL,
+        items BOOLEAN NOT NULL,
+        revision BIGINT NOT NULL,
+        digest TEXT NOT NULL
+      )`;
+    await queryClient`
+      CREATE TABLE IF NOT EXISTS app_notify_person (
+        app_id TEXT NOT NULL,
+        person_id UUID NOT NULL,
+        token_hash TEXT,
+        account TEXT,
+        PRIMARY KEY (app_id, person_id)
+      )`;
+    await queryClient`
+      CREATE TABLE IF NOT EXISTS app_notify_waiting (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        app_id TEXT NOT NULL,
+        item TEXT NOT NULL,
+        item_group TEXT,
+        title TEXT NOT NULL,
+        message TEXT,
+        link TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+      )`;
+    await queryClient`CREATE INDEX IF NOT EXISTS idx_app_notify_token ON app_notify(token_hash)`;
+    await queryClient`CREATE INDEX IF NOT EXISTS idx_app_notify_person_token ON app_notify_person(token_hash)`;
+    await queryClient`CREATE INDEX IF NOT EXISTS idx_app_notify_waiting_app ON app_notify_waiting(app_id, created_at)`;
+
     // Seed preset themes if the themes table is empty
     await seedPresetThemes();
 

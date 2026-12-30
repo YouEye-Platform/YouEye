@@ -1,5 +1,6 @@
 import { ensureAppAdmission, getAdmissionPolicy, reserveAppUserData, saveResourceOwnership, setGateBypass } from './store';
-import { ensureIdentitySchema, getClient, identityCommand as command, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
+import { ensureIdentitySchema, getClient, identityCommand as command, identityLockedStatementRows, identityRows as rows, identitySql as sql } from '@/lib/identity/store';
+import { keepAbandonedRecordSql, putBackAbandonedRecordSql } from './reopen-sql';
 import { clearForwardAuthCaches } from '@/lib/identity/forward-auth-cache';
 import { isGateBypassList } from './gate-bypass';
 import { youeyeSignInOn } from '@/lib/market/public-access';
@@ -401,12 +402,14 @@ async function gateInstalledRoutes(installed: InstallMetadata[]): Promise<GatedA
   return bindings;
 }
 
-async function retainAdmissionOnUninstallHere(appId: string, keepData: boolean) {
+/** `before`: SQL that runs first, in the same transaction. */
+async function retainAdmissionOnUninstallHere(appId: string, keepData: boolean, before = '') {
   await ensureIdentitySchema();
   const policy = await getAdmissionPolicy(appId);
   if (!policy) throw new Error('Application ownership must be resolved before cleanup');
   await command(`BEGIN;
     SELECT pg_advisory_xact_lock(hashtext('youeye-admission-lifecycle'));
+    ${before}
     UPDATE admission_policies SET state = ${sql(keepData ? 'retained' : 'deleted')},
       revision = revision + 1, updated_at = now()
       WHERE app_id = ${sql(appId)} AND state <> ${sql(keepData ? 'retained' : 'deleted')};
@@ -417,6 +420,20 @@ async function retainAdmissionOnUninstallHere(appId: string, keepData: boolean) 
     DELETE FROM admission_gate_bypass WHERE installation_id = ${sql(policy.installationId)}::uuid;
     COMMIT;`);
   clearForwardAuthCaches();
+}
+
+/** A new install closes the open record of an earlier installation, remembering it (`keepAbandonedRecordSql`). */
+async function closeAbandonedAdmissionHere(appId: string): Promise<void> {
+  await retainAdmissionOnUninstallHere(appId, false, keepAbandonedRecordSql(appId));
+}
+
+/** That install failed and left nothing: the record is put back. False when there is none to put back. */
+async function putBackAbandonedAdmissionHere(appId: string): Promise<boolean> {
+  await ensureIdentitySchema();
+  const { ctes, output } = putBackAbandonedRecordSql(appId);
+  const back = await identityLockedStatementRows<{ installation_id: string }>('youeye-admission-lifecycle', ctes, output);
+  if (back.length) clearForwardAuthCaches();
+  return back.length > 0;
 }
 
 /**
@@ -557,6 +574,8 @@ async function installationResourcesHere(installationId: string): Promise<Array<
 }
 
 export const retainAdmissionOnUninstall = identityOperation('admission.retainAdmissionOnUninstall', retainAdmissionOnUninstallHere);
+export const closeAbandonedAdmission = identityOperation('admission.closeAbandonedAdmission', closeAbandonedAdmissionHere);
+export const putBackAbandonedAdmission = identityOperation('admission.putBackAbandonedAdmission', putBackAbandonedAdmissionHere);
 export const installationResources = identityOperation('admission.installationResources', installationResourcesHere);
 const addMachineCallback = identityOperation('admission.addMachineCallback', addMachineCallbackHere);
 const ensureShare = identityOperation('admission.ensureShare', ensureShareHere);

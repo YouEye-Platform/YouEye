@@ -2,7 +2,7 @@ import { transient } from './startup-failure';
 import { logOperationFailure } from './install-tracker';
 import { PointerReleaseMetadataProvider } from '../pointer/release-metadata';
 import { appUpdateJournalStore, lifecycleRefusalProblem, withAppLifecycle } from './update-admission';
-import { AppUpdateTransaction } from './update-transaction';
+import { AppUpdateTransaction, updateChangedNothing } from './update-transaction';
 import type { AppUpdateRecord } from './update-journal';
 import { IncusAppUpdateProvider } from './update-provider';
 import { ReleaseMetadataUpdateProvider } from './update-release-metadata';
@@ -20,6 +20,8 @@ export function getAppUpdateOperation(appId: string) {
     cleanupComplete: record.cleanupComplete, recoveryRequired: record.phase === 'recovery_required',
     recoveryFailed: !record.cleanupComplete && !!record.recoveryFailures?.length,
     removalPending: !record.cleanupComplete && !!record.removalRequestedAt,
+    // The background tries go on: the app comes back without its owner.
+    recovering: !record.cleanupComplete && retries.has(record.id),
     pending: !record.cleanupComplete, errorCode: record.errorCode,
     reopened: record.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed'),
   };
@@ -135,9 +137,11 @@ const retryDependencies: RecoveryRetryDependencies = {
 
 /**
  * Asked before a try, as a part may come up while the try fails: what failed on a box that was not ready says nothing
- * about the app, whatever its words are. On a box that was ready the error itself decides.
+ * about the app, whatever its words are. On a box that was ready the error itself decides. An update that changed
+ * nothing only has to start the app again, so its recovery is tried again whatever failed.
  */
-async function tryAgainAfter(deps: RecoveryRetryDependencies): Promise<(error: unknown) => boolean> {
+async function tryAgainAfter(record: AppUpdateRecord, deps: RecoveryRetryDependencies): Promise<(error: unknown) => boolean> {
+  if (updateChangedNothing(record)) return () => true;
   const ready = await deps.boxReady().catch(() => false);
   return ready ? notReadyYet : () => true;
 }
@@ -151,8 +155,19 @@ const retries = retryGlobal[retryKey] ??= new Map<string, Promise<void>>();
 export function pendingRecoveryRetries(): Promise<void>[] { return [...retries.values()]; }
 
 /**
- * The box was not ready for the recovery at the start. The app stays blocked by its receipt, everything else goes on,
- * and the same recovery runs again once the box is up. Only the last failure, or one with another cause, raises the issue.
+ * An update ended before it changed anything (its app did not stop in time, say) and the app did not start again in the
+ * update's own recovery: it goes on in the background, with no alarm until the last try. False: not such an update.
+ */
+export function resumeUnchangedApp(record: AppUpdateRecord, given: Partial<RecoveryRetryDependencies> = {}): boolean {
+  if (record.cleanupComplete || !updateChangedNothing(record)) return false;
+  retryRecoveryLater(record.appId, record.id, { ...retryDependencies, ...given });
+  return true;
+}
+
+/**
+ * The box was not ready for the recovery at the start, or an update that changed nothing could not start its app
+ * again. The app stays blocked by its receipt, everything else goes on, and the same recovery runs again once the box
+ * is up. Only the last failure, or one with another cause, raises the issue.
  * The app's own locks decide who recovers: an owner's recovery or removal in the meantime wins.
  */
 function retryRecoveryLater(appId: string, id: string, deps: RecoveryRetryDependencies): void {
@@ -175,13 +190,13 @@ async function retryRecovery(appId: string, id: string, deps: RecoveryRetryDepen
   let held = 0;
   for (let attempt = 0; attempt < RECOVERY_RETRY_DELAYS_MS.length;) {
     const delay = held ? HELD_RETRY_MS : RECOVERY_RETRY_DELAYS_MS[attempt];
-    console.warn(`[app-updates] ${held ? `${appId} is in use` : `The box was not ready for the recovery of the ${appId} update`}; trying again in ${delay / 1000} seconds.`);
+    console.warn(`[app-updates] ${held ? `${appId} is in use` : `The recovery of the ${appId} update did not finish`}; trying again in ${delay / 1000} seconds.`);
     await deps.sleep(delay);
     if (settled()) return;
     let again = notReadyYet;
     try {
       await deps.incusReady();
-      again = await tryAgainAfter(deps);
+      again = await tryAgainAfter(store.read(id), deps);
       if (settled()) return;
       await recoverAppUpdateOperation(appId, id, { quietWhen: again });
       console.log(`[app-updates] the interrupted ${appId} update is recovered.`);
@@ -235,7 +250,7 @@ export async function reconcileAppUpdateOperations(given: Partial<RecoveryRetryD
   const records = scanned.filter(r => !blocked.has(r.appId));
   for (const record of records.filter(r => !r.cleanupComplete)) {
     if (retries.has(record.id)) continue;
-    const again = await tryAgainAfter(deps);
+    const again = await tryAgainAfter(record, deps);
     try {
       await recoverAppUpdateOperation(record.appId, record.id, { quietWhen: again });
     } catch (error) {

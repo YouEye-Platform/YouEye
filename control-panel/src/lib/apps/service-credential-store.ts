@@ -41,6 +41,9 @@ export interface AppCredentialStatusView extends Omit<AppCredentialProjection, '
   pendingPublications: number;
 }
 
+/** A credential lock that is not taken over: its owner is running, or cannot be read. */
+class AppCredentialLockError extends Error {}
+
 function hashSecret(secret: string): string {
   return createHash('sha256').update(secret).digest('hex');
 }
@@ -179,7 +182,12 @@ export class AppServiceCredentialStore {
     }
   }
 
-  /** Cross-bundle serialization. A crash leaves an explicit recoverable lock. */
+  /**
+   * Cross-bundle serialization. A crash leaves an explicit recoverable lock. Under the app's lifecycle lock no
+   * other operation of the app can be running, so there a lock whose recorded owner is gone is cleared here: a
+   * restore, a removal and the app's own requests come this way too, and would otherwise be refused until the
+   * app is installed again.
+   */
   private async locked<T>(appId: string, action: () => Promise<T>): Promise<T> {
     return this.lifecycle ? this.lifecycle(appId, () => this.lockedUnderLifecycle(appId, action))
       : this.lockedUnderLifecycle(appId, action);
@@ -189,7 +197,15 @@ export class AppServiceCredentialStore {
     this.appDirectory(appId);
     await this.ensureRoot();
     const lock = path.join(this.directory, `${appId}.lock`);
-    try { await mkdir(lock, { mode: 0o700 }); } catch (error) {
+    const take = () => mkdir(lock, { mode: 0o700 });
+    try {
+      try { await take(); } catch (error) {
+        if (!this.lifecycle || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        await this.recoverAbandonedOperation(appId);
+        await take();
+      }
+    } catch (error) {
+      if (error instanceof AppCredentialLockError) throw error;
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
         throw new Error('App credential operation is pending; reconcile the lifecycle lock');
       }
@@ -433,7 +449,7 @@ export class AppServiceCredentialStore {
         throw new Error('Invalid lock owner');
       }
     } catch {
-      throw new Error('App credential lifecycle lock requires repair');
+      throw new AppCredentialLockError('App credential lifecycle lock requires repair');
     }
     let live: { bootId: string; started: string } | null;
     try { live = await processIdentity(owner.pid); } catch (error) {
@@ -441,7 +457,7 @@ export class AppServiceCredentialStore {
       live = null;
     }
     if (live && live.bootId === owner.bootId && live.started === owner.started) {
-      throw new Error('App credential operation is still running');
+      throw new AppCredentialLockError('App credential operation is still running');
     }
     await rm(lock, { recursive: true });
     await syncDirectory(this.directory);

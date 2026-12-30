@@ -60,8 +60,10 @@ async function fakeCaddy(t: test.TestContext) {
   };
 }
 
+let pids = 1000;
+
 /** Search connected to SearXNG through Caddy, both running. */
-async function box(t: test.TestContext) {
+async function box(t: test.TestContext, options: { native?: boolean } = {}) {
   const caddy = await fakeCaddy(t);
   const logs: string[] = [];
   const pushed: any[] = [];
@@ -71,7 +73,7 @@ async function box(t: test.TestContext) {
   const environment: Record<string, string> = { 'environment.YOUEYE_APP_TOKEN': 'token-1' };
   const installed: Record<string, any> = {
     search: { appId: 'search', installedVersion: '1.0.0', subdomain: 'search', domain: 'old.example', lifecycleState: 'active', serviceCredentialState: 'ready',
-      containers: [{ name: 'main', containerName: 'app-search', type: 'oci', port: 3000 }] },
+      containers: [{ name: 'main', containerName: 'app-search', type: options.native ? 'lxd' : 'oci', port: 3000 }] },
     searxng: { appId: 'searxng', subdomain: 'searxng', domain: 'old.example', lifecycleState: 'active',
       containers: [{ name: 'main', containerName: 'app-searxng', type: 'oci', port: 8080 }] },
   };
@@ -88,10 +90,12 @@ async function box(t: test.TestContext) {
   };
   /** Containers that are gone. */
   const gone = new Set<string>();
+  /** Search's running container: another number is another start of it. */
+  const start = { pid: ++pids };
   const incusRequest = async (method: string, url: string, body?: any) => {
     const name = url.split('/')[3]?.split('?')[0];
     if (gone.has(name)) return { type: 'error', error_code: 404, status_code: 404, error: 'Instance not found' };
-    if (url.endsWith('/state')) return { type: 'sync', metadata: { status: running.has(name) ? 'Running' : 'Stopped' } };
+    if (url.endsWith('/state')) return { type: 'sync', metadata: { status: running.has(name) ? 'Running' : 'Stopped', ...(running.has(name) ? { pid: start.pid } : {}) } };
     if (method === 'GET' && url.startsWith('/1.0/instances?')) {
       return { type: 'sync', metadata: Object.keys(addresses).map((entry) => ({ name: entry, status: running.has(entry) ? 'Running' : 'Stopped' })) };
     }
@@ -102,6 +106,18 @@ async function box(t: test.TestContext) {
     bridges = bridges.map((bridge) => bridge.id === id ? { ...bridge, ...updates } : bridge);
     return structuredClone(bridges.find((bridge) => bridge.id === id) ?? null);
   };
+  /** A native app's token is in a file inside its container: each read of it, and what runs during one. */
+  const file = { reads: 0, during: undefined as (() => void) | undefined };
+  const incusDownloadFile = async () => {
+    file.reads++;
+    const content = `YOUEYE_APP_TOKEN=${environment['environment.YOUEYE_APP_TOKEN']}\n`;
+    const during = file.during;
+    file.during = undefined;
+    during?.();
+    return Buffer.from(content);
+  };
+  /** The change of the box's address that is under way. */
+  const journal: { now: unknown } = { now: null };
   /** Runs once, before the next connection lock is granted. */
   const race: { before?: () => void } = {};
   /** What the credential store holds for Search's key. */
@@ -132,7 +148,8 @@ async function box(t: test.TestContext) {
     '../market/constants': { CONTAINER_DOMAIN: 'incus' },
     '../incus/container-ip': { getContainerIP: async () => '10.10.0.2', runningInstanceAddress: async () => '10.10.0.2' },
     '../incus/instance-round': { instanceInRound: async () => undefined, INSTANCE_ROUND_FRESH_MS: 0 },
-    '../incus/server': { incusRequest },
+    '../incus/server': { incusRequest, incusDownloadFile },
+    '../reconfigure/journal': { readReconfigureJournal: async () => journal.now },
     '../incus/snapshot': { restartContainer: async () => {}, startContainer: async () => {} },
     '../caddy/client': caddyClient,
     '../caddy/root-ca': { readCaddyRootCertificate: async () => 'root-certificate' },
@@ -167,7 +184,7 @@ async function box(t: test.TestContext) {
   const say = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
   const manager = loadSource('lib/bridges/manager.ts', give, {
     console: { log: say, warn: say, error: say },
-    fetch: async (_url: string, init: { body: string }) => { pushed.push(JSON.parse(init.body)); return { ok: true, status: 200 }; },
+    AbortSignal, fetch: async (_url: string, init: { body: string }) => { pushed.push(JSON.parse(init.body)); return { ok: true, status: 200 }; },
   });
 
   /** The key change itself (service-credential-lifecycle.ts, its own spec): a new token, or none and the app off. */
@@ -202,7 +219,7 @@ async function box(t: test.TestContext) {
   assert.equal(caddy.dial(), '10.20.2.2:8080');
   caddy.state.writes = 0;
   return {
-    caddy, manager, operations, lifecycle, logs, pushed, held, gone, running, addresses, installed, environment, race, key,
+    caddy, manager, operations, lifecycle, logs, pushed, held, gone, running, addresses, installed, environment, race, key, file, journal, start,
     connection: () => bridges[0],
     set: (updates: any) => update(CONNECTION, updates),
     rename: () => { for (const app of Object.values(installed)) app.domain = 'new.example'; },
@@ -359,4 +376,84 @@ test('a restore that holds the maintenance lease reconciles the key, and the rou
   const maintenance = { containers: ['app-search'], isHeld: () => true, markFailed: () => assert.fail('the lease is the caller\'s'), release: () => assert.fail('the lease is the caller\'s') };
   await b.change('reconcile', { maintenance });
   assert.equal(b.caddy.token(), 'token-2');
+});
+
+test('an address change that starts between the read and the write: the pass writes nothing, the change itself does', async (t) => {
+  const b = await box(t);
+  // The pass sees a difference (the target moved), then the change of the address takes the box.
+  b.addresses['app-searxng'] = '10.20.2.9';
+  b.race.before = () => { b.journal.now = { phase: 'applying' }; };
+  assert.deepEqual(await b.manager.refreshConnectionGrants(), []);
+  assert.equal(b.caddy.state.writes, 0, 'left to the next pass');
+  assert.equal(b.connection().url, 'https://searxng.old.example');
+  b.rename();
+  await b.manager.refreshScopedConnections('search');
+  assert.equal(b.caddy.state.writes, 0, 'nobody else writes while it runs');
+  await b.manager.refreshScopedConnections(undefined, { addressChange: true });
+  assert.equal(b.caddy.host(), 'searxng.new.example');
+  assert.equal(b.caddy.dial(), '10.20.2.9:8080');
+  assert.equal(b.connection().url, 'https://searxng.new.example');
+  // The change is over: the passes write again.
+  b.journal.now = null;
+  b.addresses['app-searxng'] = '10.20.2.10';
+  await b.manager.refreshConnectionGrants();
+  assert.equal(b.caddy.dial(), '10.20.2.10:8080');
+});
+
+test('a key revoked while the address changes loses its route at once', async (t) => {
+  const b = await box(t);
+  b.journal.now = { phase: 'applying' };
+  await b.change('revoke');
+  assert.equal(b.caddy.route(), undefined);
+});
+
+test('ten passes without a change read a native app\'s token once; its next start reads it again', async (t) => {
+  const b = await box(t, { native: true });
+  b.file.reads = 0;
+  for (let pass = 0; pass < 10; pass++) assert.deepEqual(await b.manager.refreshConnectionGrants(), []);
+  assert.equal(b.file.reads, 1);
+  assert.equal(b.caddy.state.writes, 0);
+  b.start.pid = ++pids;
+  for (let pass = 0; pass < 10; pass++) await b.manager.refreshConnectionGrants();
+  assert.equal(b.file.reads, 2);
+});
+
+test('a native app\'s new key, or the one an update or a restore brings, is not hidden by the kept one', async (t) => {
+  const b = await box(t, { native: true });
+  await b.manager.refreshConnectionGrants();
+  await b.change('rotate');
+  assert.equal(b.caddy.token(), 'token-2');
+  // The app was started, updated or restored (all refresh its own connections), in the same start of its container.
+  b.environment['environment.YOUEYE_APP_TOKEN'] = 'token-5';
+  await b.manager.refreshConnectionGrants('search');
+  assert.equal(b.caddy.token(), 'token-5');
+  // A route that does not match is written with what the file holds now, never with the kept token.
+  b.environment['environment.YOUEYE_APP_TOKEN'] = 'token-6';
+  b.addresses['app-searxng'] = '10.20.2.9';
+  await b.manager.refreshConnectionGrants();
+  assert.equal(b.caddy.token(), 'token-6');
+  assert.equal(b.caddy.dial(), '10.20.2.9:8080');
+  assert.doesNotMatch(b.logs.join('\n'), /token-\d/);
+});
+
+test('a token read just before the key was renewed is not kept', async (t) => {
+  const b = await box(t, { native: true });
+  b.start.pid = ++pids;
+  let renewed: Promise<unknown> | undefined;
+  b.file.during = () => { renewed = b.change('rotate'); };
+  await b.manager.refreshConnectionGrants();
+  await renewed;
+  await b.manager.refreshConnectionGrants();
+  assert.equal(b.caddy.token(), 'token-2');
+  const reads = b.file.reads;
+  await b.manager.refreshConnectionGrants();
+  assert.equal(b.file.reads, reads, 'and the new one is');
+});
+
+test('a token that could not be read is asked for again at the next pass', async (t) => {
+  const b = await box(t, { native: true });
+  b.start.pid = ++pids;
+  b.file.during = () => { throw new Error('the file is being written'); };
+  assert.deepEqual(await b.manager.refreshConnectionGrants(), [CONNECTION]);
+  assert.deepEqual(await b.manager.refreshConnectionGrants(), []);
 });

@@ -15,6 +15,9 @@ export const apps = {
   pangolin: {
     skip: 'VPN enrollment uses a Pangolin site ID and secret. Newt has no web page or YouEye ID sign-in.',
   },
+  'super-productivity': {
+    skip: 'Own accounts with passkeys (owner by setup code, others by invite link). It has no YouEye ID sign-in.',
+  },
   'actual-budget': {
     sub: 'actual-budget',
     // Known limit: the FIRST person to sign in becomes the owner (ADMIN), whatever their YouEye role (Actual reads
@@ -28,6 +31,33 @@ export const apps = {
       return { username: d.userName, admin: d.permission === 'ADMIN', permission: d.permission, status: r.status };
     },
   },
+  anythingllm: {
+    sub: 'anythingllm',
+    // AnythingLLM has no OpenID Connect: a small script in its own server signs people in with YouEye ID and hands them
+    // to upstream's sign-in link (/sso/simple). The page keeps its token in localStorage; the server says who it is.
+    start: { path: '/' },
+    settle: 4000,
+    whoami: async ({ page }) => {
+      const token = await page.evaluate(() => localStorage.getItem('anythingllm_authToken'));
+      const r = await pageFetch(page, '/api/system/refresh-user', { headers: { Authorization: `Bearer ${token}` } });
+      return { username: r.body?.user?.username, admin: r.body?.user?.role === 'admin', role: r.body?.user?.role, status: r.status };
+    },
+  },
+  'audiomuse-ai': {
+    sub: 'audiomuse-ai',
+    // 3.8.4: /auth/oidc/start redirects to YouEye ID; the admin group makes a person an admin at every sign-in. The
+    // Users page is for everyone and carries who is signed in (data-current-user, data-is-admin); the setup API is
+    // admin-only, so it is asked too.
+    start: { path: '/auth/oidc/start' },
+    settle: 3000,
+    whoami: async ({ page }) => {
+      const users = await pageFetch(page, '/users');
+      const html = String(users.body);
+      const setup = await pageFetch(page, '/api/setup');
+      const flag = html.match(/data-is-admin="(true|false)"/)?.[1] === 'true';
+      return { username: html.match(/data-current-user="([^"]*)"/)?.[1], admin: flag && setup.status === 200, flag, setupStatus: setup.status, status: users.status };
+    },
+  },
   audiobookshelf: {
     sub: 'audiobookshelf',
     // Type follows YouEye ID through the per-app claim abs_roles ([admin] | [user]), read from userinfo.
@@ -38,6 +68,60 @@ export const apps = {
       const token = signin.urls.map((u) => new URL(u).searchParams.get('accessToken')).find(Boolean);
       const r = await pageFetch(page, '/audiobookshelf/api/me', { headers: { Authorization: `Bearer ${token}` } });
       return { username: r.body?.username, admin: ['root', 'admin'].includes(r.body?.type), type: r.body?.type, status: r.status };
+    },
+  },
+  blinko: {
+    sub: 'blinko',
+    // Blinko 1.8.9: a script in its own server puts YouEye ID among its sign-in providers, finds the person's account by
+    // YouEye ID's id of them, and makes the admin group its superadmin at every sign-in. The page keeps its token in
+    // localStorage; the server says who it is, and only a superadmin may list the people.
+    start: { path: '/signin', click: /^Sign in with /i },
+    settle: 4000,
+    whoami: async ({ page }) => {
+      const token = await page.evaluate(() => JSON.parse(localStorage.getItem('blinkoToken') ?? 'null')?.token);
+      const headers = { Authorization: `Bearer ${token}` };
+      const r = await pageFetch(page, '/api/auth/profile', { headers });
+      const people = await pageFetch(page, '/api/v1/user/list', { headers });
+      const role = r.body?.user?.role;
+      return { username: r.body?.user?.name, admin: role === 'superadmin' && people.status === 200, role, peopleStatus: people.status, status: r.status };
+    },
+  },
+  fizzy: {
+    sub: 'fizzy',
+    // Fizzy as of 2026-12-25: a script in its own server adds the YouEye ID sign-in, finds the person's account by
+    // YouEye ID's id of them, and makes box admins its admins at every sign-in (the first one owns the account).
+    start: { path: '/session/new', click: /^Sign in with (?!a passkey)/i },
+    settle: 3000,
+    whoami: async ({ page }) => {
+      const r = await pageFetch(page, '/my/identity.json');
+      const me = r.body?.accounts?.[0]?.user;
+      return { username: me?.email_address?.split('@')[0], admin: ['owner', 'admin'].includes(me?.role), role: me?.role, name: me?.name, status: r.status };
+    },
+  },
+  'paperless-ai': {
+    sub: 'paperless-ai',
+    // Paperless-AI 4.12.0: its own OpenID Connect; YouEye's admin group makes admins, checked at every sign-in. The
+    // sign-in page (the setup page until the first admin has finished it) has one button for it.
+    start: { path: '/', click: / ID$/i },
+    settle: 2000,
+    whoami: async ({ page }) => {
+      const r = await pageFetch(page, '/api/session');
+      return { username: r.body?.user?.username, admin: r.body?.user?.role === 'admin', role: r.body?.user?.role, status: r.status };
+    },
+  },
+  peertube: {
+    sub: 'peertube',
+    // PeerTube 9.0.1: its official OpenID Connect plugin, with YouEye ID's settings given by a script in its own server,
+    // which also follows the claim peertube_role at every sign-in. With one external sign-in, Login goes straight there. The
+    // page keeps its token in localStorage; the server says who it is, and only an administrator may list the people.
+    start: { path: '/', click: /^Login$/ },
+    settle: 3000,
+    whoami: async ({ page }) => {
+      const token = await page.evaluate(() => localStorage.getItem('access_token'));
+      const headers = { Authorization: `Bearer ${token}` };
+      const r = await pageFetch(page, '/api/v1/users/me', { headers });
+      const people = await pageFetch(page, '/api/v1/users', { headers });
+      return { username: r.body?.username, admin: r.body?.role?.id === 0 && people.status === 200, role: r.body?.role?.label, peopleStatus: people.status, status: r.status };
     },
   },
   donetick: {
@@ -672,6 +756,25 @@ export const apps = {
   },
   'stremio-jellyfin': {
     skip: 'The page for making links uses the YouEye admission gate, with no accounts of its own; the private links work without a sign-in.',
+  },
+  subwave: {
+    skip: 'Everybody listens without signing in, and the control room has one admin password of its own; no YouEye ID and no accounts for people.',
+  },
+  surfsense: {
+    sub: 'surfsense',
+    // SurfSense as of 2.4.0: no accounts and no OpenID Connect; a small script in its own start signs people in with YouEye ID
+    // and gives them SurfSense's one kind of session. It knows no names and no admins, so this only tells signed in (its
+    // API answers) from not (401). Opening the app starts the sign-in.
+    start: { path: '/' },
+    settle: 5000,
+    expect: { admin: { admin: false } },
+    whoami: async ({ page, who }) => {
+      const r = await pageFetch(page, '/api/llm/connections');
+      return { username: r.status === 200 ? USERS[who].username : '', admin: false, status: r.status };
+    },
+  },
+  vert: {
+    skip: 'The converter uses the YouEye admission gate, with no app-level sign-in or user roles.',
   },
   // Static editors that run in the browser.
   ...Object.fromEntries(['pdfcraft', 'vectorcraft', 'wordcraft', 'gridcraft', 'deckcraft', 'cadcraft', 'figcraft'].map((id) => [id, {

@@ -11,6 +11,7 @@
  *
  * `?source=<id>`: the Market the app would be installed from (its manifest decides what it connects to and whether it
  * needs the internet). Without it, or for an app added by URL or file, the official Market's, as before.
+ * `?kept=1` (administrators): the version its kept data comes back in, under the source the app had.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -43,7 +44,8 @@ export interface ConnectionsResponse {
   };
   /**
    * Administrators only: the connections the install can make now, this app with the installed ones, both ways. Each
-   * is ticked in the dialog unless `dismissed`; the ticked ones go with the install request (`connections`).
+   * is ticked in the dialog unless `dismissed` or `offAtInstall`; the ticked ones go with the install request
+   * (`connections`).
    */
   connectNow?: InstallConnectionOffer[];
   /**
@@ -51,6 +53,14 @@ export interface ConnectionsResponse {
    * the sentences that would refuse the install (`refusals`: the same with codes). Absent for an app with no household or shared folders.
    */
   householdFolders?: { view: HouseholdFolderView; problems: string[]; refusals: FolderProblem[] };
+}
+
+/** The version the app's kept data comes back in; null without kept data, or when it can't come back now. */
+async function keptVersion(appId: string, source: string) {
+  const { keptInstallVersion, readKeptRecord } = await import('@/lib/market/install-source');
+  const { OFFICIAL_MARKET_SOURCE_ID } = await import('@/lib/market/source');
+  const record = await readKeptRecord(appId);
+  return record ? keptInstallVersion(record, source || OFFICIAL_MARKET_SOURCE_ID).catch(() => null) : null;
 }
 
 export async function GET(
@@ -66,9 +76,11 @@ export async function GET(
   try {
     const source = request.nextUrl?.searchParams.get('source') ?? '';
     const fromSource = source && !/^(direct|file):/.test(source) ? source : undefined;
-    const manifest = await installedOrCatalogManifest(appId, () => fromSource
-      ? fetchManifestFromSource(appId, fromSource).catch(() => fetchManifest(appId))
-      : fetchManifest(appId));
+    const admin = (await getSession())?.isAdmin === true;
+    const kept = admin && request.nextUrl?.searchParams.get('kept') === '1' ? await keptVersion(appId, source) : null;
+    const manifest = await installedOrCatalogManifest(appId, async () => kept?.manifest ?? (fromSource
+      ? await fetchManifestFromSource(appId, fromSource).catch(() => fetchManifest(appId))
+      : await fetchManifest(appId)));
     const installedApps = await getAllInstalledApps().catch(() => []);
     const installedIds = new Set(installedApps.map(a => a.appId));
 
@@ -128,7 +140,6 @@ export async function GET(
     // What the install can connect now reads the installed apps: for an administrator only (the only one who installs).
     // The rest of the answer is anyone's (no admin check for the route: a standard user's, tests/route-auth.spec.ts).
     let connectNow: InstallConnectionOffer[] | undefined;
-    const admin = (await getSession())?.isAdmin === true;
     if (admin) {
       connectNow = await connectionsToOfferAtInstall(manifest).catch((error) => {
         console.warn(`[connections] What ${appId} can connect to now could not be read: ${error instanceof Error ? error.message : String(error)}`);
@@ -139,7 +150,8 @@ export async function GET(
     // Its market's dictionary names its folders (an app by URL or from a file: the official Market's).
     const { previewHouseholdFolders } = await import('@/lib/market/household-folders');
     const { OFFICIAL_MARKET_SOURCE_ID } = await import('@/lib/market/source');
-    const householdFolders = await previewHouseholdFolders(manifest, fromSource ?? (source ? null : OFFICIAL_MARKET_SOURCE_ID))
+    const marketOf = (id: string) => /^(direct|file):/.test(id) ? null : id || OFFICIAL_MARKET_SOURCE_ID;
+    const householdFolders = await previewHouseholdFolders(manifest, marketOf(kept?.source.sourceId ?? source))
       .catch((error) => { console.warn(`[Market] household folders of ${appId}:`, error); return null; });
     return NextResponse.json({ outgoing, incoming, internet, ...(connectNow ? { connectNow } : {}),
       ...(householdFolders ? { householdFolders } : {}) } satisfies ConnectionsResponse);

@@ -333,7 +333,7 @@ async function backupAppUnderLifecycle(
       }
     }
 
-    if (terminalError) throw new Error(terminalError);
+    if (terminalError) throw new Error(await (await import('./leftovers')).withRestoreCopiesHint(terminalError));
 
     if (!completed) {
       onEvent({

@@ -452,15 +452,17 @@ function switchWorld(previous: Record<string, unknown>, setupFailed?: Record<str
       installedWants: async () => [{ type: 'photos', name: 'Photos' }],
       installedProvides: async () => [{ type: 'photos', scope: 'user' }],
       wantResolvesToApp: () => true,
-      removeSuggestion: async () => {},
+      forgetBridgeSuggestion: async () => {},
       suggestAgainAfterDisconnect: async () => false,
     },
+    './disconnect': { endConnection: async (bridge: { id: string }, end: (id: string) => Promise<unknown>) => end(bridge.id) },
     './manager': {
       connectApps: async (...args: unknown[]) => {
         connected.push(args);
         return { bridge: { id: 'frame-to-photos-b' }, activated: true, ...(setupFailed ? { setupFailed } : {}) };
       },
       deleteBridge: async (id: string) => { deleted.push(id); return true; },
+      pushConnectionsToUI: async () => {},
     },
   });
   return { mod, connected, deleted };

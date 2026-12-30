@@ -30,7 +30,7 @@ for (const hasOwnSettings of [true, false]) {
     const groups = {
       'app-settings': ['settings'], overview: ['name-and-icon'],
       access: ['access', 'away-from-home', 'default-sign-in', 'permissions'],
-      connections: ['ai', 'connections', 'devices', 'ports'], updates: ['updates'],
+      connections: ['ai', 'connections', 'notifications', 'devices', 'ports'], updates: ['updates'],
       advanced: ['inputs', 'default-look', 'diagnostics', 'uninstall'],
     };
     assert.deepEqual(Object.values(groups).flat().sort(), Object.keys(SECTION_TAB).sort());
@@ -47,6 +47,8 @@ import { createTranslator } from 'next-intl';
 import messages from '../messages/en.json';
 import { AppOverview, AppTabBar } from '../src/components/settings-shell/app-tab-navigation';
 
+const usage = { href: '/settings/system/usage/editor', title: 'Usage', hint: 'What it takes' };
+
 function buttons(node: ReactNode): Array<{ onClick: () => void; onKeyDown: (event: object) => void }> {
   if (Array.isArray(node)) return node.flatMap(buttons);
   if (!isValidElement<{ children?: ReactNode; onClick: () => void; onKeyDown: (event: object) => void }>(node)) return [];
@@ -60,11 +62,12 @@ test('Overview rows, approval and update counts, and keyboard selection use the 
     title: 'Editor', hasOwnSettings: false, waiting: 0, updateAvailable: false,
     select: (id: string) => selected.push(id),
   };
-  const overview = () => AppOverview({ nav, version: '1.0', updateInfo: '1.0 → 1.1',
+  const overview = () => AppOverview({ nav, usage, version: '1.0', updateInfo: '1.0 → 1.1',
     connection: nav.waiting ? { from: 'Reader', to: 'Editor' } : undefined });
   const bar = () => AppTabBar({ nav, active: 'overview' });
   const plain = renderToStaticMarkup(overview());
   assert.match(plain, /At a glance.*Access.*Connections.*Updates.*Version 1.0, no update available/);
+  assert.match(plain, /<a [^>]*href="\/settings\/system\/usage\/editor"[^>]*>.*Usage.*What it takes/);
   assert.doesNotMatch(plain, /waiting for you|1.1|Advanced/);
   assert.doesNotMatch(renderToStaticMarkup(bar()), /waiting for you/);
   for (const row of buttons(overview())) row.onClick();
@@ -108,7 +111,7 @@ test('Updates distinguishes the installed version from a missing update version'
     title: 'Editor', hasOwnSettings: false, waiting: 0, updateAvailable: true, select() {},
   };
   const render = (version?: string, updateInfo?: string) =>
-    renderToStaticMarkup(AppOverview({ nav, version, updateInfo }));
+    renderToStaticMarkup(AppOverview({ nav, usage, version, updateInfo }));
   assert.match(render('1.0'), /Version 1.0, update available/);
   assert.match(render(), /Update ready/);
   assert.match(render(undefined, ' → 1.1'), /Version 1.1 is ready/);
@@ -122,7 +125,7 @@ test('the Updates row says when updates are blocked', () => {
     const t = createTranslator({ locale, messages: catalogue, namespace: 'settingsApps' });
     const nav = { t, title: 'Editor', hasOwnSettings: false, waiting: 0, updateAvailable: false, select() {} };
     const render = (updateBlocked: boolean, version?: string, updateInfo?: string) =>
-      renderToStaticMarkup(createElement(AppOverview, { nav, version, updateInfo, updateBlocked }));
+      renderToStaticMarkup(createElement(AppOverview, { nav, usage, version, updateInfo, updateBlocked }));
     const noUpdate = [t('tabs.noUpdate'), t('tabs.versionCurrent', { version: '1.0' })];
     for (const version of ['1.0', undefined]) {
       const markup = render(true, version);

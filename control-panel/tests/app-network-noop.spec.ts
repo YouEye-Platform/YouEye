@@ -20,6 +20,8 @@ const require = createRequire(import.meta.url);
 function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boolean[]; exec?: boolean; reach?: { lanAccess?: boolean; internet?: boolean }; nat?: string;
   /** The app that uses the shared database, so a doorway of it leads to `youeye-postgres`. */
   sharedDatabase?: string;
+  /** A restore of the app was cut while it replaced it. */
+  restoreCut?: boolean;
   /** The box's names as Pi-hole answers them (`readBoxNameAddresses`); null: Pi-hole unreadable. None by default. */
   boxNames?: Array<{ name: string; ip: string; local?: boolean }> | null } = {}) {
   const box: { names: Array<{ name: string; ip: string; local?: boolean }> | null; duringRead?: () => Promise<unknown> } = {
@@ -79,7 +81,7 @@ function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boole
         return acls[name] ? ok(acls[name]) : { type: 'error', error_code: 404 };
       }
       const name = url.split('/')[3];
-      if (instances[name]) { if (method === 'PATCH') instances[name].devices = structuredClone(body.devices); return ok(instances[name]); }
+      if (instances[name]) { if (method === 'PATCH') Object.assign(instances[name].devices, structuredClone(body.devices)); return ok(instances[name]); }
       if (method === 'GET' && /^\/1\.0\/instances\/youeye-[a-z]+$/.test(url)) return { type: 'error', error_code: 404, error: 'Instance not found' };
       throw Error(`Unexpected request ${method} ${url}`);
     } },
@@ -115,6 +117,7 @@ function fixture(count = 1, options: { stopped?: boolean; stoppedAnswers?: boole
     '../market/app-prober': { shouldSuppressAppRecovery: () => options.stoppedAnswers?.length ? options.stoppedAnswers.shift()! : !!options.stopped },
     // `duringRead`: something that happens after Pi-hole answered and before the pass writes (a domain change).
     '../apps/box-names-dns': { readBoxNameAddresses: async () => { const names = structuredClone(box.names); await box.duringRead?.(); return names; } },
+    '../apps/unfinished-removal': { restoreUnfinished: async () => options.restoreCut === true },
     '../market/metadata': { readInstallMetadata: async (appId: string) => (options.exec
       ? { appId, installationId: 'inst-example', lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true }, { name: 'ws', containerName: `app-${appId}-ws`, type: 'oci' }], execSidecars: ['ws'], databaseMode: 'none', hasSSO: false }
       : { appId, lifecycleState: 'installed', containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci' }], databaseMode: options.sharedDatabase === appId ? 'shared' : 'none', hasSSO: false, ...options.reach }) },
@@ -515,8 +518,8 @@ test('a look between a removal\'s two steps is taken once more; a contradiction 
 });
 
 /** A running app, whose doorways lead to the dashboard's container (`youeye-ui`). */
-async function runningApp() {
-  const f = fixture();
+async function runningApp(options: Parameters<typeof fixture>[1] = {}) {
+  const f = fixture(1, options);
   f.instances['app-example'].status = 'Running';
   assert.equal((await f.reconcile()).unresolved.length, 0);
   f.writes.length = 0; f.issues.length = 0; f.resolved.length = 0;
@@ -659,4 +662,16 @@ test('an app whose own isolation fails in the pass that misses a part is stopped
   assert.equal(f.issues.length, 1);
   assert.equal(f.issues[0].severity, 'critical');
   assert.equal(f.issues[0].id, 'market.app-network.example');
+});
+
+test('an app a cut restore had begun to replace: the issue says to restore it again, and offers no repair', async () => {
+  const { f, acl } = await runningApp({ restoreCut: true });
+  acl.description = 'drift';
+  f.world.refuse = (method, url) => method === 'PUT' && url.endsWith('/ye-app-example-egress') ? 'the rules could not be written' : undefined;
+  const result = await f.reconcile();
+  assert.match(result.unresolved.join(), /^app-network:example:/);
+  assert.equal(f.issues.length, 1);
+  assert.deepEqual([f.issues[0].id, f.issues[0].severity, f.issues[0].fixable, f.issues[0].title],
+    ['market.app-network.example', 'critical', false, 'The restore of example was cut off']);
+  assert.match(f.issues[0].body, /Restore it again in Settings → Backup/);
 });

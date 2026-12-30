@@ -16,7 +16,7 @@ const REDIRECTS: [string, string][] = [
   ['about/licenses', '/settings/general/licenses'],
   ['branding', '/settings/general/title'],
   // older moves, kept
-  ['containers', '/settings/system'],
+  ['containers', '/settings/system/usage'],
   ['dns', '/settings/network?tab=dns'],
   ['apps-list', '/settings/app-management'],
   ['app-management', '/settings/apps'],

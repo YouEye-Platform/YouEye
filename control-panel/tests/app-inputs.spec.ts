@@ -220,6 +220,11 @@ test('setup output redacts every input value, secret or not', () => {
   const terms = secretTerms({ input: { client_id: 'plain-client-id', client_secret: 's3cret-value' }, app: { url: 'https://music.example.test' } });
   assert.deepEqual(terms.sort(), ['plain-client-id', 's3cret-value']);
   assert.equal(redactSetupText('got s3cret-value and plain-client-id', terms).includes('s3cret'), false);
+  // A notification token is part of an address, also of one inside another address.
+  const token = `yena_${'Zk3-'.repeat(10)}Zk3`;
+  for (const said of [`curl http://10.88.0.1:3001/api/apps/v1/notify/webhook/${token}: 502`, `urls=json%3A%2F%2F10.88.0.1%2F${token}`]) {
+    assert.equal(redactSetupText(said, []).includes('Zk3'), false);
+  }
 });
 
 test('the engine decides the inputs before it creates anything, and renders with them beside the secrets', () => {
@@ -237,7 +242,7 @@ test('the engine decides the inputs before it creates anything, and renders with
   // Every later render reads the stored values.
   assert.match(source('lib/market/setup-context.ts'), /ctx\.input = await readAppInputs\(meta\.appId, manifest\)/);
   assert.match(source('lib/reconfigure/index.ts'), /readAppInputs\(meta\.appId, manifest\)/);
-  assert.match(source('lib/market/managed-ai.ts'), /context\.input = await readAppInputs\(meta\.appId, manifest\)/);
+  assert.match(source('lib/market/managed-ai.ts'), /input: await readAppInputs\(meta\.appId, manifest\)/);
   assert.match(source('lib/apps/service-credential-operations.ts'), /ctx\.input = await \(await import\('\.\.\/market\/app-inputs'\)\)\.readAppInputs\(appId, manifest\)/);
   // Kept or restored configuration is kept, except the files that use an input: written again from the store, so a
   // failed install that put the old values back leaves no file with the value it took back.

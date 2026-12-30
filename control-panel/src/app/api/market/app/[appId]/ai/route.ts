@@ -14,7 +14,10 @@ import {
   getManagedAIStatus,
   installedAppSupportsManagedAI,
   takeOverManagedAI,
+  giveManagedAIJobs,
 } from '@/lib/market/managed-ai';
+import { isManagedAIRefusal } from '@/lib/market/managed-ai-refusal';
+import { AI_JOB_KINDS } from '@/lib/pointer/model-jobs';
 
 export const dynamic = 'force-dynamic';
 
@@ -23,6 +26,12 @@ const MutationSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('disable') }).strict(),
   z.object({ action: z.literal('change_group'), groupId: z.string().min(1).max(200) }).strict(),
   z.object({ action: z.literal('takeover'), groupId: z.string().min(1).max(200) }).strict(),
+  // The app gets these jobs of its group (and restarts). `embeddingModel`: the one the person was shown.
+  z.object({
+    action: z.literal('use_jobs'),
+    jobs: z.array(z.enum(AI_JOB_KINDS)).min(1).max(AI_JOB_KINDS.length),
+    embeddingModel: z.string().min(1).max(300).optional(),
+  }).strict(),
 ]);
 
 async function actorForRequest() {
@@ -101,12 +110,15 @@ export async function PUT(
   const { appId } = await params;
   try {
     const action = parsed.data;
+    if (action.action === 'disable') {
+      return NextResponse.json(await withUserOperationLockWait(() => disableManagedAI(appId, auth.actor)));
+    }
     const connection = await withUserOperationLockWait(() => action.action === 'enable'
       ? enableManagedAI(appId, auth.actor, action.groupId)
-      : action.action === 'disable'
-        ? disableManagedAI(appId, auth.actor)
-        : action.action === 'change_group'
-          ? changeManagedAIGroup(appId, auth.actor, action.groupId)
+      : action.action === 'change_group'
+        ? changeManagedAIGroup(appId, auth.actor, action.groupId)
+        : action.action === 'use_jobs'
+          ? giveManagedAIJobs(appId, auth.actor, action.jobs, action.embeddingModel)
           : takeOverManagedAI(appId, auth.actor, action.groupId));
     return NextResponse.json({ connection });
   } catch (error) {
@@ -114,7 +126,8 @@ export async function PUT(
     if (busy) return busy;
     logOperationFailure(`AI Settings ${parsed.data.action} for ${appId}`, error);
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'AI Settings update failed' },
+      { error: error instanceof Error ? error.message : 'AI Settings update failed',
+        ...(isManagedAIRefusal(error) ? { code: error.code } : {}) },
       { status: 409 },
     );
   }

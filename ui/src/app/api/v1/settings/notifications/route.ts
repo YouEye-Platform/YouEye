@@ -2,8 +2,8 @@
  * Which apps may notify the person.
  *
  * GET /api/v1/settings/notifications — `{ off: [<group>…], apps: [{ app, name, icon, accent_color, off }] }`: every
- *     app that may send (enabled apps whose manifest asks for `notifications:send`, apps the person let send, apps
- *     they have notifications from), each with its switch
+ *     app that may send (enabled apps whose manifest asks for `notifications:send`, apps the person let send, apps an
+ *     admin turned notifications on for that the person may open, apps they have notifications from), each with its switch
  * PUT /api/v1/settings/notifications — `{ app: <group>, off: true|false }` flips one switch; `{ off: [<group>…] }`
  *     replaces the list. Answers the new `{ off }`.
  *
@@ -13,16 +13,27 @@
 
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
+import { evaluateUiUserAdmission } from "@/lib/admission/store";
+import { notifySenders } from "@/lib/db/queries/app-notify";
 import { getNotificationsOff, saveNotificationsOff, setNotificationGroupOff } from "@/lib/db/queries/settings";
 import { getNotifyingAppSources } from "@/lib/db/queries/notifications";
 import { normalizeOff, notifyingApps } from "@/lib/notifications/prefs";
 import { notificationGroup, YOUEYE_GROUP } from "@/lib/notifications/surface";
 
+/** The apps that send into YouEye (docs/app-notifications.md) and that this person may open: only those can reach them. */
+async function sendersFor(userId: string): Promise<string[]> {
+  const senders = await notifySenders();
+  const may = await Promise.all(senders.map((appId) => evaluateUiUserAdmission(appId, userId).then(({ allowed }) => allowed, () => false)));
+  return senders.filter((_, at) => may[at]);
+}
+
 export async function GET() {
   const session = await getSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  const [off, sources] = await Promise.all([getNotificationsOff(session.userId), getNotifyingAppSources(session.userId)]);
-  return NextResponse.json({ off, apps: notifyingApps({ ...sources, off }) }, { headers: { "Cache-Control": "private, no-store" } });
+  const [off, sources, senders] = await Promise.all([
+    getNotificationsOff(session.userId), getNotifyingAppSources(session.userId), sendersFor(session.userId),
+  ]);
+  return NextResponse.json({ off, apps: notifyingApps({ ...sources, granted: [...sources.granted, ...senders], off }) }, { headers: { "Cache-Control": "private, no-store" } });
 }
 
 export async function PUT(request: Request) {

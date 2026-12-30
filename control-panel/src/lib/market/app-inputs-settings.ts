@@ -14,7 +14,8 @@ import { InputValueError, usesInput } from './app-format/inputs';
 import {
   appInputStore, inputViews, planInputChange, readStoredInputs, type AppInputStore, type InputView,
 } from './app-inputs';
-import { resolveUpdateTemplate, updateConfigurationContext } from './update-configuration';
+import { aiSettingsOn, resolveUpdateTemplate, updateConfigurationContext } from './update-configuration';
+import { withAIModels } from './ai-jobs';
 import { ownEnvironment } from '../bridges/environment-base';
 import type { SsoClient } from './setup-context';
 import type { AppManifest, ConfigFileSpec, InstallMetadata, StorageVolumeMeta, VariableContext } from './types';
@@ -288,14 +289,18 @@ export async function serverDeps(): Promise<InputSettingsDeps> {
           publicIssuer: client.public_issuer === true, callbackUrl: client.redirect_uris?.[0] };
       }
       const dbPassword = manifest.database ? await readAppSecret(meta.appId, 'db_password').catch(() => null) ?? undefined : undefined;
-      const canonical = await buildCanonicalContext(manifest, { appId: meta.appId, subdomain: meta.subdomain, domain: meta.domain },
-        sso, dbPassword, undefined, meta.usePerAppBridge === true);
+      // AI Settings on: the values the app got when they were turned on, with its stored key. Without the key, only a
+      // value that needs it refuses.
+      const aiKey = meta.aiConnection ? await readAppSecret(meta.appId, 'pointer_api_key').catch(() => null) : null;
+      const canonical = await buildCanonicalContext(manifest, { appId: meta.appId, subdomain: meta.subdomain, domain: meta.domain,
+        ...(aiKey ? { aiSettings: { enabled: true, runtimeCredential: aiKey } } : {}) }, sso, dbPassword, undefined, meta.usePerAppBridge === true);
       const secret: Record<string, string> = {};
       for (const spec of manifest.secrets ?? []) {
         const value = await readAppSecret(meta.appId, spec.name);
         if (value) secret[spec.name] = value;
       }
-      return updateConfigurationContext(manifest, await installedEnvironments(meta, manifest), { ...canonical, secret }, normalize);
+      return updateConfigurationContext(manifest, await installedEnvironments(meta, manifest), { ...withAIModels(canonical, meta), secret },
+        normalize, aiSettingsOn(meta));
     },
     writeContainer: async (render) => {
       if (render.type === 'oci') {

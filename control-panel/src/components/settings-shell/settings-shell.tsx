@@ -41,6 +41,7 @@ import type { PointerSection, PointerSectionIcon } from "@/lib/pointer/ui-manife
 import { aiMenu, isAISectionActive } from "./ai-navigation";
 import { ReleaseNotesDot, useReleaseNotesUnread } from "./release-notes";
 import { NetworkKeepLine } from "./network-keep-line";
+import { useUsageBackName } from "@/components/usage/back-name";
 
 // You: what only affects the person signed in. This server: what affects everyone (admins).
 const USER_SECTIONS = [
@@ -109,6 +110,7 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
   // own navigation) back to the list of sections, on a phone (the sidebar does it elsewhere).
   const back = backTarget({ pathname, search }, SECTION_HREFS);
   const backSection = back ? [...USER_SECTIONS, ...ADMIN_SECTIONS].find((section) => section.href === back) : undefined;
+  const usageBack = useUsageBackName(back);
   const inAI = pathname === "/settings/ai" || pathname.startsWith("/settings/ai/");
   const aiItems = aiMenu(aiSections, isAdmin, locale, key => aiNavigation(key));
 
@@ -249,10 +251,10 @@ export function SettingsShell({ children, isAdmin, username, hasUserContext = tr
 
       <main className={cn("settings-main min-w-0 flex-1 pb-8", atRoot && "hidden md:block")} data-settings-page={pathname}>
         {back && back !== "/settings" && (
-          // A section's own name, or Back from an app's own sub-page (its title studio) to that app's page.
+          // A section's own name, in Usage the page it goes to, or Back from an app's own sub-page (its title studio).
           <Link href={back} className="settings-back mb-2">
             <ChevronLeft className="size-5" aria-hidden="true" />
-            {backSection ? navigation(backSection.id) : navigation("back")}
+            {backSection ? navigation(backSection.id) : usageBack || navigation("back")}
           </Link>
         )}
         {/* While a change of the box's network address waits for Keep: one line that opens it, on every page. */}

@@ -11,6 +11,8 @@ import { ownDatabaseApp } from './fixtures/update-provider-app';
 import * as imageStore from '../src/lib/incus/image-store-use';
 import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
 import * as appJobs from '../src/lib/market/app-jobs';
+import * as formatVariables from '../src/lib/market/app-format/variables';
+import { resultFailureMessage } from '../src/lib/market/update-http';
 
 const SRC = join(import.meta.dirname, '../src');
 const DIGEST = 'a'.repeat(64);
@@ -437,16 +439,21 @@ test('an existing 0700 script refuses a non-root update before the journal opens
   assert.deepEqual(update.events, ['inspect']);
 });
 
+/** What `reserveAppProxyAddress` throws (app-network.ts). */
+class AppProxyAddressError extends Error { readonly code = 'proxy-address-unavailable'; }
+
 /** The real updater.ts for one OCI app added by URL, with everything around it stubbed; `events` in order. */
 function marketUpdate(options: { fileMode?: string; actualMode?: string; user?: string; local?: boolean;
   fetch?: () => Promise<unknown>; room?: () => Promise<void>; jobs?: unknown[]; file?: boolean;
-  addsSignIn?: boolean; existingClient?: boolean; household?: unknown; allowFolders?: boolean } = {}) {
+  addsSignIn?: boolean; existingClient?: boolean; household?: unknown; allowFolders?: boolean;
+  proxy?: () => Promise<string> } = {}) {
   const events: string[] = [];
   const holders: Array<string | null> = [];
   const pinned = `ghcr.io/acme/demo@sha256:${DIGEST}`;
   const manifest = { version: '2.0.0', frozen: { digest: 'd' }, metadata: { name: 'Demo', id: 'demo' },
     configFiles: [{ container: 'main', path: '/youeye/start.sh', directoryPermission: options.actualMode ? '0o755' : '0o700', permission: '0o755' }], secrets: [], setups: [], inputs: [],
     ...(options.addsSignIn ? { sso: { callback_path: '/callback', additional_callbacks: [] } } : {}),
+    ...(options.proxy ? { env_mapping: { TRUSTED_PROXY: '${app.proxy_address}' } } : {}),
     containers: [options.file
       ? { name: 'main', type: 'oci', image: pinned, imageFile: { url: 'https://releases.example.test/demo/image.tar', sha256: 'c'.repeat(64), size: 5000 } }
       : { name: 'main', type: 'oci', image: 'ghcr.io/acme/demo:2' }], ...(options.jobs ? { jobs: options.jobs } : {}) };
@@ -463,10 +470,12 @@ function marketUpdate(options: { fileMode?: string; actualMode?: string; user?: 
   });
   const stubs: Record<string, unknown> = {
     './update-admission': { withAppLifecycle: (_: string, work: () => unknown) => work(), appUpdateJournalStore: () => ({ read: () => undefined }) },
-    '../incus/app-network': { withAppNetworkOperationLock: (_: string, __: string, work: () => unknown) => work() },
+    '../incus/app-network': { withAppNetworkOperationLock: (_: string, __: string, work: () => unknown) => work(), AppProxyAddressError,
+      reserveAppProxyAddress: async (appId: string) => { events.push(`proxy:${appId}`); return options.proxy!(); } },
+    './app-format/variables': formatVariables,
     './installed-apps': { getInstalledApp: async () => ({ appId: 'demo', installedVersion: '1.0.0', sourceId: 'direct:abc' }) },
     './metadata': { readInstallMetadata: async () => ({ appId: 'demo', sourceId: 'direct:abc', serviceCredentialState: 'ready',
-      subdomain: 'demo', domain: 'box.example', containers: [{ name: 'main', containerName: 'app-demo', role: 'app' }] }),
+      usePerAppBridge: true, subdomain: 'demo', domain: 'box.example', containers: [{ name: 'main', containerName: 'app-demo', role: 'app' }] }),
       listInstalledApps: async () => [], listRetainedApps: async () => [] },
     './instance-ownership': { assertContainerNamesAvailable: (_: string, names: string[]) => { events.push(`names:${names}`); } },
     './catalog': { clearCatalogCache() {}, isMarketAppUnavailable: () => false },
@@ -479,7 +488,7 @@ function marketUpdate(options: { fileMode?: string; actualMode?: string; user?: 
     './app-inputs': { readStoredInputs: async () => ({}), checkUpdateInputs: () => ({}), missingRequiredInputs: () => [] },
     './setup-context': { installedSsoClient: async () => undefined },
     './update-sign-in': signIn,
-    './update-configuration': { withSignInOff: (context: object) => context },
+    './update-configuration': { assertAIValues: () => {}, withSignInOff: (context: object) => context },
     './engine-helpers': { getContainerName: () => 'app-demo' },
     './gpu': { readHostGpus: async () => ({}), containerImage: (spec: { image: string }) => spec.image, appUsesGpu: () => false, appliedGpu: () => null },
     './app-devices': { updatedAppDevices: () => ({}) },
@@ -570,6 +579,23 @@ test('an update that widens the household folders waits for the admin before any
   const result = await refused.run();
   assert.deepEqual([result.errorCode, result.error], ['folders-refused', 'No app may change all of Personal']);
   assert.deepEqual([result.householdRefusals, refused.events], [refusals, []]);
+});
+
+test('an update to a version that names its proxy makes the address first, and is refused with the reason when it cannot', async () => {
+  const ready = marketUpdate({ proxy: async () => '10.76.0.62' });
+  assert.equal((await ready.run()).error, 'past the downloads');
+  assert.equal(ready.events[0], 'proxy:demo');
+  const why = 'demo needs the exact address …: the reverse proxy is not running. Check that the reverse proxy runs, then try again.';
+  const refused = marketUpdate({ proxy: async () => { throw new AppProxyAddressError(why); } });
+  const result = await refused.run();
+  assert.deepEqual([result.success, result.errorCode, result.operationId], [false, 'proxy-address-unavailable', undefined]);
+  // What the update's answer shows, on the page and in the command.
+  assert.equal(resultFailureMessage(result, null), `${why} The app was not changed.`);
+  assert.deepEqual(refused.events, ['proxy:demo'], 'nothing was downloaded or stopped');
+  // Every other version: not asked.
+  const plain = marketUpdate();
+  await plain.run();
+  assert.ok(!plain.events.some((event) => event.startsWith('proxy')));
 });
 
 test('an app update downloads its new image, with room for it, before its transaction', async () => {

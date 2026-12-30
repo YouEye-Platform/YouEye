@@ -20,7 +20,7 @@ const source = (file: string) => readFileSync(path.join(root, file), 'utf8');
 
 // ─── A box: installed apps with their frozen manifests, connections and stored suggestions ───
 
-type Box = { apps: Record<string, { name: string; wants?: Partial<WantSpec>[]; provides?: Partial<ProvidesSpec>[] }>; bridges?: Array<{ from: string; to: string }>; stored?: Partial<Suggestion>[]; written?: Suggestion[] };
+type Box = { apps: Record<string, { name: string; wants?: Partial<WantSpec>[]; provides?: Partial<ProvidesSpec>[] }>; bridges?: Array<{ from: string; to: string }>; stored?: Partial<Suggestion>[]; written?: Suggestion[]; notices?: Array<{ title: string; message: string }> };
 
 const want = (w: Partial<WantSpec>): WantSpec => ({ name: w.appId ?? w.type ?? 'x', scope: 'service', ...w }) as WantSpec;
 const provide = (type: string): ProvidesSpec => ({ type, scope: 'service' });
@@ -44,7 +44,7 @@ function suggestionsModule(box: Box) {
         return manifestOf(id, box.apps[id]);
       },
     },
-    '../health/notification-bridge': { sendNotificationToUI: async () => undefined },
+    '../health/notification-bridge': { sendNotificationToUI: async (notice: { title: string; message: string }) => { (box.notices ??= []).push(notice); } },
     './store': { loadBridges: async () => (box.bridges ?? []).map((b) => ({ id: `${b.from}-to-${b.to}`, ...b })) },
     './atomic-json-store': { writeJsonAtomically: async (_file: string, value: Suggestion[]) => { box.written = value; } },
   });
@@ -123,6 +123,68 @@ test('a pair whose suggestion the owner dismissed before is offered, marked so (
   assert.equal(offers.find((o) => o.from === 'radarr')?.dismissed, true);
   assert.equal(offers.find((o) => o.from === 'sonarr')?.dismissed, undefined);
   assert.deepEqual(defaultConnectChoices(offers), { 'prowlarr>qbittorrent': true, 'sonarr>prowlarr': true, 'radarr>prowlarr': false });
+});
+
+// ─── Connections an app marks `off_at_install` ───
+
+const homeAssistant = (): Box['apps'][string] => ({ name: 'Home Assistant', wants: [
+  { appId: 'mosquitto', name: 'Mosquitto', description: 'Talk to your devices' },
+  { appId: 'sonarr', name: 'Sonarr', description: 'Show upcoming episodes in the calendar', offAtInstall: true },
+] });
+const sonarr = { name: 'Sonarr', provides: [provide('pvr')] };
+const mosquitto = { name: 'Mosquitto', provides: [provide('mqtt')] };
+
+test('a connection its app marks as off is offered switched off, whichever of the two is installed last', async () => {
+  // Home Assistant last.
+  const last: InstallConnectionOffer[] = await suggestionsModule({ apps: { sonarr, mosquitto } })
+    .connectionsToOfferAtInstall(manifestOf('homeassistant', homeAssistant()));
+  assert.deepEqual(last, [
+    { from: 'homeassistant', to: 'sonarr', fromName: 'Home Assistant', toName: 'Sonarr', description: 'Show upcoming episodes in the calendar', offAtInstall: true },
+    { from: 'homeassistant', to: 'mosquitto', fromName: 'Home Assistant', toName: 'Mosquitto', description: 'Talk to your devices' },
+  ]);
+  assert.deepEqual(defaultConnectChoices(last), { 'homeassistant>sonarr': false, 'homeassistant>mosquitto': true });
+  // Untouched, only Mosquitto goes with the install (also before the dialog has set its choices); a ticked Sonarr does too.
+  for (const untouched of [defaultConnectChoices(last), {}]) assert.deepEqual(tickedConnections(last, untouched), [{ from: 'homeassistant', to: 'mosquitto' }]);
+  assert.deepEqual(tickedConnections(last, { ...defaultConnectChoices(last), 'homeassistant>sonarr': true }),
+    [{ from: 'homeassistant', to: 'sonarr' }, { from: 'homeassistant', to: 'mosquitto' }]);
+  // Home Assistant first: the mark is read from its installed copy.
+  for (const [id, app, off] of [['sonarr', sonarr, true], ['mosquitto', mosquitto, false]] as const) {
+    const first: InstallConnectionOffer[] = await suggestionsModule({ apps: { homeassistant: homeAssistant() } }).connectionsToOfferAtInstall(manifestOf(id, app));
+    assert.deepEqual(pairs(first), [`homeassistant>${id}`]);
+    assert.equal(first[0].offAtInstall, off || undefined, id);
+    assert.deepEqual(tickedConnections(first, defaultConnectChoices(first)), off ? [] : [{ from: 'homeassistant', to: id }]);
+  }
+});
+
+test('a marked type entry with many is off for each provider; the entry that names the app decides for it', async () => {
+  const apps = { sonarr, radarr: { name: 'Radarr', provides: [provide('pvr')] } };
+  const byType: Partial<WantSpec> = { type: 'pvr', name: 'Video managers', many: true, offAtInstall: true };
+  const offered = async (wants: Partial<WantSpec>[]): Promise<Array<[string, true | undefined]>> =>
+    (await suggestionsModule({ apps }).connectionsToOfferAtInstall(manifestOf('homeassistant', { name: 'Home Assistant', wants })))
+      .map((o: InstallConnectionOffer) => [o.to, o.offAtInstall]);
+  assert.deepEqual(await offered([byType]), [['sonarr', true], ['radarr', true]]);
+  assert.deepEqual(await offered([byType, { appId: 'sonarr', name: 'Sonarr' }]), [['sonarr', undefined], ['radarr', true]]);
+});
+
+test('a notice about new connections only when the install dialog did not show them; an update still sends one', async () => {
+  const fresh = (): Box => ({ apps: { homeassistant: homeAssistant(), sonarr } });
+  const installed = (box: Box, install?: { shown: boolean }) =>
+    suggestionsModule(box).generateSuggestionsForApp(manifestOf('sonarr', sonarr), undefined, install);
+  const waiting = (box: Box) => box.written?.map((s) => [s.id, s.targetInstalled, s.dismissed]);
+  // The dialog showed it and it was left off (`connections: []`): stored for Settings, no notice.
+  const shown = fresh();
+  await installed(shown, { shown: true });
+  assert.deepEqual(waiting(shown), [['bridge-homeassistant-sonarr', true, false]]);
+  assert.equal(shown.notices, undefined);
+  // The CLI or a bundle: one notice.
+  const quiet = fresh();
+  await installed(quiet, { shown: false });
+  assert.deepEqual(waiting(quiet), waiting(shown));
+  assert.deepEqual(quiet.notices?.map((n) => n.title), ['New app connection available']);
+  // An update whose new release brings the connection: one notice.
+  const updated: Box = { apps: { homeassistant: { name: 'Home Assistant' }, sonarr }, stored: [] };
+  await suggestionsModule(updated).refreshSuggestionsForUpdatedApp(manifestOf('homeassistant', homeAssistant()));
+  assert.deepEqual(updated.notices?.map((n) => n.title), ['New app connection available']);
 });
 
 test('the offers agree with what Approve allows once the app is installed (suggestionForPair)', async () => {
@@ -296,7 +358,7 @@ test('why an install did not make a connection is shown only while it applies: g
   const box: Box = { apps: { sonarr: arrBox().apps.sonarr, prowlarr: { name: 'Prowlarr', provides: [provide('indexer')] } } };
   const store = () => suggestionsModule(box);
   const pair = () => box.written?.find((s) => s.id === 'bridge-sonarr-prowlarr');
-  await store().generateSuggestionsForApp(manifestOf('prowlarr', box.apps.prowlarr), undefined, { approving: [{ from: 'sonarr', to: 'prowlarr' }] });
+  await store().generateSuggestionsForApp(manifestOf('prowlarr', box.apps.prowlarr), undefined, { shown: true });
   await store().noteSuggestionFailure(pair()!, 'busy');
   assert.equal(pair()?.failure?.code, 'busy');
   // An update of either app or Settings' regenerate keeps it: the connection still was not made.
@@ -307,7 +369,7 @@ test('why an install did not make a connection is shown only while it applies: g
   // An approval that connected the pair but could not remove its suggestion left the note beside the connection:
   // a later install of either app drops it too.
   box.bridges = [{ from: 'sonarr', to: 'prowlarr' }];
-  await store().generateSuggestionsForApp(manifestOf('sonarr', box.apps.sonarr), undefined, { approving: [] });
+  await store().generateSuggestionsForApp(manifestOf('sonarr', box.apps.sonarr), undefined, { shown: true });
   assert.equal(pair()?.failure, undefined);
   box.bridges = [];
   await store().noteSuggestionFailure(pair()!, 'busy');
@@ -323,7 +385,7 @@ test('why an install did not make a connection is shown only while it applies: g
   // Prowlarr installed again, this time with the switch off: no failure is left from the first install.
   await store().noteSuggestionFailure(pair()!, 'busy');
   box.apps.prowlarr = { name: 'Prowlarr', provides: [provide('indexer')] };
-  await store().generateSuggestionsForApp(manifestOf('prowlarr', box.apps.prowlarr), undefined, { approving: [] });
+  await store().generateSuggestionsForApp(manifestOf('prowlarr', box.apps.prowlarr), undefined, { shown: true });
   assert.equal(pair()?.targetInstalled, true);
   assert.equal(pair()?.failure, undefined);
   // Dismissed: the owner decided, the failure goes.
@@ -357,7 +419,7 @@ test('the line counts what matters: nothing ticked leaves them to approve, but n
 test('the engine: suggestions quietly at step 12, the ticked connections after the install, outside its locks and the platform hold, never for a restore', () => {
   const engine = source('src/lib/market/engine.ts');
   assert.doesNotMatch(engine, /Generated \$\{suggestions\.length\} connection suggestions/);
-  assert.match(engine, /await generateSuggestionsForApp\(manifest, undefined, \{ approving: config\.connections \?\? \[\] \}\);/);
+  assert.match(engine, /await generateSuggestionsForApp\(manifest, undefined, \{ shown: config\.connections !== undefined \}\);/);
   const install = engine.slice(engine.indexOf('export async function installApp('), engine.indexOf('export async function connectInstalledApp('));
   assert.ok(install.length > 1000);
   assert.doesNotMatch(install, /finishInstallConnections/, 'installApp itself makes none: its caller does, after the hold');
@@ -385,7 +447,8 @@ test('the engine: suggestions quietly at step 12, the ticked connections after t
 
 // ─── The connections endpoint: only for an administrator ───
 
-function connectionsRoute(admin: boolean, sources: string[] = [], household: (source: string | null) => unknown = () => null) {
+function connectionsRoute(admin: boolean, sources: string[] = [], household: (source: string | null) => unknown = () => null,
+  kept: () => Promise<unknown> = async () => { throw new Error('not asked for'); }) {
   return load('src/app/api/market/app/[appId]/connections/route.ts', {
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
     '@/lib/market/catalog': {
@@ -396,6 +459,7 @@ function connectionsRoute(admin: boolean, sources: string[] = [], household: (so
     '@/lib/market/household-folders': { previewHouseholdFolders: async (_manifest: unknown, source: string | null) => household(source) },
     '@/lib/market/source': { OFFICIAL_MARKET_SOURCE_ID: 'official' },
     '@/lib/market/frozen-manifest': { installedOrCatalogManifest: async (_id: string, fetch: () => Promise<AppManifest>) => fetch() },
+    '@/lib/market/install-source': { readKeptRecord: async () => ({ appId: 'prowlarr' }), keptInstallVersion: kept },
     '@/lib/market/installed-apps': { getAllInstalledApps: async () => [] },
     '@/lib/auth/session': { getSession: async () => ({ isAdmin: admin }) },
     '@/lib/bridges/suggestions': {
@@ -433,6 +497,24 @@ test('the connections endpoint reads the app from the Market the dialog installs
   assert.match(dialog, /fetch\(`\/api\/market\/app\/\$\{encodeURIComponent\(app\.id\)\}\/connections\$\{source\}`\)/);
 });
 
+test('the connections endpoint answers for the version the kept data comes back in, for an administrator only', async () => {
+  const params = { params: Promise.resolve({ appId: 'prowlarr' }) };
+  const ask = { nextUrl: new URL('https://box.example.test/api/market/app/prowlarr/connections?source=friends&kept=1') };
+  const old = { ...prowlarr, internet: { proxy: [{ host: 'then.example.test', paths: ['/'] }] } } as AppManifest;
+  const comesBack = async () => ({ manifest: old, source: { sourceId: 'official' } });
+  const folders: Array<string | null> = [];
+  const admin = await connectionsRoute(true, [], (source) => { folders.push(source); return null; }, comesBack).GET(ask, params);
+  assert.deepEqual(admin.body.internet.proxy.map((scope: { host: string }) => scope.host), ['then.example.test']);
+  assert.deepEqual(folders, ['official'], 'the dictionary of the source the app had');
+  const sources: string[] = [];
+  const other = await connectionsRoute(false, sources, () => null, comesBack).GET(ask, params);
+  assert.deepEqual([other.status, sources], [200, ['friends']], 'nobody else learns of kept data');
+  // Data that can't come back now: the Market's version, as without it.
+  const refused: string[] = [];
+  assert.equal((await connectionsRoute(true, refused, () => null, async () => { throw new Error('gone'); }).GET(ask, params)).status, 200);
+  assert.deepEqual(refused, ['friends']);
+});
+
 // ─── The dialog's "Connect to" ───
 
 const LOCALES = ['en', 'ru', 'es', 'de', 'fr'];
@@ -455,17 +537,35 @@ function render(locale: string, shown: InstallConnectionOffer[] | undefined, app
 test('"Connect to" shows one switch per connection, on unless turned down before; the ticked ones go with the install', () => {
   const html = render('en', offers, 'Indexers');
   assert.match(html, /<h3 id="install-connect"[^>]*>Connect to<\/h3>/);
-  assert.ok(html.includes('Indexers is connected to these apps as part of the install.'), 'the name the dialog gives the app');
+  assert.ok(html.includes('The ones switched on are connected as part of the install. The others wait for you in Settings → Apps → Connections.'));
   assert.ok(html.includes('Indexers uses qBittorrent'));
   assert.ok(html.includes("Send releases grabbed in Prowlarr's search to qBittorrent"));
   assert.ok(html.includes('Sonarr uses Indexers'));
   assert.ok(html.includes('Sonarr is set up to work with Indexers.'), 'words of its own when the app gives none');
-  assert.ok(html.includes('You turned this one down before.'));
+  assert.ok(html.includes('<span class="block">You turned this one down before. Left off, it stays turned down.</span>'), 'on a line of its own: a description has no full stop');
   const switches = [...html.matchAll(/role="switch"[^>]*aria-checked="(true|false)"|aria-checked="(true|false)"[^>]*role="switch"/g)].map((m) => m[1] ?? m[2]);
   assert.deepEqual(switches, ['true', 'true', 'false']);
   assert.deepEqual(tickedConnections(offers, defaultConnectChoices(offers)), [{ from: 'prowlarr', to: 'qbittorrent' }, { from: 'sonarr', to: 'prowlarr' }]);
   assert.deepEqual(tickedConnections(offers, { 'sonarr>prowlarr': false, 'radarr>prowlarr': true }),
     [{ from: 'prowlarr', to: 'qbittorrent' }, { from: 'radarr', to: 'prowlarr' }]);
+});
+
+test('a connection its app marks as off starts switched off and says why, in every language, with the names of the dialog', () => {
+  const marked: InstallConnectionOffer[] = [
+    { from: 'homeassistant', to: 'prowlarr', fromName: 'Home Assistant', toName: 'Prowlarr', description: 'Show your indexers', offAtInstall: true },
+    { from: 'other', to: 'prowlarr', fromName: 'Other', toName: 'Prowlarr', offAtInstall: true, dismissed: true },
+    { from: 'plain', to: 'prowlarr', fromName: 'Plain', toName: 'Prowlarr' },
+  ];
+  const html = render('en', marked, 'Indexers');
+  assert.ok(html.includes('Show your indexers<span class="block">Everyone who uses Home Assistant will see what comes from Indexers, so it starts switched off.</span>'), html);
+  assert.ok(html.includes('so it starts switched off.</span><span class="block">You turned this one down before. Left off, it stays turned down.</span>'), 'both reasons');
+  assert.deepEqual([...html.matchAll(/aria-checked="(true|false)"/g)].map((m) => m[1]), ['false', 'false', 'true']);
+  assert.equal(html.split('starts switched off').length - 1, 2, 'nothing of it on an unmarked one');
+  for (const locale of LOCALES) {
+    const sentence = messages(locale).marketStore.install.connectOffAtInstall;
+    assert.ok(render(locale, marked).includes(sentence.replace('{from}', 'Home Assistant').replace('{to}', 'Prowlarr')), locale);
+    if (locale !== 'en') assert.notEqual(sentence, messages('en').marketStore.install.connectOffAtInstall, locale);
+  }
 });
 
 test('nothing to connect, or not an administrator (no connectNow): no section, and nothing goes with the install', () => {
@@ -484,7 +584,7 @@ test('every language says it, and Settings says why a connection ticked at insta
     const html = render(locale, offers);
     const store = messages(locale).marketStore.install;
     for (const key of ['connectTitle', 'connectDismissed']) assert.ok(html.includes(store[key]), `${locale} ${key}`);
-    assert.ok(html.includes(store.connectHint.replace('{app}', 'Prowlarr')), `${locale} connectHint`);
+    assert.ok(html.includes(store.connectHint), `${locale} connectHint`);
     if (locale !== 'en') {
       const en = messages('en');
       for (const key of ['connectTitle', 'connectHint', 'connectNoDescription', 'connectDismissed']) {

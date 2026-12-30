@@ -7,6 +7,8 @@
  * - public: the proxy lets every request through; the route decides (most check a session themselves);
  * - app: an app's service headers reach it, and the route checks the app's credential (resolveServiceAuth,
  *   validateAppToken);
+ * - notify: an app's own message: the route checks its notification token and that it came straight from an app network
+ *   (receiveNotice); an app's service credential opens nothing there;
  * - bridge: the Control Panel's bridge header reaches it, and the route checks the token (verifyBridgeToken,
  *   authorizeCredentialBridge);
  * - agent: youeye-api's agent bridge header reaches it, and the route checks youeye-api's key (verifyAgentBridgeToken);
@@ -31,6 +33,7 @@ const ROUTES = [
   ["/api/apps/v1/credential-probe", "public+app"],
   ["/api/apps/v1/inter-app-ticket", "public+app"],
   ["/api/apps/v1/internet", "public+app"],
+  ["/api/apps/v1/notify/[...path]", "public+notify"],
   ["/api/apps/v1/platform", "public+app"],
   ["/api/apps/v1/proxy/[targetAppId]/[...path]", "public+app"],
   ["/api/auth/callback", "public"],
@@ -45,6 +48,9 @@ const ROUTES = [
   ["/api/ui-bridge/app-credentials/[appId]/restore-fence", "bridge"],
   ["/api/ui-bridge/app-credentials/[appId]", "bridge"],
   ["/api/ui-bridge/app-launch-permissions", "bridge"],
+  ["/api/ui-bridge/app-notify", "bridge"],
+  ["/api/ui-bridge/app-notify/[appId]", "bridge"],
+  ["/api/ui-bridge/app-notify/[appId]/messages", "bridge"],
   ["/api/ui-bridge/branding/icon", "bridge"],
   ["/api/ui-bridge/branding", "bridge"],
   ["/api/ui-bridge/branding/upload", "bridge"],
@@ -188,6 +194,7 @@ test("each app or bridge route checks that credential itself", () => {
     const kinds = kind.split("+");
     assert.equal(/resolveServiceAuth|validateAppToken/.test(source), kinds.includes("app"), `${route}: app credential check`);
     assert.equal(/verifyBridgeToken|authorizeCredentialBridge/.test(source), kinds.includes("bridge"), `${route}: bridge token check`);
+    assert.equal(/receiveNotice/.test(source), kinds.includes("notify"), `${route}: notification token check`);
     assert.equal(/verifyAgentBridgeToken/.test(source), kinds.includes("agent"), `${route}: agent bridge token check`);
     assert.equal(/verifyTimelineRequest/.test(source), kinds.includes("identity"), `${route}: YouEye ID signature check`);
   }

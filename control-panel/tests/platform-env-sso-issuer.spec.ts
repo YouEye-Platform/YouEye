@@ -1,13 +1,18 @@
 // Run: node --import tsx --test tests/platform-env-sso-issuer.spec.ts
 // ${sso.issuer} and ${sso.discovery_url}: the internal issuer for an app's client, the public https one for a client
 // with `sso.public_issuer`. ${identity.internal_url} and the browser's URLs are the same for both. And
-// ${opens.wopi_host}, which only an office app has.
+// ${opens.wopi_host}, which only an office app has. And the AI values of an app whose AI Settings are on, for an update.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { loadSource } from './fixtures/update-provider-harness';
+import * as aiJobs from '../src/lib/market/ai-jobs';
+import { aiSettingsOn, assertAIValues, updateConfigurationContext, updateEnvironment } from '../src/lib/market/update-configuration';
+import * as registry from '../src/lib/market/app-format/variables';
 
 function platformEnv() {
   return loadSource('lib/market/platform-env.ts', (name) => {
+    if (/pointer/i.test(name)) throw new Error('YouEye AI is stopped');
+    if (name === './ai-jobs') return aiJobs;
     if (name === '@/lib/updates/auto-settings') return { readPlatformTimezone: async () => 'UTC', timezoneWriteCount: () => 0 };
     if (name === '@/lib/settings') return { settingsService: { getAll: async () => ({ siteName: 'Cabin', domain: 'box.example', language: 'en' }) } };
     if (name === '@/lib/releases/installed-release') return { installedRelease: async () => ({ version: '0.10.0' }) };
@@ -17,6 +22,7 @@ function platformEnv() {
     }
     if (name === '@/lib/identity/issuer') return { getAppInternalIdentityBase: (id: string) => id.startsWith('youeye-app-') ? 'http://id.youeye:3002' : null };
     if (name === '@/lib/incus/app-network') return { getAppBridgeGatewayIP: async () => '10.76.3.1', recordedAppNetwork: async () => ({ cidr: '10.76.3.0/24' }) };
+    if (name === './app-format/variables') return registry;
     return {};
   });
 }
@@ -68,4 +74,27 @@ test('an office app learns the address Drive answers its server on; any other ap
   const office = await env.buildCanonicalContext({ ...manifest(), opens: { wopi: { discovery: '/hosting/discovery' } } }, config, undefined, undefined, undefined, true);
   assert.deepEqual({ ...office.opens }, { wopi_host: '10.76.3.1' });
   assert.equal((await env.buildCanonicalContext(manifest(), config, undefined, undefined, undefined, true)).opens, undefined);
+});
+
+test('an update of an app with AI on takes every AI value from the box itself, also ones the app never had, with YouEye AI stopped', async () => {
+  const env = platformEnv();
+  const record = { aiConnection: { state: 'active' }, aiModels: { embedding: 'bge', image: 'default' } } as never;
+  const old = { ...manifest(), env_mapping: { KEY: '${ai.api_key}', MODEL: '${ai.default_model}' }, containers: [{ name: 'main', primary: true, port: 80, environment: {} }] };
+  const installed = { KEY: 'stored-key', MODEL: 'default' };
+  // As the updater does: the stored key and the record, nothing else.
+  const context = async (key: string | null) => updateConfigurationContext(old as never, { main: installed }, aiJobs.withAIModels(
+    await env.buildCanonicalContext(old, { appId: 'chat', subdomain: 'chat', domain: 'box.example',
+      ...(key ? { aiSettings: { enabled: true, runtimeCredential: key } } : {}) }, undefined, undefined, undefined, true), record),
+  undefined, aiSettingsOn(record));
+  const target = { ...old, env_mapping: { ...old.env_mapping, SMALL: '${ai.utility_model}', URL: '${ai.openai_base_url}',
+    AUTH: 'Bearer ${ai.api_key}', IMAGES: '${ai.image_model}', SEARCH: '${ai.embedding_model}', VOICE: '${ai.tts_voice}' } };
+  const ctx = await context('stored-key');
+  assert.doesNotThrow(() => assertAIValues(old as never, target as never, ctx));
+  assert.deepEqual(updateEnvironment(old.env_mapping, target.env_mapping, installed, ctx), { ...installed, SMALL: 'utility',
+    URL: 'http://10.76.3.1:3003/v1', AUTH: 'Bearer stored-key', IMAGES: 'default', SEARCH: 'bge', VOICE: '' });
+  // The key can't be read: refused before the app is stopped. A release that adds only a job goes on.
+  const lost = await context(null);
+  assert.throws(() => assertAIValues(old as never, target as never, lost), /unavailable/);
+  assert.doesNotThrow(() => assertAIValues(old as never,
+    { ...old, env_mapping: { ...old.env_mapping, IMAGES: '${ai.image_model}' } } as never, lost));
 });

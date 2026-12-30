@@ -13,6 +13,7 @@ import {
   AgentRequestFailed, AppTicks, CopyLine, Lately, ScopeTicks, agentRequest, useAgentAccess, useAppSummary, useLastUsed, useScopeSummary,
   type AgentAppGrants, type AgentGrantView, type OfferedAgentApp,
 } from "./agent-access-shared";
+import { CertificateHint, TrustBox } from "./trust-box";
 
 /**
  * Settings → Keys and access → Personal keys (design A): a key for an agent or a script that can't open a browser.
@@ -70,11 +71,17 @@ export function PersonalKeysSection() {
       {error && <Alert variant="destructive" className="mb-3"><AlertDescription>{error}</AlertDescription></Alert>}
 
       {made && (
-        <div className="mb-4 space-y-2 rounded-[.875rem] border border-primary/40 bg-primary/5 p-4" role="status">
-          <p className="text-[15px] font-medium">{t("keyMadeTitle", { name: made.name })}</p>
-          <CopyLine value={made.key} label={t("keyLabel")} multiline />
-          <p className="text-sm text-muted-foreground">{t("keyShownOnce")}</p>
-          <p className="text-sm text-muted-foreground">{t("keyHowToUse")}</p>
+        <div className="mb-4 space-y-2 rounded-[.875rem] border border-primary/40 bg-primary/5 p-4">
+          <div className="space-y-2" role="status">
+            <p className="text-[15px] font-medium">{t("keyMadeTitle", { name: made.name })}</p>
+            <CopyLine value={made.key} label={t("keyLabel")} multiline />
+            <p className="text-sm text-muted-foreground">{t("keyShownOnce")}</p>
+            <p className="text-sm text-muted-foreground">{t("keyHowToUse")}</p>
+          </div>
+          {data && <CertificateHint certificate={data.certificate} siteName={data.siteName} />}
+          {data?.certificate.kind === "own" && (
+            <TrustBox certificate={data.certificate} siteName={data.siteName} address={data.address} startOpen={false} />
+          )}
           <Button size="sm" onClick={() => setMade(null)}>{t("done")}</Button>
         </div>
       )}

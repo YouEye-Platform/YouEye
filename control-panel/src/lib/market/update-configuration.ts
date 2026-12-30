@@ -1,4 +1,5 @@
-import type { AppManifest, VariableContext } from './types';
+import type { AppManifest, InstallMetadata, VariableContext } from './types';
+import { isAIJobVariable } from './ai-jobs';
 import { resolveVariables } from './variables';
 
 const protectedPath = /^(?:database|sso|identity|youeye|ai)\./;
@@ -10,10 +11,10 @@ const protectedPath = /^(?:database|sso|identity|youeye|ai)\./;
 const derivedPath = /^sso\.(?:issuer|discovery_url)$/;
 
 /**
- * An update's context. `aiInstalled`: the installed environment holds a value from `${ai.*}` (AI Settings were on).
+ * An update's context. `aiOn`: AI Settings are on for the app (`aiSettingsOn`, else what its environment holds).
  * `signInOff`: the app has no YouEye ID sign-in and the update gives it none (`withSignInOff`).
  */
-type UpdateContext = Partial<VariableContext> & { aiInstalled?: true; signInOff?: true };
+type UpdateContext = Partial<VariableContext> & { aiOn?: boolean; signInOff?: true };
 
 /**
  * The app has no YouEye ID sign-in after this update (never turned on, turned off, or its sign-in needs a setup file):
@@ -24,13 +25,40 @@ export function withSignInOff(context: Partial<VariableContext>): Partial<Variab
   return { ...context, signInOff: true } as UpdateContext;
 }
 
-/** Recover chosen credentials/settings from the old declared environment, never
- * minting an integration token or replacing a secret with a canonical default. */
+/**
+ * Whether AI Settings are on for an installed app, from its install record. A connection counts whatever its state:
+ * turned off later, the app keeps its key and its values (managed-ai.ts). undefined: a connection was being made when
+ * the Control Panel stopped, so only the app's environment can tell.
+ */
+export function aiSettingsOn(meta: Pick<InstallMetadata, 'aiConnection' | 'aiConnectionPending'>): boolean | undefined {
+  if (meta.aiConnection) return true;
+  return meta.aiConnectionPending ? undefined : false;
+}
+
+/**
+ * Whether an installed value holds something in its template's `${ai.*}` places. A value may hold fixed text beside
+ * them (Collabora's `extra_params`), so it is not empty with AI Settings off; and its other variables may have another
+ * value by now (an address), so only the `${ai.*}` places count.
+ */
+function holdsAIValue(template: string, installed: string): boolean {
+  if (!/\$\{\s*ai\./.test(template)) return false;
+  const off = template.trim().split(/(\$\{[^}]+\})/).map((part, index) => index % 2 === 0
+    ? part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : /^\$\{\s*ai\./.test(part) ? '' : '[^]*').join('');
+  return !new RegExp(`^\\s*${off}\\s*$`).test(installed);
+}
+
+/**
+ * Recover chosen credentials/settings from the old declared environment, never
+ * minting an integration token or replacing a secret with a canonical default.
+ * `aiOn`: whether AI Settings are on (`aiSettingsOn`); undefined: read from the environment.
+ */
 export function updateConfigurationContext(
   old: AppManifest, environments: Record<string, Record<string, string>>,
   canonical: Partial<VariableContext>, normalize?: (path: string, value: string) => string | null,
+  aiOn?: boolean,
 ): Partial<VariableContext> {
-  const context = structuredClone(canonical);
+  const context = structuredClone(canonical) as UpdateContext;
+  context.aiOn = aiOn ?? false;
   const seen = new Map<string, string>();
   for (const spec of old.containers) {
     const declarations = { ...(spec.primary ? old.env_mapping : {}), ...spec.environment };
@@ -38,8 +66,10 @@ export function updateConfigurationContext(
       const path = /^\$\{([A-Za-z_][A-Za-z0-9_.]*)\}$/.exec(template)?.[1];
       const installed = environments[spec.name]?.[key];
       // Also a value made from `${ai.*}` and more (`Bearer ${ai.api_key}`), which cannot be taken back into the context.
-      if (installed && /\$\{\s*ai\./.test(template)) (context as UpdateContext).aiInstalled = true;
+      if (aiOn === undefined && installed && holdsAIValue(template, installed)) context.aiOn = true;
       if (!path || !protectedPath.test(path) || derivedPath.test(path) || installed === undefined) continue;
+      // What the app was given is in its install record (`withAIModels`), never read back from a container.
+      if (isAIJobVariable(path)) continue;
       const value = normalize ? normalize(path, installed) : installed;
       if (value === null) continue;
       if (seen.has(path) && seen.get(path) !== value) throw new Error('Installed environment has inconsistent credential context');
@@ -60,16 +90,13 @@ export function updateConfigurationContext(
 }
 
 /**
- * AI Settings are off for the app: the installed environment holds no value from `${ai.*}`. An update's canonical
- * context has AI off, so every `${ai.*}` value it holds was installed; with AI Settings on the app's environment holds
- * them (turning them on refuses an app without an environment mapping from `${ai.*}`, and no value it writes is
- * empty).
+ * AI Settings are off for the app (`aiSettingsOn`), and nothing in its environment came from `${ai.*}`.
  * Then every `${ai.*}` is empty by design, as an install with AI Settings off renders it (docs/app-environment.md),
  * never a missing credential: a release that adds a variable from `${ai.*}` (Open WebUI 0.14.0's
  * SYSTEM_MODEL_EXTERNAL), or adds `ai:` itself, updates with it empty, and the owner can turn AI Settings on later.
  */
 function aiSettingsOff(ctx: UpdateContext): boolean {
-  return !ctx.aiInstalled && Object.values(ctx.ai ?? {}).every((value) => !value);
+  return !ctx.aiOn && Object.values(ctx.ai ?? {}).every((value) => !value);
 }
 
 export function resolveUpdateTemplate(template: string, ctx: Partial<VariableContext>): string {
@@ -78,12 +105,33 @@ export function resolveUpdateTemplate(template: string, ctx: Partial<VariableCon
   for (const match of template.matchAll(/\$\{([^}]+)\}/g)) {
     const path = match[1].trim();
     if (path.startsWith('ai.') && aiSettingsOff(ctx)) continue;
+    // A job the app was not given (no image model, say): empty by design. Its address, key and chat names are not.
+    if (isAIJobVariable(path)) continue;
     if (path.startsWith('sso.') && (ctx as UpdateContext).signInOff) continue;
     if (protectedPath.test(path) && resolveVariables(match[0], ctx) === '') {
       throw new Error('Update requires an unavailable installed credential or setting');
     }
   }
   return resolveVariables(template, ctx);
+}
+
+/**
+ * Refuses an update that needs an AI value the box cannot give (AI Settings on, the app's key unreadable), before it
+ * changes anything: `updateEnvironment` and the config files would find it only once the app is stopped.
+ */
+export function assertAIValues(old: AppManifest, target: AppManifest, ctx: Partial<VariableContext>): void {
+  const templates = (target.configFiles ?? []).map((file) => file.template);
+  for (const spec of target.containers) {
+    const before = old.containers.find((container) => container.name === spec.name);
+    const installed = { ...(before?.primary ? old.env_mapping : {}), ...before?.environment };
+    for (const [key, template] of Object.entries({ ...(spec.primary ? target.env_mapping : {}), ...spec.environment })) {
+      if (template !== installed[key]) templates.push(template);
+    }
+    templates.push(...[spec.command ?? []].flat());
+  }
+  for (const template of templates) {
+    for (const [reference] of template.matchAll(/\$\{\s*ai\.[^}]+\}/g)) resolveUpdateTemplate(reference, ctx);
+  }
 }
 
 /**

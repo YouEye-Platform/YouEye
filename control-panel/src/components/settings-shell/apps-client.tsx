@@ -14,7 +14,7 @@ import { AppIcon } from "@youeye/branding/app-icon";
 import { AlertCircle, CheckCircle2, ChevronRight, ExternalLink, Loader2, Power, PowerOff, RefreshCw, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Alert } from "@/components/ui/alert";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -28,7 +28,12 @@ import { AppDefaultCredentials, AppUninstall, AppUpdateSource } from "@/componen
 import { AppDevices } from "@/components/market/app-devices";
 import { AppInputs, InputFields, inputProblem, missingInputs, typedInputs, type InputValues } from "@/components/market/app-inputs";
 import type { InputPrompt } from "@/lib/market/app-format/inputs";
+import { AppNotifications } from "@/components/market/app-notifications";
 import { AppPorts } from "@/components/market/app-ports";
+import { AIJobList, AIJobPreviewList, useAIJobText } from "@/components/market/ai-job-list";
+import { aiJobsPreview, type AIJob, type AIJobKind } from "@/lib/pointer/model-jobs";
+import { installAIGroupUsable } from "@/lib/market/install-ai-settings";
+import type { AppAIJob } from "@/lib/market/ai-jobs";
 import { AppRemoteAccess } from "@/components/market/app-remote-access";
 import type { UpdateBlocked } from "@/lib/market/types";
 import { UPDATE_COMPLETE_TEXT } from "@/lib/market/update-stages";
@@ -43,6 +48,7 @@ import { displayRelease } from "@/lib/version";
 import { appOpenUrl } from "./app-open-url";
 import { hasUpdateButton, hasUpdateRow, type UpdateRowFacts } from "./update-rows";
 import { changeAskedFor, notYet, UNREAD, useLostAnswer, useReads, useWhileWaiting } from "./section-reads";
+import { usageHref } from "@/lib/usage/address";
 
 interface DrawerApp {
   id: string;
@@ -89,6 +95,7 @@ interface UnifiedApp {
   serviceCredentialState?: "pending" | "ready" | "revoked";
   /** Its removal stopped after the credential was revoked: removing it again finishes it */
   removalUnfinished?: boolean;
+  restoreUnfinished?: boolean;
   databaseMode?: "shared" | "own" | "none";
   /** The household shared folders the app mounts (Settings → Drive → Library lists them all). */
   sharedFolders?: string[];
@@ -138,6 +145,8 @@ interface AppUpdateOperation {
   cleanupComplete: boolean;
   recoveryRequired: boolean;
   recoveryFailed?: boolean;
+  /** YouEye tries again by itself. */
+  recovering?: boolean;
   removalPending?: boolean;
   pending: boolean;
   errorCode: string | null;
@@ -837,7 +846,8 @@ function AdminAppSections({ onOpen, part }: { onOpen: (id: string) => void; part
                   {operation?.pending && (
                     <div className="mt-2 space-y-2" role="status" aria-live="polite">
                       <p className="text-xs text-muted-foreground">
-                        {operation.recoveryFailed ? t(operation.removalPending ? "uninstall.finishRemoval" : "uninstall.recoveryFailed")
+                        {operation.recovering && !operation.removalPending ? t("uninstall.startsAgain")
+                          : operation.recoveryFailed ? t(operation.removalPending ? "uninstall.finishRemoval" : "uninstall.recoveryFailed")
                           : operation.committed
                           ? translateInterface("m2e2ca18f1b0f")
                           : operation.recoveryRequired
@@ -1071,12 +1081,23 @@ type AppAIStatus = {
     enabledModelCount: number;
     unavailableRouteCount: number;
     status: "empty" | "degraded" | "available";
+    jobs?: AIJob[] | null;
   }>;
+  /** The jobs the app can use, the kinds this YouEye AI serves (null: an older one), and how each job stands. */
+  appJobs?: AIJobKind[];
+  modelKinds?: AIJobKind[] | null;
+  jobs?: AppAIJob[] | null;
+  /** The search model the app's data was made with, also while it is not connected. */
+  keptEmbedding?: string | null;
 };
 
-/** `again` changes when the app was started, stopped or restarted, or the tab was opened: read again then. */
-function AppAISettings({ appId, title, again = 0 }: { appId: string; title: string; again?: number }) {
+/** `again` changes when the app was started, stopped or restarted, or the tab was opened: read again then. `restarts`
+ *  changes with the first three only, made here (an app that falls over and comes back may have kept what it read). */
+function AppAISettings({ appId, title, running, again = 0, restarts = 0 }: { appId: string; title: string; running: boolean; again?: number; restarts?: number }) {
   const translateInterface = useInterfaceTranslations("interface");
+  const { t: jobText, name: jobName, model: modelText } = useAIJobText();
+  const locale = useLocale();
+  const t = useInterfaceTranslations("settingsApps");
 
   const [status, setStatus] = useState<AppAIStatus | null>(null);
   const [groupId, setGroupId] = useState("");
@@ -1085,6 +1106,11 @@ function AppAISettings({ appId, title, again = 0 }: { appId: string; title: stri
   // It could not be read, and what is shown is not known to be so any more.
   const [unread, setUnread] = useState(false);
   const [notice, setNotice] = useState("");
+  // The jobs being turned on, and the other search model that is asked about.
+  const [giving, setGiving] = useState<"new" | "embedding" | null>(null);
+  const [asksReplace, setAsksReplace] = useState(false);
+  // AI is off, but the app could not be restarted: said until the app was restarted, or something is changed here.
+  const [restartNeeded, setRestartNeeded] = useState(false);
   const [lost, { error, unsure }] = useLostAnswer<AppAIStatus>();
 
   // A read with something shown already (`quiet`) changes nothing when it fails, except after a change made here.
@@ -1120,12 +1146,14 @@ function AppAISettings({ appId, title, again = 0 }: { appId: string; title: stri
   }, [appId, reads, lost]);
 
   useEffect(() => { void load(last.current !== null); }, [load, again]);
+  useEffect(() => { setRestartNeeded(false); }, [restarts]);
   useWhileWaiting((unread || unsure) && !busy, () => void load(true), { ...UNREAD, again });
 
   async function mutate(action: "enable" | "disable" | "change_group" | "takeover", selectedGroupId?: string) {
     const key = action === "enable" || action === "disable" ? "switch" : action;
     setBusy(true);
     setNotice("");
+    setRestartNeeded(false);
     lost.begin(key);
     let response: Response | null = null;
     try {
@@ -1138,7 +1166,8 @@ function AppAISettings({ appId, title, again = 0 }: { appId: string; title: stri
       const body = await response.json();
       reads.changed();
       if (!response.ok) throw new Error(body.error || translateInterface("mbc24ad19d9d2"));
-      setNotice(
+      if (action === "disable" && body.restartFailed === true) setRestartNeeded(true);
+      else setNotice(
         action === "takeover"
           ? translateInterface("m30fcc9a29086")
           : action === "change_group"
@@ -1162,29 +1191,70 @@ function AppAISettings({ appId, title, again = 0 }: { appId: string; title: stri
     }
   }
 
+  /** Gives the app jobs of its group: it takes their values and restarts once when it runs. */
+  async function giveJobs(what: "new" | "embedding", jobs: AIJobKind[], embeddingModel: string | undefined, done: string) {
+    setAsksReplace(false);
+    setBusy(true);
+    setGiving(what);
+    setNotice("");
+    lost.begin("jobs");
+    let response: Response | null = null;
+    try {
+      const csrfToken = await fetchCSRFToken(translateInterface);
+      response = await fetch(`/api/market/app/${encodeURIComponent(appId)}/ai`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+        body: JSON.stringify({ action: "use_jobs", jobs, ...(embeddingModel ? { embeddingModel } : {}) }),
+      });
+      await response.json();
+      reads.changed();
+      if (!response.ok) throw new Error("refused");
+      setNotice(done);
+      await load();
+    } catch {
+      lost.failed({ key: "jobs", error: translateInterface("mbc24ad19d9d2"), answer: response,
+        made: (next) => jobs.every((kind) => next.jobs?.some((job) => job.kind === kind && job.state === "on"
+          && (kind !== "embedding" || job.model?.model === embeddingModel))) });
+      await load(true);
+    } finally {
+      setGiving(null);
+      setBusy(false);
+    }
+  }
+
   if (loading) return <div className="flex justify-center py-10"><Loader2 className="size-5 animate-spin text-muted-foreground" /></div>;
-  if (!status) return <Alert variant="destructive">{translateInterface("mbd74699a92af")}</Alert>;
+  if (!status) return <Alert variant="destructive"><AlertDescription>{translateInterface("mbd74699a92af")}</AlertDescription></Alert>;
   const ownerIsCurrent = !status.connection
     || status.installation?.routingOwner?.externalSubject === status.currentActorId;
   const needsAttention = status.connection?.state === "needs_attention"
     || status.installation?.routingOwner?.state === "disabled"
     || status.installation?.drift.codes.includes("routing_owner_unavailable");
   const selectedGroup = status.groups.find((group) => group.id === groupId);
+  const has = status.enabled ? status.jobs ?? null : null;
+  // Only who connected it changes what it has, and only while the connection works.
+  const mayGive = ownerIsCurrent && !needsAttention;
+  const news = has?.filter((job) => job.state === "new") ?? [];
+  const newNames = new Intl.ListFormat(locale, { type: "conjunction" }).format(news.map((job) => jobName(job.kind)));
+  const replaced = has?.find((job) => job.state === "replaced");
+  const other = replaced?.other;
+  const showsGroup = ownerIsCurrent && status.connection && has?.some((job) => job.state === "lost" || job.state === "replaced");
+  // The model its data was made with stays when it is turned on again.
+  const embedding = status.keptEmbedding ?? undefined;
 
   return (
     <div className="min-w-0 space-y-3">
-      {(error || unread) && <Alert variant="destructive">{error || translateInterface("mbd74699a92af")}</Alert>}
-      {notice && <Alert>{notice}</Alert>}
+      {(error || unread) && <Alert variant="destructive"><AlertDescription>{error || translateInterface("mbd74699a92af")}</AlertDescription></Alert>}
+      {notice && <Alert><AlertDescription>{notice}</AlertDescription></Alert>}
+      {restartNeeded && <Alert variant="destructive"><AlertDescription>{t("aiOffRestartNeeded", { app: title })}</AlertDescription></Alert>}
       {needsAttention && (
-        <Alert variant="destructive">
-          {translateInterface("m283317ddeb03")}</Alert>
+        <Alert variant="destructive"><AlertDescription>{translateInterface("m283317ddeb03")}</AlertDescription></Alert>
       )}
       <div className={groupClass}>
         <div className="flex min-w-0 items-center justify-between gap-4 px-4 py-3.5">
           <div className="min-w-0">
             <p className="text-sm font-medium text-foreground">{translateInterface("m18ff0c26ee4a")}</p>
             <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">
-              {translateInterface("mad79cfea2624", {app: title})}
+              {translateInterface("mad79cfea2624", {app: title})} {t("aiSwitchRestarts", { app: title })}
             </p>
           </div>
           <Switch
@@ -1210,8 +1280,10 @@ function AppAISettings({ appId, title, again = 0 }: { appId: string; title: stri
               <SelectTrigger id={`ai-group-${appId}`} className="w-full min-w-0"><SelectValue placeholder={translateInterface("m0c7e5871a4e6")} /></SelectTrigger>
               <SelectContent>
                 {status.groups.map((group) => (
-                  <SelectItem key={group.id} value={group.id} disabled={group.status === "empty"}>
-                    {translateInterface("m0b7c0ace70d0", {group: group.name, count: group.enabledModelCount})}{group.isDefault ? translateInterface("m2a7e0b7b2062") : ""}
+                  <SelectItem key={group.id} value={group.id} disabled={!installAIGroupUsable(group)}>
+                    {group.status !== "empty" && group.enabledModelCount > 0 && !installAIGroupUsable(group)
+                      ? jobText("groupNoChat", { group: group.name })
+                      : translateInterface("m0b7c0ace70d0", {group: group.name, count: group.enabledModelCount})}{group.isDefault ? translateInterface("m2a7e0b7b2062") : ""}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -1225,9 +1297,54 @@ function AppAISettings({ appId, title, again = 0 }: { appId: string; title: stri
                 ? `${status.connection.groupName} · ${status.connection.keyPreview}`
                 : translateInterface("m4a1c5d30939d", { value0: String(title) })}
             </p>
-            <p className="mt-1 text-xs text-muted-foreground">{translateInterface("m8d2a4592acd4")}<code>default</code></p>
           </div>
         </div>
+
+        {has ? (
+          <div className="min-w-0 space-y-3 px-4 py-3.5">
+            <AIJobList title={jobText("has", { app: title })} rows={has.map((job) => ({
+                kind: job.kind,
+                works: job.state === "on",
+                broken: job.state === "lost" || job.state === "replaced",
+                text: job.state === "on" ? (job.model ? modelText(job.model) : jobText("chat"))
+                  : job.state === "new" ? jobText("new", { model: modelText(job.model!) })
+                  : job.state === "lost" ? jobText("lost")
+                  : job.state === "replaced" ? jobText("replaced", { model: modelText(job.model!) })
+                  : job.state === "unknown" ? jobText("older") : jobText("none"),
+              }))} />
+            {mayGive && news.length > 0 && (
+              <div className="flex min-w-0 flex-col items-start gap-2 text-[13px] leading-relaxed sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                <p className="min-w-0">{jobText("turnOnText", { jobs: newNames })}</p>
+                <Button variant="outline" size="sm" className="shrink-0" disabled={busy}
+                  onClick={() => void giveJobs("new", news.map((job) => job.kind), news.find((job) => job.kind === "embedding")?.model?.model,
+                    jobText("done", { jobs: newNames }))}>
+                  {giving === "new" ? <><Loader2 className="size-4 animate-spin" />{jobText("working")}</>
+                    : jobText(running ? "turnOn" : "turnOnStopped")}</Button>
+              </div>
+            )}
+            {ownerIsCurrent && replaced && (
+              <div className="flex min-w-0 flex-col items-start gap-2 text-[13px] leading-relaxed sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                <p className="min-w-0 [overflow-wrap:anywhere]">{other
+                  ? jobText("replace", { app: title, model: modelText(replaced.model!), other: modelText(other) })
+                  : jobText("replaceNone", { app: title, model: modelText(replaced.model!) })}</p>
+                {mayGive && other && (
+                  <Button variant="outline" size="sm" className="h-auto min-h-8 max-w-full shrink-0 whitespace-normal py-1 text-left [overflow-wrap:anywhere] sm:max-w-[45%]" disabled={busy} onClick={() => setAsksReplace(true)}>
+                    {giving === "embedding" ? <><Loader2 className="size-4 animate-spin" />{jobText("working")}</>
+                      : jobText("use", { other: other.name })}</Button>
+                )}
+              </div>
+            )}
+            {showsGroup && (
+              <Link href={`/settings/ai/groups/${encodeURIComponent(status.connection!.modelGroupId)}`}
+                className="inline-block text-[13px] font-medium text-primary underline-offset-4 hover:underline">{jobText("openGroup")}</Link>
+            )}
+            {ownerIsCurrent && <p className="text-[13px] leading-relaxed text-muted-foreground">{jobText("spends", { app: title })}</p>}
+          </div>
+        ) : ownerIsCurrent && selectedGroup && status.appJobs ? (
+          <div className="min-w-0 px-4 py-3.5">
+            <AIJobPreviewList app={title} jobs={aiJobsPreview(status.appJobs, selectedGroup, status.modelKinds, embedding)} />
+          </div>
+        ) : null}
 
         {!ownerIsCurrent && status.connection && (
           <div className="flex min-w-0 flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
@@ -1240,6 +1357,16 @@ function AppAISettings({ appId, title, again = 0 }: { appId: string; title: stri
           </div>
         )}
       </div>
+      {replaced && other && (
+        <ConfirmDialog
+          open={asksReplace}
+          title={jobText("useTitle", { app: title, other: other.name })}
+          description={jobText("useText", { app: title, model: replaced.model!.name, other: other.name })}
+          confirmLabel={jobText("use", { other: other.name })}
+          onConfirm={() => void giveJobs("embedding", ["embedding"], other.model, jobText("used", { app: title, other: other.name }))}
+          onCancel={() => setAsksReplace(false)}
+        />
+      )}
     </div>
   );
 }
@@ -1266,6 +1393,7 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
     return translateInterface("m40ff0a06c8a1");
   }
 
+  const usageText = useInterfaceTranslations("usage");
   const agentAccess = useInterfaceTranslations("agentAccess");
   const searchParams = useSearchParams();
   const requestedTab = searchParams.get("tab");
@@ -1759,6 +1887,7 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
   const status: { text: string; serious: boolean } | null =
     removed ? null
     : isAdmin && !unifiedApp && !listsRead.apps ? { text: t("unread"), serious: false }
+    : unifiedApp?.restoreUnfinished ? { text: t("status.restoreCut", { app: title }), serious: true }
     : removalUnfinished ? { text: translateInterface("m176648d8341c"), serious: true }
     : credentialState === "revoked" ? { text: translateInterface("m2a6af261ee1c"), serious: true }
     : credentialState === "pending" ? { text: translateInterface("m3727b0acb45f"), serious: false }
@@ -1844,7 +1973,7 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
                 <span className={`mt-[.45rem] h-2 w-2 shrink-0 rounded-full ${status.serious ? "bg-destructive" : "bg-amber-500"}`} aria-hidden />
                 <span className="min-w-0">
                   {status.text}{healthDetail ? ` ${healthDetail}` : ""}
-                  {removalUnfinished && tabbed && <>
+                  {removalUnfinished && !unifiedApp?.restoreUnfinished && tabbed && <>
                     {" "}
                     <button type="button" className="font-medium text-primary underline underline-offset-4" onClick={() => openSection("uninstall")}>{t("tabs.goUninstall")}</button>
                   </>}
@@ -1913,6 +2042,7 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
           {tabbed && !removed && tab === "overview" && (
             <AppOverview
               nav={nav}
+              usage={{ href: usageHref(appId), title: usageText("title"), hint: usageText("overviewHint") }}
               connection={suggestion && suggestionNames(suggestion, nameOf)}
               version={unifiedApp?.version && shownVersion(unifiedApp, unifiedApp.version)}
               updateInfo={unifiedApp?.updateInfo}
@@ -2008,7 +2138,7 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
           {!removed && <TabSections shown={!tabbed || tab === "connections"}>
             {isAdmin && aiSupported && (
               <AppSection id="ai" title={translateInterface("m11fb682be0a0")}>
-                <AppAISettings appId={appId} title={title} again={again("connections")} />
+                <AppAISettings appId={appId} title={title} running={runs} again={again("connections")} restarts={powerChanges} />
               </AppSection>
             )}
 
@@ -2020,6 +2150,11 @@ function AppDetail({ appId, isAdmin, hasUserContext }: { appId: string; isAdmin:
                 onWaitingChange={setWaiting}
                 again={again("connections")}
               />
+            )}
+
+            {/* Everyone may have an address of their own; the app's switch is an admin's. */}
+            {((isAdmin && isUserApp) || (!isAdmin && drawerApp && !drawerApp.platform)) && (
+              <AppNotifications appId={appId} appName={title} isAdmin={isAdmin} again={again("connections")} />
             )}
 
             {isAdmin && isUserApp && <AppDevices appId={appId} appName={title} again={again("connections")} off={isTurnedOff(unifiedApp)} />}

@@ -73,6 +73,8 @@ export interface UnifiedApp {
   serviceCredentialState?: 'pending' | 'ready' | 'revoked';
   /** Its removal stopped after the credential was revoked: removing it again finishes it */
   removalUnfinished?: boolean;
+  /** That removal was a restore's, which was cut: restoring the app again finishes it. */
+  restoreUnfinished?: boolean;
   databaseMode?: 'shared' | 'own' | 'none';
   /** The household shared folders (`shared:` groups) the app mounts, from its install record. */
   sharedFolders?: string[];
@@ -418,6 +420,7 @@ export async function GET(request: Request) {
         desiredState: enabled ? 'running' as const : 'stopped' as const,
         serviceCredentialState: meta.serviceCredentialState,
         ...(unfinishedRemovals.has(meta.appId) ? { removalUnfinished: true } : {}),
+        ...(unfinishedRemovals.has(meta.appId) && meta.removalForRestore ? { restoreUnfinished: true } : {}),
         databaseMode: meta.databaseMode ?? 'none',
         ...(meta.sharedFolders?.length ? { sharedFolders: [...meta.sharedFolders] } : {}),
         ...(() => {

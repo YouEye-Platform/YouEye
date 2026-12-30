@@ -69,6 +69,8 @@ type Server struct {
 	controlRestart          *controlRestarter
 	supportReportBuild      SupportReportBuilder
 	appLogsRead             AppLogsReader
+	containerLogsRead       ContainerLogReader
+	usageRead               UsageReader
 	supportReport           supportReportStore
 	appExec                 appExecService
 	appExecManager          *appexec.Manager
@@ -235,6 +237,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/appliance/drive-versions", s.handleDriveVersions)
 	s.mux.HandleFunc("/api/appliance/drive-versions/release", s.handleDriveVersionsRelease)
 	s.mux.HandleFunc("/api/appliance/storage/snapshot-use", s.handleSnapshotUse)
+	s.mux.HandleFunc("/api/appliance/usage", s.handleUsage)
 	s.mux.HandleFunc("/api/appliance/shared-folders/places", s.handleSharedFolderPlaces)
 	s.mux.HandleFunc("/api/backup/run", s.handleBackupRun)
 	s.mux.HandleFunc("/api/backup/status", s.handleBackupStatus)
@@ -258,6 +261,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api/support/report", s.handleSupportReport)
 	s.mux.HandleFunc("/api/support/report/", s.handleSupportReportFile)
 	s.mux.HandleFunc("/api/apps/logs", s.handleAppLogs)
+	s.mux.HandleFunc("/api/containers/logs", s.handleContainerLogs)
 	s.mux.HandleFunc("/api/app-exec", s.handleAppExec)
 	s.mux.HandleFunc("/api/app-exec/", s.handleAppExec)
 }
@@ -1741,6 +1745,10 @@ func (s *Server) handleBackupRepositoryImport(w http.ResponseWriter, r *http.Req
 		request.Passphrase = stored
 	}
 	importPath, err := backup.ImportBackupSet(stepRequestContext(r), request)
+	if errors.Is(err, backup.ErrRepositoryBusy) {
+		errorResponse(w, fmt.Sprintf("Could not import recovery point: %v", err), http.StatusConflict)
+		return
+	}
 	if err != nil {
 		errorResponse(w, fmt.Sprintf("Could not import recovery point: %v", err), http.StatusBadRequest)
 		return

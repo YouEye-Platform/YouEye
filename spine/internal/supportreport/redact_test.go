@@ -40,6 +40,11 @@ var corpus = []struct {
 	{`github token ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345`, []string{"ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"}},
 	{`id_token eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl`, []string{"eyJhbGciOiJSUzI1NiJ9", "eyJzdWIiOiJhbGljZSJ9", "c2lnbmF0dXJl"}},
 	{`GET /auth/callback?code=4/0AY0e-g7xyz&state=s3cr3tState`, []string{"4/0AY0e-g7xyz", "s3cr3tState"}},
+	// A notification token: in the path of an address, encoded in another one, as a query value, a header and a password.
+	{`POST http://10.88.0.1:3001/api/apps/v1/notify/webhook/yena_Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu?to=ben 200`, []string{"Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu"}},
+	{`GET /api/apps/v1/notify/apprise/yena_Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu/status urls=json%3A%2F%2F10.88.0.1%2Fwebhook%2Fyenp_-k3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aCeUyIoPqRsTu`, []string{"Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu", "k3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aCeUyIoPqRsTu"}},
+	{`POST /api/apps/v1/notify/gotify/message?token=yena_Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu X-Gotify-Key: yena_Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu`, []string{"Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu"}},
+	{`Authorization: Bearer yenp_-k3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aCeUyIoPqRsTu ntfy://:yena_Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu@10.88.0.1/x`, []string{"k3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aCeUyIoPqRsTu", "Zk3v9Qw1xR7tB2nM5pL8sD4fG6hJ0aC-eUyIoPqRsTu"}},
 	{`password=CorrectHorse9 token=t0k3nValue secret: shh-its-secret`, []string{"CorrectHorse9", "t0k3nValue", "shh-its-secret"}},
 	{`"password": "Tr0ub4dor&3", "client_secret": "cs_live_123456"`, []string{"Tr0ub4dor&3", "cs_live_123456"}},
 	{"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----", []string{"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"}},

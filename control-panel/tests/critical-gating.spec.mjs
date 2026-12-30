@@ -183,14 +183,14 @@ test('the install gates ignore only YouEye AI being down and a nearly full State
   assert.match(issues, /export const INSTALL_GATE_IGNORED_ISSUES: readonly string\[\] = \['service\.pointer\.down', 'host\.disk\.state'\];/);
   // The AI preflight that refuses an AI-using install while Pointer is down runs before anything is created.
   const engine = fs.readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
-  assert.ok(engine.indexOf('await preflightManagedAISelection(manifest, config);') < engine.indexOf('await preflightAppNetwork(appId'));
+  assert.ok(engine.indexOf('await preflightManagedAISelection(manifest, config,') < engine.indexOf('await preflightAppNetwork(appId'));
 });
 
 test('an AI app adopting retained data while YouEye AI is down is refused before anything is created', () => {
   const engine = fs.readFileSync(path.join(root, 'src/lib/market/engine.ts'), 'utf8');
   const install = engine.slice(engine.indexOf('export async function installApp('));
   const prepare = install.indexOf('restoreOptions = await prepareRetainedAdoption(manifest, config);');
-  const ai = install.indexOf('await preflightManagedAISelection(manifest, config);');
+  const ai = install.indexOf('await preflightManagedAISelection(manifest, config,');
   const admission = install.indexOf('await ensureAppAdmission(');
   const network = install.indexOf('await preflightAppNetwork(appId');
   assert.ok(prepare > 0 && ai > prepare && network > ai && admission > ai, 'the AI refusal comes before any admission or network change');

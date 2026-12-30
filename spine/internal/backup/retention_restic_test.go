@@ -287,3 +287,72 @@ func TestAFullDriveSaysSoAndGetsItsRoomBack(t *testing.T) {
 		t.Fatalf("the drive holds %v", ids)
 	}
 }
+
+// A point is read while old ones are being removed (restic has the repository to itself): the read waits for it, and
+// says what goes on when it takes longer.
+func TestAReadWaitsForARemoval(t *testing.T) {
+	realRestic(t)
+	tempBackupTree(t)
+	mediaID := attachedDrive(t)
+	mountpoint := mediaMountpoint(mediaID)
+	at := time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC)
+	set := pastSet{pastID(at, 1), "scheduled", at, []string{"notes"}, 0}
+	putPastSets(t, mountpoint, []pastSet{set})
+	repository := repositoryPath(mountpoint)
+	hold := func() (release func()) {
+		t.Helper()
+		// "check" locks the repository for itself alone, as "forget" and "prune" do. Stopped, it keeps its lock.
+		cmd := resticCommand(context.Background(), repository, testRecovery, "check", "--read-data")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for until := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+			if entries, _ := os.ReadDir(filepath.Join(repository, "locks")); len(entries) > 0 {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatal("restic took no lock")
+			}
+		}
+		_ = cmd.Process.Signal(syscall.SIGSTOP)
+		if entries, _ := os.ReadDir(filepath.Join(repository, "locks")); len(entries) == 0 {
+			t.Fatal("restic had ended before it was stopped")
+		}
+		return func() {
+			_ = cmd.Process.Signal(syscall.SIGCONT)
+			_ = cmd.Wait()
+		}
+	}
+
+	request := RepositoryImportRequest{MediaID: mediaID, BackupID: set.id, Passphrase: testRecovery}
+	release := hold()
+	timer := time.AfterFunc(5*time.Second, release)
+	defer timer.Stop()
+	started := time.Now()
+	if _, err := ImportBackupSet(context.Background(), request); err != nil {
+		t.Fatalf("a read that waited %s: %v", time.Since(started), err)
+	}
+	if waited := time.Since(started); waited < 4*time.Second {
+		t.Fatalf("the read did not meet the lock (%s)", waited)
+	}
+
+	wait := waitForLock
+	t.Cleanup(func() { waitForLock = wait })
+	waitForLock = "1s"
+	release = hold()
+	defer release()
+	if _, err := ImportBackupSet(context.Background(), request); !errors.Is(err, ErrRepositoryBusy) {
+		t.Fatalf("a read that waited in vain: %v", err)
+	}
+}
+
+// The Control Panel compares the room on a mounted drive with what it was when a set did not fit.
+func TestListedMediaSayTheirRoom(t *testing.T) {
+	tempBackupTree(t)
+	attachedDrive(t)
+	setDriveRoom(t, 5<<30)
+	media, err := ListMedia()
+	if err != nil || len(media) != 1 || media[0].FreeBytes == nil || *media[0].FreeBytes != 5<<30 {
+		t.Fatalf("%#v, %v", media, err)
+	}
+}

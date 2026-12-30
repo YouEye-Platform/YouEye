@@ -2,6 +2,7 @@
  * The app variable registry: every `${…}` name an app manifest or setup file may use.
  * `docs/app-environment.md` lists exactly these names (checked by tests/app-format.test.ts).
  */
+import type { AppManifest } from '../types';
 
 /** When a variable is usable in a manifest or setup file. */
 export type VariableAvailability =
@@ -11,6 +12,7 @@ export type VariableAvailability =
   | 'sso'         // only when `sso:` is set
   | 'smtp'        // only when `smtp:` is set
   | 'ai'          // only when `ai:` is set
+  | 'notify'      // only when `notify:` is set (the manifest and the notify setup files)
   | 'exec'        // only when `exec:` is set
   | 'opens_wopi'  // only when `opens.wopi` is set (the manifest only)
   | 'gate_bypass' // only when `gate_bypass:` is set (the manifest only)
@@ -20,7 +22,7 @@ export type VariableAvailability =
   | 'credential'  // only for a credentials entry the app declares with an `id`
   | 'routes'      // only for a route the app declares (`routes:`)
   | 'setup'       // only in setup files
-  | 'api-user'    // only in the `api-user` setup file (a person's key, run as that person)
+  | 'api-user'    // only in the files run for one person (`api-user`, `notify-user`)
   | 'connect'     // only in connect files (`connect:<app>`, `connect-type:<type>`)
   | 'page';       // only in the connect file of a `type: page` entry
 
@@ -54,6 +56,7 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('app.url', 'https://<subdomain>.<domain>', 'always'),
   define('app.internal_url', "the main container's URL on the app network", 'always'),
   define('app.network_cidr', 'the app network in CIDR form (its /27); Caddy reaches the app from it', 'always'),
+  define('app.proxy_address', "the one address requests of YouEye's reverse proxy come from on the app network (e.g. 10.76.0.62), fixed for this app", 'always'),
   define('sidecar.<name>.host', "a sidecar's host name on the app network", 'sidecars', /^sidecar\.([a-z0-9-]{1,30})\.host$/),
   define('sidecar.<name>.url', 'http://<host>:<port> of a sidecar', 'sidecars', /^sidecar\.([a-z0-9-]{1,30})\.url$/),
   define('route.<name>.url', 'https://<subdomain>-<name>.<domain>, another web address of the app (`routes:`)', 'routes',
@@ -94,6 +97,21 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('ai.api_key', "the app's Pointer key", 'ai'),
   define('ai.default_model', 'default model chosen by the owner', 'ai'),
   define('ai.utility_model', 'utility model chosen by the owner', 'ai'),
+  define('ai.image_model', 'model for making images, empty without one', 'ai'),
+  define('ai.video_model', 'model for making video, empty without one', 'ai'),
+  define('ai.stt_model', 'model for speech to text, empty without one', 'ai'),
+  define('ai.tts_model', 'model for text to speech, empty without one', 'ai'),
+  define('ai.tts_voice', 'voice for text to speech, empty without such a model', 'ai'),
+  define('ai.embedding_model', "embedding model's own name, empty without one", 'ai'),
+  define('ai.rerank_model', 'model for re-ranking, empty without one', 'ai'),
+  define('ai.decision_model', 'model for decisions, empty without one', 'ai'),
+  define('notify.url', "where the app's notifications go in YouEye; empty while they are off, like every `notify.*`", 'notify'),
+  define('notify.ntfy_url', 'the same as an ntfy server (the topic follows: a user name, or youeye for no one in particular)', 'notify'),
+  define('notify.gotify_url', 'the same as a Gotify server (`/message` follows)', 'notify'),
+  define('notify.webhook_url', 'a webhook address that carries the token', 'notify'),
+  define('notify.apprise_url', 'the webhook as an Apprise URL (`json://…`), for an app that has the Apprise library', 'notify'),
+  define('notify.apprise_api_url', 'the same as an Apprise API server (`/notify` follows)', 'notify'),
+  define('notify.token', "the token the addresses without one take: the app's, in the notify-user file the person's own", 'notify'),
   define('exec.docker_host', "the app's Docker API stand-in (DOCKER_HOST), for main only", 'exec'),
   define('opens.wopi_host', "the address an office app's server reaches Drive at (its network's gateway), port 3004", 'opens_wopi'),
   define('gpu.vendor', 'the GPU the app uses now: amd, intel, or none (no GPU, or the switch is off)', 'gpu'),
@@ -106,6 +124,7 @@ export const APP_VARIABLES: readonly VariableDefinition[] = [
   define('youeye.gateway_url', 'the YouEye app gateway', 'always'),
   define('youeye.app_token', "the app's gateway token", 'always'),
   define('vars.<name>…', 'a value saved by an earlier step', 'setup', new RegExp(`^vars\\.${SEGMENT}(\\.${SEGMENT})*$`)),
+  define('item', 'the current item of a for_each step whose list holds plain values (YouEye 0.14.0+)', 'setup'),
   define('item.<field>', 'the current item of a for_each step', 'setup', new RegExp(`^item\\.${SEGMENT}(\\.${SEGMENT})*$`)),
   define('person.sub', "the person's YouEye ID (a UUID): the `sub` of their sign-in, which an app that signs in with YouEye ID keeps", 'api-user'),
   define('person.username', "the person's user name", 'api-user'),
@@ -134,6 +153,24 @@ export function variableReferences(text: string): string[] {
   return names;
 }
 
+/** Whether anything in `value` (a template, a manifest, its setup files) uses one of these variables. */
+export function usesVariable(value: unknown, names: readonly string[]): boolean {
+  return variableReferences(JSON.stringify(value) ?? '').some((name) => names.includes(name));
+}
+
+/** The variables that follow the app's network: a reinstall or a restore gets a new one, so they change with it. */
+export const APP_NETWORK_VARIABLES = ['app.network_cidr', 'app.proxy_address'] as const;
+
+/** Whether a template has one of the notification addresses: they name the box as the app's network reaches it. */
+export const usesNotify = (template: string | undefined): boolean =>
+  variableReferences(template ?? '').some((name) => name.startsWith('notify.'));
+
+/** Whether the app uses `${app.proxy_address}` (the manifest only, NOT_IN_SETUP): Caddy then gets a fixed address on its network. */
+export function usesProxyAddress(manifest: Partial<Pick<AppManifest, 'env_mapping' | 'containers' | 'configFiles' | 'jobs'>>): boolean {
+  const { env_mapping, containers, configFiles, jobs } = manifest;
+  return usesVariable([env_mapping, containers, configFiles, jobs], ['app.proxy_address']);
+}
+
 export function findVariable(name: string): { definition: VariableDefinition; match: RegExpExecArray } | null {
   for (const definition of APP_VARIABLES) {
     const match = definition.pattern.exec(name);
@@ -149,6 +186,8 @@ export interface VariableScope {
   sso: boolean;
   smtp: boolean;
   ai: boolean;
+  /** The app says `notify:`. */
+  notify?: boolean;
   exec: boolean;
   /** The app is an office app (`opens.wopi`). */
   opensWopi?: boolean;
@@ -175,6 +214,11 @@ export function isConnectPurpose(setupFor: string | undefined): boolean {
   return Boolean(setupFor && (setupFor.startsWith('connect:') || setupFor.startsWith('connect-type:')));
 }
 
+/** A setup file run for one person, as that person: their key (`api-user`) or their notifications (`notify-user`). */
+export function isPersonPurpose(setupFor: string | undefined): boolean {
+  return setupFor === 'api-user' || setupFor === 'notify-user';
+}
+
 /** Names a link's file never gets: a link makes no network path between the two apps. */
 export const NOT_IN_LINK = /^(peer|self)\.(host|url|api_key)$/;
 
@@ -182,9 +226,11 @@ export const NOT_IN_LINK = /^(peer|self)\.(host|url|api_key)$/;
  * Names no setup file gets: re-runs (url-change, the sign-in toggle) have no gateway token and no Pointer key, the
  * Docker API stand-in and Drive's doorway answer the app's own server, never a setup step, and the YouEye sign-in switch
  * renders env, command and files again but runs no setup file. The box's home-network values and the away-from-home
- * switches change after install and are rendered again the same way, so no setup file reads them either.
+ * switches change after install and are rendered again the same way, so no setup file reads them either. Nor the
+ * proxy's address: a reinstall or restore over kept data gets a new one but runs no install setup, so what a setup step
+ * once wrote into the app would go on trusting the old address.
  */
-const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.|opens\.|access\.|remote_access\.|platform\.lan_)/;
+const NOT_IN_SETUP = /^(youeye\.app_token|ai\.|exec\.|opens\.|access\.|remote_access\.|platform\.lan_|app\.proxy_address$)/;
 /**
  * Besides vars, item, peer and self, a connect:<app> file gets only the consumer's own identity and secrets (never an
  * input: the owner's values stay with the app they were given to).
@@ -220,6 +266,11 @@ export function checkVariable(name: string, scope: VariableScope): string | null
     case 'ai':
     case 'exec':
       return scope[definition.available] ? null : `\${${name}} needs \`${definition.available}:\` in the manifest`;
+    case 'notify':
+      if (!scope.notify) return `\${${name}} needs \`notify:\` in the manifest`;
+      // Turning notifications on or off runs the notify files only: any other setup file would keep an old address.
+      return scope.setupFor === undefined || scope.setupFor === 'notify' || scope.setupFor === 'notify-user' ? null
+        : `\${${name}} is only available in the manifest and in setup/notify.yaml and setup/notify-user.yaml`;
     case 'opens_wopi':
       return scope.opensWopi ? null : `\${${name}} needs \`opens.wopi\` in the manifest`;
     case 'gate_bypass':
@@ -242,7 +293,8 @@ export function checkVariable(name: string, scope: VariableScope): string | null
     case 'setup':
       return scope.setupFor ? null : `\${${name}} is only available in setup files`;
     case 'api-user':
-      return scope.setupFor === 'api-user' ? null : `\${${name}} is only available in the api-user setup file (setup/api-user.yaml)`;
+      return isPersonPurpose(scope.setupFor) ? null
+        : `\${${name}} is only available in the files run for one person (setup/api-user.yaml, setup/notify-user.yaml)`;
     case 'connect':
       return connect ? null : `\${${name}} is only available in connect files (connect:<app>, connect-type:<type>)`;
     case 'page':

@@ -49,8 +49,9 @@ export async function POST(request: Request, { params }: Context) {
     if (operation.action === 'reconcile' || operation.action === 'provision') {
       const { readInstallMetadata } = await import('@/lib/market/metadata');
       const { removalUnfinished, unfinishedRemovalMessage } = await import('@/lib/apps/unfinished-removal');
-      if (await removalUnfinished(await readInstallMetadata(appId))) {
-        return Response.json({ error: unfinishedRemovalMessage(appId), code: 'removal-unfinished' }, { status: 409 });
+      const metadata = await readInstallMetadata(appId);
+      if (await removalUnfinished(metadata)) {
+        return Response.json({ error: unfinishedRemovalMessage(appId, metadata?.removalForRestore), code: 'removal-unfinished' }, { status: 409 });
       }
     }
     return Response.json({ credential: await withUserOperationLockWait(() => operateAppCredential(appId, operation)) });

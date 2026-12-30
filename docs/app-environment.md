@@ -24,6 +24,7 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${app.url}` | `https://<subdomain>.<domain>` | always |
 | `${app.internal_url}` | `http://<main container>.youeye:<port>` | always |
 | `${app.network_cidr}` | the app network in CIDR form, its `/27` (e.g. `10.76.0.32/27`); from YouEye 0.6.15 | always |
+| `${app.proxy_address}` | the one IPv4 address YouEye's reverse proxy has on the app network (e.g. `10.76.0.62`), kept for it alone; from YouEye 0.14.0 | always; manifest only |
 | `${sidecar.<name>.host}` | a sidecar's host name, `app-<id>-<name>.youeye` | sidecars |
 | `${sidecar.<name>.url}` | `http://<host>:<port>` of a sidecar | sidecars with a port |
 | `${route.<name>.url}` | `https://<subdomain>-<name>.<domain>`, another web address of the app; from YouEye 0.6.24 | a route the app declares (`routes:`) |
@@ -47,6 +48,18 @@ The validator refuses an unknown name, and a name the file cannot get (for examp
 | `${ai.openai_base_url}` / `${ai.anthropic_base_url}` / `${ai.google_base_url}` | Pointer's inference doorway, `http://<gateway>:3003` (`/v1` for OpenAI) | `ai:` set; manifest only |
 | `${ai.api_key}` | the app's Pointer key | `ai:` set; manifest only |
 | `${ai.default_model}` / `${ai.utility_model}` | the aliases `default` / `utility` (first / third model of the chosen group) | `ai:` set; manifest only |
+| `${ai.image_model}` / `${ai.video_model}` | `default` when the app was given a model for making images / video, else empty; from YouEye 0.14.0 | `ai:` set; manifest only |
+| `${ai.stt_model}` | `default` when the app was given a speech-to-text model, else empty; from YouEye 0.14.0 | `ai:` set; manifest only |
+| `${ai.tts_model}` / `${ai.tts_voice}` | `default` when the app was given a text-to-speech model, else empty; from YouEye 0.14.0 | `ai:` set; manifest only |
+| `${ai.embedding_model}` | the embedding model's own name (never `default`) when the app was given one, else empty; from YouEye 0.14.0 | `ai:` set; manifest only |
+| `${ai.rerank_model}` / `${ai.decision_model}` | `default` when the app was given a model for re-ranking / decisions, else empty; from YouEye 0.14.0 | `ai:` set; manifest only |
+| `${notify.url}` | where the app's notifications go in YouEye, `http://<gateway>:3001/api/apps/v1/notify`; empty while they are off, like every `notify.*`; from YouEye 0.14.0 | `notify:` set; manifest and the notify setup files |
+| `${notify.ntfy_url}` | the same as an ntfy server; the topic follows: a user name, or `youeye` for no one in particular | `notify:` set; as above |
+| `${notify.gotify_url}` | the same as a Gotify server (`/message` follows) | `notify:` set; as above |
+| `${notify.webhook_url}` | a webhook address that carries the token | `notify:` set; as above |
+| `${notify.apprise_url}` | the webhook as an Apprise URL (`json://…`), for an app that has the Apprise library | `notify:` set; as above |
+| `${notify.apprise_api_url}` | the same as an Apprise API server (`/notify` follows) | `notify:` set; as above |
+| `${notify.token}` | the token the addresses without one take: the app's, in `setup/notify-user.yaml` the person's own | `notify:` set; as above |
 | `${exec.docker_host}` | the app's Docker API stand-in, `tcp://<gateway>:2375` (set it as `DOCKER_HOST`); from YouEye 0.6.21 | `exec:` set; manifest only |
 | `${opens.wopi_host}` | the address an office app's server reaches Drive at (its network's gateway); the port is 3004; from YouEye 0.11.0 | `opens.wopi` set; manifest only |
 | `${gpu.vendor}` | the GPU the app uses now: `amd`, `intel`, or `none` (the box has none, or the app's switch is off); from YouEye 0.6.22 | `gpu:` set; `setup/gpu.yaml` only |
@@ -70,14 +83,15 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
 |---|---|
 | `${vars.<name>…}` | a value saved by an earlier step (`save:`); dotted paths go into it |
 | `${item.<field>}` | the current item of a `for_each` step |
+| `${item}` | the current item of a `for_each` step whose list holds plain values; from YouEye 0.14.0 |
 | `${peer.id}` / `${peer.host}` / `${peer.url}` / `${peer.api_key}` | the connected app, in a connect file (`connect:<app>` or `connect-type:<type>`); not in a link's file |
 | `${self.host}` / `${self.url}` / `${self.api_key}` | this app as seen by a peer, in a connect file; not in a link's file |
 | `${peer.name}` | the connected app's name, in a connect file; from YouEye 0.6.24 |
 | `${peer.public_url}` | `https://<subdomain>.<domain>` of the connected app's web page, in a connect file (absent for an app with no web page: a step that uses it fails, `if: { not_empty: … }` tells); a file that uses it runs again after a domain change; from YouEye 0.6.24 |
 | `${peer.page.title}` / `${peer.page.icon}` / `${peer.page.audience}` | the provider's page (`provides[].page`): its title (else the app's name), its icon (`mdi:<name>`, else `mdi:application`) and who sees it (`admins`, the default, or `everyone`), in the file of a `type: page` entry; from YouEye 0.6.24 |
-| `${person.sub}` | the person the run makes a key for: their YouEye ID (a UUID), the `sub` of their sign-in, which an app that signs in with YouEye ID keeps as the account's external id; in `setup/api-user.yaml` only; from YouEye 0.11.0 |
-| `${person.username}` / `${person.email}` / `${person.name}` | the person's user name, email address (empty when they have none) and display name, in `setup/api-user.yaml` only; text the person or an admin can change, so only in `body`, `form`, `set` and `if:` (encoded), never in a command, a path, a header or a file; from YouEye 0.11.0 |
-| `${vault.<name>}` | a value an earlier run kept in the person's vault entry for the app (a `keep` step `{ into: vault, name: <name>, value: … }`; `key` is the key), in `setup/api-user.yaml` only; when the person has no entry yet a step that uses it fails, and `if: { not_empty: … }` tells; from YouEye 0.11.0 |
+| `${person.sub}` | the person the run makes a key for: their YouEye ID (a UUID), the `sub` of their sign-in, which an app that signs in with YouEye ID keeps as the account's external id; in the files run for one person only (`setup/api-user.yaml`, `setup/notify-user.yaml`); from YouEye 0.11.0 |
+| `${person.username}` / `${person.email}` / `${person.name}` | the person's user name, email address (empty when they have none) and display name, in the same two files only; text the person or an admin can change, so only in `body`, `form`, `set` and `if:` (encoded), never in a command, a path, a header or a file; from YouEye 0.11.0 |
+| `${vault.<name>}` | a value an earlier run kept in the person's vault entry for the app (a `keep` step `{ into: vault, name: <name>, value: … }`; `key` is the key), in the same two files only; when the person has no entry yet a step that uses it fails, and `if: { not_empty: … }` tells; from YouEye 0.11.0 |
 
 ## Where each name may be used
 
@@ -140,7 +154,29 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
 - `${sso.*}`: while YouEye ID sign-in is off for the app, the client values (`client_id`, `client_secret`,
   `issuer`, `discovery_url`, `authorize_url`, `logout_url`) are empty strings.
 - `${ai.*}`: every value is empty while AI Settings are off for the app, also in an update whose new version adds
-  a variable from them.
+  a variable from them, and in a value that holds other text beside them (`--ai.key=${ai.api_key} --port=80`). An
+  address change, a changed input or an update renders such a value with AI Settings on from the app's stored key; when
+  the box cannot read that key, the change is refused before anything is written. AI turned off after it was on keeps
+  the app's key and values.
+- The jobs of YouEye AI besides chat (`${ai.image_model}`, `${ai.stt_model}`, `${ai.embedding_model}` and the others
+  above): an app gets one when its manifest names the variable and the model group has a model for that job. What it
+  was given is kept in its install record (`aiModels`), and every later render takes it from there. It changes only
+  when a person installs the app, turns AI on, or presses a button in the app's AI settings; an update, a new
+  address, a restore or another model group never changes it. Every app gets a chat model.
+  - **Empty** means that the app has no model for the job: leave the setting out or switch the feature off, and don't
+    send the empty name. An OCI container does not get a variable with an empty value at all.
+  - **`default`** is the first model of that job in the group. The household can choose another one without touching
+    the app.
+  - **`${ai.embedding_model}`** is the model's own name, because a search index can only be read with the model that
+    built it. It stays when the group changes; the app's AI settings say so when it isn't available in the group, and
+    offer the group's own.
+  - Use them in `env:`, `ai.env:`, a sidecar's `env:` or `files:`, not in `command:`: turning AI on later writes the
+    environment and the files again, not the command.
+  - An older YouEye AI gives chat only. An app that names one of these variables needs `requires: { youeye: ">=0.14.0" }`.
+    An app of the official Market waits with them until that version is on the stable channel.
+- A container gets the AI values its own environment names: main's come from `env:` and `ai.env:`, a sidecar's from
+  its `env:`. A sidecar that names none does not get the app's key (one that an earlier YouEye gave it is taken out when
+  AI is turned on again or gets a new job).
 - `${secret.<name>}`: every name used anywhere in the manifest or its setup files is generated once and kept
   across updates and reinstalls (a 32-character password unless `secrets:` says otherwise; for `key` and `hex`
   secrets `length` counts random bytes, see [app-manifest.md](app-manifest.md)).
@@ -171,13 +207,41 @@ to the system services: `:3001` the UI, `:3002` YouEye ID, `:3003` Pointer infer
   network instead of a hard-coded range. Such an app takes the client's address from Caddy's `X-Forwarded-For`: the
   real client from 0.6.17; up to 0.6.16 `127.0.0.1` for every client that comes in through the box's ports 80 and
   443 ([architecture.md](architecture.md#networks), "Client addresses"). An installation keeps its
-  lease; a reinstall or restore gets a new one and renders everything again. When the lease is unknown (an app
+  lease; a reinstall or restore gets a new one and renders everything again (from YouEye 0.14.0 also the kept config
+  files that use it; before, they kept the old network). When the lease is unknown (an app
   without its own bridge, or a lookup that failed) it is never rendered empty: the install, update or render fails
   with `Unresolved variable: ${app.network_cidr}: the app network lease was not found`.
+- `${app.proxy_address}`: for an app that trusts its reverse proxy by one exact address (`${app.network_cidr}` also
+  covers the app's own containers). A single IPv4 address, no prefix. Give such an app its public address beside it,
+  `${app.url}`:
+
+  ```yaml
+  requires: { youeye: ">=0.14.0" }
+  env:
+    TRUSTED_PROXY: ${app.proxy_address}   # e.g. 10.76.0.62
+    PUBLIC_ORIGIN: ${app.url}             # e.g. https://notes.sandy-spring.ui.bingo
+  ```
+
+  - *Where.* `env:`, `command:`, `files:`, sidecars and `jobs:`. Setup files are refused: a reinstall or restore over
+    kept data gets a new address but does not run `setup/install.yaml` again, so a value written there would be old.
+  - *When it is made.* Only for an app whose manifest uses it. An install fixes the address before the first value is
+    rendered; an update does so before it changes anything, so an installed app may start to use it in an update, and
+    then keeps the address Caddy has already.
+  - *What fixes it.* Caddy's NIC on the app's bridge gets the address as a reservation in the bridge's DHCP server, so
+    no other container gets it, also while Caddy is stopped. The address is recorded on the bridge itself
+    (`user.youeye.proxy_address`), so it stays the same through app updates and rollbacks, restarts of the app, Caddy
+    and the box, and YouEye updates; the network check that runs every 30 seconds puts it back if it is lost. If
+    another container has the address by then, the app is stopped until YouEye has it back: it would trust that
+    container. The address goes when the app is removed. A reinstall or restore gets a new network and a new address,
+    and renders everything again, the kept config files that use it included.
+  - *When it cannot be confirmed* (Caddy does not run, its NIC is on another network, or another container has the
+    address), it is never rendered, neither empty nor as a guess. An install is undone and an update leaves the app as
+    it is (`proxy-address-unavailable`); both say "… needs the exact address of YouEye's
+    reverse proxy on its own network, and it could not be confirmed: …", with what to do. Any other render fails with `Unresolved variable: ${app.proxy_address}: …`.
 - **Newer variables.** A box refuses a variable it does not know, so an app that uses one newer than YouEye 0.6.3
   must say `requires: { youeye: ">=<version>" }` (`VARIABLES_SINCE` in `app-format/since.ts`; the Market generator
   refuses the app otherwise). An older box then lists the app from the market index as "Needs YouEye …" and never
-  reads its manifest. `${app.network_cidr}` needs `>=0.6.15`, `${exec.docker_host}` `>=0.6.21`,
+  reads its manifest. `${app.network_cidr}` needs `>=0.6.15`, `${app.proxy_address}` `>=0.14.0`, `${exec.docker_host}` `>=0.6.21`,
   `${opens.wopi_host}` `>=0.11.0`. `${route.*}` needs
   `routes:`, whose own row (`>=0.6.24`) covers it.
 

@@ -9,5 +9,5 @@ top=$(git -C "$here" rev-parse --show-toplevel)
 spine=$!
 cd "$top/control-panel"
 export CONTROL_PANEL_ROOT=$PWD
-node --import tsx --test tests/backup-scheduler-left-out.spec.ts tests/backup-set-running-update.spec.ts
+node --import tsx --test tests/backup-scheduler-left-out.spec.ts tests/backup-set-running-update.spec.ts tests/agent-consent.spec.ts
 wait "$spine"

@@ -30,6 +30,7 @@ const PUBLIC_ROUTES = [
   "/api/apps/v1/internet",  // Auth at route level via app token and internet permission grants
   "/api/apps/v1/credential-probe", // Current app credential only; no user/platform data
   "/api/apps/v1/platform", // The app's token only (validateAppToken): platform facts, no user data
+  "/api/apps/v1/notify", // An app's own messages: its notification token only (receiveNotice), from the app networks only
   "/api/apps/v1/inter-app-ticket", // The app's token only (validateAppToken) and a one-use ticket issued for it
 ];
 

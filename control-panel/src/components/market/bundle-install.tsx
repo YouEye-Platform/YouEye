@@ -1,6 +1,9 @@
 'use client';
 
 import { IncompleteData } from './incomplete-data';
+import { KeptDataReasonText } from './kept-data-reason';
+import type { KeptDataReason } from '@/lib/admission/retained-answer';
+import { needsPublisherConsent } from '@/lib/market/kept-entry';
 import type { MissingAppData } from '@/lib/market/missing-data';
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import { useCallback, useState } from 'react';
@@ -35,7 +38,11 @@ export interface BundleAdoptionQuestion {
   sourceId?: string;
   adopt: string[];
   folders: BundleMemberFolders[] | null;
-  members: { id: string; name: string; version?: string; native?: boolean; canAdopt: boolean; missingData?: MissingAppData }[];
+  members: { id: string; name: string; version?: string; native?: boolean; canAdopt: boolean; missingData?: MissingAppData;
+    /** Why its data can't be taken back now. */
+    reason?: KeptDataReason;
+    /** Its version came from an address or a file, whose publisher a bundle doesn't ask about: it is installed on its own first. */
+    onItsOwn?: boolean }[];
 }
 
 /**
@@ -131,12 +138,15 @@ export function useBundleInstall(onFinished: () => Promise<unknown> | void) {
     setBundleMsg('');
     setBundleResult(null);
     const foldersRead = readBundleFolders(bundle);
+    const query = bundle.sourceId ? `?source=${encodeURIComponent(bundle.sourceId)}` : '';
     const retained = await Promise.all(bundle.members.map(async (id) => {
       try {
-        const response = await fetch(`/api/market/app/${encodeURIComponent(id)}/retained`);
+        const response = await fetch(`/api/market/app/${encodeURIComponent(id)}/retained${query}`);
         if (!response.ok) return { id, retained: true, canAdopt: false };
         const data = await response.json();
-        return { id, retained: data.retained === true, canAdopt: data.canAdopt === true, missingData: data.missingData, version: data.version as string | undefined };
+        const onItsOwn = data.canAdopt === true && !!data.app && needsPublisherConsent(data.app);
+        return { id, retained: data.retained === true, canAdopt: data.canAdopt === true && !onItsOwn, missingData: data.missingData,
+          version: data.version as string | undefined, reason: data.reason as KeptDataReason | undefined, onItsOwn };
       } catch {
         return { id, retained: true, canAdopt: false };
       }
@@ -173,6 +183,7 @@ export function BundleAdoption({ adoption, onChange, onInstall, onCancel }: {
   onCancel: () => void;
 }) {
   const translateInterface = useInterfaceTranslations("interface");
+  const marketStore = useInterfaceTranslations("marketStore");
   const common = useInterfaceTranslations("common");
   const household = useInterfaceTranslations("householdFolders");
   const folderRefusals = useFolderRefusals();
@@ -197,7 +208,9 @@ export function BundleAdoption({ adoption, onChange, onInstall, onCancel }: {
         {adoption.members.map((member) => (
           <div key={member.id}>
             <p className="font-medium text-foreground">{member.name}</p>
-            {member.missingData ? <IncompleteData missing={member.missingData} /> : <>
+            {member.missingData ? <IncompleteData missing={member.missingData} />
+              : member.reason ? <KeptDataReasonText reason={member.reason} app={member.name} native={!!member.native} />
+              : member.onItsOwn ? <p>{marketStore("keptData.onItsOwn", { app: member.name })}</p> : <>
               <p>{translateInterface("m502211a79754", { version: member.version ? displayAppVersion(member.version, !!member.native) : translateInterface("ma191bf55dd89") })}</p>
               {member.canAdopt ? (
                 <label className="mt-2 flex items-center gap-2">

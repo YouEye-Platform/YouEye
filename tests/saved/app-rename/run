@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The address change's saved tests: every counterexample its reviews found (cases.md) and the specs of the parts it
 # works on (the rename, its recovery, sign-in, inputs, update configuration). From the repository root:
-#   tests/saved/<plan>/run
+#   tests/saved/app-rename/run
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git -C "$here" rev-parse --show-toplevel)/control-panel"

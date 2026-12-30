@@ -210,7 +210,8 @@ async function restoreSpaceShortfall(group: string, archivePath: string, free: (
   const available = await free();
   if (available >= needed) return null;
   const gib = (bytes: number) => `${Math.max(0.1, bytes / GIB).toFixed(1)} GB`;
-  return `Not enough free space on Data to restore the shared folder ${group} (needs about ${gib(needed)}, ${gib(available)} free)`;
+  return (await import('./leftovers')).withRestoreCopiesHint(
+    `Not enough free space on Data to restore the shared folder ${group} (needs about ${gib(needed)}, ${gib(available)} free)`);
 }
 
 /** The shared folders a set holds its own copy of: its record's `sharedFolders` (none for a set made before). */

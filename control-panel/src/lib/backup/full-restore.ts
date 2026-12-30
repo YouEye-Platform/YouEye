@@ -697,6 +697,11 @@ export function rollbackRestoreConfig(
   };
 }
 
+/** The app was restored well: its copies from before an earlier restore that failed go. Never fails the restore. */
+async function removeRestoredAppCopies(appId: string): Promise<void> {
+  await import('./leftovers').then(({ removeCopiesOfApp }) => removeCopiesOfApp(appId)).catch(() => undefined);
+}
+
 /**
  * Restore apps from a backup set without the core (`restoreCore: false`), each with its own rollback point.
  *
@@ -719,6 +724,7 @@ export async function restoreApps(
       await restoreApp({ appId, archivePath: path.join(appDirectory, archives[0]), passphrase: config.passphrase,
         encryption: readBackupEncryption(config.backupPath) }, onEvent);
       restored.push(appId);
+      await removeRestoredAppCopies(appId);
     } catch (error) {
       failures.push(`Failed to restore ${appId}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1280,6 +1286,7 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
                 stage: `restore-app-${appId}`,
                 message: `[${appId}] ${event.message}`,
                 detail: event.detail,
+                ...(event.aiOff ? { aiOff: event.aiOff } : {}),
               });
             },
             false,
@@ -1309,6 +1316,9 @@ async function fullRestoreUnderLifecycle(config: FullRestoreConfig, onEvent: Bac
     } else if (appFailures.length > 0) {
       throw new Error(appFailures.join('; '));
     }
+
+    // The whole restore ended well. A rollback only put back what was there: the copies stay.
+    if (!config.rollback) for (const { appId } of appArchives) await removeRestoredAppCopies(appId);
 
     // Final completion
     onEvent({

@@ -31,6 +31,10 @@ function fixture() {
     // Apps whose update is unfinished: the set leaves them out.
     unfinished: new Set<string>(['photos']),
     runs: [] as string[][],
+    installed: ['memos', 'photos'] as string[] | null,
+    // The set does not fit on the drive, as Spine's 507 says it.
+    full: false,
+    drive: { id: 'drive-1', state: 'ready', free_bytes: 5 * 1024 ** 3 } as Record<string, any>,
     // Why old automatic backups could not be removed from the drive.
     retentionError: undefined as string | undefined,
     config: {
@@ -41,12 +45,14 @@ function fixture() {
   const spineClient = {
     async getBackupConfig() { return structuredClone(state.config); },
     async setBackupConfig(config: Record<string, any>) { state.config = config; },
-    async getBackupMedia() { return { media: [{ id: 'drive-1', state: 'ready' }] }; },
+    async getBackupMedia() { return { media: [structuredClone(state.drive)] }; },
   };
   const scheduler = load('src/lib/backup/scheduler.ts', {
     // As createPlatformBackup ends: the apps it holds, and the ones it left out with the reason it records.
     './platform-backup': { createPlatformBackup: async (options: { selectedAppIds: string[] }) => {
       state.runs.push(options.selectedAppIds);
+      if (state.full) throw Object.assign(new Error('The backup drive is full.'), { statusCode: 507 });
+      if (options.selectedAppIds.some(appId => !state.installed?.includes(appId))) throw new Error('Backup selection contains an app that is not installed.');
       const skipped = options.selectedAppIds.filter(appId => state.unfinished.has(appId));
       return { apps: options.selectedAppIds.filter(appId => !skipped.includes(appId)),
         skippedApps: skipped.map(appId => ({ appId, reason: 'unfinished app update (run youeye app recover)' })),
@@ -56,6 +62,10 @@ function fixture() {
     './backup-config': load('src/lib/backup/backup-config.ts', { '@/lib/spine/client': { spineClient } }),
     './shared-folder-choice': { applySharedFolderRule: async () => false },
     '@/lib/health/notification-bridge': { sendNotificationToUI: async () => {} },
+    '@/lib/market/metadata': { listInstalledApps: async () => {
+      if (!state.installed) throw new Error('The installed apps could not be read.');
+      return state.installed.map(appId => ({ appId }));
+    } },
     // An unfinished update holds its app until it is recovered.
     '@/lib/market/update-admission': { isAppUpdateReserved: (appId: string) => state.unfinished.has(appId) },
   });
@@ -151,4 +161,136 @@ test('old backups that could not be removed are named, the backup counts as done
   f.state.retentionError = undefined;
   await f.scheduler.checkScheduledBackup(new Date(next.getTime() + 24 * 60 * 60_000));
   assert.equal(f.state.config.lastError, undefined);
+});
+
+/** 03:05 on a December night, and later moments counted from it in minutes. */
+function night() {
+  const due = new Date('2026-12-04T12:00:00Z');
+  due.setHours(3, 5, 0, 0);
+  return (minutes: number) => new Date(due.getTime() + minutes * 60_000);
+}
+const DAY = 24 * 60;
+
+test('an app that was removed does not stop the backups of the server and the other apps', async () => {
+  const f = fixture();
+  f.state.unfinished.clear();
+  f.state.installed = ['memos'];
+  const at = night();
+  await f.scheduler.checkScheduledBackup(at(0));
+  assert.deepEqual(f.state.runs, [['memos']]);
+  assert.equal(f.state.config.schedule.core.last_run, at(0).toISOString());
+  assert.equal(f.state.config.schedule.overrides.memos?.last_run, at(0).toISOString());
+  assert.equal(f.state.config.lastError, undefined);
+  assert.deepEqual(f.state.config.selectedApps, ['memos', 'photos'], 'the choice stays');
+
+  // Only the removed app is due from here on: nothing is made for it.
+  await f.scheduler.checkScheduledBackup(at(1));
+  assert.equal(f.state.runs.length, 1);
+
+  // Installed again, it is backed up again.
+  f.state.installed = ['memos', 'photos'];
+  await f.scheduler.checkScheduledBackup(at(2));
+  assert.deepEqual(f.state.runs.at(-1), ['photos']);
+});
+
+test('the server is backed up when the only due app was removed', async () => {
+  const f = fixture();
+  f.state.config.selectedApps = ['photos'];
+  f.state.installed = [];
+  const at = night();
+  await f.scheduler.checkScheduledBackup(at(0));
+  assert.deepEqual(f.state.runs, [[]]);
+  assert.equal(f.state.config.schedule.core.last_run, at(0).toISOString());
+  assert.equal(f.state.config.lastError, undefined);
+});
+
+test('an app that was left out and then removed is no longer named', async () => {
+  const f = fixture();
+  const at = night();
+  await f.scheduler.checkScheduledBackup(at(0));
+  assert.match(f.state.config.lastError, /photos was not backed up/);
+  f.state.installed = ['memos'];
+  await f.scheduler.checkScheduledBackup(at(DAY));
+  assert.deepEqual(f.state.runs.at(-1), ['memos']);
+  assert.equal(f.state.config.lastError, undefined);
+});
+
+test('installed apps that cannot be read fail the backup with that reason', async () => {
+  const f = fixture();
+  f.state.installed = null;
+  await f.scheduler.checkScheduledBackup(night()(0));
+  assert.equal(f.state.runs.length, 0);
+  assert.equal(f.state.config.lastError, 'The installed apps could not be read.');
+  assert.equal(f.state.config.schedule.core.last_run, undefined);
+});
+
+test('a drive that is too full is tried once a night, and sooner once something that matters has changed', async () => {
+  const f = fixture();
+  f.state.unfinished.clear();
+  f.state.full = true;
+  const at = night();
+  await f.scheduler.checkScheduledBackup(at(0));
+  for (let minutes = 1; minutes < DAY - 5; minutes += 7) await f.scheduler.checkScheduledBackup(at(minutes));
+  assert.equal(f.state.runs.length, 1, 'one set is written, not one every half hour');
+  assert.equal(f.state.config.lastError, 'The backup drive is full.');
+  await f.scheduler.checkScheduledBackup(at(DAY - 5));
+  assert.equal(f.state.runs.length, 2, 'the next night at the schedule\'s time');
+
+  // A little more room (a file or two) is no reason; clearly more is.
+  f.state.drive.free_bytes += 200 * 1024 ** 2;
+  await f.scheduler.checkScheduledBackup(at(DAY));
+  assert.equal(f.state.runs.length, 2);
+  f.state.drive.free_bytes += 1024 ** 3;
+  await f.scheduler.checkScheduledBackup(at(DAY + 1));
+  assert.equal(f.state.runs.length, 3);
+
+  // Fewer apps, as the message advises.
+  f.state.config.selectedApps = ['memos'];
+  await f.scheduler.checkScheduledBackup(at(DAY + 2));
+  assert.equal(f.state.runs.length, 4);
+  await f.scheduler.checkScheduledBackup(at(DAY + 3));
+  assert.equal(f.state.runs.length, 4);
+
+  // The drive was taken out, emptied elsewhere and put back: Spine has not mounted it yet.
+  f.state.drive = { id: 'drive-1', state: 'available' };
+  await f.scheduler.checkScheduledBackup(at(DAY + 4));
+  assert.equal(f.state.runs.length, 5);
+  f.state.drive = { id: 'drive-1', state: 'ready', free_bytes: 0 };
+
+  // Another drive.
+  f.state.config.mediaId = 'drive-2';
+  f.state.drive = { id: 'drive-2', state: 'ready', free_bytes: 5 * 1024 ** 3 };
+  f.state.full = false;
+  await f.scheduler.checkScheduledBackup(at(DAY + 6));
+  assert.equal(f.state.runs.length, 6);
+  assert.equal(f.state.config.lastError, undefined);
+});
+
+test('any other failure is tried again after half an hour, whatever the clock said when it failed', async t => {
+  const f = fixture();
+  const at = night();
+  let clock = Date.parse('2031-01-01T00:00:00Z');
+  t.mock.method(Date, 'now', () => clock);
+  f.state.installed = null;
+  await f.scheduler.checkScheduledBackup(at(0));
+  assert.match(f.state.config.lastError, /could not be read/);
+  f.state.installed = ['memos', 'photos'];
+  clock += 20 * 60_000;
+  await f.scheduler.checkScheduledBackup(at(20));
+  assert.equal(f.state.runs.length, 0);
+  clock = at(25).getTime(); // the clock is right again
+  await f.scheduler.checkScheduledBackup(at(25));
+  assert.equal(f.state.runs.length, 1);
+});
+
+test('a last run saved while the clock was years ahead does not stop the backups', async () => {
+  const f = fixture();
+  f.state.unfinished.clear();
+  const at = night();
+  f.state.config.schedule.core.last_run = '2030-05-01T03:00:00.000Z';
+  f.state.config.schedule.overrides = { memos: { frequency: 'weekly', last_run: '2030-05-01T03:00:00.000Z' }, photos: { frequency: 'daily', last_run: at(-1).toISOString() } };
+  await f.scheduler.checkScheduledBackup(at(0));
+  assert.deepEqual(f.state.runs, [['memos']], 'photos was backed up tonight');
+  assert.equal(f.state.config.schedule.core.last_run, at(0).toISOString());
+  assert.equal(f.state.config.schedule.overrides.memos.last_run, at(0).toISOString());
 });

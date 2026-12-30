@@ -35,6 +35,7 @@ import { appNeedsGpu, appUsesGpu, gpuHeldByMemory, gpuUses } from './gpu';
 import { inputPrompt } from './app-format/inputs';
 import { signInPrompt, type SignInPrompt } from './app-format/sign-in';
 import { signsOutWithAccount } from './signs-out';
+import { appAIJobs } from './ai-jobs';
 import type { AppManifest, Catalog, CatalogEntry, MarketApp, MarketBundle, MarketCategory, MarketCuration } from './types';
 import {
   getConfiguredMarketSources, getMarketSources, isOfficialMarketSource, marketSourceRefusal, officialMarketSource,
@@ -412,6 +413,7 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
         caption: s.caption,
       })),
     } : undefined,
+    ...(manifest.capabilities?.ai_api ? { aiJobs: appAIJobs(manifest) } : {}),
     setups: manifest.setups.map((setup) => ({ name: setup.name, for: setup.for })),
     integrations: getDisplayIntegrations(manifest),
     forwardAuth: manifest.forwardAuth,
@@ -425,6 +427,7 @@ export function manifestToMarketApp(manifest: AppManifest, source?: MarketSource
     // Reaching devices on the home network: the dialog's row starts on for an app that asks (`lan_access:`, `lan:`).
     ...(manifest.lanAccess || manifest.lan ? { lanAccess: manifest.lanAccess ? { reason: manifest.lanAccess.reason } : {} } : {}),
     ...(manifest.defaultAccess ? { defaultAccess: manifest.defaultAccess } : {}),
+    ...(manifest.notify ? { notify: manifest.notify.audience } : {}),
     ...(appUsesGpu(manifest) ? { gpu: catalogGpu(manifest) } : {}),
     ...(usbSlots(manifest).length ? { usb: usbSlots(manifest).map((slot) => ({ name: slot.name, container: slot.container,
       kind: slot.kind, label: slot.label, match: slot.match ?? [] })) } : {}),

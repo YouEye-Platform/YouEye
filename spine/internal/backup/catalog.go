@@ -283,7 +283,7 @@ type repositorySnapshot struct {
 
 // repositorySnapshots lists the repository's YouEye recovery points, the newest snapshot of each backup ID.
 func repositorySnapshots(ctx context.Context, repository, passphrase string) ([]repositorySnapshot, error) {
-	output, err := stepOutput(ctx, resticCommand(ctx, repository, passphrase, "snapshots", "--json", "--tag", "youeye-v1"), true)
+	output, err := stepOutput(ctx, resticCommand(ctx, repository, passphrase, "snapshots", "--retry-lock", waitForLock, "--json", "--tag", "youeye-v1"), true)
 	if err != nil {
 		if wrongRecoveryKey(err) {
 			return nil, ErrWrongRecoveryKey
@@ -384,7 +384,7 @@ func rebuildRecoveryPoint(ctx context.Context, repository, passphrase string, sn
 		Reason: snapshot.Reason, RebuiltAt: rebuiltAt,
 	}
 	output := &boundedBuffer{limit: maxSetRecordBytes}
-	cmd := resticCommand(ctx, repository, passphrase, "dump", snapshot.ID, "/"+snapshot.BackupID+"/backup-set.json")
+	cmd := resticCommand(ctx, repository, passphrase, "dump", snapshot.ID, "/"+snapshot.BackupID+"/backup-set.json", "--retry-lock", waitForLock)
 	cmd.Stdout = output
 	if _, err := stepOutput(ctx, cmd, false); err != nil {
 		if ended := stepEnded(ctx); ended != nil {

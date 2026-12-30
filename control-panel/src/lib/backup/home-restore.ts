@@ -177,7 +177,8 @@ async function restoreSpaceShortfall(archivePath: string, free: () => Promise<nu
   const available = await free();
   if (available >= needed) return null;
   const gib = (bytes: number) => `${Math.max(0.1, bytes / GIB).toFixed(1)} GB`;
-  return `Not enough free space on Data to restore a Home (needs about ${gib(needed)}, ${gib(available)} free)`;
+  return (await import('./leftovers')).withRestoreCopiesHint(
+    `Not enough free space on Data to restore a Home (needs about ${gib(needed)}, ${gib(available)} free)`);
 }
 
 /** The people whose Home a set holds its own copy of: its record's `homeFolders` (none when absent). */

@@ -51,6 +51,36 @@ test("AI: said to be unavailable while YouEye AI is away, and there again when C
   assert.equal(await page.locator("#ai [role=alert]").count(), 0);
 }));
 
+test("AI: the switch says that the app restarts, and AI off with a restart that failed says so until AI is on again", options, () => withAppSettings(async ({ box, open }) => {
+  box.ai = connectedAI();
+  let restarts = false;
+  box.hook = (method, path, body) => {
+    if (method !== "PUT" || !path.endsWith("/jellyfin/ai")) return null;
+    box.ai.enabled = body.action === "enable";
+    box.ai.connection.state = box.ai.enabled ? "active" : "disabled";
+    return [{ connection: box.ai.connection, ...(restarts || box.ai.enabled ? {} : { restartFailed: true }) }];
+  };
+  const page = await open("jellyfin?tab=connections");
+  await page.locator("#ai").getByText("Jellyfin restarts when you turn this on or off.").waitFor();
+  const needed = page.locator("#ai [role=alert]").getByText("Jellyfin could not be restarted");
+  await page.locator("#ai [role=switch]").click();
+  await needed.waitFor();
+  assert.equal(await page.locator("#ai [role=switch]").getAttribute("aria-checked"), "false");
+  // Another tab and back is no restart, nor is an app that falls over and comes back by itself.
+  for (const state of ["unhealthy", "healthy"]) {
+    appOf(box, "jellyfin").appHealthState = state;
+    await askedAgain(box, 0); await lookAgain(page, "connections"); await later(600);
+    await needed.waitFor();
+  }
+  await page.locator("#ai [role=switch][aria-checked=false]:not([disabled])").click();
+  await page.locator("#ai [role=switch][aria-checked=true]:not([disabled])").waitFor();
+  assert.equal(await needed.count(), 0);
+  restarts = true;
+  await page.locator("#ai [role=switch]").click();
+  await page.locator("#ai [role=switch][aria-checked=false]:not([disabled])").waitFor();
+  assert.equal(await needed.count(), 0);
+}));
+
 test("AI: the picker follows a group chosen elsewhere or not taken, and an error goes with the next good answer", options, () => withAppSettings(async ({ box, open }) => {
   box.ai = connectedAI();
   const page = await open("jellyfin?tab=connections");

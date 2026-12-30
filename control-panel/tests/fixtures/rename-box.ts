@@ -12,6 +12,7 @@ import * as variables from '../../src/lib/market/variables';
 import * as updateConfiguration from '../../src/lib/market/update-configuration';
 import * as urls from '../../src/lib/reconfigure/urls';
 import * as command from '../../src/lib/market/app-format/command';
+import * as formatVariables from '../../src/lib/market/app-format/variables';
 import * as environmentBase from '../../src/lib/bridges/environment-base';
 import type { AppManifest } from '../../src/lib/market/types';
 
@@ -24,6 +25,10 @@ export type Case = {
   sso: 'on' | 'off' | 'none'; native: boolean; subdomain: string;
   /** More env declarations, and the gateway token the box keeps for the app. */
   env?: Record<string, string>; appToken?: string; ai?: Record<string, string>;
+  /** The app is connected to YouEye AI and was given these models besides chat (its record's `aiModels`). */
+  aiModels?: Record<string, string>;
+  /** AI Settings on, with this state of the connection and this stored key (null: it cannot be read). */
+  aiConnection?: { state: 'active' | 'disabled'; key: string | null };
   /** More lines at the end of the config file template. */
   file?: string[];
   /** The sign-in callbacks, when not the fixture's (`/oidc/${platform.domain}/${app.id}`, `/login`, an app scheme). */
@@ -85,7 +90,9 @@ export function box(c: Case, manifest: AppManifest = manifestFor(c)) {
     credentials: manifest.credentials,
     // An app with its own network (`${app.network_cidr}`) keeps its lease.
     ...(JSON.stringify(manifest).includes('network_cidr') ? { usePerAppBridge: true } : {}),
+    ...(c.aiConnection ? { aiConnection: { state: c.aiConnection.state }, usePerAppBridge: true } : {}),
     ...(signedIn ? { enableSSO: true, hasSSO: true, ssoClientId: CLIENT, ssoSlug: CLIENT } : {}),
+    ...(c.aiModels ? { aiConnection: { externalInstallationId: 'market:demo:1', state: 'active' }, aiModels: c.aiModels } : {}),
     ...(c.volumes ? { storageVolumes: manifest.containers.map(spec => ({ appId: 'demo', name: `vol-app-demo-${spec.name}`, logicalName: 'config',
       pool: 'default', containerName: `app-demo-${spec.name}`, containerPath: '/config', type: 'config' as const, readOnly: false, backup: true })) } : {}),
   };
@@ -172,7 +179,8 @@ export function box(c: Case, manifest: AppManifest = manifestFor(c)) {
   const identityStore = { getClient: async () => client && {
     client_id: CLIENT, name: 'Demo', client_secret: 'client-secret', public_issuer: true, scopes: [], role_claim: null, ...client } };
   /** The app's other stored secrets (its own, its database password): fixed values that hold the old domain. */
-  const stored = (name: string) => name === 'password' ? store.password : c.lost?.includes(name) ? null
+  const aiKey = () => c.aiConnection ? c.aiConnection.key : c.aiModels ? 'ptr_key' : null;
+  const stored = (name: string) => name === 'pointer_api_key' ? aiKey() : name === 'password' ? store.password : c.lost?.includes(name) ? null
     : name === 'db_password' && manifest.database || manifest.secrets.some(spec => spec.name === name) ? `${name}-${c.oldDomain}-K3y` : null;
   const secrets = { readAppSecret: async (_app: string, name: string) => {
     if (c.unreadable?.includes(name)) throw new Error(`EACCES: permission denied, open '${name}'`);
@@ -240,10 +248,11 @@ export function box(c: Case, manifest: AppManifest = manifestFor(c)) {
       saveInstallMetadata: async (next: typeof meta) => { meta.domain = next.domain; },
     },
     './app-format/command': command,
+    './app-format/variables': formatVariables,
     '@/lib/market/frozen-manifest': { readFrozenUpdateManifest: async () => frozen.manifest },
     '@/lib/smtp/secrets': { readSmtpPassword: async () => 'smtp-password' },
     '@/lib/identity/issuer': { getAppInternalIdentityBase: () => 'http://id.youeye:3002' },
-    '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.76.0.33', recordedAppNetwork: async () => ({ cidr: '10.76.0.32/27' }) },
+    '@/lib/incus/app-network': { getAppBridgeGatewayIP: async () => '10.76.0.33', recordedAppNetwork: async () => ({ cidr: '10.76.0.32/27' }), provedAppProxyAddress: async () => '10.76.0.62' },
     '@/lib/market/ui-manifest-sync': { syncAppManifestObjectToUI: async () => {} },
     '@/lib/spine/client': { spineClient: { getLanParent: async () => ({ address: '192.168.1.10', prefix: 24 }) } },
     '@/lib/market/setup-runner': { setupFor: () => undefined },
@@ -281,7 +290,8 @@ export function box(c: Case, manifest: AppManifest = manifestFor(c)) {
   /** What an install on the box's current names renders with the stored values: env by container, files, client. */
   async function installRender() {
     platform.clearPlatformContextCache();
-    const at = { appId: 'demo', subdomain: c.subdomain, domain: settings.domain };
+    const at = { appId: 'demo', subdomain: c.subdomain, domain: settings.domain,
+      ...(aiKey() ? { aiSettings: { enabled: true, runtimeCredential: aiKey()! } } : {}), ...(c.aiModels ? { aiModels: c.aiModels } : {}) };
     const appUrl = `https://${c.subdomain}.${settings.domain}`;
     const dbPassword = stored('db_password') ?? undefined;
     const secret = Object.fromEntries(manifest.secrets.map(spec => [spec.name, stored(spec.name)]));
@@ -426,6 +436,7 @@ export async function holdsCurrentNames(b: ReturnType<typeof box>, c: Case, doma
     ...Object.values(now.env).flatMap(env => Object.entries(env).filter(([key]) => !/^(FUZZ|GLUED)_/.test(key)).map(([, value]) => value)),
     ...(now.client ? [...now.client.redirect_uris, ...now.client.post_logout_redirect_uris, now.client.backchannel_logout_uri ?? ''] : [])];
   for (const host of texts.flatMap(text => addresses(text, credentials))) {
+    if (host === '10.76.0.33') continue; // The gateway of the app's own network, never on the box's names.
     assert.ok(host === domain || host.endsWith(`.${domain}`), `${label}: ${host} is on ${domain}`);
   }
   if (now.client) {

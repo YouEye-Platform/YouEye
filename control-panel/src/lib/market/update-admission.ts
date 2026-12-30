@@ -604,9 +604,9 @@ async function withContainerLifecycleUnderCore<T>(
   const resource: UpdateResource = {
     kind: 'container', scope: 'incus', name, ownerAppId: 'container-action', mutable: true,
   };
-  store.withAdmission(() => {
+  await admitWaiting(() => store.withAdmission(() => {
     if (store.isReserved(resource)) throw new AppLifecycleAdmissionError();
-  });
+  }));
   const guardedWork = async () => {
     const { incusRequest } = await import('../incus/server');
     const observed = await incusRequest<{ config?: Record<string, string> }>(
@@ -626,14 +626,15 @@ async function withContainerLifecycleUnderCore<T>(
     return withAppLifecycle(owners[0].appId, guardedWork, { ...options, store, resources: [resource] });
   }
   // Nobody readable owns it, but an app whose install record can't be read might: refuse rather than guess.
-  if (damaged.length) throw new Error(`Container ${name} may belong to ${damaged.join(', ')}, whose install record is damaged`);
+  // YouEye's own parts are no app's.
+  if (damaged.length && !(await import('../containers/parts')).youeyePart(name)) throw new Error(`Container ${name} may belong to ${damaged.join(', ')}, whose install record is damaged`);
   if (name.startsWith('app-')) throw new Error('App container lifecycle ownership is unavailable');
   // System/foreign container actions have no app lock. Retain admission through
   // their whole operation so an update cannot reserve this container mid-action.
-  return await store.withAdmission(async () => {
+  return await admitWaiting(() => store.withAdmission(async () => {
     if (store.isReserved(resource)) throw new AppLifecycleAdmissionError();
     return await guardedWork();
-  });
+  }));
 }
 
 

@@ -9,6 +9,7 @@
 
 import http from 'http';
 import type { BackupEncryption, BackupSourceIdentity, SpineBackupStatus } from '@/lib/backup/types';
+import type { SpineUsage, UsageRange } from '@/lib/usage/types';
 
 /** Spine's socket inside `youeye-control`: Spine's proxy device listens here (corepart.SpineSocket). */
 export const SPINE_SOCKET = '/run/youeye/youeye.sock';
@@ -633,6 +634,18 @@ export interface SharedFolderAccessStatus {
   ended_at?: string;
 }
 
+export interface SpineContainerLogs {
+  name: string;
+  /** `console`: what an image's program writes; `journal`: a Debian container's system log. */
+  source: 'console' | 'journal';
+  lines: number;
+  redacted: boolean;
+  text: string;
+  /** Why there is no text. */
+  reason?: 'no-log' | 'stopped' | 'unreadable';
+  detail?: string;
+}
+
 export class SpineAPIError extends Error {
   constructor(
     message: string,
@@ -1042,6 +1055,19 @@ export class SpineClient {
    */
   async getDnsCheck(fresh = false): Promise<SpineDnsCheck> {
     return this.request(`/api/appliance/dns-check${fresh ? '?fresh=1' : ''}`, 'GET', undefined, DNS_CHECK_TIMEOUT_MS);
+  }
+
+  /**
+   * What every container takes: now, or over a range with its history (contracts/spine-cp/usage.json,
+   * usage-history.json). A Spine before it answers 404: this box doesn't measure yet.
+   */
+  async usage(range?: UsageRange): Promise<SpineUsage> {
+    return this.request(`/api/appliance/usage${range ? `?range=${range}` : ''}`, 'GET', undefined, 20_000);
+  }
+
+  /** One container's newest log lines, redacted by Spine. 404: no such container, or a Spine that has no such route. */
+  async containerLogs(name: string, lines: number): Promise<SpineContainerLogs> {
+    return this.request(`/api/containers/logs?name=${encodeURIComponent(name)}&lines=${lines}`, 'GET', undefined, 20_000);
   }
 
   /** An app's newest log lines per container, redacted by Spine as the diagnostics report is (an admin's agent reads them). */

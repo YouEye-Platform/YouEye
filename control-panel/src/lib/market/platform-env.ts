@@ -10,15 +10,17 @@ import { readSmtpPassword } from '@/lib/smtp/secrets';
 import { getIdentityProviderConfig } from '@/lib/identity/provider';
 import { getAppInternalIdentityBase } from '@/lib/identity/issuer';
 import { installedRelease } from '@/lib/releases/installed-release';
-import { getAppBridgeGatewayIP, recordedAppNetwork } from '@/lib/incus/app-network';
+import { getAppBridgeGatewayIP, provedAppProxyAddress, recordedAppNetwork } from '@/lib/incus/app-network';
 import { APP_EXEC_PORT, CONTAINER_DOMAIN } from './constants';
 import { getContainerName } from './engine-helpers';
 import { routeVariables } from './app-routes';
+import { aiModelValues } from './ai-jobs';
 import type { AppManifest, InstallConfig, VariableContext } from './types';
 import type { SsoClient } from './setup-context';
 import { withAppLifecycle } from './update-admission';
-import { resolvePath } from './variables';
+import { resolvePath, resolveVariables } from './variables';
 import { youeyeRequirementProblem } from './app-format/requires';
+import { APP_NETWORK_VARIABLES, usesProxyAddress } from './app-format/variables';
 import { readPlatformTimezone, timezoneWriteCount } from '@/lib/updates/auto-settings';
 
 // ─── Platform Config Cache ────────────────────────────────
@@ -147,7 +149,7 @@ export async function assertYouEyeRequirement(manifest: Pick<AppManifest, 'requi
 
 export async function buildCanonicalContext(
   manifest: AppManifest,
-  config: Pick<InstallConfig, 'appId' | 'subdomain' | 'domain' | 'aiSettings'> & Partial<Pick<InstallConfig, 'youeyeSignIn' | 'remoteAccess'>>,
+  config: Pick<InstallConfig, 'appId' | 'subdomain' | 'domain' | 'aiSettings'> & Partial<Pick<InstallConfig, 'youeyeSignIn' | 'remoteAccess' | 'aiModels'>>,
   ssoResult?: SsoClient,
   dbPassword?: string,
   appToken?: string,
@@ -175,6 +177,7 @@ export async function buildCanonicalContext(
   const identity = await getIdentityProviderConfig();
   let systemProxyHost = '';
   let networkCidr: string | undefined;
+  let proxyAddress: string | undefined;
   if (useProxyDevices) {
     systemProxyHost = await getAppBridgeGatewayIP(config.appId) || '';
     if (!systemProxyHost) {
@@ -183,6 +186,8 @@ export async function buildCanonicalContext(
     // An installation keeps its lease; only a new installation (reinstall, restore) gets another, rendered afresh.
     // No lease: ${app.network_cidr} stays unset, and a template that uses it fails to render (never renders '').
     networkCidr = (await recordedAppNetwork(config.appId))?.cidr || undefined;
+    // Only read here; an install and an update make it first (`reserveAppProxyAddress`). Not proved: it stays unset too.
+    if (usesProxyAddress(manifest)) proxyAddress = await provedAppProxyAddress(config.appId) ?? undefined;
   }
   const identityInternalUrl = useProxyDevices && ssoResult
     ? getAppInternalIdentityBase(ssoResult.slug) || `http://${systemProxyHost}:3002`
@@ -215,6 +220,7 @@ export async function buildCanonicalContext(
       url: appUrl,
       internal_url: `http://${primaryContainerName}.${CONTAINER_DOMAIN}:${primaryPort}`,
       ...(networkCidr ? { network_cidr: networkCidr } : {}),
+      ...(proxyAddress ? { proxy_address: proxyAddress } : {}),
     },
     sidecar,
     ...(manifest.routes?.length ? { route: routeVariables(manifest, config.subdomain, domain) } : {}),
@@ -259,6 +265,7 @@ export async function buildCanonicalContext(
       // Every ${ai.*} is empty while AI Settings are off (docs/app-environment.md).
       default_model: aiEnabled ? 'default' : '',
       utility_model: aiEnabled ? 'utility' : '',
+      ...aiModelValues(aiEnabled ? config.aiModels : undefined),
     },
   };
 
@@ -277,6 +284,12 @@ export async function buildCanonicalContext(
   if (manifest.credentials?.some((entry) => entry.id)) {
     const { readSignIn } = await import('./app-sign-in');
     ctx.credential = await readSignIn(config.appId, manifest);
+  }
+
+  // The app's notifications into YouEye: its addresses while they are on (app-notify.ts), every value empty otherwise.
+  if (manifest.notify) {
+    const { readNotifyVariables } = await import('./app-notify');
+    ctx.notify = await readNotifyVariables(config.appId, systemProxyHost);
   }
 
   // YouEye sign-in only (`gate_bypass:`): the caller's choice (an install, an update, the switch), else the record's.
@@ -358,6 +371,8 @@ export function resolveEnvMapping(
     resolved[envVar] = template.replace(/\$\{([^}]+)\}/g, (match, path: string) => {
       const value = resolvePath(path.trim(), ctx);
       if (value === undefined) {
+        // What an app trusts is never left as text: it says why there is no value.
+        if ((APP_NETWORK_VARIABLES as readonly string[]).includes(path.trim())) return resolveVariables(match, ctx);
         console.warn(`[env_mapping] Unresolved variable: ${match} for env var ${envVar}`);
         return match; // Leave unresolved rather than crashing
       }

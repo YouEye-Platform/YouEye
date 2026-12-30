@@ -3,15 +3,18 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { CheckCircle2, ChevronDown, Loader2, X } from "lucide-react";
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { CopyButton, CopyLine, readAgentAccess, type AgentAccessData, type AgentGrantView } from "./agent-access-shared";
+import { DialogTabs } from "./dialog-tabs";
+import { CertificateHint, NODE_SYSTEM_CERTIFICATES, TrustBox } from "./trust-box";
 
 /**
  * Settings → Keys and access → Connect an agent: one prompt to paste into the agent. The agent reads this box's
  * /agents.md (youeye-api), sets itself up and gives its person the sign-in link; the prompt alone is enough when it
- * can't read that page. Below it the dialog waits and says when the agent is connected. The steps per agent, for
- * setting it up by hand, are folded under it: the same commands as in api/internal/server/agents.md.
+ * can't read that page. On a box with its own certificate the agent's computer has to trust that first, which only its
+ * person can do: that step comes before the prompt (trust-box.tsx). Below the prompt the dialog waits and says when the
+ * agent is connected. The steps per agent, for setting it up by hand, are folded under it: the same commands as in
+ * api/internal/server/agents.md.
  */
 
 /** How long after an answer the list is read again while the dialog waits. */
@@ -21,11 +24,14 @@ const CONNECT_READ_MS = 20_000;
 
 /**
  * Claude's desktop app: its own connectors are reached from Anthropic's cloud, which cannot reach a box on a home
- * network, so it runs a local bridge (mcp-remote, pinned; the sign-in opens the browser) from its config file.
+ * network, so it runs a local bridge (mcp-remote, pinned; the sign-in opens the browser) from its config file. The
+ * bridge runs on Node.js, which reads the computer's own certificate list only when told to: `systemCertificates`, for
+ * a box whose certificate a computer has to be told to trust.
  */
 export const MCP_REMOTE_PACKAGE = "mcp-remote@0.19.0";
-export function claudeDesktopConfig(address: string): string {
-  return JSON.stringify({ mcpServers: { youeye: { command: "npx", args: ["-y", MCP_REMOTE_PACKAGE, address] } } }, null, 2);
+export function claudeDesktopConfig(address: string, systemCertificates = false): string {
+  const env = systemCertificates ? { env: { [NODE_SYSTEM_CERTIFICATES.name]: NODE_SYSTEM_CERTIFICATES.value } } : {};
+  return JSON.stringify({ mcpServers: { youeye: { command: "npx", args: ["-y", MCP_REMOTE_PACKAGE, address], ...env } } }, null, 2);
 }
 
 /** Claude Code's command: for every project of this person (user scope), not only the folder it is run in. */
@@ -138,12 +144,22 @@ export function ConnectDialog({ data, onConnected, onDetails, onClose }: {
             <X className="size-4" aria-hidden="true" /><span className="sr-only">{t("close")}</span>
           </Button>
         </div>
-        {data.served
-          ? <ConnectSteps data={data} onConnected={onConnected} onDetails={onDetails} />
-          : <Alert className="mt-3"><AlertDescription>{t(data.admin ? "notServedAdmin" : "notServed")}</AlertDescription></Alert>}
+        <ConnectSteps data={data} onConnected={onConnected} onDetails={onDetails} />
       </div>
     </div>
   );
+}
+
+/**
+ * The prompt: with the box's own certificate (or one its admin uploaded) it also says what to do when the certificate
+ * is refused. The agent can't read /agents.md then, so the prompt has to say it.
+ */
+function usePrompt({ siteName: site, address, certificate }: AgentAccessData): string {
+  const t = useTranslations("agentAccess");
+  const prompt = t("prompt", { site, address, instructions: agentInstructions(address) });
+  if (certificate.kind === "public") return prompt;
+  const refused = certificate.kind === "own" ? t("promptOwnCertificate", { site, setting: NODE_SYSTEM_CERTIFICATES.line }) : t("promptCertificate");
+  return `${prompt}\n\n${refused}`;
 }
 
 function ConnectSteps({ data, onConnected, onDetails }: {
@@ -153,16 +169,21 @@ function ConnectSteps({ data, onConnected, onDetails }: {
 }) {
   const t = useTranslations("agentAccess");
   const connected = useConnectedAgent(data.agents, onConnected);
-  const { address } = data;
-  const prompt = t("prompt", { site: data.siteName, address, instructions: agentInstructions(address) });
+  const prompt = usePrompt(data);
   return (
     <>
+      {data.certificate.kind === "own" && (
+        <div className="mt-3 border-b pb-1">
+          <TrustBox certificate={data.certificate} siteName={data.siteName} address={data.address} startOpen={data.agents.length === 0} />
+        </div>
+      )}
       <div className="mt-3 flex items-center justify-between gap-3">
         <h3 className="text-[13px] font-semibold">{t("promptTitle")}</h3>
         <CopyButton value={prompt} label={t("promptLabel")} />
       </div>
       <p className="mt-2 whitespace-pre-wrap rounded-md border bg-muted/40 px-3 py-2.5 text-[13px] leading-relaxed [overflow-wrap:anywhere]">{prompt}</p>
       <p className="mt-3 text-sm text-muted-foreground">{t("promptNext")}</p>
+      <CertificateHint certificate={data.certificate} siteName={data.siteName} />
       <div role="status" className="mt-3 rounded-md border px-3 py-2.5 text-sm">
         {connected ? (
           <>
@@ -185,7 +206,7 @@ function ConnectSteps({ data, onConnected, onDetails }: {
         <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 text-sm font-medium [&::-webkit-details-marker]:hidden">
           {t("byHand")}<ChevronDown className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" aria-hidden="true" />
         </summary>
-        <ByHand address={address} />
+        <ByHand address={data.address} systemCertificates={data.certificate.kind !== "public"} />
       </details>
     </>
   );
@@ -194,7 +215,7 @@ function ConnectSteps({ data, onConnected, onDetails }: {
 type AgentTab = "claude" | "codex" | "desktop" | "cursor" | "other";
 
 /** The address, and per agent the line to paste. */
-function ByHand({ address }: { address: string }) {
+function ByHand({ address, systemCertificates }: { address: string; systemCertificates: boolean }) {
   const t = useTranslations("agentAccess");
   const [tab, setTab] = useState<AgentTab>("claude");
   // The agents' own names, the same in every language.
@@ -209,23 +230,7 @@ function ByHand({ address }: { address: string }) {
     <>
       <h3 className="mt-1 text-[13px] font-semibold">{t("address")}</h3>
       <div className="mt-1.5"><CopyLine value={address} label={t("address")} /></div>
-      <div role="tablist" aria-label={t("connectTabs")} className="mt-4 flex flex-wrap gap-x-1 border-b">
-        {tabs.map(item => (
-          <button
-            key={item.id}
-            role="tab"
-            type="button"
-            id={`connect-tab-${item.id}`}
-            aria-selected={tab === item.id}
-            aria-controls={`connect-panel-${item.id}`}
-            className={`-mb-px min-h-10 border-b-2 px-2.5 text-sm ${tab === item.id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
-            onClick={() => setTab(item.id)}
-          >
-            {item.name}
-          </button>
-        ))}
-      </div>
-      <div role="tabpanel" id={`connect-panel-${tab}`} aria-labelledby={`connect-tab-${tab}`} className="mt-3 space-y-2">
+      <DialogTabs id="connect" label={t("connectTabs")} tabs={tabs} chosen={tab} onChoose={setTab}>
         {tab === "claude" && (
           <>
             <p className="text-sm text-muted-foreground">{t("claudeSteps")}</p>
@@ -242,7 +247,7 @@ function ByHand({ address }: { address: string }) {
         {tab === "desktop" && (
           <>
             <p className="text-sm text-muted-foreground">{t("desktopSteps")}</p>
-            <CopyLine value={claudeDesktopConfig(address)} label={t("settingsText")} multiline />
+            <CopyLine value={claudeDesktopConfig(address, systemCertificates)} label={t("settingsText")} multiline />
           </>
         )}
         {tab === "cursor" && (
@@ -253,7 +258,7 @@ function ByHand({ address }: { address: string }) {
         )}
         {tab === "other" && <p className="text-sm text-muted-foreground">{t("otherSteps")}</p>}
         <p className="text-sm text-muted-foreground">{t("browserSignIn")}</p>
-      </div>
+      </DialogTabs>
       <p className="mt-4 text-sm text-muted-foreground">{t("keyInstead")}</p>
     </>
   );

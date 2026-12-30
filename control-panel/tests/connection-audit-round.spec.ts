@@ -13,7 +13,7 @@ import { sameConnectionProjection } from '../src/lib/bridges/connection-projecti
 
 const INSTANCE_ROUND_FRESH_MS = 5_000;
 
-function fixture(options: { unlisted?: string[]; listFails?: boolean } = {}) {
+function fixture(options: { unlisted?: string[]; listFails?: boolean; disconnected?: string[]; bridges?: any[]; postMs?: number[] } = {}) {
   const requests: string[] = [];
   const singleReads: string[] = [];
   const posts: any[] = [];
@@ -35,7 +35,8 @@ function fixture(options: { unlisted?: string[]; listFails?: boolean } = {}) {
     c1: wanting, c2: wanting, c3: wanting,
   };
   const mocks: Record<string, unknown> = {
-    './store': { getBridgesForApp: async () => [], loadBridges: async () => [] },
+    './store': { getBridgesForApp: async () => options.bridges ?? [], loadBridges: async () => [] },
+    './suggestions': { disconnectedTargets: async () => new Set(options.disconnected ?? []) },
     './internet-store': { listInternetGrants: async () => [] },
     '../market/metadata': {
       readInstallMetadata: async (appId: string) => installed[appId] ?? null,
@@ -82,7 +83,7 @@ function fixture(options: { unlisted?: string[]; listFails?: boolean } = {}) {
   vm.runInNewContext(compile('src/lib/bridges/manager.ts'), {
     exports, console, process: { env: {} }, Date, Map, Set, Promise,
     require: (name: string) => mocks[name] ?? {},
-    fetch: async (_url: string, request: any) => { posts.push(JSON.parse(request.body)); return { ok: true }; },
+    AbortSignal, fetch: async (_url: string, request: any) => { await new Promise((resolve) => setTimeout(resolve, options.postMs?.shift() ?? 0)); posts.push(JSON.parse(request.body)); return { ok: true }; },
   });
   return { api: exports, requests, singleReads, posts, status };
 }
@@ -141,4 +142,31 @@ test('an audit with the round reads the list once and reports drift without writ
   await assert.rejects(f.api.pushConnectionsToUI('c2', { required: true, auditOnly: true, round }), f.api.UIProjectionDriftError);
   assert.equal(f.posts.length, 0);
   assert.equal(f.requests.length, 1);
+});
+
+// Disconnected by an admin, an app went on using the other one: the dashboard's proxy also serves what the app may ask
+// for (`available`), with the person's own permission alone.
+test('a target an admin disconnected is listed as closed; one never connected, and one connected again, are not', async () => {
+  const state = (post: any) => Object.fromEntries(post.available.map((entry: any) => [entry.appId, entry.active]));
+  const f = fixture({ disconnected: ['broker'] });
+  await f.api.pushConnectionsToUI('c1', { required: true });
+  assert.deepEqual(state(f.posts[0]), { broker: false, relay: undefined });
+  const bridge = { id: 'c1-to-broker', from: 'c1', to: 'broker', direction: 'one-way', active: true };
+  const again = fixture({ disconnected: ['broker'], bridges: [bridge] });
+  await again.api.pushConnectionsToUI('c1', { required: true });
+  assert.deepEqual(state(again.posts[0]), { broker: undefined, relay: undefined });
+  // A new approval that did not get through leaves it closed.
+  const failed = fixture({ disconnected: ['broker'], bridges: [{ ...bridge, active: false }] });
+  await failed.api.pushConnectionsToUI('c1', { required: true });
+  assert.equal(state(failed.posts[0]).broker, false);
+});
+
+test('of two updates of one app\'s connections the later one lands last, however slow the first', async () => {
+  const options = { disconnected: [] as string[], postMs: [40, 0] };
+  const f = fixture(options);
+  const first = f.api.pushConnectionsToUI('c1');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  options.disconnected = ['broker'];
+  await Promise.all([first, f.api.pushConnectionsToUI('c1')]);
+  assert.deepEqual(f.posts.map((post) => post.available[0].active), [undefined, false]);
 });

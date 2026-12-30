@@ -1,6 +1,7 @@
 import { incusRequest } from '@/lib/incus/server';
 import { listReadableInstalledApps, readInstallMetadata, saveInstallMetadata } from '@/lib/market/metadata';
 import type { ContainerMeta, InstallMetadata } from '@/lib/market/types';
+import { aiTurnedOff } from '@/lib/market/ai-switch';
 import { containerTargets, orderContainers, type ContainerTarget } from './container-order';
 import { stopContainerOrForce, stopTimeoutSec } from '@/lib/incus/snapshot';
 import { setPointerManagedAppEnabled } from '@/lib/pointer/managed-apps';
@@ -128,6 +129,27 @@ async function envRestartDone(appId: string, containerName: string): Promise<voi
   }
 }
 
+/**
+ * Restarts one container of an app that is on, the others running on. The caller holds the app
+ * (`withContainerLifecycle`), so no health check or reconcile pass starts it meanwhile; should its start fail, they do.
+ */
+export async function restartAppContainer(appId: string, containerName: string): Promise<'restarted' | 'off' | 'not-running'> {
+  const meta = await readInstallMetadata(appId);
+  const container = meta && normalizeContainers(meta).find((candidate) => candidate.name === containerName);
+  if (!meta || !container) throw new Error(`App ${appId} has no container ${containerName}`);
+  if (meta.enabled === false || meta.desiredState === 'stopped') return 'off';
+  if (await getContainerStatus(containerName) !== 'running') return 'not-running';
+  appReconciler().resetCrashLoop(appId);
+  await stopContainerCleanly(container);
+  await changeContainerState(containerName, 'start', true, 'container restart');
+  await envRestartDone(appId, containerName);
+  // As after the app's own restart: its connections are wired again when their time has come.
+  if (container.primary) {
+    await import('@/lib/bridges/manager').then(({ requestRewire }) => requestRewire(appId, Date.now, { owner: true })).catch(() => undefined);
+  }
+  return 'restarted';
+}
+
 /** The owner's stop must always succeed: clean with the role's timeout, then forced (logged). */
 async function stopContainerCleanly(container: ContainerTarget): Promise<void> {
   if (await getContainerStatus(container.name) === 'not-found') throw new Error(`Container ${container.name} does not exist`);
@@ -218,6 +240,11 @@ async function buildResult(
     uiStatusSynced,
     message: actionMessage[action],
   };
+}
+
+/** A record from before 0.14 doesn't say that an admin turned AI off for the app: said now (`aiTurnedOff`). */
+function rememberAITurnedOff(meta: InstallMetadata): void {
+  if (meta.aiConnection && aiTurnedOff(meta)) meta.aiConnection.turnedOff = true;
 }
 
 function desiredStateFor(action: Exclude<AppPowerAction, 'status'>): 'running' | 'stopped' {
@@ -329,7 +356,7 @@ export async function completeUnfinishedStart(appId: string): Promise<boolean> {
       if (result.operationState !== 'completed') throw new Error(result.error ?? 'the start could not be finished');
       return true;
     } catch (error) {
-      // The containers' part is done, but not what follows it (YouEye ID or YouEye AI still starts): the next look
+      // The containers' part is done, but not what follows it (YouEye ID still starts): the next look
       // tries again.
       const now = await readInstallMetadata(appId);
       if (now?.lifecycleOperation?.state === 'completed') await finishLifecycleOperation(now, error);
@@ -378,6 +405,30 @@ export async function endInterruptedOperation(appId: string): Promise<boolean> {
   }, { automatic: true });
 }
 
+/** How long a start waits for YouEye AI to turn the app's key on. */
+const AI_KEY_WAIT_MS = 5_000;
+
+/**
+ * An older YouEye turned an app's AI key off when it stopped the app or its start failed, so a start or restart turns
+ * it on again, unless an admin turned it off. YouEye AI never holds up a start: when it does not answer, the app
+ * starts without AI and the next start tries again.
+ */
+async function turnOnAIKey(meta: InstallMetadata): Promise<void> {
+  rememberAITurnedOff(meta);
+  const connection = meta.aiConnection;
+  // `turnedOff: false`: an earlier start could not turn it on; whoever connected it may be away since.
+  if (!connection || connection.turnedOff || (connection.state !== 'disabled' && connection.turnedOff !== false)) return;
+  try {
+    await setPointerManagedAppEnabled(connection.externalInstallationId, true, undefined, AbortSignal.timeout(AI_KEY_WAIT_MS));
+    if (connection.state === 'disabled') connection.state = 'active';
+    delete connection.turnedOff;
+  } catch (error) {
+    connection.turnedOff = false;
+    console.warn(`[lifecycle] ${meta.appId} starts without AI: YouEye AI did not turn its key on; the next start tries again:`,
+      error instanceof Error ? error.message : error);
+  }
+}
+
 async function controlInstalledAppLocked(
   appId: string,
   action: AppPowerAction,
@@ -407,7 +458,7 @@ async function controlInstalledAppLocked(
     && (meta.serviceCredentialState === 'pending' || meta.serviceCredentialState === 'revoked')) {
     // A removal that stopped after the revocation can't be reconciled; running it again finishes it.
     const { removalUnfinished, unfinishedRemovalMessage } = await import('./unfinished-removal');
-    if (await removalUnfinished(meta)) throw new Error(unfinishedRemovalMessage(meta.appId));
+    if (await removalUnfinished(meta)) throw new Error(unfinishedRemovalMessage(meta.appId, meta.removalForRestore));
     throw new Error('App service access requires credential reconciliation before start');
   }
 
@@ -420,10 +471,8 @@ async function controlInstalledAppLocked(
       await reconcileAdmissionProjections().catch(() => undefined);
     }
     const ordered = orderContainers(containers, 'stop');
-    if (meta.aiConnection) {
-      await setPointerManagedAppEnabled(meta.aiConnection.externalInstallationId, false);
-      meta.aiConnection.state = 'disabled';
-    }
+    // The app's AI switch stays as it is: a stopped app can't use its key.
+    rememberAITurnedOff(meta);
     await beginLifecycleOperation(meta, action, actor, ordered, options.refusedPlace);
     try {
       for (const container of ordered) {
@@ -447,12 +496,7 @@ async function controlInstalledAppLocked(
 
   if (action === 'start') {
     const ordered = orderContainers(containers, 'start');
-    let aiEnabledForStart = false;
-    if (meta.aiConnection) {
-      await setPointerManagedAppEnabled(meta.aiConnection.externalInstallationId, true);
-      meta.aiConnection.state = 'active';
-      aiEnabledForStart = true;
-    }
+    await turnOnAIKey(meta);
     await beginLifecycleOperation(meta, action, actor, ordered);
     try {
       for (const container of ordered) {
@@ -468,13 +512,6 @@ async function controlInstalledAppLocked(
       }
       await finishLifecycleOperation(meta);
     } catch (error) {
-      if (aiEnabledForStart && meta.aiConnection) {
-        await setPointerManagedAppEnabled(
-          meta.aiConnection.externalInstallationId,
-          false
-        ).catch(() => undefined);
-        meta.aiConnection.state = 'disabled';
-      }
       await finishLifecycleOperation(meta, error);
     }
 
@@ -513,6 +550,7 @@ async function controlInstalledAppLocked(
 
     const stopOrder = orderContainers(containers, 'stop');
     const startOrder = orderContainers(containers, 'start');
+    await turnOnAIKey(meta);
     await beginLifecycleOperation(meta, action, actor, startOrder);
     try {
       for (const container of startOrder) {

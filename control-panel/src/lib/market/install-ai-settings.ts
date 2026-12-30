@@ -1,3 +1,4 @@
+import { groupHasChatModel, type AIJob } from '../pointer/model-jobs';
 import type { InstallConfig } from './types';
 
 /** The YouEye ID account behind an install request, if it has one. */
@@ -44,12 +45,16 @@ export interface InstallAIGroup {
   id: string;
   isDefault: boolean;
   enabledModelCount: number;
+  /** Models of it that can't answer now, because their provider is stopped, say. */
+  unavailableRouteCount?: number;
   status: 'empty' | 'degraded' | 'available';
+  /** Its models by job; null from an older YouEye AI, which does not say. */
+  jobs?: AIJob[] | null;
 }
 
-/** Whether a group can serve an app: the same check the install makes (`preflightManagedAISelection`). */
+/** Whether a group can serve an app, so has a chat model: the check the install makes (`preflightManagedAISelection`). */
 export function installAIGroupUsable(group: InstallAIGroup | undefined): boolean {
-  return !!group && group.status !== 'empty' && group.enabledModelCount > 0;
+  return groupHasChatModel(group);
 }
 
 /**

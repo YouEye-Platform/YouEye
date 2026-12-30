@@ -14,7 +14,8 @@
  *
  * A failure after step 4 puts the app back from the rollback point, tried twice; that rollback never removes an app
  * it reinstalled. When both attempts fail before the app is back, the rollback point stays on the box and a Health
- * issue (`app.<id>.restore-failed`) says how to restore the app.
+ * issue (`app.<id>.restore-failed`) says how to restore the app. That copy goes with the app's next good restore or
+ * its removal with data, or an admin removes it in Settings → Backup (leftovers.ts).
  */
 
 import { readFile, mkdir, rm, readdir } from 'fs/promises';
@@ -44,6 +45,7 @@ import { backupApp } from './app-backup';
 import { probeInstalledApp } from '@/lib/market/app-prober';
 import { waitForHealthCheck } from '@/lib/market/health';
 import { observeIssue } from '@/lib/health/issues';
+import { restoreUnfinished } from '@/lib/apps/unfinished-removal';
 import { archivedNativeRuntimes, assertManifestRestorable, assertRestoreGate } from './app-restore-preflight';
 import { resolveOwnPostgres, resolveSharedDatabasePasswordFile } from './manifest-values';
 import { finishTracking, startTracking, trackEvent } from '@/lib/market/install-tracker';
@@ -58,7 +60,7 @@ import { operateAppCredential } from '@/lib/apps/service-credential-operations';
 import { logOperationFailure, sanitiseInstallEvent } from '@/lib/market/install-tracker';
 import { readAppRestoreIntent } from './app-restore-intent';
 import { getAdmissionPolicy } from '@/lib/admission/store';
-import { readRestoredManagedAI } from '@/lib/market/restored-managed-ai';
+import { noteAIChoice, planRestoredAI, readNotedAIChoice, type RestoredAI } from './app-restore-ai';
 import { ownPostgresBackupProblem, resolveOwnPostgresRestore } from './own-postgres-restore';
 import { appSecretNameFromFile, isAppSecretName, readAppSecret, writeAppSecret } from '@/lib/infrastructure/secrets';
 
@@ -75,12 +77,10 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The AI Settings the reinstall asks for: the backup's managed AI connection, when it had one. */
-function restoredAISettings(backedUpAI: ReturnType<typeof readRestoredManagedAI>): InstallConfig['aiSettings'] {
-  return typeof backedUpAI?.modelGroupId === 'string'
-    ? { enabled: true, modelGroupId: backedUpAI.modelGroupId, ownerUserId: backedUpAI.ownerUserId,
-      externalInstallationId: backedUpAI.externalInstallationId }
-    : undefined;
+/** The AI Settings the reinstall asks for: the connection it takes over. */
+function restoredAISettings(ai: RestoredAI): Pick<InstallConfig, 'aiSettings'> {
+  return ai.restored ? { aiSettings: { enabled: true, modelGroupId: ai.restored.modelGroupId, groupName: ai.restored.groupName,
+    ownerUserId: ai.restored.ownerUserId, externalInstallationId: ai.restored.externalInstallationId } } : {};
 }
 
 /**
@@ -231,6 +231,7 @@ async function restoreAppOnce(
   let rollbackEncryption: AppRestoreConfig['encryption'];
   let retainRollbackPoint = false;
   let installedDuringRestore = false;
+  let ai: RestoredAI = { keep: [], archive: [], today: null };
   let createdRecoveryStorage: Array<{ pool: string; name: string }> = [];
   const placed: Parameters<typeof discardRestoredAppData>[1] = { volumes: false, database: null };
   // What the restore was doing after the reinstall, for a rollback that keeps the app (`RestoredAppKeptError`).
@@ -294,7 +295,6 @@ async function restoreAppOnce(
     if (existsSync(installJsonPath)) {
       backedUpInstallMeta = JSON.parse(await readFile(installJsonPath, 'utf-8'));
     }
-    const backedUpAI = readRestoredManagedAI(appId, backedUpInstallMeta?.aiConnection);
 
     // Freeze and validate the manifest input before removing the current app.
     const { validateAppAdmissionRestore } = await import('@/lib/admission/backup');
@@ -346,13 +346,14 @@ async function restoreAppOnce(
     }
 
     // The connections to put back once the app is restored: the backup's, and the ones the box has now.
-    const { approvedConnectionsOf, mergeConnections, readBackupConnections, restoreAppConnections } = await import('./app-connections');
+    const { approvedConnectionsOf, mergeConnections, readBackupConnections, restoreAppConnections, withoutDisconnected } = await import('./app-connections');
     const connectionsPath = path.join(stagingDir, 'connections.json');
     const onBox = await approvedConnectionsOf(appId);
     // A rollback's notes only give a person to a pair its own list has: a pair only the failed restore's backup had
     // (one the household removed since) never comes back with the rollback.
     const connections = mergeConnections(
-      readBackupConnections(existsSync(connectionsPath) ? JSON.parse(await readFile(connectionsPath, 'utf8')) : undefined, appId),
+      // Never a pair an admin disconnected since the backup.
+      await withoutDisconnected(readBackupConnections(existsSync(connectionsPath) ? JSON.parse(await readFile(connectionsPath, 'utf8')) : undefined, appId), onBox),
       onBox,
     ).map((connection) => {
       if (connection.person) return connection;
@@ -366,7 +367,7 @@ async function restoreAppOnce(
     const availableStorage = new Set((await listStorageLocations()).map((location) => location.id));
     if (!availableStorage.has('default')) throw new Error('Internal app storage is unavailable for restore');
     await assertStorageConnected(appId, backedUpInstallMeta?.storageVolumes);
-    await assertManifestRestorable(manifest, restoredAISettings(backedUpAI));
+    await assertManifestRestorable(manifest);
     assertNativeRestorable(manifest, appId, await archivedNativeRuntimes(stagingDir));
     // Its household folders, with what it had of them, as the reinstall asks (household-folders.ts).
     await assertHouseholdFoldersFit(manifest,
@@ -375,23 +376,30 @@ async function restoreAppOnce(
         whole: keptWholeSpaces(backedUpInstallMeta?.storageVolumes),
       });
 
+    const currentMeta = await readInstallMetadata(appId);
+    const cutBefore = await restoreUnfinished(currentMeta);
+    ai = await planRestoredAI({ appId, backup: backedUpInstallMeta, current: currentMeta, unfinished: cutBefore,
+      noted: protectCurrentState ? await readNotedAIChoice(appId) : null, wayBack: run.keepReinstalled });
+
     // ── Step 3: Uninstall current app if exists ────────────
     emit('uninstall', `Removing existing installation of ${appId}...`);
-    const currentMeta = await readInstallMetadata(appId);
-    if (currentMeta && protectCurrentState) {
+    // What an earlier restore left when it was cut while it replaced the app is no state to come back to, and may lack
+    // containers a copy needs; the copy that restore made stays until this one ends well (leftovers.ts).
+    if (currentMeta && protectCurrentState && !cutBefore) {
       onEvent({ step, totalSteps, status: 'progress', stage: 'rollback-point', message: `Protecting the current ${appId} state before restore`, progress: Math.round((step / totalSteps) * 100) });
       rollbackEncryption = await backupApp({ appId, targetPath: rollbackRoot, passphrase }, () => undefined);
       const rollbackDirectory = path.join(rollbackRoot, 'youeye', 'apps', appId);
       const rollbackFiles = (await readdir(rollbackDirectory)).filter(file => file.endsWith('.tar.enc')).sort().reverse();
       if (!rollbackFiles[0]) throw new Error(`Could not create a rollback point for ${appId}`);
       rollbackArchive = path.join(rollbackDirectory, rollbackFiles[0]);
+      await noteAIChoice(rollbackRoot, ai.today);
     }
     if (currentMeta) {
       // The current installation owns the resources being removed (its install.json decides
       // which database and role delete-data drops).
       // People's app keys stay: they are not in an app backup, and the app comes back (docs/control-panel.md).
       const removal = await uninstallApp(appId, { keepData: false,
-        preserveAdmission: true, preserveManagedAI: backedUpAI, keepVault: true });
+        preserveAdmission: true, preserveManagedAI: ai.keep, keepVault: true });
       if (!removal.success) {
         throw new Error(`Could not clear the current ${appId} installation before restore`);
       }
@@ -577,7 +585,7 @@ async function restoreAppOnce(
       // The host ports open when the backup was taken open again (none when it held none); one another app holds now
       // stays closed, with a warning.
       restoredPorts: Array.isArray(backedUpInstallMeta?.ports) ? backedUpInstallMeta.ports : [],
-      ...(restoredAISettings(backedUpAI) ? { aiSettings: restoredAISettings(backedUpAI) } : {}),
+      ...restoredAISettings(ai),
     };
 
     // Run the install engine — it handles container creation, config files, etc.
@@ -609,7 +617,8 @@ async function restoreAppOnce(
           skipConfigFiles: true,
           sharedDatabaseCreated: restoredSharedDatabase,
           deferServiceCredentialReadiness: true,
-          restoredManagedAI: backedUpAI,
+          restoredManagedAI: ai.restored,
+          keptAIModels: backedUpInstallMeta?.aiModels,
           restoredIdentity: restoredIntent.admission,
           desiredState: restoredIntent.desiredState,
           runtimeImages,
@@ -735,6 +744,17 @@ async function restoreAppOnce(
     stepAfterInstall = 'the credential check';
     await operateAppCredential(appId, { action: 'reconcile' });
 
+    // Before the health check: connecting its AI restarts the app.
+    if (ai.connect) {
+      stepAfterInstall = 'connecting its AI';
+      const say = (message: string, aiOff = false) => onEvent({ step, totalSteps, status: 'progress', stage: 'restore-ai', message,
+        progress: Math.round((step / totalSteps) * 100), ...(aiOff ? { aiOff: appId } : {}) });
+      say(`Connecting ${appId} to YouEye AI again...`);
+      const { connectRestoredManagedAI } = await import('@/lib/market/managed-ai');
+      const failed = await connectRestoredManagedAI(appId, ai.connect, ai.archive);
+      if (failed && ai.connect.on) say(`${appId} is back with AI off (${failed}). Turn AI on in its AI settings.`, true);
+    }
+
     // ── Step 7: Restore routing ─────────────────────────────
     emit('restore-routing', `Restoring routes for ${appId}...`);
     stepAfterInstall = 'restoring its routes';
@@ -841,8 +861,12 @@ async function restoreAppOnce(
     }
     // A rollback's restore keeps what it reinstalled: the app is back from its earlier state, only unchecked.
     if (installedDuringRestore && run.keepReinstalled) throw new RestoredAppKeptError(appId, stepAfterInstall, errorText(error));
+    // The app was not installed before: what the restore installed goes, as the first removal above would take it. Its
+    // access record stays (closed as deleted, the backup could not be restored again, also not after a cut restore)
+    // and so does the backup's AI connection, whose key the next restore can go on with.
     if (installedDuringRestore) {
-      await uninstallApp(appId, { keepData: false, keepVault: true }).catch(() => undefined);
+      const left = await removeFailedRestore(appId, ai.keep);
+      if (left) throw new Error(`${errorText(error)}. ${left}`, { cause: error });
     }
     throw error;
   } finally {
@@ -855,6 +879,22 @@ async function restoreAppOnce(
       // Best effort
     }
     if (protectCurrentState && !retainRollbackPoint) await rm(rollbackRoot, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Remove what a failed restore installed of an app that was not there before, keeping what the next restore needs.
+ * Answers a sentence when the app is still installed; the log has why.
+ */
+async function removeFailedRestore(appId: string, keptAI: string[]): Promise<string | null> {
+  try {
+    const removal = await uninstallApp(appId, { keepData: false, preserveAdmission: true, preserveManagedAI: keptAI, keepVault: true });
+    if (removal.success) return null;
+    throw new Error(removal.errors.join('; ') || 'it did not finish');
+  } catch (error) {
+    logOperationFailure(`Removing what the failed restore of ${appId} installed`, error);
+    const still = await readInstallMetadata(appId).then(Boolean, () => true);
+    return still ? `${appId} is still installed as the restore left it: restore it again, or remove it in Settings → Apps.` : null;
   }
 }
 
@@ -873,17 +913,19 @@ async function rollBackAppRestore(
   failure: unknown,
   point: Pick<AppRestoreConfig, 'archivePath' | 'passphrase' | 'encryption'>,
   progress: (message: string) => void,
-  restore: (config: AppRestoreConfig, run: AppRestoreRun) => Promise<void>
-    = (config, run) => restoreAppOnce(config, () => undefined, false, run),
+  restore: (config: AppRestoreConfig, run: AppRestoreRun, onEvent: BackupEventCallback) => Promise<void>
+    = (config, run, onEvent) => restoreAppOnce(config, onEvent, false, run),
   isInstalled: (appId: string) => Promise<boolean> = async (id) => Boolean(await readInstallMetadata(id)),
   connections: NonNullable<AppRestoreRun['connections']> = [],
 ): Promise<{ error: Error; keepRollbackPoint: boolean }> {
   const failed = errorText(failure);
+  let aiOff = '';
   const attempts: string[] = [];
   for (let attempt = 1; attempt <= APP_ROLLBACK_ATTEMPTS; attempt++) {
     try {
-      await restore({ appId, ...point }, { criticalIssuesChecked: true, keepReinstalled: true, ...(connections.length ? { connections } : {}) });
-      return { error: new Error(`Restore failed and ${appId} was returned to its previous state: ${failed}`), keepRollbackPoint: false };
+      await restore({ appId, ...point }, { criticalIssuesChecked: true, keepReinstalled: true, ...(connections.length ? { connections } : {}) },
+        (event) => { if (event.aiOff) aiOff = `. ${event.message}`; });
+      return { error: new Error(`Restore failed and ${appId} was returned to its previous state: ${failed}${aiOff}`), keepRollbackPoint: false };
     } catch (rollbackError) {
       if (rollbackError instanceof RestoredAppKeptError) {
         return { keepRollbackPoint: true, error: new Error(`Restore failed (${failed}); ${appId} is back from its state `
@@ -904,8 +946,8 @@ async function rollBackAppRestore(
       + `as the restore left it; its state from before the restore is kept in ${point.archivePath}.`) };
   }
   await reportAppNotRestored(appId, `The restore of ${appId} failed (${failed}), and putting back ${appId} as it was `
-    + `failed twice (${attempts.join('; then: ')}). Its state from before the restore is kept on the box in `
-    + `${point.archivePath}.`);
+    + `failed twice (${attempts.join('; then: ')}). Its state from before the restore was kept on the box in `
+    + `${point.archivePath}, until it is removed in Settings → Backup.`);
   return { keepRollbackPoint: true, error: new Error(`Restore failed (${failed}); ${rolledBack}. `
     + `${appId} is not installed: its state from before the restore is kept in ${point.archivePath}. Restore it again `
     + 'from a recovery point in Settings → Backup.') };

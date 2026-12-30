@@ -35,7 +35,7 @@ function fixture(options: { withDatabase?: boolean } = {}) {
         events.push(`route:${name}:${opts.reason}`);
       },
       stopContainer: async () => undefined,
-      stopTimeoutSec: () => 60,
+      stopTimeoutSec: () => 60, waitForStopToEnd: async () => undefined,
       waitForRunning: async (name: string) => { assert.equal(states.get(name), 'Running'); },
       waitForContainerExec: async (name: string) => { events.push(`exec-ready:${name}`); return { shell: true }; },
     };

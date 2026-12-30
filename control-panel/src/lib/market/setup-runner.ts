@@ -17,7 +17,7 @@ import { isIP } from 'node:net';
 import { Agent, interceptors } from 'undici';
 import { stringify as stringifyYAML } from 'yaml';
 import { isAbsolutePath, isRelativeHttpPath } from './app-format/schema';
-import { variableReferences } from './app-format/variables';
+import { isPersonPurpose, variableReferences } from './app-format/variables';
 import { describeErrorChainForLog } from './install-tracker';
 import { secretTerms, SetupHttpFailure, SetupOutputError, setupOutputTail, SetupStepError } from './setup-output';
 import { withIntendedRestart } from '../apps/intended-restarts';
@@ -26,8 +26,8 @@ import type { AppManifest, SetupFile, VariableContext } from './types';
 
 export { SetupStepError } from './setup-output';
 
-/** What a setup file is for: `sso`, `install`, `url-change`, `gpu`, `api-user` or `connect:<app>`/`connect-type:<type>`. */
-export type SetupPurpose = 'sso' | 'install' | 'url-change' | 'gpu' | 'api-user' | `connect:${string}` | `connect-type:${string}`;
+/** What a setup file is for: `sso`, `install`, `url-change`, `gpu`, `api-user`, `notify`, `notify-user` or `connect:<app>`/`connect-type:<type>`. */
+export type SetupPurpose = 'sso' | 'install' | 'url-change' | 'gpu' | 'api-user' | 'notify' | 'notify-user' | `connect:${string}` | `connect-type:${string}`;
 
 /** What a run's `keep:` steps got back (`SetupRunContext.onKept`): app secrets and the person's vault values, by name. */
 export interface SetupKept {
@@ -513,7 +513,7 @@ class Run {
     }
     // A kept value is in `${secret.<name>}` and `${vault.<name>}` for the steps after it: copies, never the caller's.
     this.base.secret = Object.assign(Object.create(null), isObject(this.base.secret) ? this.base.secret : {});
-    if (file.for === 'api-user') this.base.vault = Object.assign(Object.create(null), isObject(this.base.vault) ? this.base.vault : {});
+    if (isPersonPurpose(file.for)) this.base.vault = Object.assign(Object.create(null), isObject(this.base.vault) ? this.base.vault : {});
     this.base.vars = this.vars;
     for (const step of file.steps) {
       if (!('keep' in step)) continue;

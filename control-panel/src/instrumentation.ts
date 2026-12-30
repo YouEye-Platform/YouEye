@@ -136,6 +136,11 @@ export async function register() {
     const { startDriveKeeper } = await import("@/lib/drive/keeper");
     startDriveKeeper();
 
+    // Apps' notifications into YouEye: the dashboard knows which apps may send and who is who, and what could not be
+    // set up in an app is finished once it runs.
+    const { startNotifyKeeper } = await import("@/lib/market/notify-keeper");
+    startNotifyKeeper();
+
     // Serve requests while the journal check retries. The queue holds new jobs until it passes.
     void startPlatform().catch(async error => {
       console.error('[instrumentation] platform startup failed', error);
@@ -274,6 +279,9 @@ export async function register() {
     startAgentCatalogSync();
     const { startBackupScheduler } = await import("@/lib/backup/scheduler");
     startBackupScheduler();
+    // Staging folders of a backup or restore that was cut off: 16 minutes from now and daily.
+    const { startStagingSweep } = await import("@/lib/backup/leftovers");
+    startStagingSweep();
     // App images no container uses any more: after app updates and removals, 15 minutes from now and daily.
     const { startImagePruning } = await import("@/lib/incus/image-prune");
     startImagePruning();

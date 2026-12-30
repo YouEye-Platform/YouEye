@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import * as systemContainerLock from '../src/lib/infrastructure/system-container-lock';
-import * as managedAIRefusal from '../src/lib/market/managed-ai-refusal';
+import * as restoreIntent from '../src/lib/backup/app-restore-intent';
 const require = createRequire(import.meta.url);
 
 // Caddy, Pi-hole and PostgreSQL, which a restore holds (system-container-lock.ts).
@@ -38,6 +38,9 @@ function loadModule(file: string, mocks: Record<string, unknown>, globals: Recor
 
 type Issue = { id: string; severity: string; state: string; title: string };
 const APP = 'immich';
+const INSTALLATION = '20000000-0000-4000-8000-000000000001';
+const OWNER = '10000000-0000-4000-8000-000000000001';
+const AI = `market:${APP}:fixture`;
 const healthCheck = (check: Record<string, unknown>) => ({ retries: 3, startPeriod: 0, autoRestart: true, ...check });
 // Immich as the compiled manifest has it: the server waits up to 180 s, its own PostgreSQL and a cache.
 const manifest = (options: { native?: boolean } = {}) => ({
@@ -69,11 +72,10 @@ interface Script {
   native?: boolean;
   /** Opens a critical issue while the app is removed (after the gate). */
   issueAfterGate?: Issue;
-  /** The backup has a managed AI connection; Pointer answers unless `pointerDown`. */
-  managedAI?: boolean;
-  pointerDown?: boolean;
-  /** YouEye AI answers, but the backup's model group is gone. */
-  aiGroupGone?: boolean;
+  /** The backup has an AI connection: YouEye AI still has it, or not any more; `down`: it does not answer. */
+  ai?: 'lives' | 'gone' | 'down';
+  /** Why the app could not be connected again. */
+  aiNotConnected?: string;
   /** The box can't give the backup's app its household folders. */
   foldersRefused?: boolean;
   /** The app was stopped when it was backed up: it comes back stopped. */
@@ -83,6 +85,12 @@ interface Script {
   /** The connections.json of the backup being restored, then of the rollback point (no person in either). */
   backupConnections?: Array<{ from: string; to: string; approvedBy: string }>;
   rollbackConnections?: Array<{ from: string; to: string; approvedBy: string }>;
+  /** The app isn't installed when the restore starts, and this is its access record, as YouEye ID has it. */
+  access?: { state: string };
+  /** The removal of what a failed restore installed is refused (it throws), or ends with errors. */
+  removal?: 'refused' | 'unfinished';
+  /** An earlier restore was cut while it replaced the app: its record is there, a container is not. */
+  cut?: boolean;
   /** Opening an archive fails from this call on (1 = the restore's own, 2 = the first rollback attempt's). */
   decryptFailsFrom?: number;
 }
@@ -91,10 +99,16 @@ function box(script: Script, openIssues: Issue[] = []) {
   let approvedCalls = 0;
   let backupReads = 0;
   const restoredConnections: unknown[][] = [];
-  let installed: Record<string, any> | null = record();
+  let installed: Record<string, any> | null = script.access ? null
+    : { ...record(), ...(script.cut ? { removalForRestore: true, serviceCredentialState: 'pending' } : {}) };
+  const policy = () => ({ appId: APP, installationId: INSTALLATION, ownerId: OWNER, ...script.access });
+  const removals: Array<Record<string, unknown>> = [];
+  const logged: string[] = [];
   let installCalls = 0;
   let decrypts = 0;
   const effects: string[] = [];
+  const aiPlans: Array<{ wayBack?: boolean }> = [];
+  const installConfigs: Array<Record<string, unknown>> = [];
   const installOptions: Array<Record<string, unknown>> = [];
   const waits: Array<{ name: string; timeout: number }> = [];
   const probes: unknown[][] = [];
@@ -117,16 +131,12 @@ function box(script: Script, openIssues: Issue[] = []) {
     if (file.endsWith('recovery.json')) return Boolean(script.native);
     return true;
   };
+  const removalState = { restoreUnfinished: async (metadata: Record<string, unknown> | null) => metadata?.removalForRestore === true };
   const preflight = loadModule('backup/app-restore-preflight.ts', {
+    '@/lib/apps/unfinished-removal': removalState,
+    '@/lib/market/metadata': { readInstallMetadata: async () => installed },
     '@/lib/health/issues': issues,
-    '@/lib/market/engine': { preflightManifestStorage: () => { effects.push('storage-check'); },
-      assertManagedAISelectable: async (_manifest: unknown, aiSettings: unknown) => {
-        if (!aiSettings) return;
-        effects.push('ai-check');
-        if (script.pointerDown) throw new Error('Pointer is not answering');
-        if (script.aiGroupGone) throw new managedAIRefusal.ManagedAIRefusalError('ai-group-unavailable');
-      } },
-    '@/lib/market/managed-ai-refusal': managedAIRefusal,
+    '@/lib/market/engine': { preflightManifestStorage: () => { effects.push('storage-check'); } },
     '@/lib/market/platform-env': { assertYouEyeRequirement: async () => { effects.push('youeye-check'); } },
     'fs/promises': { readFile: async () => JSON.stringify({ schema: 'youeye.backup.incus.v1', runtimes: [], volumes: [] }) },
     fs: { existsSync: exists },
@@ -139,7 +149,7 @@ function box(script: Script, openIssues: Issue[] = []) {
       readFile: async (file: string) => {
         if (file.endsWith('backup-meta.json')) return JSON.stringify({ schema: 'youeye.backup.app-meta.v1', appId: APP,
           containers: record().containers.map(container => container.containerName) });
-        if (file.endsWith('install.json')) return JSON.stringify({ appId: APP });
+        if (file.endsWith('install.json')) return JSON.stringify({ appId: APP, installationId: INSTALLATION, admissionOwnerId: OWNER });
         if (file.endsWith('admission.json') || file.endsWith('connections.json')) return '{}';
         if (file.endsWith('manifest.json')) return '{}';
         if (file.endsWith('-own.sql')) return 'fixture dump';
@@ -148,6 +158,7 @@ function box(script: Script, openIssues: Issue[] = []) {
     },
     fs: { existsSync: exists },
     './app-restore-preflight': preflight,
+    '@/lib/apps/unfinished-removal': removalState,
     '@/lib/health/issues': { observeIssue: async (input: Record<string, unknown>) => { observed.push(input); } },
     '@/lib/spine/client': { spineClient: {
       restoreArchive: async () => {
@@ -161,8 +172,13 @@ function box(script: Script, openIssues: Issue[] = []) {
     '@/lib/market/metadata': { readInstallMetadata: async () => installed,
       removeInstallMetadata: async () => {}, removeInstallMetadataRecord: async () => {} },
     './app-backup': { backupApp: async () => { effects.push('rollback-point'); return undefined; } },
-    '@/lib/market/uninstaller': { uninstallApp: async () => {
+    '@/lib/market/uninstaller': { uninstallApp: async (_appId: string, options: Record<string, unknown>) => {
       effects.push('uninstall');
+      removals.push(options);
+      if (script.removal === 'refused') throw Error('Restored Pointer connection does not match the protected app binding');
+      if (script.removal === 'unfinished') return { success: false, errors: ['DNS record cleanup failed'] };
+      // YouEye ID closes the record of a removal with its data, unless a restore keeps it.
+      if (script.access && !options.preserveAdmission) script.access.state = 'deleted';
       installed = null;
       if (script.issueAfterGate) openIssues.push(script.issueAfterGate);
       return { success: true };
@@ -170,19 +186,22 @@ function box(script: Script, openIssues: Issue[] = []) {
     '@/lib/market/storage': { listStorageLocations: async () => { effects.push('storage-locations'); return [{ id: 'default' }]; },
       deleteCreatedRecoveryStorage: async () => {} },
     '@/lib/market/install-tracker': { startTracking: () => ({ signal: undefined }), finishTracking: () => {}, trackEvent: () => {},
-      sanitiseInstallEvent: (event: unknown) => event, logOperationFailure: () => {} },
+      sanitiseInstallEvent: (event: unknown) => event,
+      logOperationFailure: (what: string, error: Error) => { logged.push(`${what}: ${error.message}`); } },
     '@/lib/apps/service-credential-bridge': { prepareRestoredAppCredential: async () => {} },
     '@/lib/apps/service-credential-operations': { operateAppCredential: async () => {
+      effects.push('credential');
       // The credential check quiesces an app restored stopped.
       if (script.stopped && installed) {
         installed = { ...installed, enabled: false, desiredState: 'stopped', serviceCredentialState: 'ready' };
         running.clear();
       }
     } },
-    '@/lib/market/engine': { installApp: async (_manifest: unknown, _config: unknown, _onEvent: unknown, _signal: unknown,
+    '@/lib/market/engine': { installApp: async (_manifest: unknown, config: Record<string, unknown>, _onEvent: unknown, _signal: unknown,
       options: Record<string, unknown>) => {
       installCalls++;
       installOptions.push(options);
+      installConfigs.push(config);
       // The real gate inside the install (`preflightAppNetwork`): skipped once the restore asked it.
       if (!options.criticalIssuesChecked && await issues.hasOpenCriticalIssue(APP, issues.INSTALL_GATE_IGNORED_ISSUES)) {
         throw Error('Install immich blocked while critical health issue is open');
@@ -233,17 +252,33 @@ function box(script: Script, openIssues: Issue[] = []) {
     './compatibility': { readCurrentBackupSourceIdentity: async () => ({}), assessBackupCompatibility: () => ({ compatible: true }) },
     '@/lib/market/update-admission': { withAppInventory: async (fn: () => unknown) => fn(),
       withAppLifecycle: async (_id: string, fn: () => unknown) => fn() },
-    './app-restore-intent': { readAppRestoreIntent: () => ({ desiredState: script.stopped ? 'stopped' : 'running' }) },
-    '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
-    '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => script.managedAI
-      ? { modelGroupId: 'group-1', ownerUserId: 'owner-1', externalInstallationId: `market:${APP}:fixture` } : undefined },
+    './app-restore-intent': script.access ? restoreIntent
+      : { readAppRestoreIntent: () => ({ desiredState: script.stopped ? 'stopped' : 'running' }) },
+    '@/lib/admission/store': { getAdmissionPolicy: async () => policy() },
+    // Its own decisions: tests/app-restore-ai.spec.ts.
+    './app-restore-ai': {
+      readNotedAIChoice: async () => { effects.push('ai-note-read'); return null; },
+      noteAIChoice: async () => { effects.push('ai-note'); },
+      planRestoredAI: async (input: { wayBack?: boolean }) => {
+        aiPlans.push(input);
+        if (!script.ai) return { keep: [], archive: [] };
+        effects.push('ai-plan');
+        if (script.ai === 'down') throw new Error('immich uses YouEye AI, which does not answer now');
+        return script.ai === 'lives' ? { keep: [AI], archive: [], restored: { externalInstallationId: AI, modelGroupId: 'group-1', ownerUserId: 'owner-1' } }
+          : { keep: [], archive: ['old'], connect: { on: true, ownerUserId: 'owner-1', modelGroupId: 'group-1' } };
+      },
+    },
+    '@/lib/market/managed-ai': { connectRestoredManagedAI: async (appId: string, choice: { modelGroupId: string }, archive: string[]) => {
+      effects.push(`ai-connect:${appId}:${choice.modelGroupId}:${archive.join()}`);
+      return script.aiNotConnected ?? null;
+    } },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
     '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {
         effects.push('folders-check');
         if (script.foldersRefused) throw new Error('No app may change all of Personal');
       }, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
-    '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: {} }) },
+    '@/lib/admission/backup': { validateAppAdmissionRestore: async () => ({ policy: policy() }) },
     './app-connections': {
       approvedConnectionsOf: async () => (script.connectionPerson && approvedCalls++ === 0
         ? [{ from: 'immichframe', to: APP, approvedBy: 'settings', person: script.connectionPerson }] : []),
@@ -259,17 +294,19 @@ function box(script: Script, openIssues: Issue[] = []) {
         }
         return [...seen.values()];
       },
+      withoutDisconnected: async (list: unknown[]) => list,
       restoreAppConnections: async (_appId: string, list: unknown[]) => { restoredConnections.push(list); return []; },
     },
     '@/lib/market/frozen-manifest': { appFromFrozenRegistration: () => manifest({ native: script.native }) },
   });
   const events: string[] = [];
+  const aiOff: string[] = [];
   return {
     restoredConnections,
     restore: () => restore.restoreApp({ appId: APP, archivePath: '/media/backup/immich.tar.enc', passphrase: 'fixture-only' },
-      (event: { message: string }) => { events.push(event.message); }) as Promise<void>,
+      (event: { message: string; aiOff?: string }) => { events.push(event.message); if (event.aiOff) aiOff.push(event.aiOff); }) as Promise<void>,
     restoreModule: restore, effects, installOptions, waits, probes, observed, events,
-    installed: () => installed, openIssues,
+    installed: () => installed, openIssues, removals, logged, aiPlans, installConfigs, aiOff,
   };
 }
 
@@ -295,6 +332,37 @@ test('YouEye AI still starting does not refuse a restore, nor does another app\'
   ]);
   await f.restore();
   assert.ok(f.effects.includes('install'));
+});
+
+/** What the health pass says of an app whose container a cut restore had already removed. */
+const cutIssue: Issue = { id: `market.app-network.${APP}`, severity: 'critical', state: 'open', title: 'The restore of immich was cut off' };
+
+test('a restore cut while it replaced the app can be repeated: its own network issue does not refuse it, and no copy is made of what is left', async () => {
+  const f = box({ installs: ['ok'], healthy: always, ownDump: false, cut: true }, [cutIssue]);
+  await f.restore();
+  assert.ok(!f.effects.includes('rollback-point'), 'half an app is nothing to come back to, and cannot be copied');
+  assert.ok(f.effects.indexOf('uninstall') < f.effects.indexOf('install'));
+  assert.deepEqual(f.removals.map(removal => [removal.keepData, removal.preserveAdmission]), [[false, true]]);
+  assert.deepEqual(f.installed(), record());
+});
+
+test('a repeat that fails too leaves no app, and can be repeated once more', async () => {
+  const f = box({ installs: ['fail', 'ok'], healthy: always, ownDump: false, cut: true }, [cutIssue]);
+  await assert.rejects(f.restore(), /installer failed/);
+  assert.equal(f.installed(), null);
+  for (const removal of f.removals) assert.equal(removal.preserveAdmission, true);
+  // The app is gone, so the next health pass has closed its issue.
+  f.openIssues.length = 0;
+  await f.restore();
+  assert.deepEqual(f.installed(), record());
+});
+
+test('the network issue of an app that no restore was replacing, and any other issue of a cut one, still refuse', async () => {
+  for (const [cut, issue] of [[false, cutIssue], [true, pool]] as const) {
+    const f = box({ installs: [], healthy: always, ownDump: false, cut }, [issue]);
+    await assert.rejects(f.restore(), /refused, nothing was changed/);
+    assert.deepEqual(f.effects, ['gate']);
+  }
 });
 
 test('an issue that opens after the gate refuses neither the reinstall nor the rollback', async () => {
@@ -419,7 +487,7 @@ test('when both rollback attempts fail before the app is back, a Health issue sa
   const issue = f.observed[0];
   assert.equal(issue.id, 'app.immich.restore-failed');
   assert.equal(issue.severity, 'error', 'it never blocks an install');
-  assert.match(issue.body, /kept on the box in \/var\/lib\/youeye\/backups\/\.rollback\/app-immich-.*\.tar\.enc/);
+  assert.match(issue.body, /kept on the box in \/var\/lib\/youeye\/backups\/\.rollback\/app-immich-.*\.tar\.enc, until it is removed in Settings → Backup/);
   assert.match(issue.body, /Settings → Backup/);
 });
 
@@ -431,33 +499,77 @@ test('both rollback attempts failing before they removed the restored app leave 
   assert.ok(!f.effects.includes('remove-rollback-point'));
 });
 
-test('an app with managed AI is refused before it is removed when Pointer does not answer', async () => {
-  const f = box({ installs: [], healthy: always, ownDump: false, managedAI: true, pointerDown: true });
-  await assert.rejects(f.restore(), /Pointer is not answering/);
-  assert.ok(f.effects.includes('ai-check'));
+test('a restore of an app that isn\'t installed can be repeated after its last checks failed: its access record stays, and its AI connection', async () => {
+  for (const ai of [undefined, 'lives', 'gone'] as const) {
+    const script: Script = { installs: [], healthy: (_name, install) => install !== 1, ownDump: false, ai, access: { state: 'pending' } };
+    const f = box(script);
+    // A restore was cut before (the record is pending); this one installs the app and fails at its health check.
+    await assert.rejects(f.restore(), (error: Error) => /did not pass its health check/.test(error.message) && !/still installed/.test(error.message));
+    assert.equal(f.installed(), null, 'what the failed restore installed is gone');
+    assert.equal(f.removals.length, 1);
+    const { keepData, preserveAdmission, keepVault, preserveManagedAI } = f.removals[0];
+    assert.deepEqual([keepData, preserveAdmission, keepVault], [false, true, true]);
+    assert.deepEqual([...preserveManagedAI as string[]], ai === 'lives' ? [AI] : [], 'one made for this try is revoked');
+    assert.equal(script.access!.state, 'pending', 'closed as deleted, the next restore would be refused');
+    await f.restore();
+    assert.ok(f.installed(), 'the third try brings it back');
+  }
+});
+
+test('a failed restore whose app could not be removed says that it is still there, and the log says why', async () => {
+  for (const [removal, why] of [['refused', /Restored Pointer connection does not match/], ['unfinished', /DNS record cleanup failed/]] as const) {
+    const f = box({ installs: [], healthy: () => false, ownDump: false, access: { state: 'pending' }, removal });
+    await assert.rejects(f.restore(), /did not pass its health check within 30 s\. immich is still installed as the restore left it/);
+    assert.equal(f.logged.length, 1);
+    assert.match(f.logged[0], why);
+  }
+});
+
+test('an app with AI is refused before it is removed when YouEye AI does not answer', async () => {
+  const f = box({ installs: [], healthy: always, ownDump: false, ai: 'down' });
+  await assert.rejects(f.restore(), /immich uses YouEye AI, which does not answer now/);
   for (const effect of ['rollback-point', 'uninstall', 'install']) assert.ok(!f.effects.includes(effect), `no ${effect}`);
   assert.ok(f.installed(), 'the app is still installed');
+});
 
-  const ok = box({ installs: ['ok'], healthy: always, ownDump: false, managedAI: true });
-  await ok.restore();
-  assert.ok(ok.effects.indexOf('ai-check') < ok.effects.indexOf('uninstall'), 'asked before the removal');
+test('an app whose AI connection still lives goes on with it: it stays through the removal, and the reinstall takes it over', async () => {
+  const f = box({ installs: ['ok'], healthy: always, ownDump: false, ai: 'lives' });
+  await f.restore();
+  const order = f.effects.filter(effect => ['ai-plan', 'rollback-point', 'ai-note', 'uninstall', 'install'].includes(effect));
+  assert.deepEqual(order, ['ai-plan', 'rollback-point', 'ai-note', 'uninstall', 'install'], 'the choice of today is noted before the removal');
+  assert.deepEqual([...f.removals[0].preserveManagedAI as string[]], [AI]);
+  assert.equal((f.installOptions[0].restoredManagedAI as { externalInstallationId: string }).externalInstallationId, AI);
+  assert.equal((f.installConfigs[0].aiSettings as { enabled: boolean }).enabled, true);
+  assert.ok(!f.effects.some(effect => effect.startsWith('ai-connect')));
+});
+
+test('an app whose AI connection is gone comes back without it and is connected again before its health check', async () => {
+  const f = box({ installs: ['ok'], healthy: always, ownDump: false, ai: 'gone' });
+  await f.restore();
+  assert.deepEqual([...f.removals[0].preserveManagedAI as string[]], []);
+  assert.equal(f.installOptions[0].restoredManagedAI, undefined);
+  assert.equal('aiSettings' in f.installConfigs[0], false);
+  assert.deepEqual(f.effects.filter(effect => ['install', 'credential'].includes(effect) || effect.startsWith('ai-connect')),
+    ['install', 'credential', 'ai-connect:immich:group-1:old']);
+  assert.deepEqual(f.aiOff, []);
+});
+
+test('an app that can\'t be connected again is restored with AI off, and the restore says so', async () => {
+  const f = box({ installs: ['ok'], healthy: always, ownDump: false, ai: 'gone', aiNotConnected: 'No AI model group is available for immich' });
+  await f.restore();
+  assert.deepEqual(f.aiOff, [APP]);
+  assert.ok(f.events.includes('immich is back with AI off (No AI model group is available for immich). Turn AI on in its AI settings.'));
+  assert.equal(f.events.at(-1), 'immich restored successfully');
+  // The way back says it too, in the failed restore's own words: nobody reads its events.
+  const back = box({ installs: ['ok', 'ok'], healthy: (_name, install) => install !== 1, ownDump: false, ai: 'gone', aiNotConnected: 'No group' });
+  await assert.rejects(back.restore(), /returned to its previous state: .*\. immich is back with AI off \(No group\)/);
+  assert.deepEqual(back.aiPlans.map(plan => plan.wayBack), [undefined, true]);
 });
 
 test('an app whose household folders this box can\'t give is refused before it is removed', async () => {
   const f = box({ installs: [], healthy: always, ownDump: false, foldersRefused: true });
   await assert.rejects(f.restore(), /No app may change all of Personal/);
   assert.ok(f.effects.includes('folders-check'));
-  for (const effect of ['rollback-point', 'uninstall', 'install']) assert.ok(!f.effects.includes(effect), `no ${effect}`);
-  assert.ok(f.installed(), 'the app is still installed');
-});
-
-test('a restore whose AI model group is gone says so in a restore\'s words, before it removes anything', async () => {
-  const f = box({ installs: [], healthy: always, ownDump: false, managedAI: true, aiGroupGone: true });
-  await assert.rejects(f.restore(), (error: Error) => {
-    assert.equal(error.message, managedAIRefusal.MANAGED_AI_RESTORE_REFUSALS['ai-group-unavailable']);
-    assert.doesNotMatch(error.message, /pick another|install with AI off/);
-    return true;
-  });
   for (const effect of ['rollback-point', 'uninstall', 'install']) assert.ok(!f.effects.includes(effect), `no ${effect}`);
   assert.ok(f.installed(), 'the app is still installed');
 });

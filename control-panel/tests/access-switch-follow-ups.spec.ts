@@ -97,7 +97,7 @@ test('the install applies no choice when none was sent (a URL reinstall without 
 
 test('the dialog takes the kept policy from the retained route and waits for it', () => {
   // The route's answer is `retainedDataAnswer` (its behaviour in retained-adoption.spec.ts).
-  assert.match(read('src/app/api/market/app/[appId]/retained/route.ts'), /NextResponse\.json\(await retainedDataAnswer\(appId, auth\.session\)\)/);
+  assert.match(read('src/app/api/market/app/[appId]/retained/route.ts'), /NextResponse\.json\(await retainedDataAnswer\(appId, auth\.session, undefined, sourceId\)\)/);
   const route = read('src/lib/admission/retained-answer.ts');
   // Its mode too: the dialog says who keeps access and hides its household choice (what it keeps, by name or as
   // "Only me" with YouEye sign-in: retained-adoption.spec.ts).

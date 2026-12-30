@@ -15,8 +15,10 @@ import {
   enqueueAppJob, registerAppJobExecutor, subscribeAppJob,
   type AppJobContext, type AppJobOutcome, type AppJobRecord, type AppJobView,
 } from '@/lib/market/app-queue';
-import { isMarketAppUnavailable, resolveCatalogApp } from '@/lib/market/catalog';
-import { directAppRefusal, isMarketSourceConsentError, OFFICIAL_MARKET_SOURCE_ID } from '@/lib/market/source';
+import { isMarketAppUnavailable } from '@/lib/market/catalog';
+import { resolveInstallVersion } from '@/lib/market/install-source';
+import { isKeptDataRefusal } from '@/lib/market/kept-source';
+import { isMarketSourceConsentError, OFFICIAL_MARKET_SOURCE_ID } from '@/lib/market/source';
 import { assertManagedAISelectable, connectInstalledApp, installApp } from '@/lib/market/engine';
 import { isManagedAIRefusal } from '@/lib/market/managed-ai-refusal';
 import { readInstallConnections } from '@/lib/market/install-connection-pairs';
@@ -32,7 +34,6 @@ import { hasOpenCriticalIssue, INSTALL_GATE_IGNORED_ISSUES } from '@/lib/health/
 import { admissionAdministrator } from '@/lib/admission/management';
 import { getUserByUsername } from '@/lib/identity/store';
 import { resolveInstallAISettings } from '@/lib/market/install-ai-settings';
-import { getDirectMarketApp } from '@/lib/market/direct-apps';
 import { updateInstalledAppSource } from '@/lib/market/installed-apps';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { installInputsRefusal } from '@/lib/market/app-inputs';
@@ -59,6 +60,13 @@ export async function canonicalPlatformDomain(): Promise<string> {
 
 function refusal(error: string, status: number, extra: Record<string, unknown> = {}): { refusal: InstallRefusal } {
   return { refusal: { body: { error, ...extra }, status } };
+}
+
+/** Kept data the asked install cannot take back (kept-source.ts), as a route answers it; null for any other error. */
+export function keptDataRefusal(error: unknown): InstallRefusal | null {
+  if (!isKeptDataRefusal(error)) return null;
+  return { status: 409, body: { error: error.message, code: error.code,
+    ...(error.code === 'kept-data-version' ? { version: error.version, offered: error.offered } : { source: error.source }) } };
 }
 
 /** Box-level critical issues, or one of this same app, block an install; another app's never does. */
@@ -210,40 +218,10 @@ export async function prepareInstall(config: InstallConfig, options: PrepareOpti
   let manifest: AppManifest;
   const sourceId = config.sourceId ?? OFFICIAL_MARKET_SOURCE_ID;
   try {
-    if (sourceId.startsWith('direct:')) {
-      const direct = await getDirectMarketApp(sourceId, config.appId);
-      if (!direct) throw new Error('Direct Market entry no longer exists');
-      const consent = directAppRefusal(direct.manifest.setups, config);
-      if (consent) throw consent;
-      manifest = direct.manifest;
-      config.catalogKey = `${direct.sourceId}:app:${direct.manifest.metadata.id}`;
-      config.sourceName = 'Added';
-      config.sourceRepoUrl = direct.manifestUrl;
-      config.manifestPath = direct.manifestUrl;
-      config.manifestDigest = direct.manifestDigest;
-    } else if (sourceId.startsWith('file:')) {
-      // An app from a file: the same consent as an Added app; its image is the one loaded when the file was added.
-      const { fileAppSourceName, getFileMarketApp } = await import('@/lib/market/file-apps');
-      const fromFile = await getFileMarketApp(sourceId, config.appId);
-      if (!fromFile) throw new Error('This app\'s file is no longer added; add the file again (Market → Install from a file)');
-      const consent = directAppRefusal(fromFile.manifest.setups, config);
-      if (consent) throw consent;
-      manifest = fromFile.manifest;
-      config.catalogKey = `${fromFile.sourceId}:app:${fromFile.appId}`;
-      config.sourceName = fileAppSourceName(fromFile);
-      config.manifestPath = `file:${fromFile.fileName}`;
-      config.manifestDigest = fromFile.manifestDigest;
-    } else {
-      const resolved = await resolveCatalogApp(config.appId, sourceId);
-      manifest = resolved.manifest;
-      config.catalogKey = `${resolved.source.id}:app:${config.appId}`;
-      config.sourceName = resolved.source.name;
-      config.sourceRepoUrl = resolved.source.url || undefined;
-      config.manifestPath = resolved.reference.path;
-      config.manifestRepo = resolved.reference.repo;
-      config.manifestBranch = resolved.reference.branch;
-      config.manifestDigest = resolved.reference.digest;
-    }
+    // Over kept data: the version it was kept with, under the source the app had (install-source.ts).
+    const version = await resolveInstallVersion(config);
+    manifest = version.manifest;
+    Object.assign(config, version.source);
   } catch (error) {
     if (isMarketSourceConsentError(error)) {
       return refusal(error.message, error.code === 'source-unavailable' ? 400 : 403,
@@ -253,6 +231,8 @@ export async function prepareInstall(config: InstallConfig, options: PrepareOpti
     if (isMarketAppUnavailable(error)) {
       return refusal(error.message, 409, { code: error.code, ...(error.needsYouEye ? { needsYouEye: error.needsYouEye } : {}) });
     }
+    const kept = keptDataRefusal(error);
+    if (kept) return { refusal: kept };
     // resolveCatalogApp's own messages name only the app, the source and the reason its market or manifest gave.
     const directError = error instanceof Error && (sourceId.startsWith('direct:') || sourceId.startsWith('file:')
       || /^App "[^"]*" could not be resolved from Market source/.test(error.message))
@@ -459,9 +439,8 @@ export async function runInstallJob(job: AppJobRecord, context: AppJobContext): 
       { signal: abortController.signal },
     );
     baseInstallComplete = true;
-    if (viaUrl) {
-      await updateInstalledAppSource(config.appId, 'url', stored.manifestUrl!);
-    } else if (config.sourceId?.startsWith('direct:') && config.sourceRepoUrl) {
+    // Kept data comes back under the source the app had, also when an address was asked for.
+    if (config.sourceId?.startsWith('direct:') && config.sourceRepoUrl) {
       await updateInstalledAppSource(config.appId, 'url', config.sourceRepoUrl);
     } else if (config.sourceId?.startsWith('file:')) {
       await updateInstalledAppSource(config.appId, 'file');

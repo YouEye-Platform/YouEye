@@ -6,6 +6,11 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import * as environmentBase from '../src/lib/bridges/environment-base';
+import * as aiSwitch from '../src/lib/market/ai-switch';
+import * as aiJobs from '../src/lib/market/ai-jobs';
+import * as refusal from '../src/lib/market/managed-ai-refusal';
+import * as updateConfiguration from '../src/lib/market/update-configuration';
+import * as modelJobs from '../src/lib/pointer/model-jobs';
 
 const require = createRequire(import.meta.url);
 
@@ -32,8 +37,9 @@ function box(pointer: Record<string, any>, connection = saved, groups = [{ id: '
   const mocks: Record<string, unknown> = {
     './metadata': { readInstallMetadata: async () => structuredClone(meta), saveInstallMetadata: async (m: any) => { meta = structuredClone(m); calls.push('save'); } },
     './frozen-manifest': { readInstalledAppManifest: async () => ({ metadata: { id: 'open-webui', name: 'Open WebUI' }, version: '1',
-      capabilities: { ai_api: true }, env_mapping: { OPENAI_API_KEY: '${ai.api_key}' }, configFiles: [] }) },
-    './platform-env': { buildCanonicalContext: async () => ({}), resolveEnvMapping: () => ({ OPENAI_API_KEY: secrets.pointer_api_key }) },
+      capabilities: { ai_api: true }, env_mapping: { OPENAI_API_KEY: '${ai.api_key}' }, configFiles: [],
+      containers: [{ name: 'main', type: 'oci', primary: true, environment: {} }] }) },
+    './platform-env': { buildCanonicalContext: async () => ({ ai: { api_key: secrets.pointer_api_key } }), resolveEnvMapping: () => ({ OPENAI_API_KEY: secrets.pointer_api_key }) },
     './config-writer': {},
     '@/lib/incus/app-network': { appReachOf: () => ({}), getAppBridgeGatewayIP: async () => '10.0.0.1', addSystemProxyDevices: async () => calls.push('proxy'),
       getSystemServices: async () => [], applyAppEgressAcl: async () => undefined, removeSystemProxyServiceDevices: async () => undefined },
@@ -78,6 +84,12 @@ function box(pointer: Record<string, any>, connection = saved, groups = [{ id: '
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   }).outputText, { exports, console, Error, require(name: string) {
     if (name === '../bridges/environment-base') return environmentBase;
+    if (name === './ai-jobs') return aiJobs;
+    if (name === './update-configuration') return updateConfiguration;
+    if (name === './app-inputs-settings') return { setEnvFileValues: () => '' };
+    if (name === './ai-switch') return aiSwitch;
+    if (name === './managed-ai-refusal') return refusal;
+    if (name === '../pointer/model-jobs') return modelJobs;
     if (name in mocks) return mocks[name];
     if (name === 'crypto' || name.startsWith('node:')) return require(name);
     throw new Error(`Unexpected module ${name}`);

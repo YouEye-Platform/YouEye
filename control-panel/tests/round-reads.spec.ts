@@ -170,6 +170,7 @@ function connectionBox(apps: number) {
     } },
     '../market/connection-port': { connectionPort: ({ port }: { port?: number }) => port },
     './environment': { primaryConnectionContainer: () => null },
+    './suggestions': { disconnectedTargets: async () => new Set<string>() },
     './connection-projection': { sameConnectionProjection: (observed: { available: number }, now: { available: unknown[] }) => observed.available === now.available.length },
     '../incus/server': { getContainerIP: async () => '10.0.0.2' },
     '../incus/container-ip': { getContainerIP: async () => '10.0.0.2', runningInstanceAddress: async () => ({ address: '10.0.0.3' }) },

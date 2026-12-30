@@ -32,10 +32,15 @@ func TestAgentsPageTellsAnAgentHowToConnect(t *testing.T) {
 		"gemini mcp add --transport http --scope user youeye https://home.example/mcp\n",
 		`code --add-mcp '{"name":"youeye","type":"http","url":"https://home.example/mcp"}'`,
 		"`whoami`", "`youeye_guide`", "Never switch certificate checking off",
+		// A server that signs its own certificate: what the person does, and what a program on Node.js needs then.
+		"Connect an agent", "`NODE_USE_SYSTEM_CA=1`", "`NODE_EXTRA_CA_CERTS`",
 	} {
 		if !strings.Contains(page, command) {
 			t.Errorf("missing %q", command)
 		}
+	}
+	if strings.Contains(page, "YouEye Name") || strings.Contains(page, "NODE_TLS_REJECT_UNAUTHORIZED") {
+		t.Error("it asks for a YouEye Name, or switches certificate checking off")
 	}
 	if c.resource != "" {
 		t.Fatal("it checked a credential")

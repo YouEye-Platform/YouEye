@@ -36,11 +36,15 @@ type Fixture = {
   hangs?: { url: string; answer: Promise<void> };
   /** The install, and what the installed-apps record kept of the last probes (a Control Panel restart). */
   installedAt?: string;
+  /** The app ended by itself: only a connection's DHCP client is left (`onlyConnectionClientsLeft`). */
+  ended?: boolean;
+  /** An operation takes the app while it is looked at. */
+  takenAtLook?: boolean;
   kept?: { failures: number; backoffMs: number; capCycles: number; lastRestartAt: number; healthySince: number | null };
 };
 
 function prober(fixture: Fixture = {}) {
-  const calls = { requests: [] as string[], execs: [] as string[], tcp: [] as string[], fetches: 0, cancelled: 0, statuses: [] as Array<{ state: string; level?: string }>, addresses: [] as string[], urls: [] as string[], restarts: [] as string[], healthy: [] as string[] };
+  const calls = { requests: [] as string[], execs: [] as string[], tcp: [] as string[], fetches: 0, cancelled: 0, statuses: [] as Array<{ state: string; level?: string }>, addresses: [] as string[], urls: [] as string[], restarts: [] as string[], healthy: [] as string[], looks: 0, clientsEnded: [] as string[] };
   const clock = fixture.clock ?? { now: Date.parse('2026-12-13T12:00:00Z') };
   const status = fixture.status ?? { 'app-notes': 'Running' };
   const source = readFileSync(path.join(process.env.CONTROL_PANEL_ROOT || process.cwd(), 'src/lib/market/app-prober.ts'), 'utf8');
@@ -72,7 +76,7 @@ function prober(fixture: Fixture = {}) {
       return { ok: status >= 200 && status < 300, status, body: { cancel: async () => { calls.cancelled += 1; } } };
     },
     require(id: string) {
-      if (id.endsWith('update-admission')) return { isAppHeld: () => false, isAppHeldByCaller: () => false, isAppUpdateReserved: () => false };
+      if (id.endsWith('update-admission')) return { isAppHeld: () => !!fixture.takenAtLook && calls.looks > 0, isAppHeldByCaller: () => false, isAppUpdateReserved: () => false };
       if (id === 'node:async_hooks') return asyncHooks;
       if (id.endsWith('incus/container-ip')) return {
         forgetLeasesExcept() {},
@@ -98,6 +102,10 @@ function prober(fixture: Fixture = {}) {
           ...structuredClone(meta), appId,
           containers: [{ name: 'main', containerName: `app-${appId}`, type: 'oci', primary: true, port: 3000, healthCheck: { type: 'http', retries: 1 } }],
         },
+      };
+      if (id.endsWith('incus/snapshot')) return {
+        async onlyConnectionClientsLeft() { calls.looks += 1; return fixture.ended === true; },
+        async endConnectionDhcpClients(name: string) { calls.clientsEnded.push(name); },
       };
       if (id.endsWith('oci-deployer')) return {
         containerExists: async () => assert.fail('the prober reads the instance record itself'),
@@ -482,4 +490,52 @@ test('an app that takes the connection and never answers does not hold up the ot
   assert.deepEqual(p.calls.healthy, ['wiki', 'wiki', 'notes']);
   assert.deepEqual(await states(), ['notes running', 'wiki running']);
   assert.equal(p.calls.urls.filter(url => url.endsWith('/health')).length, 2);
+});
+
+// A connection approved while the app ran leaves YouEye's DHCP client in its container. When the app then ends by
+// itself, that client keeps the container Running with nothing in it, and nothing started the app again.
+test('an app that ended by itself while it was still starting: its connection client is ended, so the watchdog starts it', async (t) => {
+  t.mock.method(console, 'warn', () => undefined);
+  const clock = { now: Date.parse('2026-12-13T12:00:00Z') };
+  const app = prober({ httpOk: false, tcp: false, ended: true, clock, started: { 'app-notes': '2026-12-13T11:59:30Z' } });
+  const result = await app.probe();
+  assert.deepEqual([result.state, result.failingLevel], ['starting', 'L1']);
+  assert.match(result.detail, /ended by itself/);
+  assert.deepEqual(app.calls.clientsEnded, ['app-notes']);
+  assert.deepEqual(app.calls.restarts, [], 'the start is the watchdog\'s, which counts it as a crash');
+});
+
+test('an app whose process is still there is judged as ever, and its connection client stays', async () => {
+  const app = prober({ httpOk: false, tcp: true, ended: false });
+  assert.equal((await app.probe()).failingLevel, 'L3');
+  assert.equal(app.calls.looks, 1);
+  assert.deepEqual(app.calls.clientsEnded, []);
+  assert.deepEqual(app.calls.restarts, ['restart notes']);
+});
+
+test('an app that answers is never looked into, nor a stopped one', async () => {
+  const healthy = prober({ ended: true });
+  assert.equal((await healthy.probe()).state, 'running');
+  const stopped = prober({ status: { 'app-notes': 'Stopped' }, ended: true });
+  await stopped.probe();
+  assert.deepEqual([healthy.calls.looks, stopped.calls.looks], [0, 0]);
+});
+
+test('an operation that takes the app during the look has it to itself', async () => {
+  const app = prober({ httpOk: false, tcp: false, ended: true, takenAtLook: true });
+  assert.equal((await app.probe()).state, 'unknown');
+  assert.deepEqual(app.calls.clientsEnded, []);
+});
+
+test('an app that nothing is asked of is looked into every 5 minutes', async (t) => {
+  t.mock.method(console, 'warn', () => undefined);
+  const clock = { now: Date.parse('2026-12-13T12:00:00Z') };
+  const app = prober({ clock, containers: [{ name: 'main', containerName: 'app-notes', type: 'oci', primary: true, healthCheck: { type: 'command' } }] });
+  for (let probe = 0; probe < 21; probe += 1) { assert.equal((await app.probe()).state, 'running'); clock.now += 30_000; }
+  assert.equal(app.calls.looks, 2);
+  assert.deepEqual(app.calls.execs, []);
+  app.fixture.ended = true;
+  clock.now += 5 * 60_000;
+  assert.equal((await app.probe()).failingLevel, 'L1');
+  assert.deepEqual(app.calls.clientsEnded, ['app-notes']);
 });

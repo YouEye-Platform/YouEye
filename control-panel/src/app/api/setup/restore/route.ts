@@ -184,6 +184,7 @@ export async function POST(request: NextRequest) {
               restartControl: async () => { await spineClient.restartControl(5); },
               restore: async (checkpoint) => {
                 const relay = (event: BackupEvent) => {
+                  if (event.aiOff) checkpoint.noteAppAIOff?.(event.aiOff);
                   // Driver errors and details can contain secrets.
                   send({
                     step: event.step, totalSteps: event.totalSteps, status: event.status,

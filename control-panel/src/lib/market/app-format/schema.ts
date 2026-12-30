@@ -533,11 +533,16 @@ const Connect = xobject({
    * read as it is); the strict parser takes only `person`.
    */
   key: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).optional(),
+  /**
+   * The install dialog offers it switched off and says why: everyone who uses the app sees what the connection
+   * brings in. Never for one the app needs to work well. It changes nothing anywhere else.
+   */
+  off_at_install: z.boolean().optional(),
 }).superRefine((value, ctx) => {
   const issue = (path: string[], message: string) => ctx.addIssue({ code: 'custom', path, message });
   if (Boolean(value.app) === Boolean(value.type)) issue([], 'a connection names exactly one of app or type');
   if (value.link) {
-    for (const field of ['scope', 'port', 'proxy', 'many', 'key'] as const) {
+    for (const field of ['scope', 'port', 'proxy', 'many', 'key', 'off_at_install'] as const) {
       if (value[field] !== undefined) issue([field], `a link (link: true) has no ${field}: it makes no network path and needs no approval`);
     }
   }
@@ -626,6 +631,53 @@ const Opens = xobject({
   files: z.array(FileHandler).min(1).max(8).optional(),
 }).refine(value => value.wopi || value.files, 'opens needs wopi or files');
 
+/** Who gets an app's message that names no person. */
+export const NOTIFY_AUDIENCES = ['everyone', 'admins'] as const;
+export type NotifyAudience = typeof NOTIFY_AUDIENCES[number];
+
+/** A field of the app's answer: names and list positions with dots between them. */
+export const NOTIFY_FIELD = /^[A-Za-z_][A-Za-z0-9_-]{0,63}(?:\.(?:[A-Za-z_][A-Za-z0-9_-]{0,63}|\d{1,3})){0,7}$/;
+/** Text with `{field}` places, filled from one entry of the app's answer. */
+export const NOTIFY_PLACE = /\{([^{}]*)\}/g;
+const NotifyField = z.string().regex(NOTIFY_FIELD, 'a field of the answer, like subject.title');
+const NotifyText = z.string().trim().min(1).max(300)
+  .refine((value) => !value.includes('${') && [...value.matchAll(NOTIFY_PLACE)].every((match) => NOTIFY_FIELD.test(match[1]))
+    && !/[{}]/.test(value.replace(NOTIFY_PLACE, '')), 'text with {field} places, no ${…}');
+const NotifyPath = z.string().max(500).refine(isRelativeHttpPath, 'a path on the app, starting with /').refine((value) => !/[${}#]/.test(value), 'a fixed path, no ${…} or {…}');
+
+const NotifyInbox = xobject({
+  path: NotifyPath,
+  headers: z.record(z.string().regex(/^[A-Za-z0-9-]{1,64}$/), z.string().max(200).refine((value) => !/[\u0000-\u001f\u007f]|\$\{/.test(value), 'one line, no ${…}')).optional(),
+  /** Where the list is in the answer; absent: the answer is the list. */
+  list: NotifyField.optional(),
+  id: NotifyField,
+  /** A field that changes when the app raises the same entry again. */
+  changed: NotifyField.optional(),
+  /** Only entries with these values (`unread: true`, `read_at: null`). */
+  when: z.record(NotifyField, z.union([z.string().max(200), z.number(), z.boolean(), z.null()])).optional(),
+  /** The field that says what kind of entry it is, and the title of each kind; a kind not listed takes `title`, else is left out. */
+  kind: NotifyField.optional(),
+  titles: z.record(z.string().min(1).max(100), NotifyText).optional(),
+  title: NotifyText.optional(),
+  message: NotifyText.optional(),
+  link: NotifyText.optional(),
+}).refine((value) => value.title || value.titles, 'inbox needs title or titles')
+  .refine((value) => Boolean(value.kind) === Boolean(value.titles), 'kind and titles go together');
+
+const Notify = xobject({
+  env: EnvMap.optional(),
+  audience: z.enum(NOTIFY_AUDIENCES).optional(),
+  /** The value `setup/api-user.yaml` keeps in the vault that is the app's own id of the person. */
+  account: z.string().regex(/^[a-z][a-z0-9_]{0,39}$/).optional(),
+  /** Where the app answers a person's own key for one of its items: only people who may see it get a message about it. */
+  items: xobject({
+    path: z.string().max(500).refine((value) => value.split('{id}').length === 2 && isRelativeHttpPath(value.replace('{id}', 'x')) && !/[${}#]/.test(value.replace('{id}', 'x')),
+      'a path on the app with {id} in it once'),
+  }).optional(),
+  /** The person's own list of notifications in the app, read with their key. */
+  inbox: NotifyInbox.optional(),
+});
+
 export const FrozenAppSchema = xobject({
   schema: z.literal('youeye.app.v1'),
   id: AppId,
@@ -709,6 +761,12 @@ export const FrozenAppSchema = xobject({
   sso: Sso.optional(),
   ai: xobject({ env: EnvMap }).optional(),
   smtp: xobject({ env: EnvMap }).optional(),
+  /**
+   * The app sends its notifications into YouEye (`${notify.*}`, docs/app-notifications.md). `env` is what the app reads
+   * the address from (an app set up through its own API has `setup/notify.yaml` instead); `audience` is who gets a
+   * message that names no person: everyone who may open the app (the default) or the admins among them.
+   */
+  notify: Notify.optional(),
   forward_auth: z.boolean().optional(),
   // The app protects itself (its own password, PINs or accounts): install with public access on, shown to the
   // owner as a pre-selected choice. Market catalog installs only; apps added by URL default to off.
@@ -1160,11 +1218,11 @@ const Step = z.record(z.string(), z.unknown()).transform((value, ctx): SetupStep
   return { [kind]: parsed.data } as SetupStep;
 });
 
-export const SETUP_FOR = /^(sso|install|url-change|gpu|api-user|connect:[a-z][a-z0-9-]{0,31}|connect-type:[a-z0-9-]{1,40})$/;
+export const SETUP_FOR = /^(sso|install|url-change|gpu|api-user|notify|notify-user|connect:[a-z][a-z0-9-]{0,31}|connect-type:[a-z0-9-]{1,40})$/;
 
 export const SetupSchema = xobject({
   schema: z.literal('youeye.setup.v1'),
-  for: z.string().regex(SETUP_FOR, 'for is sso, install, url-change, gpu, api-user, connect:<app> or connect-type:<type>'),
+  for: z.string().regex(SETUP_FOR, 'for is sso, install, url-change, gpu, api-user, notify, notify-user, connect:<app> or connect-type:<type>'),
   steps: z.array(Step).min(1),
   remove: z.array(Step).optional(),
 });

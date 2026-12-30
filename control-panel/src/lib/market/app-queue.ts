@@ -833,6 +833,8 @@ function finish(job: AppJobRecord, outcome: AppJobOutcome): void {
   laneChanged();
   // An install or update may bring a shared folder or change an app's icon: Drive follows at once, not at its next pass.
   void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
+  // Its notifications into YouEye too: the dashboard hears of a new app, and forgets one that is gone.
+  void import('./notify-keeper').then(({ requestNotifyPass }) => requestNotifyPass()).catch(() => undefined);
 }
 
 /** Ended jobs older than a day go, and the oldest past the limit. */

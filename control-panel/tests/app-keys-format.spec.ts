@@ -78,9 +78,9 @@ test('a person\'s free-text values reach an app only encoded; ${person.sub} goes
   refused(() => parse(app, withStep({ file: { path: '/config/user', text: '${person.username}' } })), /\$\{person\.username\} in a file/);
   // Person values are for api-user files only; vault values too.
   refused(() => parse(appDocument(), { 'setup/install.yaml': { schema: 'youeye.setup.v1', for: 'install', steps: [{ exec: { run: ['x', '${person.sub}'] } }] } }),
-    /only available in the api-user setup file/);
+    /only available in the files run for one person/);
   refused(() => parse(appDocument(), { 'setup/install.yaml': { schema: 'youeye.setup.v1', for: 'install', steps: [{ exec: { run: ['x', '${vault.key}'] } }] } }),
-    /only available in the api-user setup file/);
+    /only available in the files run for one person/);
 });
 
 test('keep into a secret the app declares, from steps: only, never from a person\'s run', () => {

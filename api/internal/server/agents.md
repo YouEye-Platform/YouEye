@@ -126,11 +126,19 @@ sign-in is done, ask the person to start a new session. Gemini CLI has them at o
 
 ## 5. If it doesn't work
 
-- **No answer, or the name isn't found:** this computer may not be on the person's home network or VPN. Some routers
-  also refuse names that lead to a home address (DNS rebinding protection): the person can allow this name in the
-  router.
+- **No answer, or the name isn't found:** this computer may not be on the person's home network or VPN. The name may be
+  known only to the YouEye server's own DNS: then the person sets that server's address as DNS server on this computer
+  or in the router (with the server's own certificate, Settings → Keys and access → Connect an agent gives the
+  address). Some routers also refuse names that lead to a home address (DNS rebinding protection): the
+  person can allow this name in the router.
 - **Your sandbox has no network:** ask the person to allow this command or this address.
-- **A certificate error:** stop and tell the person. Never switch certificate checking off.
+- **A certificate error:** stop and tell the person. Never switch certificate checking off. Many YouEye servers sign
+  their own certificate, and this computer has to trust it first. The person does that once, with the first step in
+  Settings → Keys and access → Connect an agent. If they have done it and you still get the error, your program doesn't
+  read this computer's certificate list. If only curl refuses, that doesn't matter: go on without it. Programs on
+  Node.js (Gemini CLI, the bridge for Claude Desktop) read it with `NODE_USE_SYSTEM_CA=1` in their environment when they
+  start, from Node.js 22.19 and 24.6 on. With an older one, set `NODE_EXTRA_CA_CERTS` to the path of the certificate
+  file the person downloaded.
 - **503:** the server is starting. Wait a minute and try again.
 - **Too many tries:** the server takes only so many new sign-ins in an hour. Wait, and don't try in a loop.
 - **The link says it has expired, or the command stopped:** start the sign-in again and send the new link.

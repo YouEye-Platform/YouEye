@@ -179,7 +179,7 @@ test("the owner's stop and restart stop each container cleanly with its role's t
   const source = readFileSync(join(SRC, 'lib/apps/lifecycle.ts'), 'utf8');
   assert.doesNotMatch(source, /changeContainerState\(container\.name, 'stop'/);
   assert.match(source, /await stopContainerOrForce\(container\.name, \{ timeoutSec: stopTimeoutSec\(container\.role\) \}\)/);
-  assert.equal(source.match(/await stopContainerCleanly\(container\)/g)?.length, 2);
+  assert.equal(source.match(/await stopContainerCleanly\(container\)/g)?.length, 3, 'the app stopped, the app restarted, one of its containers restarted');
 });
 
 // ─── An OCI app's own stop (LXC's init gives it one second) ─────────────────────────────────────────────────────

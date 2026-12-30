@@ -1,6 +1,6 @@
 // Package server is youeye-api's HTTP side: /mcp, the OAuth protected-resource metadata that tells an agent where to
 // sign in, and /agents.md, which tells an agent how to connect itself. Caddy sends these paths of the box's apex here,
-// and only on a box with a YouEye Name.
+// whatever certificate the box has.
 package server
 
 import (

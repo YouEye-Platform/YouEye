@@ -370,3 +370,31 @@ test('0.11 review: a stored config file or folder with another mode than the man
   await holdsCurrentNames(b, c, c.newDomain, 'renamed through the volume');
   assert.equal(b.modes.get(file), '0644', 'the file keeps its mode');
 });
+
+// Collabora Office for Web's own line: YouEye AI's values beside fixed options, so it is never empty.
+const OFFICE = '--o:ssl.enable=false --o:ssl.termination=true --o:ai.enabled=true --o:ai.allow_user_settings=false '
+  + '--o:ai.api_url=${ai.anthropic_base_url} --o:ai.api_key=${ai.api_key} --o:ai.model=${ai.default_model}';
+
+test('0.14: an app whose AI values share a line with other options follows an address change, AI Settings on or off', async () => {
+  const c: Case = { ...base, ai: { extra_params: OFFICE } };
+  const off = await roundTrip(c);
+  assert.equal(off.state().env.main.extra_params, OFFICE.replace(/\$\{[^}]+\}/g, ''));
+  assert.equal((await off.preflight()).error, undefined);
+  // On, and on once but turned off later (the app keeps its connection, key and values).
+  for (const state of ['active', 'disabled'] as const) {
+    const on = await roundTrip({ ...c, aiConnection: { state, key: 'stored-key' } });
+    assert.match(on.state().env.main.extra_params, /api_url=http:\/\/10\.76\.0\.33:3003 --o:ai\.api_key=stored-key --o:ai\.model=default$/);
+    assert.equal((await on.preflight()).error, undefined);
+  }
+});
+
+test('0.14: with AI Settings on and a key the box cannot read, that app refuses the change and nothing is written', async () => {
+  const c: Case = { ...base, ai: { extra_params: OFFICE }, aiConnection: { state: 'active', key: 'stored-key' } };
+  const b = box(c);
+  await b.install();
+  const installed = b.state();
+  c.aiConnection!.key = null;
+  assert.equal((await b.preflight()).error?.code, 'rename_apps_refused');
+  await assert.rejects(b.rename(c.oldDomain, c.newDomain, c.newSite), /unavailable installed credential/);
+  assert.deepEqual(b.state(), installed);
+});

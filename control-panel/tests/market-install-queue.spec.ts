@@ -337,7 +337,7 @@ test('an install with AI Settings on and no YouEye AI model is refused with the 
   const refused = await w.install({ appId: 'siyuan' });
   assert.equal(refused.status, 409);
   assert.deepEqual(await refused.json(), {
-    error: 'YouEye AI has no model yet: add a provider in Settings → AI, or install with AI off', code: 'ai-no-model',
+    error: 'YouEye AI has no chat model yet: add a provider in Settings → AI, or install with AI off', code: 'ai-no-model',
   });
   assert.deepEqual(readdirSync(w.jobsDir), [], 'nothing queued');
   assert.deepEqual(w.ran, []);
@@ -372,6 +372,6 @@ test('an install queued while YouEye AI had a model asks again at its turn and f
   w.pihole.answer();
   const text = await (await response).text();
   assert.deepEqual(w.ran, []);
-  assert.match(text, /"status":"error","message":"YouEye AI has no model yet: add a provider in Settings → AI, or install with AI off"/);
+  assert.match(text, /"status":"error","message":"YouEye AI has no chat model yet: add a provider in Settings → AI, or install with AI off"/);
   assert.match(text, /"code":"ai-no-model"/);
 }));

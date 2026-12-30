@@ -82,8 +82,8 @@ const edit = async (page) => {
   await page.getByRole("button", { name: "Edit home" }).click();
   await page.locator('[data-widget-id="s"] [data-resize-handle]').first().waitFor();
 };
-/** Once nothing is being saved any more. */
-const quiet = async () => { for (let count = -1; count !== saves.length;) { count = saves.length; await new Promise((done) => setTimeout(done, 600)); } };
+/** Once nothing is being saved any more: a change is saved about 750 ms after it was made. */
+const quiet = async () => { for (let count = -1; count !== saves.length;) { count = saves.length; await new Promise((done) => setTimeout(done, 1200)); } };
 const saved = async (since) => {
   const until = Date.now() + 3000;
   while (Date.now() < until && saves.length === since) await new Promise((done) => setTimeout(done, 40));
@@ -97,7 +97,6 @@ async function dragCorner(page, side, dx, dy, each, { free = true } = {}) {
   const grip = await page.locator(`[data-widget-id="s"] [data-resize-handle="${side}"]`).boundingBox();
   const x = grip.x + grip.width / 2;
   const y = grip.y + grip.height / 2;
-  const since = saves.length;
   await page.mouse.move(x, y);
   // Alt: without the snapping, so the corner goes just where the pointer does.
   if (free) await page.keyboard.down("Alt");
@@ -106,6 +105,8 @@ async function dragCorner(page, side, dx, dy, each, { free = true } = {}) {
     await page.mouse.move(x + (dx * i) / 10, y + (dy * i) / 10);
     await each?.(await measure(page), i);
   }
+  // Not from before the drag: the save from opening the page may come during it.
+  const since = saves.length;
   await page.mouse.up();
   if (free) await page.keyboard.up("Alt");
   return saved(since);

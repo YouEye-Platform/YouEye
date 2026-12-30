@@ -765,7 +765,7 @@ test('the install asks with what kept data or a backup had, records after every 
   assert.ok(asked > 0 && adopted > asked && recorded > adopted && places > recorded);
   assert.match(engine, /await ctx\.forgetHouseholdFolders\(\)/);
   const updater = readFileSync(path.join(root, 'src/lib/market/updater.ts'), 'utf8');
-  assert.match(updater, /if \(!committed && !recoveryFailed && forgetHouseholdFolders\) \{/);
+  assert.match(updater, /if \(!committed && \(!recoveryFailed \|\| startsAgain\) && forgetHouseholdFolders\) \{/);
   assert.equal(updater.match(/forgetHouseholdFolders = await household\.record\(\);/g)?.length, 2);
 });
 

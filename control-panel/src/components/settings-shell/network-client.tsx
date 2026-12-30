@@ -19,6 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import { tabFromKey } from "@/lib/tab-keys";
 import DnsCheckNotice from "@/components/setup/DnsCheckNotice";
 import type { DnsCheckSummary } from "@/lib/setup/dns-check";
 
@@ -129,7 +130,7 @@ async function csrfHeaders(): Promise<Record<string, string>> {
 
 function tabClass(active: boolean) {
   return cn(
-    "-mb-px flex min-h-11 shrink-0 items-center whitespace-nowrap border-b-2 px-3 py-2.5 text-sm font-medium transition-colors sm:px-4",
+    "flex min-h-11 shrink-0 items-center whitespace-nowrap border-b-2 px-3 py-2.5 text-sm font-medium transition-colors sm:px-4",
     "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
     active ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:border-muted-foreground/30 hover:text-foreground",
   );
@@ -170,9 +171,16 @@ export function NetworkClient({ initialTab }: { initialTab?: NetworkTab } = {}) 
     <div>
       <PageHeader title={translateInterface("m1744b96470b5")} description={t("description")} />
 
-      <div role="tablist" aria-label={translateInterface("m1744b96470b5")} className="mb-6 flex items-center gap-1 overflow-x-auto border-b">
-        {tabs.map(({ id, label }) => (
-          <button key={id} type="button" role="tab" id={`network-tab-${id}`} aria-selected={active === id} aria-controls="network-tabpanel" onClick={() => selectTab(id)} className={tabClass(active === id)}>
+      <div role="tablist" aria-label={translateInterface("m1744b96470b5")} className="mb-6 flex min-w-0 gap-1 overflow-x-auto">
+        {tabs.map(({ id, label }, index) => (
+          <button key={id} type="button" role="tab" id={`network-tab-${id}`} aria-selected={active === id} aria-controls="network-tabpanel" tabIndex={active === id ? 0 : -1} className={tabClass(active === id)}
+            onClick={() => selectTab(id)}
+            onKeyDown={(event) => {
+              const next = tabFromKey(event, index, tabs.length);
+              if (next === null) return;
+              selectTab(tabs[next].id);
+              document.getElementById(`network-tab-${tabs[next].id}`)?.focus();
+            }}>
             {label}
           </button>
         ))}

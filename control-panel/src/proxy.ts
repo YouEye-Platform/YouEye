@@ -314,9 +314,10 @@ function applySecurityHeaders(response: NextResponse, pathname: string, request?
     response.headers.set('Content-Security-Policy',
       `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src ${imageSourcesForCsp(request)}; font-src 'self' data:; connect-src 'self'; frame-src https:; form-action 'self' https:; frame-ancestors 'none';`);
   } else {
+    // blob: for sound and video: YouEye AI's Test model page plays what a model made and what was recorded.
     response.headers.set('X-Frame-Options', 'DENY');
     response.headers.set('Content-Security-Policy',
-      `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src ${imageSourcesForCsp(request)}; font-src 'self' data:; connect-src 'self'; frame-src https:; frame-ancestors 'none';`);
+      `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src ${imageSourcesForCsp(request)}; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-src https:; frame-ancestors 'none';`);
   }
   return response;
 }

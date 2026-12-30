@@ -592,6 +592,13 @@ async function setAdmissionAppEnabledHere(appId: string, installationId: string,
     WHERE app_id = ${sql(appId)} AND installation_id = ${sql(installationId)}::uuid
       AND state = ${sql(enabled ? 'pending' : 'ready')}`);
 }
+/** Who has signed in to each app with YouEye ID in a session that is still kept: the app has (or is making) their account. */
+async function listAppSignInsHere(): Promise<Array<{ app_id: string; user_id: string }>> {
+  await ensureIdentitySchema();
+  return rows<{ app_id: string; user_id: string }>(`
+    SELECT DISTINCT p.app_id, s.user_id::text AS user_id FROM identity_session_clients s
+    JOIN admission_clients c USING (client_id) JOIN admission_policies p USING (installation_id)`);
+}
 
 // ─── YouEye ID's internal API (lib/identity/internal-api.ts): each runs in YouEye ID. The app locks stay the Control
 // Panel's (updateAdmissionPolicy above takes the app's before it asks).
@@ -615,5 +622,6 @@ export const switchYouEyeSignInGate = identityOperation('admission.switchYouEyeS
 export const setGateBypass = identityOperation('admission.setGateBypass', setGateBypassHere);
 export const saveResourceOwnership = identityOperation('admission.saveResourceOwnership', saveResourceOwnershipHere);
 export const getAdmissionResourceOwners = identityOperation('admission.getAdmissionResourceOwners', getAdmissionResourceOwnersHere);
+export const listAppSignIns = identityOperation('admission.listAppSignIns', listAppSignInsHere);
 export const setAdmissionAppEnabled = identityOperation('admission.setAdmissionAppEnabled', setAdmissionAppEnabledHere);
 const updateAdmissionPolicyUnderLifecycle = identityOperation('admission.updateAdmissionPolicy', updateAdmissionPolicyUnderLifecycleHere);

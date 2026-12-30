@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { homeFoldersNotRestored, recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreStatus } from '../src/components/setup/restore-status';
+import { appsWithAIOff, homeFoldersNotRestored, recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreStatus } from '../src/components/setup/restore-status';
 
 test('routing interruption and a missing early status cannot replay restore or imply success', async () => {
   let reads = 0, pauses = 0;
@@ -62,4 +62,10 @@ test('the wizard counts only well-formed Homes a completed restore went on witho
     { person: '0b6d3c1e-4a2f-4e8b-9c1d-2f3e4a5b6c7d', reason: 'no-space' }, { person: '<b>x</b>', reason: 'failed' },
     { person: 'abc', reason: 'unknown' as 'failed' }, { person: 'def', reason: 'failed' },
   ] }), 2);
+});
+
+test('the wizard names the apps a completed restore brought back with their AI off', () => {
+  const done: SetupRestoreStatus = { operationId: 'fixture', status: 'completed', message: 'Restore complete.' };
+  assert.deepEqual(appsWithAIOff(done), []);
+  assert.deepEqual(appsWithAIOff({ ...done, appsWithAIOff: ['open-webui', '<b>x</b>', 7 as unknown as string] }), ['open-webui']);
 });

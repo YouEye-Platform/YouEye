@@ -132,6 +132,9 @@ export function installErrorCode(error: unknown): string | undefined {
   if (input) return input.name === 'InputValueError' ? 'input-invalid' : 'input-required';
   // The sign-in the owner chose (`credentials[].choose`): a value this app cannot take.
   if (errorChain(error).some((current) => current.name === 'SignInValueError')) return 'sign-in-invalid';
+  // The kept data belongs to another version than the one asked for, or its source is gone (kept-source.ts).
+  const kept = errorChain(error).find((current) => ['KeptDataVersionError', 'KeptDataSourceError'].includes(current.name));
+  if (kept) return (kept as { code?: string }).code;
   // YouEye AI cannot serve the app now (`managed-ai-refusal.ts`): its own code.
   const ai = errorChain(error).find(isManagedAIRefusal);
   if (ai) return (ai as { code: string }).code;
@@ -157,12 +160,14 @@ export function sensitivitySafeInstallError(error: unknown): string {
     // Fixed sentences with the folders' names from the market's dictionary, or the place that is no folder
     // (household-folders.ts).
     if (['HouseholdFoldersRefusedError', 'BundleFoldersRefusedError', 'HouseholdPlaceRefusedError', 'NeedsNewerYouEyeError'].includes(current.name)) return sanitiseText(current.message) ?? GENERIC_INSTALL_ERROR;
-    if (['AppNetworkCapacityError', 'AppNetworkOperationConflictError', 'AppNetworkStateError'].includes(current.name)) {
+    if (['AppNetworkCapacityError', 'AppNetworkOperationConflictError', 'AppNetworkStateError', 'AppProxyAddressError'].includes(current.name)) {
       return sanitiseText(current.message) ?? 'App network preflight failed';
     }
     // What an earlier installation of the app left (admission/store.ts): fixed words, one with the app's id.
     if (current.name === 'KeptDataOwnerError') return PUBLIC_INSTALL_ERRORS.keptDataOwner;
     if (current.name === 'KeptDataChoiceError') return PUBLIC_INSTALL_ERRORS.keptDataChoice;
+    // Fixed words with the two versions, or with the source the app came from (kept-source.ts).
+    if (['KeptDataVersionError', 'KeptDataSourceError'].includes(current.name)) return sanitiseText(current.message) ?? GENERIC_INSTALL_ERROR;
     if (current.name === 'SetAsideAppDataError') return PUBLIC_INSTALL_ERRORS.setAsideData;
     if (current.name === 'AppLeftoversError') return sanitiseText(current.message) ?? GENERIC_INSTALL_ERROR;
     // Fixed words: Pi-hole did not answer within the wait after a boot, was stopped while the box ran, or has not

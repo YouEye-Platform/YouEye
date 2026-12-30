@@ -28,15 +28,20 @@ import { isOciInstance, nicIpv6Gate, withNicIpv6, NIC_IPV6_KEY } from './nic-ipv
 import { getSubnetBase, getSystemStaticIP } from './static-ips';
 import {
   caddyAppNICActivationScript,
+  caddyAppNICAddresses,
   caddyAppNICIsActive,
   caddyAppNICReleaseScript,
+  chooseCaddyAppAddress,
   connectionNICActivationScript,
+  heldByAnother,
+  leasedTo,
   planCaddyAppNIC,
   NO_DHCP_CLIENT_EXIT,
   stopConnectionDhcpClients,
   CADDY_APP_ACL,
   CADDY_APP_ACL_DESCRIPTION,
   CADDY_APP_ACL_INGRESS,
+  type BridgeLease,
   type CaddyInstanceState,
 } from './app-network-caddy-nic';
 import {
@@ -157,6 +162,12 @@ const OWNERSHIP_CIDR_KEY = 'user.youeye.cidr';
 const OWNERSHIP_OPERATION_KEY = 'user.youeye.operation_id';
 const OWNERSHIP_INSTALLATION_KEY = 'user.youeye.installation_id';
 const OWNERSHIP_KIND = 'app-network';
+/**
+ * The address Caddy keeps on this app bridge, for an app that uses `${app.proxy_address}` (`reserveAppProxyAddress`).
+ * On the bridge, not in the allocator's file: a Control Panel from before it drops fields of that file it does not
+ * know, but leaves other tags of a bridge alone, so the address outlives a System rollback. It goes with the bridge.
+ */
+const PROXY_ADDRESS_KEY = 'user.youeye.proxy_address';
 const NETWORK_OBJECT_TIMEOUT_MS = 120_000;
 const NETWORK_INVENTORY_CONCURRENCY = 16;
 
@@ -193,24 +204,35 @@ interface IncusInstanceWritable {
  */
 const DETACH_WAIT_SECONDS = 180;
 
+/** How often a core container is read again when something else changed it between the read and the write. */
+const DEVICE_WRITE_TRIES = 5;
+
 async function applyInstanceDeviceMergePatch(
   instance: string,
-  metadata: IncusInstanceWritable,
   devicePatch: IncusDeviceMergePatch,
   operation: string,
   waitSeconds = 60,
 ): Promise<void> {
   // Incus 7.2's instance PATCH decoder cannot preserve nested nulls. Apply the
   // RFC 7396 device patch locally and submit only InstancePut's writable fields.
-  const updated = await incusRequest('PUT', `/1.0/instances/${instance}`, {
-    architecture: metadata.architecture,
-    config: metadata.config,
-    description: metadata.description,
-    devices: applyIncusDeviceMergePatch(metadata.devices, devicePatch),
-    ephemeral: metadata.ephemeral,
-    profiles: metadata.profiles,
-    stateful: metadata.stateful,
-  });
+  // The write replaces every device, so it holds only for the instance as it was read (If-Match): another app that
+  // got its own device on the same core container meanwhile keeps it.
+  let updated: Awaited<ReturnType<typeof incusRequest>>;
+  for (let attempt = 1; ; attempt++) {
+    const read = await incusRequest<IncusInstanceWritable>('GET', `/1.0/instances/${instance}`, undefined, { etag: true });
+    const metadata = assertIncusSuccess(read, `${operation}: read ${instance}`);
+    updated = await incusRequest('PUT', `/1.0/instances/${instance}`, {
+      architecture: metadata.architecture,
+      config: metadata.config,
+      description: metadata.description,
+      devices: applyIncusDeviceMergePatch(metadata.devices, devicePatch),
+      ephemeral: metadata.ephemeral,
+      profiles: metadata.profiles,
+      stateful: metadata.stateful,
+    }, { ifMatch: read.etag });
+    const changed = updated.type === 'error' && (updated.error_code === 412 || updated.status_code === 412);
+    if (!changed || attempt >= DEVICE_WRITE_TRIES) break;
+  }
   try {
     await waitForIncusOperation(updated, waitSeconds, operation);
   } catch (error) {
@@ -1297,6 +1319,47 @@ export async function recordedAppNetwork(appId: string): Promise<{ cidr: string;
   return lease ? { cidr: lease.cidr, gateway: lease.gateway } : null;
 }
 
+/** The proxy address recorded on an app's bridge (PROXY_ADDRESS_KEY); undefined when there is none, or it is no host of it. */
+function recordedProxyAddress(network: IncusNetwork, lease: AppNetworkLease): string | undefined {
+  const address = network.config?.[PROXY_ADDRESS_KEY];
+  if (!address) return undefined;
+  try {
+    return checkAppAddress(address, lease);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `${app.proxy_address}`: the one address requests of the box's reverse proxy come from on the app's own network. Null
+ * unless the app's bridge records one, Caddy's NIC on that bridge is fixed to it and the bridge's DHCP server holds it
+ * for nobody else, so a template never renders an address that another container has or could get. Reads only;
+ * `reserveAppProxyAddress` makes it.
+ */
+export async function provedAppProxyAddress(appId: string): Promise<string | null> {
+  const lease = await readRecordedAppNetworkLease(appId);
+  if (!lease) return null;
+  const network = assertIncusSuccess(
+    await incusRequest<IncusNetwork>('GET', `/1.0/networks/${lease.bridgeName}`), `Read app bridge ${lease.bridgeName}`);
+  assertOwnedNetworkMatchesLease(network, lease);
+  const address = recordedProxyAddress(network, lease);
+  if (!address) return null;
+  const caddy = await readCaddyInstance();
+  const nic = caddy.devices[`net-${appId}`];
+  if (nic?.type !== 'nic' || nic.network !== lease.bridgeName || nic['ipv4.address'] !== address) return null;
+  return heldByAnother(await readBridgeLeases(lease.bridgeName), address, caddyAppMac(caddy, appId)) ? null : address;
+}
+
+async function readBridgeLeases(bridgeName: string): Promise<BridgeLease[]> {
+  return assertIncusSuccess(await incusRequest<BridgeLease[]>('GET', `/1.0/networks/${bridgeName}/leases`),
+    `Read the leases of ${bridgeName}`) ?? [];
+}
+
+/** The MAC address of Caddy's NIC on the app's bridge ('' without that NIC). */
+function caddyAppMac(caddy: { config?: Record<string, string> }, appId: string): string {
+  return caddy.config?.[`volatile.net-${appId}.hwaddr`] ?? '';
+}
+
 export async function getAppNetworkLease(appId: string): Promise<AppNetworkLease | null> {
   const observation = await observeAppNetworkState();
   return observation.state.leases.find((lease) => lease.appId === appId) ?? null;
@@ -1674,30 +1737,47 @@ async function setProvedBridgeNat(bridgeName: string, enable: boolean): Promise<
  * This is the Docker/Traefik model: the reverse proxy joins every backend network.
  */
 export async function addCaddyToAppNetwork(appId: string): Promise<void> {
-  const bridgeName = await getAppBridgeName(appId);
-  if (!bridgeName) {
+  const observation = await observeAppNetworkState();
+  const lease = observation.state.leases.find((candidate) => candidate.appId === appId);
+  if (!lease) {
     throw new AppNetworkStateError(`No bridge found for ${appId}`);
   }
-
-  return addCaddyToProvedAppNetwork(appId, bridgeName);
+  const network = observation.networks.find((candidate) => candidate.name === lease.bridgeName);
+  return addCaddyToProvedAppNetwork(appId, lease.bridgeName, network && recordedProxyAddress(network, lease));
 }
 
-async function addCaddyToProvedAppNetwork(appId: string, bridgeName: string): Promise<void> {
-  const res = await incusRequest<{
+async function readCaddyInstance() {
+  const instance = assertIncusSuccess(await incusRequest<{
     config?: Record<string, string>;
     devices: Record<string, Record<string, string>>;
-  }>('GET', '/1.0/instances/youeye-caddy');
-  const metadata = assertIncusSuccess(res, 'Read Caddy NICs');
-  const devices = { ...metadata.devices };
+  }>('GET', '/1.0/instances/youeye-caddy'), 'Read Caddy NICs');
+  return { ...instance, devices: instance.devices ?? {} };
+}
+
+/** `address`: the one Caddy keeps on this bridge (`reserveAppProxyAddress`); without it the bridge's DHCP server chooses. */
+async function addCaddyToProvedAppNetwork(appId: string, bridgeName: string, address?: string): Promise<void> {
+  const gate = await nicIpv6Gate();
+  let metadata = await readCaddyInstance();
   // Caddy is an OCI container: its app NICs carry ipv6.address=none once the gate allows it (nic-ipv6.ts).
-  const { deviceName, device: expected } = planCaddyAppNIC(appId, bridgeName, devices,
-    { gate: await nicIpv6Gate(), oci: isOciInstance(metadata) });
+  const { deviceName, device: expected } = planCaddyAppNIC(appId, bridgeName, metadata.devices,
+    { gate, oci: isOciInstance(metadata) }, address);
   const ifName = expected.name;
+  if (address && metadata.devices[deviceName]) {
+    // The NIC holds another address than the app trusts: plugged in anew, so that neither the old lease nor the DHCP
+    // client that renews it (Incus's own, when the NIC was there at Caddy's start) brings the old address back.
+    const held = caddyAppNICAddresses(await readCaddyState(), ifName);
+    if (held.some((one) => one !== address)) {
+      if (readOnlyAudit.getStore()) throw new Error('Network audit requires a fresh admitted repair');
+      console.warn(`[app-network] Caddy holds ${held.join(', ')} on ${bridgeName}, not ${address}; plugging its NIC in anew`);
+      await removeCaddyFromAppNetwork(appId);
+      metadata = await readCaddyInstance();
+    }
+  }
   await prepareCaddyAppAcl();
   // A NIC attached before the ingress ACL existed gets it here (live update).
-  if (!sameIncusFields(devices[deviceName], expected)) {
-    devices[deviceName] = expected;
-    const patched = await incusRequest('PATCH', '/1.0/instances/youeye-caddy', { devices });
+  if (!sameIncusFields(metadata.devices[deviceName], expected)) {
+    // This one device only: Incus leaves the others, so what another app's change did meanwhile is not undone.
+    const patched = await incusRequest('PATCH', '/1.0/instances/youeye-caddy', { devices: { [deviceName]: expected } });
     await waitForIncusOperation(patched, 60, `Attach Caddy to ${bridgeName}`);
   }
   const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', '/1.0/instances/youeye-caddy');
@@ -1705,8 +1785,91 @@ async function addCaddyToProvedAppNetwork(appId: string, bridgeName: string): Pr
   if (!sameIncusFields(attached, expected)) {
     throw new AppNetworkStateError(`Caddy NIC ${deviceName} did not read back on ${bridgeName} with its ingress policy`);
   }
-  await activateCaddyAppNIC(ifName, bridgeName);
+  await activateCaddyAppNIC(ifName, bridgeName, address);
   if (!readOnlyAudit.getStore()) console.log(`[app-network] Added Caddy NIC for ${bridgeName} (${appId})`);
+}
+
+/** How long an install or update waits for a Caddy that is starting before `${app.proxy_address}` is refused. */
+const CADDY_START_WAIT_MS = 30_000;
+
+const START_PROXY_ADVICE = 'Check that the reverse proxy runs (Settings → System → Services), then try again.';
+
+/** The address of YouEye's proxy on an app's network could not be proved: `${app.proxy_address}` has no value. */
+export class AppProxyAddressError extends Error {
+  readonly code = 'proxy-address-unavailable';
+  constructor(appId: string, reason: string, advice: string, options?: ErrorOptions) {
+    super(`${appId} needs the exact address of YouEye's reverse proxy on its own network, and it could not be confirmed: `
+      + `${reason}. ${advice}`, options);
+    this.name = 'AppProxyAddressError';
+  }
+}
+
+/**
+ * Give Caddy one fixed address on the app's own bridge and prove it, for an app that uses `${app.proxy_address}`:
+ * before the first render of an install or an update. Runs under the app's lifecycle and network locks.
+ *
+ * The address comes from the box's side only: the app's lease, its owned bridge, Caddy's NIC on that bridge (the exact
+ * planned device, `planCaddyAppNIC`) and the bridge's DHCP server. One Caddy has already stays; it is recorded on the
+ * bridge first, then fixed on the NIC (Incus reserves it: no other container gets it, also while Caddy is stopped), so
+ * the network pass (`reconcileActiveAppNetwork`) finishes or repairs a run that was cut off. A recorded address never
+ * changes: the installed release may trust it, also after this update is undone. While another container has it, this
+ * refuses and the pass keeps the app stopped, until that container gave it up. It goes with the app's network.
+ */
+export async function reserveAppProxyAddress(appId: string): Promise<string> {
+  let advice = 'Try again in a few minutes.';
+  try {
+    const observation = await observeAppNetworkState();
+    const lease = observation.state.leases.find((candidate) => candidate.appId === appId);
+    const network = lease && observation.networks.find((candidate) => candidate.name === lease.bridgeName);
+    if (!lease || !network) throw new AppNetworkStateError('the app has no network of its own');
+    assertOwnedNetworkMatchesLease(network, lease);
+
+    const deadline = Date.now() + CADDY_START_WAIT_MS;
+    while ((await readCaddyState()).status !== 'Running') {
+      if (Date.now() >= deadline) {
+        advice = START_PROXY_ADVICE;
+        throw new AppNetworkStateError('the reverse proxy is not running');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+
+    const before = await readCaddyInstance();
+    // Refuses a NIC of this app on any other bridge or under another name, before anything is written.
+    const { deviceName } = planCaddyAppNIC(appId, lease.bridgeName, before.devices);
+    const leases = await readBridgeLeases(lease.bridgeName);
+    const mac = caddyAppMac(before, appId);
+    const recorded = recordedProxyAddress(network, lease);
+    const assertFree = (held: BridgeLease[], one: string, hwaddr: string) => {
+      if (!heldByAnother(held, one, hwaddr)) return;
+      advice = 'YouEye takes it back by itself once that container has given it up, within about an hour; try again then.';
+      throw new AppNetworkStateError(`another container on the app's network has its address ${one}`);
+    };
+    if (recorded) assertFree(leases, recorded, mac);
+    const address = chooseCaddyAppAddress(lease, mac,
+      [recorded, before.devices[deviceName]?.['ipv4.address'], ...(before.devices[deviceName] ? leasedTo(leases, mac) : [])], leases);
+
+    if (network.config?.[PROXY_ADDRESS_KEY] !== address) {
+      const patched = await incusRequest('PATCH', `/1.0/networks/${lease.bridgeName}`, { config: { [PROXY_ADDRESS_KEY]: address } },
+        { timeout: NETWORK_OBJECT_TIMEOUT_MS });
+      await waitForIncusOperation(patched, 60, `Record Caddy's address on ${lease.bridgeName}`);
+    }
+    advice = START_PROXY_ADVICE;
+    await addCaddyToProvedAppNetwork(appId, lease.bridgeName, address);
+
+    // Proved on the box's side and in Caddy: the NIC is fixed to it, the bridge holds it for nobody else, Caddy uses it.
+    const after = await readCaddyInstance();
+    assertFree(await readBridgeLeases(lease.bridgeName), address, caddyAppMac(after, appId));
+    if (await provedAppProxyAddress(appId) !== address) throw new AppNetworkStateError('its fixed address did not read back');
+    if (!caddyAppNICIsActive(await readCaddyState(), after.devices[deviceName]?.name ?? '', address)) {
+      throw new AppNetworkStateError(`the reverse proxy does not use its address ${address}`);
+    }
+    console.log(`[app-network] Caddy keeps ${address} on ${lease.bridgeName} (${appId})`);
+    return address;
+  } catch (error) {
+    const reason = safeNetworkFailure(error);
+    throw new AppProxyAddressError(appId, error instanceof AppNetworkStateError ? reason : "YouEye could not read or change the app's network",
+      advice, { cause: error });
+  }
 }
 
 /** Create or correct the shared ACL on Caddy's app NICs (see CADDY_APP_ACL). */
@@ -1752,20 +1915,21 @@ async function readCaddyState(): Promise<CaddyInstanceState> {
 /** How long Caddy's app NIC activation waits before its one retry. */
 const CADDY_NIC_RETRY_MS = 3_000;
 
-async function activateCaddyAppNIC(ifName: string, bridgeName: string): Promise<void> {
+async function activateCaddyAppNIC(ifName: string, bridgeName: string, address?: string): Promise<void> {
   const state = await readCaddyState();
-  if (state.status !== 'Running' || caddyAppNICIsActive(state, ifName)) return;
+  if (state.status !== 'Running' || caddyAppNICIsActive(state, ifName, address)) return;
   // The audit proves only that no action is needed; activation is a repair.
   if (readOnlyAudit.getStore()) throw new Error('Network audit requires a fresh admitted repair');
-  let activation = await execShell('youeye-caddy', caddyAppNICActivationScript(ifName), { timeout: 45_000 });
-  let active = activation.exitCode === 0 && caddyAppNICIsActive(await readCaddyState(), ifName);
+  const script = caddyAppNICActivationScript(ifName, undefined, address);
+  let activation = await execShell('youeye-caddy', script, { timeout: 45_000 });
+  let active = activation.exitCode === 0 && caddyAppNICIsActive(await readCaddyState(), ifName, address);
   if (!active && [0, 6, 7].includes(activation.exitCode)) {
     // No lease (6), or none on the interface after it (7, or Incus does not show it yet): once more, with a fresh
     // udhcpc, before the install fails. An install failed once this way and the same install right after worked.
     console.warn(`[app-network] Caddy NIC ${ifName} on ${bridgeName} got no address (exit ${activation.exitCode}); trying again in ${CADDY_NIC_RETRY_MS / 1000} s`);
     await new Promise((resolve) => setTimeout(resolve, CADDY_NIC_RETRY_MS));
-    activation = await execShell('youeye-caddy', caddyAppNICActivationScript(ifName), { timeout: 45_000 });
-    active = activation.exitCode === 0 && caddyAppNICIsActive(await readCaddyState(), ifName);
+    activation = await execShell('youeye-caddy', script, { timeout: 45_000 });
+    active = activation.exitCode === 0 && caddyAppNICIsActive(await readCaddyState(), ifName, address);
   }
   if (!active) {
     throw new AppNetworkStateError(
@@ -1805,7 +1969,6 @@ export async function removeCaddyFromAppNetwork(appId: string): Promise<void> {
     const devicePatch: IncusDeviceMergePatch = { [deviceName]: null };
     await applyInstanceDeviceMergePatch(
       'youeye-caddy',
-      metadata,
       devicePatch,
       `Remove Caddy NIC for ${appId}`,
       DETACH_WAIT_SECONDS,
@@ -2027,8 +2190,8 @@ async function addSystemProxiesToProvedGateway(appId: string, services: ProxySer
         }>('GET', `/1.0/instances/${instance}`);
         const metadata = assertIncusSuccess(res, `Read system proxy target ${instance}`);
         if (Object.entries(newDevices).every(([name, expected]) => sameIncusFields(metadata.devices?.[name], expected))) return;
-        const devices = { ...metadata.devices, ...newDevices };
-        const patched = await incusRequest('PATCH', `/1.0/instances/${instance}`, { devices });
+        // These devices only: Incus leaves the others, so another app's change meanwhile is not undone.
+        const patched = await incusRequest('PATCH', `/1.0/instances/${instance}`, { devices: newDevices });
         await waitForIncusOperation(patched, 60, `Attach system proxies for ${appId} to ${instance}`);
         const readBack = await incusRequest<{ devices: Record<string, Record<string, string>> }>('GET', `/1.0/instances/${instance}`);
         const observed = assertIncusSuccess(readBack, `Read back system proxies on ${instance}`).devices ?? {};
@@ -2085,7 +2248,6 @@ export async function removeSystemProxyDevices(appId: string): Promise<void> {
       if (removed > 0) {
         await applyInstanceDeviceMergePatch(
           instance,
-          metadata,
           devicePatch,
           `Remove system proxies for ${appId} from ${instance}`,
           DETACH_WAIT_SECONDS,
@@ -2125,7 +2287,6 @@ export async function removeSystemProxyServiceDevices(
     if (Object.keys(patch).length > 0) {
       await applyInstanceDeviceMergePatch(
         instance,
-        metadata,
         patch,
         `Remove selected system proxies for ${appId} from ${instance}`,
         DETACH_WAIT_SECONDS,
@@ -3184,27 +3345,33 @@ const PLATFORM_PART_NAMES: Record<string, string> = {
 /** A YouEye part that is replaced or restarted is back well before this. */
 const PLATFORM_PART_PATIENCE_MS = 5 * 60_000;
 
-/** Since when apps wait for a YouEye part, by its container (per process); absent before the first pass. */
-function platformPartsAwaited(): { since?: Map<string, number> } {
-  const registry = globalThis as typeof globalThis & { __youeyePlatformPartsAwaited?: { since?: Map<string, number> } };
+/** Since when which apps wait for a YouEye part, by its container (per process); absent before the first pass. */
+interface AwaitedPart { from: number; apps: ReadonlySet<string> }
+function platformPartsAwaited(): { parts?: Map<string, AwaitedPart> } {
+  const registry = globalThis as typeof globalThis & { __youeyePlatformPartsAwaited?: { parts?: Map<string, AwaitedPart> } };
   return registry.__youeyePlatformPartsAwaited ??= {};
 }
 
-/** One warning per YouEye part apps have waited for past the patience, with the apps that wait for it; closed once none does. */
-async function notePlatformContainers(notReady: ReadonlyMap<string, string[]>, skipped: string[]): Promise<void> {
+/**
+ * One warning per YouEye part apps have waited for past the patience, with the apps that wait for it; closed once none
+ * does. An app this pass could not look at (`skipped`: something else works on it) may still wait for the part it
+ * waited for before, and for no other.
+ */
+export async function notePlatformContainers(notReady: ReadonlyMap<string, string[]>, skipped: readonly string[]): Promise<void> {
   const awaited = platformPartsAwaited();
-  // A warning can be left from before this start of the Control Panel.
-  const known = awaited.since ? [...awaited.since.keys()] : Object.keys(PLATFORM_PART_NAMES);
-  const since = awaited.since ??= new Map();
+  // A warning can be left from before this start of the Control Panel: who waited then is unknown, so a part nobody
+  // waits for now closes it.
+  const known = awaited.parts ? [...awaited.parts.keys()] : Object.keys(PLATFORM_PART_NAMES);
+  const parts = awaited.parts ??= new Map();
+  const stillUnseen = (name: string) => skipped.filter((appId) => parts.get(name)?.apps.has(appId));
   for (const name of known) {
-    // An app this pass could not look at may still wait for it.
-    if (notReady.has(name) || (since.has(name) && skipped.length > 0)) continue;
-    since.delete(name);
+    if (notReady.has(name) || stillUnseen(name).length > 0) continue;
+    parts.delete(name);
     await resolveIssue(`${PLATFORM_PART_ISSUE_PREFIX}.${name}`);
   }
   for (const [name, apps] of notReady) {
-    const from = since.get(name) ?? Date.now();
-    since.set(name, from);
+    const from = parts.get(name)?.from ?? Date.now();
+    parts.set(name, { from, apps: new Set([...apps, ...stillUnseen(name)]) });
     if (Date.now() - from < PLATFORM_PART_PATIENCE_MS) continue;
     const part = PLATFORM_PART_NAMES[name] ?? name;
     await observeIssue({
@@ -3533,6 +3700,22 @@ export async function reconcileAppNetworks(): Promise<AppNetworkReconcileResult>
             }
             const message = safeNetworkFailure(error);
             unresolved.push(`app-network:${originalLease.appId}:${message}`);
+            // A restore cut while it replaced the app: no repair brings the containers back, restoring again does.
+            const { readInstallMetadata } = await import('../market/metadata');
+            const { restoreUnfinished } = await import('../apps/unfinished-removal');
+            if (await readInstallMetadata(originalLease.appId).then((record) => restoreUnfinished(record)).catch(() => false)) {
+              await observeIssue({
+                id: `${NETWORK_ISSUE_PREFIX}.${originalLease.appId}`,
+                severity: 'critical',
+                source: 'app-network',
+                title: `The restore of ${originalLease.appId} was cut off`,
+                body: `It had begun to replace the app, so ${originalLease.appId} does not run. Restore it again in Settings → Backup.`,
+                fixable: false,
+                learnMore: '/settings/backup',
+                debounce: 1,
+              });
+              return;
+            }
             await observeIssue({
               id: `${NETWORK_ISSUE_PREFIX}.${originalLease.appId}`,
               severity: 'critical',
@@ -3587,7 +3770,7 @@ async function reconcileActiveAppNetwork(
   // its check: what isolates the app follows, and only then this pass says what the app waits for.
   const waiting: PlatformContainerNotReadyError[] = [];
   for (const connect of [
-    () => onPlatformContainer('youeye-caddy', () => addCaddyToProvedAppNetwork(lease.appId, lease.bridgeName)),
+    () => onPlatformContainer('youeye-caddy', () => addCaddyToProvedAppNetwork(lease.appId, lease.bridgeName, recordedProxyAddress(network, lease))),
     async () => addSystemProxiesToProvedGateway(lease.appId, await getSystemServices(options), lease.gateway),
   ]) {
     try {

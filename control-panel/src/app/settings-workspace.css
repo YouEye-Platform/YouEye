@@ -55,7 +55,15 @@
 .settings-workspace [data-slot="table-head"] { height: 2.75rem; background: var(--muted); font-weight: 500; }
 .settings-workspace [data-slot="table-cell"] { padding-block: .85rem; }
 .settings-workspace [data-slot="badge"] { border-radius: .35rem; }
-.settings-workspace [role="tablist"] { max-width: 100%; overflow-x: auto; }
+/* A row of tabs scrolls sideways when it has to, so the browser would scroll it up and down as well for a single pixel
+   that sticks out. The row's own line is therefore its background, under the tabs, and not a border they reach over
+   with a negative margin. `local`: over the whole length of the row, and above its scrollbar. */
+.settings-workspace [role="tablist"] {
+  max-width: 100%;
+  overflow-x: auto;
+  background: linear-gradient(var(--border), var(--border)) bottom / 100% 1px no-repeat local;
+}
+@media (forced-colors: active) { .settings-workspace [role="tablist"] { border-bottom: 1px solid; } }
 :root:has(.settings-workspace) :is([data-slot="dialog-content"], [data-slot="dropdown-menu-content"], [data-slot="select-content"]) {
   font-family: "Settings Plex Sans", ui-sans-serif, system-ui, sans-serif;
 }
@@ -465,3 +473,18 @@ button.settings-row:disabled { opacity: .6; }
   .market-row-arrow:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
   @media (hover: none) { .market-row-arrow { display: none; } }
 }
+
+/* Usage: a table with a line in it takes the room it needs; its colours are for data only. */
+.settings-main[data-settings-page^="/settings/system/usage"] { max-width: 75rem; }
+.settings-workspace {
+  --usage-1: #2f7fae; --usage-2: #c4694a; --usage-3: #8f5fd0; --usage-4: #b57a1a; --usage-5: #6b7780; --usage-grid: #e3e7ea; --usage-free: #eceff1;
+}
+.dark .settings-workspace {
+  --usage-1: #4c9fcf; --usage-2: #d07a5a; --usage-3: #a17be0; --usage-4: #b98a2e; --usage-5: #8b98a3; --usage-grid: #3b444c; --usage-free: #333b42;
+}
+.usage-plot { touch-action: pan-y; outline: none; }
+.usage-plot:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+/* An app's charts: two beside each other where the page is wide enough for them. */
+.usage-page { container-type: inline-size; }
+.usage-duo { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.75rem 2rem; }
+@container (min-width: 640px) { .usage-duo { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

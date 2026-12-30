@@ -148,7 +148,7 @@ function browserFiles(surface: string): Set<string> {
  */
 function apiPaths(source: string): string[] {
   const out = new Set<string>();
-  const call = /\b(?:\w*[fF]etch\w*|EventSource)\s*\(\s*["'`](\/api\/(?:[^"'`\s$]|\$\{[^}]*\})*)/g;
+  const call = /\b(?:\w*[fF]etch\w*(?:<[^>()]*>)?|EventSource)\s*\(\s*["'`](\/api\/(?:[^"'`\s$]|\$\{[^}]*\})*)/g;
   for (const match of withoutComments(source).matchAll(call)) {
     out.add(match[1].replace(/([^/])\$\{[^}]*\}/g, '$1/x').replace(/\$\{[^}]*\}/g, 'x').replace(/[?#].*$/, ''));
   }

@@ -21,3 +21,4 @@
 | Review (own) | The watchdog's three tries to finish a stop were used up while a System update still held the app | unfinished-start.spec.ts "the watchdog settles a stop…" |
 | Review (own) | An app its owner turned off said "YouEye is starting" and loaded again without end | access-withdrawn.spec.ts "an app that is turned off says so…" |
 | Review (own) | The proxy missing or being stopped still counted against every app | app-network-noop.spec.ts "the proxy missing, or refusing a change…" |
+| Gate | The power went just as Incus began to unpack the new version's image: the box went back by itself, but every later try of that version failed ("Storage volume record already exists") | imagevolume_test.go "TestRepairImageVolumeDeletesOnlyAHalfMadeVolume", "TestCreateRepairsAHalfMadeImageVolumeAndTriesAgain" |

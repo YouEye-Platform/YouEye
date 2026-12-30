@@ -39,6 +39,7 @@ import * as signsOut from '../../src/lib/market/signs-out';
 import * as managedAIRefusal from '../../src/lib/market/managed-ai-refusal';
 import * as installConnectionPairs from '../../src/lib/market/install-connection-pairs';
 import * as bridgeEnvironment from '../../src/lib/bridges/environment';
+import * as keptSource from '../../src/lib/market/kept-source';
 
 export const root = process.env.CONTROL_PANEL_ROOT || path.join(import.meta.dirname, '..', '..');
 const nodeRequire = createRequire(import.meta.url);
@@ -63,6 +64,19 @@ const identityHere = {
   isIdentityUnavailable: (error: unknown) => error instanceof Error && error.name === 'IdentityUnavailableError',
 };
 
+/**
+ * install-source.ts over the same catalog, sources and Added apps as the module that uses it: the version an install
+ * takes. Nothing is kept unless the mocks say so.
+ */
+function installSourceOver(mocks: Record<string, unknown>): Record<string, any> {
+  const same = (name: string, fallback: unknown) => mocks[`./${name}`] ?? mocks[`@/lib/market/${name}`] ?? fallback;
+  const kept = (same('metadata', {}) as Record<string, unknown>).readRetainedInstallMetadata;
+  return load('src/lib/market/install-source.ts', { './catalog': same('catalog', {}), './source': same('source', sources),
+    './direct-apps': same('direct-apps', { getDirectMarketApp: async () => null }), './file-apps': same('file-apps', {}),
+    './metadata': { readRetainedInstallMetadata: kept ?? (async () => null) },
+    './platform-env': same('platform-env', { assertYouEyeRequirement: async () => {} }) });
+}
+
 export function load(file: string, mocks: Record<string, unknown>): Record<string, any> {
   const output = ts.transpileModule(readFileSync(path.join(root, file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -72,6 +86,9 @@ export function load(file: string, mocks: Record<string, unknown>): Record<strin
   new Function('require', 'exports', 'module', output)((name: string) => {
     if (name in mocks) return mocks[name];
     if (name === './environment' && file === 'src/lib/bridges/manager.ts') return bridgeEnvironment;
+    if (/(^|\/)kept-source$/.test(name)) return keptSource;
+    if (/(^|\/)install-source$/.test(name)) return installSourceOver(mocks);
+    if (name === './source' && file === 'src/lib/market/bundle-installer.ts') return sources;
     if (name === '@/lib/log') return realLog; // log-line helpers (who, safeUrl): pure
     if (/^(node:)?(fs|fs\/promises|path|crypto)$/.test(name)) return nodeRequire(name);
     // The shared address checks are pure (node:net only): the real ones, as in production.

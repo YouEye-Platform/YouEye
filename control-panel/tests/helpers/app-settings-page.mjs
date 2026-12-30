@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 export const skip = process.env.YOUEYE_BROWSER_TEST !== "1";
@@ -27,6 +28,16 @@ const stubs = {
 };
 
 let bundle;
+let styles;
+
+/** The panel's own CSS, for a test that looks at the page rather than only at its words. */
+export async function panelCSS(root) {
+  const panel = join(root, "control-panel");
+  const require = createRequire(join(panel, "package.json"));
+  const postcss = createRequire(require.resolve("@tailwindcss/postcss"))("postcss");
+  const from = join(panel, "src/app/globals.css");
+  return (await postcss([require("@tailwindcss/postcss")({ base: panel })]).process(await readFile(from, "utf8"), { from })).css;
+}
 
 /** The page's script, built once for a test file. */
 async function bundled(root) {
@@ -38,10 +49,14 @@ async function bundled(root) {
       import React from "react";
       import { createRoot } from "react-dom/client";
       import { NextIntlClientProvider } from "next-intl";
-      import messages from "./messages/en.json";
+      import en from "./messages/en.json"; import ru from "./messages/ru.json"; import es from "./messages/es.json";
+      import de from "./messages/de.json"; import fr from "./messages/fr.json";
       import { AppsClient } from "./src/components/settings-shell/apps-client";
+      const wanted = new URLSearchParams(location.search);
+      const locale = wanted.get("locale") || "en";
+      document.documentElement.classList.toggle("dark", wanted.has("dark"));
       createRoot(document.getElementById("root")).render(
-        <NextIntlClientProvider locale="en" messages={messages} timeZone="UTC">
+        <NextIntlClientProvider locale={locale} messages={{ en, ru, es, de, fr }[locale]} timeZone="UTC">
           <AppsClient isAdmin={!location.search.includes("member")} initialAppId={location.pathname.split("/").pop()} />
         </NextIntlClientProvider>);` },
     bundle: true, platform: "browser", format: "iife", write: false, jsx: "automatic",
@@ -55,9 +70,11 @@ async function bundled(root) {
   return compiled.outputFiles[0].text;
 }
 
-export async function withAppSettings(run) {
+/** `styled`: with the panel's CSS. */
+export async function withAppSettings(run, { styled = false } = {}) {
   const root = resolve(import.meta.dirname, "../../..");
   const script = await (bundle ??= bundled(root));
+  const css = styled ? await (styles ??= panelCSS(root)) : "";
   const { chromium } = createRequire(import.meta.url)(join(root, "node_modules/.pnpm/playwright@1.59.1/node_modules/playwright"));
 
   const app = (id, more = {}) => ({
@@ -85,6 +102,8 @@ export async function withAppSettings(run) {
     const { pathname: path } = new URL(req.url, "http://localhost");
     const json = (body, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (path === "/app.js") { res.setHeader("Content-Type", "text/javascript"); return res.end(script); }
+    if (path === "/app.css") { res.setHeader("Content-Type", "text/css"); return res.end(css); }
+    if (/^\/settings\/fonts\/plex\/[a-z-]+\.woff2$/.test(path)) return res.end(await readFile(join(root, "control-panel/public", path)));
     if (path === "/embed/settings") {
       box.frames += 1;
       if (Date.now() < box.frameDownUntil) { res.writeHead(502, { "Content-Type": "text/html" }); return res.end("starting"); }
@@ -93,7 +112,7 @@ export async function withAppSettings(run) {
     }
     if (!path.includes("/api/")) {
       res.setHeader("Content-Type", "text/html");
-      return res.end('<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script src="/app.js"></script></body></html>');
+      return res.end('<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1">' + (styled ? '<link rel="stylesheet" href="/app.css">' : "") + '</head><body><div id="root"' + (styled ? ' class="mx-auto max-w-3xl bg-background p-4 text-foreground"' : "") + '></div><script src="/app.js"></script></body></html>');
     }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -147,6 +166,8 @@ export async function withAppSettings(run) {
     if (path.endsWith("/ai")) return json({ supported: false, currentActorId: "u1" });
     if (path.endsWith("/sign-in")) return json({ available: false, enabled: false });
     if (path.endsWith("/ports")) return json({ ports: [], containers: ["main"] });
+    if (path.endsWith("/notify")) return json({ appId: path.split("/").at(-2), enabled: false, audience: "admins", automatic: false, pending: null, problem: null, addresses: null });
+    if (path.endsWith("/notify/me")) return json({ enabled: false, setup: null, addresses: null });
     if (path.endsWith("/auto-update")) return json({ autoUpdate: false });
     if (path.endsWith("/csrf")) return json({ csrfToken: "t" });
     if (path.endsWith("/inputs")) {
@@ -177,8 +198,8 @@ export async function withAppSettings(run) {
   try {
     await run({
       box,
-      async open(path, { wait = true } = {}) {
-        const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      async open(path, { wait = true, width = 390, height = 844 } = {}) {
+        const page = await browser.newPage({ viewport: { width, height } });
         page.setDefaultTimeout(5000);
         page.on("pageerror", (error) => errors.push(`${path}: ${error.message}`));
         await page.goto(`http://127.0.0.1:${server.address().port}/settings/apps/${path}`);

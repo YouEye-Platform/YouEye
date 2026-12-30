@@ -184,6 +184,7 @@ Gateway routes (`ui/src/app/api/apps/v1/`):
 |---|---|
 | `GET platform` | `version`, `domain`, `locale` (the box's language, as `YOUEYE_LOCALE`), `timezone` (the box's time zone, the same as `YOUEYE_TIMEZONE`; `UTC` only on a box that never had one), `site_name`, `container_domain`; the token alone (0.8.0; before, also `X-YouEye-User`) |
 | `GET credential-probe` | `{ ok, appId }` when the token is valid (used by the CP's probe) |
+| `* notify/…` | messages of any app, Market apps included, as to an ntfy, Gotify, Apprise or webhook server; with a token of its own, never the service credential, and from the app's network only ([app-notifications.md](app-notifications.md)) |
 | `* internet?url=<https-url>` | calls an outside host declared in the app's `proxy:`. Needs `X-YouEye-User` and the user's grant for that host; see [The internet proxy](#the-internet-proxy) |
 | `* proxy/<targetAppId>/<path>` | calls a connected app. Needs `X-YouEye-User`, an approved active connection, the user admitted to the target app and the user's `connection:<target>` grant; method and path must match the connection's `proxy:` rule |
 
@@ -212,8 +213,10 @@ dashboard session, as without them; before 0.6.21 the bare headers opened every 
 
 ### Notifications and permissions
 
-An app sends a notification **to the person it acts for**, never to someone else (no call takes another person, and
-the user directory refuses app tokens):
+With its service credential an app sends a notification **to the person it acts for**, never to someone else (this call
+takes no other person, and the user directory refuses app tokens). News for the household, or for one other person of
+the app, is a household notice: `notify:` in the manifest and Canvas's `notifyHousehold()`
+([app-notifications.md](app-notifications.md#a-household-notice-from-a-native-app)), which an admin can turn off.
 
 ```
 POST /api/v1/notifications        (the headers above, X-YouEye-User = the recipient)

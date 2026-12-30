@@ -22,6 +22,15 @@ export interface AppUpdateProvider {
   cleanup(record: AppUpdateRecord): Promise<void>;
 }
 
+/**
+ * The app's update ended before its apply phase: nothing of the app was changed, so recovery only starts what the
+ * update stopped and reopens the app (`IncusAppUpdateProvider`). A removal that was asked for is the owner's.
+ */
+export function updateChangedNothing(record: AppUpdateRecord): boolean {
+  return (record.operationKind ?? 'payload') === 'payload' && !record.commit && !record.removalRequestedAt
+    && !record.steps.some(s => s.phase === 'applying' || s.phase === 'verifying');
+}
+
 /** What `prepare` does that a person sees: the app stops, then its restore points are made. */
 export type AppUpdatePreparePhase = 'stopping' | 'restore-point';
 

@@ -157,7 +157,7 @@ test('updates keep the record\'s choices; restores carry them; requests can\'t s
   assert.match(engine, /mode: installAccessMode\(manifest, config\),/);
   // Every rebuild of the policy carries the record's choices.
   assert.match(source('src/lib/market/sign-in.ts'), /needsAI, \.\.\.appReachOf\(meta\) \}/);
-  assert.match(source('src/lib/market/managed-ai.ts'), /needsAI: true,\n\s+\.\.\.appReachOf\(meta\),/);
+  assert.match(source('src/lib/market/managed-ai.ts'), /needsAI: given !== null,\n\s+\.\.\.appReachOf\(meta\),/);
   const network = source('src/lib/incus/app-network.ts');
   assert.match(network, /const options = appEgressOptionsOf\(metadata\);/);
   assert.match(network, /await reconcileAppBridgeNat\(network, lease, appNatWanted\(metadata\)\);/);

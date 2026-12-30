@@ -84,9 +84,13 @@ func startAPIServer() error {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
+	collector := newUsageCollector()
+	go collector.Run(context.Background())
+
 	go func() {
 		<-sigChan
 		fmt.Println("\nShutting down...")
+		collector.Close()
 		os.Remove(socketPath)
 		os.Remove(pidFile)
 		os.Exit(0)
@@ -109,6 +113,8 @@ func startAPIServer() error {
 	server.SetNetworkChange(newNetworkChangeManager())
 	server.SetSupportReport(func(ctx context.Context) (*supportreport.Report, error) { return buildSupportReport(ctx, "api") })
 	server.SetAppLogs(readAppLogsRedacted)
+	server.SetContainerLogs(readContainerLogRedacted)
+	server.SetUsage(collector)
 	return server.ListenAndServe()
 }
 

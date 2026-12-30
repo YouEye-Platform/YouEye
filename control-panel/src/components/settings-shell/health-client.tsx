@@ -5,6 +5,7 @@ import {useLocale} from "next-intl";
 
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, ChevronRight, Loader2, RefreshCw, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -106,6 +107,7 @@ export function HealthClient() {
 
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsSystem");
+  const growthText = useInterfaceTranslations("diskGrowth");
 
   const [data, setData] = useState<IssuesResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -182,6 +184,9 @@ export function HealthClient() {
           <Button size="sm" variant="outline" onClick={() => act(issue.id, "fix")} disabled={busy === issue.id}>
             {busy === issue.id ? <Loader2 className="size-4 animate-spin" /> : <Wrench className="size-4" />}
             {translateInterface("m47e55d0f03be")}</Button>
+        ) : null}
+        {issue.id === "host.disk.growth" || issue.id.startsWith("host.disk.growth.") ? (
+          <Button size="sm" variant="outline" asChild><Link href="/settings/system/usage">{growthText("open")}</Link></Button>
         ) : null}
         {ignoring !== issue.id ? (
           <Button size="sm" variant="ghost" onClick={() => setIgnoring(issue.id)} disabled={busy === issue.id}>

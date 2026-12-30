@@ -139,7 +139,7 @@ test('Market OCI updater delegates recovery and commit to the durable transactio
   assert.doesNotMatch(updater.slice(rebuild - 200, rebuild), /deleteSnapshot/);
   assert.match(updater, /withAppLifecycle\(config\.appId/);
   assert.match(updater, /const recoveryFailed = !!record && !committed && !record\.rollbackVerifiedAt;/);
-  assert.match(updater, /: recoveryFailed \? 'recovery_required'/);
+  assert.match(updater, /: recoveryFailed && !startsAgain \? 'recovery_required'/);
   assert.doesNotMatch(updater, /ociRollbackBackups = new Map/);
 });
 

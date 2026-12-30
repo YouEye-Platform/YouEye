@@ -1,0 +1,11 @@
+# Disconnecting two apps: saved cases
+
+| Counterexample | Test |
+|---|---|
+| Search was disconnected from SearXNG and went on searching: the dashboard's way goes by a person's permission and never heard of the disconnect | `ui/tests/disconnected-connections.spec.ts` "the proxy: 200 while connected, 403 once disconnected…", "my-connections lists no app an admin disconnected…", "the permissions asked at an app's first opening…"; `suggestions`: "a target an admin disconnected is listed as closed; one never connected, and one connected again, are not" (`connection-audit-round.spec.ts`) |
+| The disconnect was only remembered when a suggestion could be shown, so a dismissed one, an update or a restore opened the way again | `suggestions-after-update.spec.ts` "a disconnect is remembered, also of a pair whose suggestion was dismissed…", "a disconnect outlives an update of either app…", "removing either app ends it; a restore from a backup… does not" |
+| The disconnect answered before the dashboard knew, and two updates of one app's connections could land in the wrong order | `app-connections.spec.ts` "a disconnect is remembered before the dashboard is told, and answered after that"; `connection-audit-round.spec.ts` "of two updates of one app's connections the later one lands last…" |
+| The connection ended first and the pair was noted after that: a failed write, a restart in between or an unreadable install record left the way open for good | `app-connections.spec.ts` "nothing is disconnected when that cannot be remembered…", "a disconnect is remembered before the dashboard is told…"; `suggestions-after-update.spec.ts` "the pair is remembered before the connection ends…" |
+| A suggestions file that could not be read for a moment counted as "nothing is disconnected", and the next change wrote that down | `suggestions-after-update.spec.ts` "a suggestions file that cannot be read is an error…" |
+| Restoring a backup from before the disconnect connected the pair again | `restore-connections.spec.ts` "a backup's connection an admin disconnected since is left out…" |
+| Approving `a` → `b-c` also forgot the disconnect of `a-b` → `c` (one suggestion id for both) | `suggestions-after-update.spec.ts` "approving one pair leaves alone another…" |

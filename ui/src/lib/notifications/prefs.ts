@@ -71,7 +71,7 @@ export function notifyingApps({
   off,
 }: {
   apps: readonly NotifyingAppInput[];
-  /** Apps this person granted `notifications:send`. */
+  /** Apps this person granted `notifications:send`, and those an admin turned notifications on for. */
   granted: readonly string[];
   /** Groups this person has notifications from. */
   groups: readonly string[];

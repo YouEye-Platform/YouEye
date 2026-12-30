@@ -18,7 +18,9 @@
  * - The notice names the app that uses the most memory and swap, also one that is not limited.
  * - Every limit set here carries `user.youeye.memory_throttle`, and the release clears every container with the mark,
  *   read from Incus, whatever its name (an update's rollback copy keeps its app's config): a Control Panel restart
- *   (each Control Panel update) never leaves a limit on.
+ *   (each Control Panel update) never leaves a limit on. A marked container can come back after the release (an
+ *   update's rollback renames its copy to the app's name), so while memory is fine the marks are looked for every
+ *   10 minutes too.
  * - Before its first check after a start, the throttle clears the marked limits and the unmarked soft limits that
  *   earlier versions left on app containers (they set them without the mark; nothing else in YouEye sets a soft
  *   `limits.memory`). A hard limit is left alone. A container Incus refused is tried again at the next checks, that
@@ -55,6 +57,8 @@ const APP_TAG = 'user.youeye.app_id';
 const GROWTH_FLOOR = 256 * MIB;
 /** Checks that retry the start's clearing of a container Incus refused. */
 const START_ATTEMPTS = 4;
+/** While memory is fine, every how many checks (15 s apart) the marks are looked for: every 10 minutes. */
+export const CALM_LOOK_CHECKS = 40;
 const CLEARED = { 'limits.memory': '', 'limits.memory.enforce': '', [MEMORY_THROTTLE_MARK]: '' };
 
 /** A `/proc/meminfo` value in kB; 0 when it is missing. */
@@ -79,6 +83,8 @@ export function createMemoryThrottle(deps: MemoryThrottleDeps) {
   let started = false;
   const startPending = new Set<string>();
   let startAttempts = 0;
+  /** The checks since the marks were last looked for while memory was fine. */
+  let calmChecks = 0;
   /** The containers this run limited, with the memory and swap each used then, in bytes. */
   const limited = new Map<string, number>();
   /** The containers whose limit Incus did not lift, with the reason it goes. */
@@ -255,9 +261,13 @@ export function createMemoryThrottle(deps: MemoryThrottleDeps) {
         await release(() => 'memory recovered');
         throttled = false;
         limited.clear();
+        calmChecks = 0;
         await deps.notify('Memory recovered', 'All apps running at full speed again.', 'info');
-      } else if (refused.size > 0) {
-        await release(() => null);
+      } else {
+        const due = ++calmChecks >= CALM_LOOK_CHECKS;
+        if (due || refused.size > 0) await release(() => due ? 'left behind' : null);
+        // A failed listing is tried again at the next check.
+        if (due) calmChecks = 0;
       }
     } catch (error) {
       deps.log(`check failed: ${error instanceof Error ? error.message : String(error)}`);

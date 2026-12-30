@@ -27,9 +27,22 @@ export async function removalUnfinished(
 }
 
 /**
- * Name both modes so the owner can finish the removal with the original choice.
+ * A restore from a backup had begun to replace the app and was cut: the removal above, begun by the restore
+ * (`removalForRestore`). Restoring the app again finishes it; removing the app would close the access record that
+ * restore needs.
  */
-export function unfinishedRemovalMessage(appId: string): string {
+export async function restoreUnfinished(
+  metadata: Pick<InstallMetadata, 'appId' | 'serviceCredentialState' | 'removalForRestore'> | null | undefined,
+): Promise<boolean> {
+  return metadata?.removalForRestore === true && await removalUnfinished(metadata);
+}
+
+/**
+ * Name both modes so the owner can finish the removal with the original choice. One a restore began is finished by
+ * that restore.
+ */
+export function unfinishedRemovalMessage(appId: string, forRestore = false): string {
+  if (forRestore) return `A restore of ${appId} was cut off after it had begun to replace the app: restore ${appId} again in Settings → Backup`;
   return `The removal of ${appId} did not finish and its service access is already revoked: remove it again to finish: `
     + `youeye app remove ${appId} --keep-data if you chose to keep its data, youeye app remove ${appId} --delete-data to delete it `
     + '(or Remove in Settings, which asks)';

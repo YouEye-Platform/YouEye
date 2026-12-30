@@ -113,7 +113,8 @@ export function appSecretNameFromFile(file: string): string {
  * App secret storage rooted at `baseDir` (production: /var/lib/youeye). The name is validated
  * again here (defence in depth) and the resolved path must stay directly inside the secrets dir.
  * `folder` is the app directory's subfolder: `secrets` (generated secrets), `inputs` (the values the owner typed,
- * `lib/market/app-inputs.ts`) or `sign-in` (the user names the owner chose, `lib/market/app-sign-in.ts`); each is 0700
+ * `lib/market/app-inputs.ts`), `sign-in` (the user names the owner chose, `lib/market/app-sign-in.ts`) or `notify` (its
+ * notifications' tokens, `lib/market/app-notify.ts`); each is 0700
  * with 0600 files and travels with the app directory.
  */
 export function appSecretStoreAt(baseDir: string, folder: string = APP_SECRETS_DIR) {
@@ -218,7 +219,8 @@ export const deleteAppSecret = appSecrets.remove;
 
 /**
  * Remove every secret of the app and the values the owner typed and chose for it (`secrets/`, `inputs/` and
- * `sign-in/` of the app folder under `baseDir`; `lib/market/app-inputs.ts`, `lib/market/app-sign-in.ts`), and every
+ * `sign-in/` of the app folder under `baseDir`; `lib/market/app-inputs.ts`, `lib/market/app-sign-in.ts`), its
+ * notification tokens (`notify/`, `lib/market/app-notify.ts`), and every
  * person's key for it (`vault/<app>/` under `baseDir`, `lib/vault/store.ts`) unless `keepVault` (an app restore clears
  * the app and puts it back: the people's keys stay). Nothing else in the folder is touched.
  */
@@ -226,6 +228,7 @@ export async function deleteAllAppSecretsAt(baseDir: string, appId: string, { ke
   await appSecretStoreAt(baseDir).removeAll(appId);
   await appSecretStoreAt(baseDir, 'inputs').removeAll(appId);
   await appSecretStoreAt(baseDir, 'sign-in').removeAll(appId);
+  await appSecretStoreAt(baseDir, 'notify').removeAll(appId);
   if (!keepVault) await vaultStoreAt(baseDir).removeApp(appId);
 }
 

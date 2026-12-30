@@ -376,7 +376,7 @@ export function compileApp(parsed: ParsedApp): AppManifest {
     },
     database,
     data_ownership: app.data_ownership ? { per_user: app.data_ownership.per_user } : undefined,
-    env_mapping: { ...env(app.env), ...env(app.smtp?.env), ...env(app.ai?.env), ...env(app.sso?.env) },
+    env_mapping: { ...env(app.env), ...env(app.smtp?.env), ...env(app.ai?.env), ...env(app.notify?.env), ...env(app.sso?.env) },
     containers,
     ...(jobs.length ? { jobs } : {}),
     ...(app.routes?.length ? { routes: app.routes.map((route) => ({
@@ -438,8 +438,15 @@ export function compileApp(parsed: ParsedApp): AppManifest {
       ...(item.many ? { many: true as const } : {}),
       // Only `person` means something (a frozen copy is read leniently): anything else is a connection without it.
       ...(item.key === 'person' ? { key: 'person' as const } : {}),
+      ...(item.off_at_install ? { offAtInstall: true as const } : {}),
     })),
     apiKey: app.api_key ? { secret: app.api_key.secret } : undefined,
+    ...(app.notify ? { notify: {
+      audience: app.notify.audience ?? 'everyone',
+      ...(app.notify.account ? { account: app.notify.account } : {}),
+      ...(app.notify.items ? { items: { path: app.notify.items.path } } : {}),
+      ...(app.notify.inbox ? { inbox: structuredClone(app.notify.inbox) } : {}),
+    } } : {}),
     ...(app.lan ? { lan: { reason: app.lan.reason, discovery: [...(app.lan.discovery ?? [])] } } : {}),
     ...(app.lan_access ? { lanAccess: { reason: app.lan_access.reason } } : {}),
     ...(app.default_access ? { defaultAccess: app.default_access } : {}),

@@ -23,11 +23,9 @@ const ALLOWED: Record<string, string> = {
   'lib/apps/lifecycle.ts#changeContainerState': "the owner's start and restart: repairs the route after its start",
   'lib/incus/server.ts#updateInstanceState':
     'the generic state change; each of its calls that can start or restart is listed here on its own',
-  'app/api/health/services/[slug]/restart/route.ts#POST':
-    "a platform service from the health page (Pi-hole, Caddy, PostgreSQL, YouEye AI): no app operation holds it, so "
-    + "the route guard's own repair after the start event runs at once",
-  'lib/health/issues.ts#runIssueRepair':
-    "a platform service restarted by a System Health repair (the same four): no app operation holds it",
+  'lib/containers/restart.ts#restartPart':
+    "a platform service restarted from Settings or by a System Health repair (Pi-hole, Caddy, PostgreSQL, YouEye AI): "
+    + 'repairs the route after its start',
   'lib/backup/postgres.ts#change':
     "an app's own stopped database, started for its backup dump under the app's hold and stopped after it: a "
     + 'database container gets no connection or home network NIC (only the primary container does: '

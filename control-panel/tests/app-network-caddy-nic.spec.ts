@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  appEndedScript,
   appNICDhcpStopScript,
   appNICInterfaces,
   stopConnectionDhcpClients,
@@ -40,6 +41,9 @@ test('Caddy app NICs admit only HTTP and HTTPS from the app network', () => {
 
 test('a current attachment is deterministic and retained', () => {
   const plan = planCaddyAppNIC('app-one', 'yeapp1', {});
+  assert.equal('ipv4.address' in plan.device, false, 'no fixed address unless the app asks for it');
+  assert.deepEqual(planCaddyAppNIC('app-one', 'yeapp1', { [plan.deviceName]: plan.device }, undefined, '10.76.0.62').device,
+    { ...plan.device, 'ipv4.address': '10.76.0.62' });
   assert.deepEqual(planCaddyAppNIC('app-one', 'yeapp1', { [plan.deviceName]: plan.device }), plan);
 });
 
@@ -157,6 +161,25 @@ test('a hot-plugged Caddy NIC is brought up with a DHCP address that only touche
   }
 });
 
+test('a NIC with a fixed address is up only with that address', () => {
+  const box = sandbox();
+  try {
+    writeFileSync(path.join(box.state, 'link'), '');
+    const ifName = planCaddyAppNIC('actual-budget', 'yeapp1', {}).device.name;
+    // The bridge answers 10.76.0.30: fine for that one, a failure for one it only begins like.
+    assert.equal(box.run(caddyAppNICActivationScript(ifName, box.dir, '10.76.0.3')), 7);
+    assert.equal(box.run(caddyAppNICActivationScript(ifName, box.dir, '10.76.0.30')), 0);
+    const before = box.log().split('udhcpc -i').length;
+    assert.equal(box.run(caddyAppNICActivationScript(ifName, box.dir, '10.76.0.30')), 0);
+    assert.equal(box.log().split('udhcpc -i').length, before, 'left alone once it is right');
+    for (const bad of ["10.76.0.30'; reboot", '', '10.76.0']) {
+      assert.throws(() => caddyAppNICActivationScript(ifName, box.dir, bad), /Invalid Caddy app address/);
+    }
+  } finally {
+    box.cleanup();
+  }
+});
+
 test('activation fails loudly when no lease is obtained', () => {
   const box = sandbox();
   try {
@@ -183,14 +206,19 @@ test('Caddy NIC state needs the link up and an IPv4 address', () => {
   assert.equal(caddyAppNICIsActive({ network: { 'eth-a': { state: 'down', addresses: [] } } }, 'eth-a'), false);
   assert.equal(caddyAppNICIsActive({ network: { 'eth-a': { state: 'up', addresses: [{ family: 'inet6', address: 'fe80::1' }] } } }, 'eth-a'), false);
   assert.equal(caddyAppNICIsActive({ network: null }, 'eth-a'), false);
+  // With a fixed address: that one, and no other beside it.
+  assert.equal(caddyAppNICIsActive(up, 'eth-a', '10.76.0.30'), true);
+  assert.equal(caddyAppNICIsActive(up, 'eth-a', '10.76.0.3'), false);
+  up.network['eth-a'].addresses.push({ family: 'inet', address: '10.76.0.31' });
+  assert.equal(caddyAppNICIsActive(up, 'eth-a', '10.76.0.30'), false);
 });
 
 test('attaching Caddy activates the NIC and removing it stops the DHCP client first', async () => {
   const source = await readFile(path.join(process.cwd(), 'src/lib/incus/app-network.ts'), 'utf8');
   const add = source.slice(source.indexOf('async function addCaddyToProvedAppNetwork'), source.indexOf('async function readCaddyState'));
-  assert.ok(add.indexOf('Read back Caddy NICs') < add.indexOf('await activateCaddyAppNIC(ifName, bridgeName)'));
+  assert.ok(add.indexOf('Read back Caddy NICs') < add.indexOf('await activateCaddyAppNIC(ifName, bridgeName, address)'));
   const activate = source.slice(source.indexOf('async function activateCaddyAppNIC'), source.indexOf('export async function removeCaddyFromAppNetwork'));
-  assert.match(activate, /state\.status !== 'Running' \|\| caddyAppNICIsActive\(state, ifName\)\) return/);
+  assert.match(activate, /state\.status !== 'Running' \|\| caddyAppNICIsActive\(state, ifName, address\)\) return/);
   assert.match(activate, /readOnlyAudit\.getStore\(\)\) throw/);
   const remove = source.slice(source.indexOf('export async function removeCaddyFromAppNetwork'), source.indexOf('// ─── Proxy Device Management'));
   assert.ok(remove.indexOf('caddyAppNICReleaseScript(ifName)') < remove.indexOf('applyInstanceDeviceMergePatch('));
@@ -266,6 +294,36 @@ test('with no client running the stop script says so and succeeds; it accepts on
     box.cleanup();
   }
   for (const bad of ['eth0; reboot', "eth-x'y", '']) assert.throws(() => appNICDhcpStopScript([bad]), /Invalid/);
+});
+
+test('an app ended by itself only when Incus\'s init and our own DHCP clients are all that is left', () => {
+  const HOOK = '/tmp/youeye-app-nic.udhcpc';
+  const NIC = 'eth-0123456789a';
+  const client = `udhcpc -i ${NIC} -s ${HOOK} -p /tmp/youeye-udhcpc-${NIC}.pid -R -n -t 5 -T 2`;
+  const look = (processes: Array<{ cmd?: string; state?: string; comm?: string }>) => {
+    const box = sandbox();
+    try {
+      const add = (pid: number, cmd: string | undefined, state = 'S', comm = 'x') => {
+        mkdirSync(path.join(box.dir, String(pid)));
+        writeFileSync(path.join(box.dir, String(pid), 'stat'), `${pid} (${comm}) ${state} 1 1 1 0\n`);
+        if (cmd !== undefined) writeFileSync(path.join(box.dir, String(pid), 'cmdline'), cmd.split(' ').map(word => `${word}\0`).join(''));
+      };
+      add(1, '/sbin/init');
+      processes.forEach(({ cmd, state, comm }, index) => add(4_000_100 + index, cmd, state, comm));
+      // The look's own shell is there too, under its own number.
+      const own = `mkdir '${box.dir}'/$$ && echo "$$ (sh) S 0" > '${box.dir}'/$$/stat && printf 'sh\\0-c\\0' > '${box.dir}'/$$/cmdline\n`;
+      return execFileSync('sh', ['-c', own + appEndedScript({ procDir: box.dir })], { encoding: 'utf8' }).trim();
+    } finally {
+      box.cleanup();
+    }
+  };
+  assert.equal(look([{ cmd: client }]), 'ended');
+  assert.equal(look([{ cmd: `/sbin/dhclient ${NIC}` }, { cmd: client }]), 'ended');
+  assert.equal(look([{ cmd: client }, { cmd: '', state: 'Z', comm: 'node) (x' }]), 'ended', 'a process that already ended');
+  assert.equal(look([{ cmd: client }, { cmd: 'node index.js' }]), '', 'the app is there');
+  assert.equal(look([{ cmd: client }, {}]), '', 'a process that can not be read');
+  assert.equal(look([{ cmd: client }, { cmd: `udhcpc -i ${NIC} -s /usr/share/udhcpc/default.script` }]), '', 'a DHCP client that is not ours');
+  assert.equal(look([]), '', 'none of our clients: something else keeps it running');
 });
 
 test('app NIC interfaces: connection and Caddy NICs only', () => {

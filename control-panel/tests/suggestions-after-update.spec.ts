@@ -44,14 +44,18 @@ test('the reverse scan reads what is installed now, and the start drops what app
 function loadSuggestions(stored: Suggestion[], installed: Array<Record<string, unknown>>, frozen: Record<string, Record<string, unknown>>,
   bridges: Array<{ from: string; to: string }> = []) {
   const files = new Map<string, string>([['/var/lib/youeye/bridges/suggestions.json', JSON.stringify(stored)]]);
+  const failing = { read: false };
   const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
   const mocks: Record<string, unknown> = {
     'fs/promises': {
-      async readFile(file: string) { await tick(); const raw = files.get(file); if (raw === undefined) throw new Error('ENOENT'); return raw; },
+      async readFile(file: string) { await tick(); const raw = files.get(file); if (failing.read) throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' }); if (raw === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); return raw; },
       async mkdir() {},
     },
     path: path,
-    '../market/metadata': { listReadableInstalledApps: async () => installed },
+    '../market/metadata': {
+      listReadableInstalledApps: async () => installed.filter((app) => !app.unreadable),
+      readInstallMetadata: async (id: string) => { const app = installed.find((one) => one.appId === id); if (app?.unreadable) throw new Error('damaged'); return app ?? null; },
+    },
     '../market/frozen-manifest': { readInstalledAppManifest: async (id: string) => { await tick(); if (!frozen[id]) throw new Error('unreadable'); return frozen[id]; } },
     '../health/notification-bridge': { sendNotificationToUI: async () => {} },
     './store': { loadBridges: async () => bridges },
@@ -66,7 +70,7 @@ function loadSuggestions(stored: Suggestion[], installed: Array<Record<string, u
     throw new Error(`Unexpected import: ${name}`);
   } });
   const read = () => (JSON.parse(files.get('/var/lib/youeye/bridges/suggestions.json')!) as Suggestion[]);
-  return { suggestions: exports, read };
+  return { suggestions: exports, read, files, failing };
 }
 
 // The cleanup at start judged a wanted capability against the target's install metadata, which still names what the
@@ -111,7 +115,7 @@ test('changes of the suggestion store do not undo each other', async () => {
   const [dropped] = await Promise.all([
     suggestions.dropSuggestionsOfDroppedWants(),
     suggestions.dismissSuggestion('bridge-chat-ollama'),
-    suggestions.removeSuggestion('bridge-notes-ollama'),
+    suggestions.forgetBridgeSuggestion('notes', 'ollama'),
   ]);
   assert.equal(dropped, 1);
   assert.deepEqual(read().map((s) => [s.id, s.dismissed]), [['bridge-chat-ollama', true]]);
@@ -151,12 +155,14 @@ test('no suggestion comes back for an app that no longer asks, one not installed
   assert.equal(await suggestions.suggestAgainAfterDisconnect('memos', 'onlyoffice'), false, 'memos does not ask for it');
   assert.equal(await suggestions.suggestAgainAfterDisconnect('nextcloud', 'whiteboard'), false, 'the target is not installed');
   assert.equal(await suggestions.suggestAgainAfterDisconnect('nextcloud', 'onlyoffice'), false, 'still connected');
-  assert.deepEqual(read(), []);
+  assert.equal((await suggestions.listSuggestions(true)).length, 0);
+  // Only the disconnect of the two installed apps is remembered, for a later release that asks for the target.
+  assert.deepEqual(read().map((s) => [s.id, s.unasked, !!s.disconnectedAt]), [['bridge-memos-onlyoffice', true, true]]);
 });
 
 test('the disconnect route suggests the connection again, and the disconnect stands if that fails', () => {
   const route = readFileSync(new URL('../src/app/api/bridges/[bridgeId]/route.ts', import.meta.url), 'utf8');
-  assert.match(route, /const bridge = await getBridge\(bridgeId\);\s*const deleted = await deleteBridge\(bridgeId\);/);
+  assert.match(route, /const bridge = await getBridge\(bridgeId\);\s*const deleted = bridge \? await endConnection\(bridge, deleteBridge\) : await deleteBridge\(bridgeId\);/);
   assert.match(route, /try \{\s*suggested = await suggestAgainAfterDisconnect\(bridge\.from, bridge\.to\);\s*\} catch/);
 });
 
@@ -181,7 +187,7 @@ test('a disconnect does not bring back a suggestion the admin dismissed', async 
 test('approving a suggestion and wiring a bundle both connect through connectApps, with no port lookup', () => {
   // The suggestions route and the install both approve through lib/bridges/approve.ts.
   const route = readFileSync(new URL('../src/lib/bridges/approve.ts', import.meta.url), 'utf8');
-  assert.match(route, /const \{ bridge, waitingFor, setupFailed, restarted \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings',\s*options\.person \? \{ person: options\.person \} : \{\}\);\s*if \(!alreadyConnected\) await removeSuggestion\(suggestion\.id\);/);
+  assert.match(route, /const \{ bridge, waitingFor, setupFailed, restarted \} = await connectApps\(suggestion\.fromAppId, targetAppId, 'settings',\s*options\.person \? \{ person: options\.person \} : \{\}\);\s*if \(!alreadyConnected\) await forgetBridgeSuggestion\(suggestion\.fromAppId, targetAppId\);/);
   assert.match(readFileSync(new URL('../src/app/api/suggestions/route.ts', import.meta.url), 'utf8'), /await approveConnection\(approved, !!connected, person \? \{ person \} : \{\}\)/);
   const bundle = readFileSync(new URL('../src/lib/market/bundle-installer.ts', import.meta.url), 'utf8');
   assert.match(bundle, /await connectApps\(conn\.from, conn\.to, 'bundle', options\.person \? \{ person: options\.person \} : \{\}\)/);
@@ -192,4 +198,105 @@ test('approving a suggestion and wiring a bundle both connect through connectApp
   const connect = manager.slice(manager.indexOf('export async function connectApps'), manager.indexOf('export async function resolveBridgeMappings'));
   assert.match(connect, /: await createBridge\(\{ from, to, envMappings: \[\], approvedBy, \.\.\.\(options\.person \? \{ person: options\.person \} : \{\}\) \}\)/);
   assert.match(connect, /if \(!\(await readInstallMetadata\(to\)\)\) return \{ bridge, activated: false \};/);
+});
+
+// ─── a pair an admin disconnected is remembered ───
+
+const searching = () => [{ appId: 'search', wants: [] }, { appId: 'searxng', provides: [] }];
+const searchFrozen = (): Record<string, Record<string, unknown>> => ({
+  search: { metadata: { name: 'Search' }, wants: [{ appId: 'searxng', name: 'SearXNG' }, { type: 'search-engine', name: 'A search engine' }] },
+  searxng: { metadata: { name: 'SearXNG' }, provides: [{ type: 'search-engine' }] },
+});
+const targets = async (s: Record<string, any>) => [...await s.disconnectedTargets('search')];
+
+test('a disconnect is remembered, also of a pair whose suggestion was dismissed or already waits; an approval ends it', async () => {
+  for (const prior of [[], [{ ...suggestion('search', 'searxng'), dismissed: true }], [{ ...suggestion('search', 'searxng'), targetInstalled: true }]]) {
+    const { suggestions, read } = loadSuggestions(prior, searching(), searchFrozen());
+    assert.deepEqual(await targets(suggestions), []);
+    const waits = await suggestions.suggestAgainAfterDisconnect('search', 'searxng');
+    assert.equal(waits, !prior[0]?.dismissed, 'a dismissed suggestion does not come back');
+    assert.equal((await suggestions.listSuggestions()).length, waits ? 1 : 0);
+    assert.deepEqual(await targets(suggestions), ['searxng']);
+    await suggestions.dismissSuggestion('bridge-search-searxng');
+    await suggestions.discardSuggestion('bridge-search-searxng');
+    assert.deepEqual(await targets(suggestions), ['searxng'], 'dropping its suggestion is no approval');
+    await suggestions.forgetBridgeSuggestion('search', 'searxng');
+    assert.deepEqual(await targets(suggestions), []);
+    assert.equal(read().length, 0);
+  }
+});
+
+test('a disconnect outlives an update of either app, also one that does not ask for the target for a while', async () => {
+  const frozen = searchFrozen();
+  const { suggestions } = loadSuggestions([], searching(), frozen);
+  await suggestions.suggestAgainAfterDisconnect('search', 'searxng');
+  const manifest = (id: string) => ({ ...frozen[id], metadata: { id, ...(frozen[id].metadata as object) } });
+  await suggestions.refreshSuggestionsForUpdatedApp(manifest('search'));
+  await suggestions.refreshSuggestionsForUpdatedApp(manifest('searxng'));
+  assert.deepEqual(await targets(suggestions), ['searxng']);
+
+  const wants = frozen.search.wants;
+  frozen.search.wants = [];
+  await suggestions.refreshSuggestionsForUpdatedApp(manifest('search'));
+  assert.equal(await suggestions.dropSuggestionsOfDroppedWants(), 0, 'dropped once');
+  assert.equal((await suggestions.listSuggestions(true)).length, 0, 'not listed while the app does not ask for it');
+  assert.deepEqual(await targets(suggestions), ['searxng']);
+  frozen.search.wants = wants;
+  await suggestions.refreshSuggestionsForUpdatedApp(manifest('search'));
+  assert.equal((await suggestions.listSuggestions()).length, 1, 'waiting for a new approval again');
+  assert.deepEqual(await targets(suggestions), ['searxng']);
+});
+
+test('removing either app ends it; a restore from a backup, which removes the app to put it back, does not', async () => {
+  for (const removed of ['search', 'searxng']) {
+    const { suggestions } = loadSuggestions([], searching(), searchFrozen());
+    await suggestions.suggestAgainAfterDisconnect('search', 'searxng');
+    await suggestions.forgetSuggestionsForApp(removed, { restoring: true });
+    assert.deepEqual(await targets(suggestions), ['searxng'], `${removed} restored`);
+    await suggestions.forgetSuggestionsForApp(removed);
+    assert.deepEqual(await targets(suggestions), [], `${removed} removed`);
+  }
+});
+
+test('the pair is remembered before the connection ends, whatever can be read of its apps, and taken back when it stays', async () => {
+  const prior = { ...suggestion('search', 'searxng'), dismissed: true };
+  for (const [stored, apps] of [[[], searching()], [[prior], searching()], [[], [{ appId: 'search' }, { appId: 'searxng', unreadable: true }]]] as const) {
+    const { suggestions, read } = loadSuggestions([...stored], [...apps], searchFrozen(), [{ from: 'search', to: 'searxng' }]);
+    const takeBack = await suggestions.rememberDisconnect('search', 'searxng');
+    assert.deepEqual(await targets(suggestions), ['searxng']);
+    assert.equal((await suggestions.listSuggestions()).length, 0, 'not offered while it is still connected');
+    await takeBack();
+    assert.deepEqual(read(), stored);
+  }
+  const { suggestions, read } = loadSuggestions([], searching(), searchFrozen());
+  await suggestions.rememberDisconnect('search', 'searxng');
+  assert.equal(await suggestions.suggestAgainAfterDisconnect('search', 'searxng'), true);
+  assert.deepEqual(read().map((s) => [s.id, s.unasked, s.fromAppName]), [['bridge-search-searxng', undefined, 'Search']]);
+  await suggestions.rememberDisconnect('search', 'gone');
+  assert.equal(read().length, 1, 'an app that is not installed is not remembered');
+});
+
+test('a suggestions file that cannot be read is an error, never "nothing is disconnected"; a damaged one starts empty', async () => {
+  const { suggestions, read, files, failing } = loadSuggestions([], searching(), searchFrozen());
+  await suggestions.suggestAgainAfterDisconnect('search', 'searxng');
+  failing.read = true;
+  await assert.rejects(suggestions.disconnectedTargets('search'), /EMFILE/);
+  await assert.rejects(suggestions.dismissSuggestion('bridge-search-searxng'), /EMFILE/);
+  failing.read = false;
+  assert.deepEqual(await targets(suggestions), ['searxng']);
+  assert.equal(read().length, 1);
+  files.set('/var/lib/youeye/bridges/suggestions.json', '{');
+  assert.deepEqual(await targets(suggestions), []);
+  files.clear();
+  assert.deepEqual(await targets(suggestions), []);
+});
+
+test('approving one pair leaves alone another whose ids join to the same name', async () => {
+  const pair = (from: string, to: string) => ({ ...suggestion(from, to), disconnectedAt: '2026-12-01T00:00:00Z' });
+  const { suggestions, read } = loadSuggestions([pair('a', 'b-c'), pair('a-b', 'c')], [], {});
+  await suggestions.forgetBridgeSuggestion('a', 'b-c');
+  assert.deepEqual(read().map((s) => s.fromAppId), ['a-b']);
+  for (const file of ['approve', 'providers']) {
+    assert.match(readFileSync(new URL(`../src/lib/bridges/${file}.ts`, import.meta.url), 'utf8'), /await forgetBridgeSuggestion\((suggestion\.fromAppId, targetAppId|from, to)\)/);
+  }
 });

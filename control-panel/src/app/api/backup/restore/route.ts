@@ -7,9 +7,11 @@ import {
   backupSetPath,
   readRestoreStatus,
   recoveryImportErrorMessage,
+  recoveryPointBusy,
   validateBackupPassphrase,
   validateRestoreOperationId,
   withRestoreLock,
+  holdBackupOperations,
   writeRestoreStatus,
   type RestoreStatusRecord,
   createPlatformBackup,
@@ -104,7 +106,9 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
     const imported = await spineClient.importBackupSet({ media_id: body.mediaId, backup_id: body.backupId, passphrase });
     backupPath = imported.backup_path;
   } catch (error) {
-    return new Response(recoveryImportErrorMessage(error), { status: 400 });
+    const message = recoveryImportErrorMessage(error);
+    if (recoveryPointBusy(error)) return Response.json({ error: message, code: 'drive-busy' }, { status: 409 });
+    return new Response(message, { status: 400 });
   }
   const record = { schema: 'youeye.backup.set.v1' as const, id: point.backup_id, createdAt: point.created_at, completedAt: point.created_at, status: 'completed' as const, appCount: point.apps.length, apps: point.apps, mediaId: body.mediaId, sizeBytes: point.size_bytes };
   const appIds = Array.isArray(body.appIds) && body.appIds.every((appId: unknown) => typeof appId === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(appId))
@@ -180,8 +184,12 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
 	  let homeCopies: PreparedHomeFolder[] = [];
 	  // Set once the apps and the core are restored: a shared folder or Home that fails after that rolls nothing back.
 	  let restored = !restoresApps;
+	  // Apps that are back with AI off: YouEye AI could not connect them again.
+	  let aiOff: string[] = [];
 	  // The watchdog stays out of the core services from here until the restore and its rollback have ended.
 	  const releaseServices = restoreCore ? await holdRestoreServices() : () => undefined;
+	  // The folders' copies wait in staging between the steps below: one restore until its end, for the staging sweep too.
+	  const releaseOperations = holdBackupOperations();
 	  // Each step goes to the Control Panel's log, the rollback's too: its events reach no client.
 	  const logged = (phase: string) => (event: BackupEvent) =>
 		console.log(`[restore] ${phase} ${operationId}: ${event.stage}: ${event.message}`);
@@ -212,6 +220,7 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
         await withUserOperationLockWait(() => withRestoreLock(async () => {
 		  const relay = (event: BackupEvent) => {
 			if (restoreCore) logged('restore')(event);
+			if (event.aiOff) aiOff.push(event.aiOff);
 			send({
 			  step: event.step,
 			  totalSteps: event.totalSteps,
@@ -237,6 +246,7 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
           ...restoreStatus,
           status: 'completed',
           message: done,
+          ...(aiOff.length ? { aiOff } : {}),
           updatedAt: completedAt,
           completedAt,
         });
@@ -258,10 +268,14 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
 			if (rollbackPath) await rm(rollbackPath, { recursive: true, force: true }).catch(() => undefined);
 		  }
 		} else if (restoreCore && rollbackPath && progress.changed) {
+		  // What the rollback puts back counts now.
+		  aiOff = [];
+		  const log = logged('rollback');
 		  send({ status: 'progress', stage: 'rollback', message: 'Restore failed; returning the server to its previous state', progress: 98 });
 		  try {
 			const outcome = await withUserOperationLockWait(() => withRestoreLock(() => rollBackRestore(
-			  { passphrase, appIds, progress }, { backupPath: rollbackPath, apps: rollbackApps }, logged('rollback'))));
+			  { passphrase, appIds, progress }, { backupPath: rollbackPath, apps: rollbackApps },
+			  event => { log(event); if (event.aiOff) aiOff.push(event.aiOff); })));
 			if (typeof outcome === 'object') {
 			  // Apps the rollback installed again but whose later step failed stay installed; the pre-restore backup is
 			  // kept as for a failed rollback, in case their data is not all back.
@@ -292,6 +306,7 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
           status: 'failed',
           message,
           error: message,
+          ...(aiOff.length ? { aiOff } : {}),
           updatedAt: completedAt,
           completedAt,
         }).catch(() => undefined);
@@ -300,6 +315,7 @@ async function admittedRestore(request: NextRequest, hold: PlatformLifecycleHold
 		releaseServices();
 		await discardSharedFolderCopies(sharedCopies);
 		await discardHomeFolderCopies(homeCopies);
+		releaseOperations();
 		hold.release();
         if (streamOpen) {
           try {

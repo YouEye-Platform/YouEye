@@ -31,6 +31,8 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
   const exports = {};
   new Function('require', 'exports', output)((name: string) => {
     if (name in mocks) return mocks[name];
+    // The copies an app restore left (none here): a refusal for space stays as it is.
+    if (name === './leftovers') return { withRestoreCopiesHint: async (reason: string) => reason };
     if (name.startsWith('node:')) return nodeRequire(name);
     // Spine's free space outside the system reserve: here, what statfs says.
     if (name === '@/lib/spine/free-space') return { stagingFreeBytes: statfsFreeBytes };

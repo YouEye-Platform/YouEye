@@ -1,5 +1,8 @@
 'use client';
 import { IncompleteData } from './incomplete-data';
+import { KeptDataReasonText } from './kept-data-reason';
+import { keptEntry, needsPublisherConsent } from '@/lib/market/kept-entry';
+import type { KeptDataReason } from '@/lib/admission/retained-answer';
 import type { MissingAppData } from '@/lib/market/missing-data';
 import {useLocale} from "next-intl";
 
@@ -9,7 +12,7 @@ import {useLocale} from "next-intl";
 
 
 import { useTranslations as useInterfaceTranslations } from "next-intl";
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { ChevronRight, ShieldOff, X } from 'lucide-react';
 import { MarketIcon } from '@/components/market/market-parts';
 import { Button } from '@/components/ui/button';
@@ -26,7 +29,9 @@ import {
 } from '@/components/ui/select';
 import { useTranslations } from 'next-intl';
 import type { MarketApp, InstallConfig } from '@/lib/market/types';
-import { installAIChoice, installAIGroupUsable } from '@/lib/market/install-ai-settings';
+import { installAIChoice, installAIGroupUsable, type InstallAIGroup } from '@/lib/market/install-ai-settings';
+import { aiJobsPreview, type AIJobKind } from '@/lib/pointer/model-jobs';
+import { AIJobPreviewList, useAIJobText } from '@/components/market/ai-job-list';
 import Link from 'next/link';
 import { defaultAccessMode, defaultOnlyUsers, gateApp, installAccessFields, installSwitchLocked, gateOnlyMessageKey } from '@/lib/market/public-access';
 import type { ConnectionsResponse } from '@/app/api/market/app/[appId]/connections/route';
@@ -50,13 +55,9 @@ interface InstallDialogProps {
   onClose: () => void;
 }
 
-type AIGroup = {
-  id: string;
+type AIGroup = InstallAIGroup & {
   name: string;
-  isDefault: boolean;
-  enabledModelCount: number;
   unavailableRouteCount: number;
-  status: 'empty' | 'degraded' | 'available';
 };
 type StorageLocation = {
   id: string;
@@ -97,7 +98,7 @@ export function InstallDialog(props: InstallDialogProps) {
   return <InstallDialogForm {...props} />;
 }
 
-function InstallDialogForm({ app, domain, siteName = 'YouEye', onInstall, onClose }: InstallDialogProps) {
+function InstallDialogForm({ app: offered, domain, siteName = 'YouEye', onInstall, onClose }: InstallDialogProps) {
   const translateInterface = useInterfaceTranslations("interface");
   const locale = useLocale();
 function formatBytes(value: number | null): string {
@@ -110,20 +111,27 @@ function formatBytes(value: number | null): string {
   const t = useTranslations('market');
   const marketStore = useInterfaceTranslations('marketStore');
   const householdText = useInterfaceTranslations('householdFolders');
+  const notifyText = useInterfaceTranslations('appNotifications');
   const folderRefusals = useFolderRefusals();
   const tc = useTranslations('common');
-  const [retainedData, setRetainedData] = useState<{ retained: boolean; canAdopt?: boolean; missingData?: MissingAppData; version?: string; existingAccess?: { publicAccess: boolean; mode?: string; onlyMeAtInstall?: boolean; people?: string[] } | null; ports?: KeptPort[] }>();
+  const [retainedData, setRetainedData] = useState<{ retained: boolean; canAdopt?: boolean; missingData?: MissingAppData; version?: string; existingAccess?: { publicAccess: boolean; mode?: string; onlyMeAtInstall?: boolean; people?: string[] } | null; ports?: KeptPort[]; app?: MarketApp; reason?: KeptDataReason; aiEmbeddingModel?: string }>();
   const [adoptRetainedData, setAdoptRetainedData] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    fetch(`/api/market/app/${encodeURIComponent(app.id)}/retained`)
+    const source = offered.sourceId ? `?source=${encodeURIComponent(offered.sourceId)}` : '';
+    fetch(`/api/market/app/${encodeURIComponent(offered.id)}/retained${source}`)
       .then(async response => {
         if (!response.ok) throw new Error(translateInterface("m3a5222eebc95"));
         return response.json();
       }).then(data => { if (!cancelled) setRetainedData(data); })
       .catch(() => { if (!cancelled) setRetainedData({ retained: true, canAdopt: false }); });
     return () => { cancelled = true; };
-  }, [app.id]);
+  }, [offered.id, offered.sourceId]);
+  // Kept data comes back in the version it was kept with: while it is ticked, the dialog asks for what that version asks
+  // for, and shows its connections and folders.
+  const keptApp = useMemo(() => keptEntry(offered, retainedData?.app), [offered, retainedData?.app]);
+  const app = adoptRetainedData ? keptApp : offered;
+  const usesKeptVersion = app !== offered;
 
   const [displayName, setDisplayName] = useState(app.name);
   const [subdomain, setSubdomain] = useState(app.defaultSubdomain);
@@ -148,14 +156,16 @@ function formatBytes(value: number | null): string {
   const [lanAccess, setLanAccess] = useState(() => Boolean(app.lanAccess));
   // Apps with their own YouEye ID login (native, or through a setup file) also get the "Sign in with YouEye ID" row.
   const appHasOwnLogin = app.supportsSSO || !!identityIntegration(app);
+  const { t: aiJobText } = useAIJobText();
   const supportsAI = app.capabilities?.ai_api === true;
   const [useAISettings, setUseAISettings] = useState(supportsAI);
   const [aiGroups, setAIGroups] = useState<AIGroup[]>([]);
   const [aiGroupId, setAIGroupId] = useState('');
+  const [aiModelKinds, setAIModelKinds] = useState<AIJobKind[] | null>(null);
   const [aiGroupsLoading, setAIGroupsLoading] = useState(supportsAI);
   const [aiGroupsError, setAIGroupsError] = useState('');
   // Added by address or from a file: the owner says they trust its publisher.
-  const isDirectEntry = app.sourceId?.startsWith('direct:') === true || app.sourceId?.startsWith('file:') === true;
+  const isDirectEntry = needsPublisherConsent(app);
   // An app added by URL needs one confirmation: the owner trusts its publisher and, when it has setup files, lets
   // them run. The dialog shows where it comes from, its images and its setup files.
   const [directConsent, setDirectConsent] = useState(!isDirectEntry);
@@ -226,21 +236,42 @@ function formatBytes(value: number | null): string {
     if (existingAccess) setOnlyUsers(defaultOnlyUsers(gateApp(app, youeyeSignInOnly), existingAccess));
   }, [app, existingAccess, youeyeSignInOnly]);
 
-  // Fetch connections
+  // Fetch connections. The install waits for them: they decide whether the app may use the internet.
+  const [connectionsLoading, setConnectionsLoading] = useState(true);
   useEffect(() => {
+    let cancelled = false;
+    setConnectionsLoading(true);
     // From the Market the app is installed from: its manifest says what it connects to.
-    const source = app.sourceId ? `?source=${encodeURIComponent(app.sourceId)}` : '';
+    const asked = new URLSearchParams({ ...(offered.sourceId ? { source: offered.sourceId } : {}), ...(usesKeptVersion ? { kept: '1' } : {}) }).toString();
+    const source = asked ? `?${asked}` : '';
     fetch(`/api/market/app/${encodeURIComponent(app.id)}/connections${source}`)
       .then(res => res.ok ? res.json() : null)
       .then((data: ConnectionsResponse | null) => {
-        if (data) {
+        if (data && !cancelled) {
           setConnections(data);
           setAllowInternet(data.internet.needsInternet);
           setConnectChoices(defaultConnectChoices(data.connectNow));
         }
       })
-      .catch(() => {});
-  }, [app.id, app.sourceId]);
+      .catch(() => {})
+      .finally(() => { if (!cancelled) setConnectionsLoading(false); });
+    return () => { cancelled = true; };
+  }, [app.id, offered.sourceId, usesKeptVersion]);
+
+  // Taking the kept data back, or not: what the owner chose stays where the other version asks for it too.
+  const chooseKeptData = (checked: boolean) => {
+    const next = checked ? keptApp : offered;
+    setAdoptRetainedData(checked);
+    // The kept data brings its ports back: the dialog starts from them, as the reinstall does.
+    setPortChoices(checked ? keptPortChoices(next, keptPorts) : {});
+    if (next === app) return;
+    setDirectConsent(!needsPublisherConsent(next));
+    if (supportsAI !== (next.capabilities?.ai_api === true)) setUseAISettings(!supportsAI);
+    setUsbPicks((current) => Object.fromEntries(Object.entries(current).filter(([name]) => next.usb?.some((slot) => slot.name === name))));
+    setInputValues((current) => Object.fromEntries(Object.entries(current).filter(([name]) => next.inputs?.some((input) => input.name === name))));
+    if (displayName === app.name) setDisplayName(next.name);
+    if (!subdomainManuallyEdited && subdomain === app.defaultSubdomain) setSubdomain(next.defaultSubdomain);
+  };
 
   useEffect(() => {
     if (!supportsAI) return;
@@ -250,11 +281,12 @@ function formatBytes(value: number | null): string {
       .then(async (response) => {
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.error || translateInterface("m05b6b93500f0"));
-        return payload as { groups: AIGroup[]; defaultGroupId: string | null };
+        return payload as { groups: AIGroup[]; defaultGroupId: string | null; modelKinds?: AIJobKind[] | null };
       })
       .then((payload) => {
         if (cancelled) return;
         setAIGroups(payload.groups);
+        setAIModelKinds(payload.modelKinds ?? null);
         setAIGroupId(installAIChoice(payload.groups, payload.defaultGroupId).groupId);
         setAIGroupsError('');
       })
@@ -310,6 +342,7 @@ function formatBytes(value: number | null): string {
   const aiNoModel = aiChecked && installAIChoice(aiGroups, null).noModel;
   const aiGroupNoModel = aiChecked && !aiNoModel && Boolean(aiGroupId)
     && !installAIGroupUsable(aiGroups.find((group) => group.id === aiGroupId));
+  const aiGroup = aiGroups.find((group) => group.id === aiGroupId);
   const installDisabled =
     inputsMissing || Boolean(inputInvalid) || signInInvalid ||
     !displayName.trim() ||
@@ -318,7 +351,7 @@ function formatBytes(value: number | null): string {
     (supportsAI && useAISettings && (aiGroupsLoading || !aiGroupId || Boolean(aiGroupsError) || aiNoModel || aiGroupNoModel)) ||
     (appPorts.length > 0 && (boxPorts.loading || !installPortsReady(app, portChoices, boxPorts.box))) ||
     hostGpu.loading || gpuChoice.blocked ||
-    storageLoading || !storagePool || Boolean(storageError);
+    connectionsLoading || storageLoading || !storagePool || Boolean(storageError);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -460,15 +493,12 @@ function formatBytes(value: number | null): string {
             <Alert>
               <AlertTitle>{translateInterface("m9d7821eaa7d7")}</AlertTitle>
               <AlertDescription>
-                {retainedData.missingData ? <IncompleteData missing={retainedData.missingData} /> : <>
+                {retainedData.missingData ? <IncompleteData missing={retainedData.missingData} />
+                  : retainedData.reason ? <KeptDataReasonText reason={retainedData.reason} app={app.name} native={app.integration === "native"} /> : <>
                   <p>{translateInterface("m502211a79754", {version: retainedData.version ? displayAppVersion(retainedData.version, app.integration === "native") : translateInterface("ma191bf55dd89")})}</p>
                   {retainedData.canAdopt ? (
                     <label className="mt-3 flex items-center gap-2">
-                      <input type="checkbox" checked={adoptRetainedData} onChange={event => {
-                        setAdoptRetainedData(event.target.checked);
-                        // The kept data brings its ports back: the dialog starts from them, as the reinstall does.
-                        setPortChoices(event.target.checked ? keptPortChoices(app, keptPorts) : {});
-                      }} />
+                      <input type="checkbox" checked={adoptRetainedData} onChange={event => chooseKeptData(event.target.checked)} />
                       {translateInterface("mc6c504da789d")}</label>
                   ) : <p className="mt-2">{translateInterface("mb6d7676c3f6f")}</p>}
                 </>}
@@ -538,6 +568,15 @@ function formatBytes(value: number | null): string {
                 internet={internetChoice && allowInternet} className="space-y-1 px-1 text-[13px] leading-relaxed text-muted-foreground" />
             </section>
           ))}
+
+          {app.notify && (
+            <section aria-labelledby="install-notifications" className="settings-section">
+              <h3 id="install-notifications" className="settings-section-title">{notifyText("installTitle")}</h3>
+              <p className="px-1 text-[13px] leading-relaxed text-muted-foreground">
+                {notifyText(app.notify === 'everyone' ? "installEveryone" : "installAdmins", { app: displayName || app.name, site: siteName })}
+              </p>
+            </section>
+          )}
 
           {(app.inputs?.length ?? 0) > 0 && (
             <section aria-labelledby="install-inputs" className="settings-section">
@@ -637,12 +676,14 @@ function formatBytes(value: number | null): string {
                         <SelectContent>
                           {aiGroups.map((group) => (
                             <SelectItem key={group.id} value={group.id} disabled={group.status === 'empty'}>
-                              {translateInterface("m0b7c0ace70d0", {group: group.name, count: group.enabledModelCount})}{group.isDefault ? translateInterface("m2a7e0b7b2062") : ""}
+                              {group.status !== 'empty' && !installAIGroupUsable(group)
+                                ? aiJobText("groupNoChat", { group: group.name })
+                                : translateInterface("m0b7c0ace70d0", {group: group.name, count: group.enabledModelCount})}{group.isDefault ? translateInterface("m2a7e0b7b2062") : ""}
                             </SelectItem>
                           ))}
                         </SelectContent>
                       </Select>
-                      {aiGroupsError && <Alert variant="destructive">{aiGroupsError}</Alert>}
+                      {aiGroupsError && <Alert variant="destructive"><AlertDescription>{aiGroupsError}</AlertDescription></Alert>}
                       {aiNoModel && (
                         <Alert role="status">
                           <AlertDescription className="space-y-2">
@@ -663,9 +704,15 @@ function formatBytes(value: number | null): string {
                           <AlertDescription>{marketStore("install.aiGroupNoModel")}</AlertDescription>
                         </Alert>
                       )}
-                      {aiGroups.find((group) => group.id === aiGroupId)?.unavailableRouteCount ? (
-                        <Alert variant="destructive">{translateInterface("m8b198f2376e2")}</Alert>
+                      {aiGroup?.unavailableRouteCount ? (
+                        <Alert variant="destructive"><AlertDescription>{translateInterface("m8b198f2376e2")}</AlertDescription></Alert>
                       ) : null}
+                      {aiGroup && !aiNoModel && !aiGroupsError && (
+                        <div className="pt-1">
+                          <AIJobPreviewList app={displayName.trim() || app.name}
+                            jobs={aiJobsPreview(app.aiJobs ?? ['chat'], aiGroup, aiModelKinds, keepsInputs ? retainedData?.aiEmbeddingModel : undefined)} />
+                        </div>
+                      )}
                     </div>
                   ) : undefined)}
                 {otherIntegrations.map((integration) => row(`integration-${integration.id}`, integration.name, integration.description || '',

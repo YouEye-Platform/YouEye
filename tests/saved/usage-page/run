@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Settings → System → Usage: the numbers, the containers, their logs, restarts and the disk warning (cases.md). The
+# Spine part where Go is installed, the Control Panel's specs, then the page in a real browser (the lockfile's
+# Playwright Chromium) where it is installed. From the repository root:
+#   tests/saved/usage-page/run
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+if command -v go >/dev/null; then
+  (cd spine && go test ./internal/usage/ && go test -run 'Usage|ContainerLog' ./internal/api/ ./internal/cmd/)
+else
+  echo "no Go here: spine/internal/usage and the log route's tests skipped"
+fi
+cd control-panel
+export CONTROL_PANEL_ROOT=$PWD
+node --import tsx --test tests/usage.spec.ts tests/usage-page.spec.ts tests/container-inventory.spec.ts tests/container-details.spec.ts \
+  tests/container-restart.spec.ts tests/disk-growth.spec.ts tests/settings-stack.spec.ts tests/confirm-dialog.spec.ts tests/settings-old-links.spec.ts tests/route-auth.spec.ts
+if node -e 'require("../node_modules/.pnpm/playwright@1.59.1/node_modules/playwright").chromium
+  .launch({ args: ["--no-sandbox"] }).then((browser) => browser.close(), () => process.exit(1))' 2>/dev/null; then
+  YOUEYE_BROWSER_TEST=1 node --test tests/usage-page.browser.mjs tests/usage-layout.browser.mjs
+  # By itself: it measures how fast a finger moves, which other browsers beside it slow down.
+  YOUEYE_BROWSER_TEST=1 node --test tests/settings-stack.browser.mjs
+else
+  echo "no Playwright browser here: tests/usage-{page,layout} and settings-stack.browser.mjs skipped"
+fi

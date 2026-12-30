@@ -131,6 +131,10 @@ export const FIELDS_SINCE: readonly FieldSince[] = [
   // An app that takes files by messages says when it has changes it has not handed over, and when it has none any more.
   { document: 'app', field: 'opens.files[].message.changed', since: '0.13.0' },
   { document: 'app', field: 'opens.files[].message.clean', since: '0.13.0' },
+  // A connection the install dialog offers switched off. Builds called 0.13.0 exist that refuse it.
+  { document: 'app', field: 'connects[].off_at_install', since: '0.14.0' },
+  // Notifications into YouEye: `notify:` covers `${notify.*}` and the files setup/notify.yaml and setup/notify-user.yaml.
+  { document: 'app', field: 'notify', since: '0.14.0' },
 ];
 
 /**
@@ -159,6 +163,16 @@ export const VARIABLES_SINCE: readonly { variable: string; since: string }[] = [
   { variable: 'person.email', since: '0.11.0' },
   { variable: 'person.name', since: '0.11.0' },
   { variable: 'opens.wopi_host', since: '0.11.0' },
+  { variable: 'ai.image_model', since: '0.14.0' },
+  { variable: 'ai.video_model', since: '0.14.0' },
+  { variable: 'ai.stt_model', since: '0.14.0' },
+  { variable: 'ai.tts_model', since: '0.14.0' },
+  { variable: 'ai.tts_voice', since: '0.14.0' },
+  { variable: 'ai.embedding_model', since: '0.14.0' },
+  { variable: 'ai.rerank_model', since: '0.14.0' },
+  { variable: 'ai.decision_model', since: '0.14.0' },
+  { variable: 'item', since: '0.14.0' },
+  { variable: 'app.proxy_address', since: '0.14.0' },
 ];
 
 export interface FieldUse extends FieldSince {

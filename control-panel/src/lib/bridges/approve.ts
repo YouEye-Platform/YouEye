@@ -5,7 +5,7 @@
  */
 
 import { connectApps } from './manager';
-import { removeSuggestion, type Suggestion } from './suggestions';
+import { forgetBridgeSuggestion, type Suggestion } from './suggestions';
 
 export interface ConnectionApproval {
   bridgeId: string;
@@ -39,7 +39,7 @@ export async function approveConnection(
   const targetAppId = suggestion.targetAppId;
   const { bridge, waitingFor, setupFailed, restarted } = await connectApps(suggestion.fromAppId, targetAppId, 'settings',
     options.person ? { person: options.person } : {});
-  if (!alreadyConnected) await removeSuggestion(suggestion.id);
+  if (!alreadyConnected) await forgetBridgeSuggestion(suggestion.fromAppId, targetAppId);
   const state = waitingFor ? 'waiting-start' : !bridge.active ? 'waiting-install' : setupFailed ? 'setup-failed' : 'connected';
   return {
     bridgeId: bridge.id,

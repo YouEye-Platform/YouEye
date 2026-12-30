@@ -57,3 +57,10 @@ test('a version that changes how the app is reached waits for the owner; another
   assert.deepEqual(classifyAutomaticUpdate({ result: { success: false, errorCode: 'web-page-changed' } }), { kind: 'held', code: 'web-page-changed' });
   assert.deepEqual(classifyAutomaticUpdate({ result: { success: false, errorCode: 'version-changed' } }), { kind: 'not-started', code: 'version-changed' });
 });
+
+test('an update that changed nothing and whose app is started again in the background is not started; one that applied still waits for recovery', () => {
+  const recovering = operation({ pending: true, recovering: true });
+  assert.deepEqual(classifyAutomaticUpdate({ result: { success: false, errorCode: 'writer-stop-timeout' }, operation: recovering, reachedApply: false }),
+    { kind: 'not-started', code: 'writer-stop-timeout' });
+  assert.deepEqual(classifyAutomaticUpdate({ thrown: true, operation: recovering, reachedApply: true }), { kind: 'recovery-required', code: 'recovery-required' });
+});

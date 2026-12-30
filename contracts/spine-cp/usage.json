@@ -1,0 +1,112 @@
+{
+  "schema": "youeye.usage.v1",
+  "read_at": "2027-01-30T10:12:30Z",
+  "counting_since": "2027-01-30T10:00:00Z",
+  "live": {
+    "cores": 4,
+    "box": {
+      "cpu_percent": 33.33,
+      "memory_total_bytes": 8192000,
+      "memory_used_bytes": 4096000,
+      "zfs_cache_bytes": 1024000,
+      "swap_total_bytes": 1024000,
+      "swap_used_bytes": 614400,
+      "gpu_percent": 40
+    },
+    "gpus": [
+      {
+        "address": "0000:00:02.0",
+        "driver": "i915",
+        "percent": 40
+      }
+    ],
+    "containers": [
+      {
+        "project": "default",
+        "name": "app-film",
+        "cpu_percent": 25,
+        "memory_bytes": 293601280,
+        "swap_bytes": 8388608,
+        "gpu_percent": 40
+      },
+      {
+        "project": "default",
+        "name": "app-notes",
+        "cpu_percent": 0.5,
+        "memory_bytes": 94371840,
+        "swap_bytes": 0
+      },
+      {
+        "project": "default",
+        "name": "app-photos",
+        "cpu_percent": null,
+        "memory_bytes": 1,
+        "swap_bytes": 0,
+        "gpu_percent": 0
+      },
+      {
+        "project": "lab",
+        "name": "try-one",
+        "cpu_percent": 0,
+        "memory_bytes": 41943040,
+        "swap_bytes": 0
+      }
+    ]
+  },
+  "storage": {
+    "counted_at": "2027-01-30T10:00:30Z",
+    "pools": [
+      {
+        "name": "default",
+        "incus_pools": [
+          "default"
+        ],
+        "main": true,
+        "used_bytes": 10737418240,
+        "available_bytes": 32212254720,
+        "reserved_bytes": 1275068416,
+        "image_bytes": 1073741824,
+        "other_bytes": 2113929216
+      }
+    ],
+    "containers": [
+      {
+        "project": "default",
+        "name": "app-film",
+        "pool": "default",
+        "bytes": 268435456,
+        "snapshot_bytes": 0
+      },
+      {
+        "project": "lab",
+        "name": "try-one",
+        "pool": "default",
+        "bytes": 67108864,
+        "snapshot_bytes": 0
+      }
+    ],
+    "volumes": [
+      {
+        "project": "default",
+        "pool": "default",
+        "name": "app-film-data",
+        "bytes": 1073741824,
+        "snapshot_bytes": 536870912
+      },
+      {
+        "project": "default",
+        "pool": "default",
+        "name": "ye-shared-media",
+        "bytes": 4294967296,
+        "snapshot_bytes": 0
+      }
+    ],
+    "databases": [
+      {
+        "name": "notes",
+        "bytes": 33554432,
+        "size_bytes": 67108864
+      }
+    ]
+  }
+}

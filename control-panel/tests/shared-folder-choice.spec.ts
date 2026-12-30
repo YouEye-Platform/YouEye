@@ -156,6 +156,7 @@ test('the schedule action and a scheduled run keep the choice', async t => {
     './platform-backup': { createPlatformBackup: async () => { await post({ action: 'shared-folders', enabled: false }); return {}; } },
     '@/lib/spine/client': { spineClient: { ...f.spineClient, getBackupMedia: async () => ({ media: [{ id: 'drive-1', state: 'ready' }] }) } },
     './backup-config': f.config,
+    '@/lib/market/metadata': { listInstalledApps: async () => [{ appId: 'memos' }] },
     './shared-folder-choice': { applySharedFolderRule: async (options: unknown) => { ruleCalls.push(options); return false; } },
     '@/lib/health/notification-bridge': { sendNotificationToUI: async () => {} },
   });

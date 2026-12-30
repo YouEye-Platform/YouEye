@@ -320,6 +320,7 @@ test('after a delete, installing qBittorrent makes a new empty ye-shared-media b
   };
   const none = {};
   const lifecycle = load('src/lib/admission/lifecycle.ts', {
+    './reopen-sql': {},
     './store': {
       ensureAppAdmission: async () => ({ installationId: INSTALLATION, ownerId: OWNER }),
       reserveAppUserData: async () => undefined,

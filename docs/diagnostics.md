@@ -61,7 +61,7 @@ Redaction is always on (`spine/internal/supportreport/redact.go`, `redact_shapes
 - **Text** (logs and the JSON's strings) loses: e-mail addresses; IP and MAC addresses (an IP becomes its class,
   `<ip-private:…>`, `<ip-public:…>`, `<ip-link-local:…>`, `<ip-cgnat:…>`; an IPv4-mapped `::ffff:a.b.c.d` is the
   IPv4 address; `127.0.0.1`, `::1` and `0.0.0.0` stay); JWTs, `Bearer`/`Basic` credentials, known token shapes
-  (`hqk_`, `ghp_`, `sk-`, …), `token=`, `password=`, `pass=`, `secret=`, `accessKey=` (a quoted value whole, to its
+  (`hqk_`, `ghp_`, `sk-`, `yena_`, …), `token=`, `password=`, `pass=`, `secret=`, `accessKey=` (a quoted value whole, to its
   closing quote: `password: "correct horse battery"`; in a line cut before the closing quote, the rest of the
   line; a quote that closes the text around the name, as in `msg="empty token="`, opens no value), secret options given as the next argument (`--password x`), every cookie value after `Cookie:`/`Set-Cookie`
   (a quoted value whole, spaces and commas included, as in `a="x y"`; every cookie header on the line; each element of a JSON header list, also in a line cut before the list's `]`), session ids (`*session*=`, `*sid=`), `code=`/`state=`, passwords in URLs and PEM blocks; SSH public keys

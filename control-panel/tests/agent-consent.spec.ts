@@ -452,3 +452,27 @@ test('the queued job itself installs or updates only the pinned manifest', () =>
   assert.ok(pin > 0 && pin < updater.indexOf('if (directUpdate && !config.allowSetup) {'), 'before the setup check and the update');
   assert.match(updater.slice(pin, pin + 500), /errorCode: 'app_changed'/);
 });
+
+test('a backup an agent starts leaves out an app that was removed, and says which apps it holds', async () => {
+  const w = world();
+  const made: Array<{ selectedAppIds: string[] }> = [];
+  let apps: string[] | null = ['memos'];
+  Object.assign(w.stubs, {
+    '@/lib/spine/client': { spineClient: {
+      getBackupConfig: async () => ({ mediaId: 'drive-1', recoveryKeyStored: true, selectedApps: ['memos', 'photos'] }),
+      getBackupStatus: async () => ({ status: 'idle' }),
+    } },
+    '@/lib/market/metadata': { listInstalledApps: async () => {
+      if (!apps) throw new Error('The installed apps could not be read.');
+      return apps.map((appId) => ({ appId }));
+    } },
+    '@/lib/backup/platform-backup': { createPlatformBackup: async (options: { selectedAppIds: string[] }) => { made.push(options); } },
+  });
+  const answer = await w.actions.AGENT_ACTIONS.run_backup({}, w.context) as { result: { apps: string[] } };
+  assert.deepEqual([...answer.result.apps], ['memos']);
+  assert.deepEqual(made.map((options) => [...options.selectedAppIds]), [['memos']]);
+  await new Promise((resolve) => setImmediate(resolve));
+  apps = null;
+  await assert.rejects(w.actions.AGENT_ACTIONS.run_backup({}, w.context), /could not be read/);
+  assert.equal(made.length, 1);
+});

@@ -380,7 +380,7 @@ test('the URL routes take the choice only as a boolean, and validate-url only wi
   assert.match(validate, /saveDirectMarketApp\(\{ manifestUrl: resolvedUrl, manifest, homeNetworkAddress: scope\.homeNetwork \}\)/);
   const install = readFileSync(path.join(root, 'src/app/api/market/install-url/route.ts'), 'utf8');
   assert.match(install, /requireAdmin\(\)[\s\S]*verifyCSRFToken/);
-  assert.match(install, /saveDirectMarketApp\(\{ manifestUrl, manifest, homeNetworkAddress: scope\.homeNetwork \}\)/);
+  assert.match(install, /saveDirectMarketApp\(\{ manifestUrl, manifest: fetched, homeNetworkAddress: scope\.homeNetwork \}\)/);
   for (const text of [validate, install]) {
     assert.match(text, /typeof body\.homeNetworkAddress !== 'boolean'/);
     assert.match(text, /fetchUrlApp\([^)]*, undefined, scope\)/);

@@ -773,7 +773,8 @@ crashing"). To see Incus's restarts: `incus info --show-log youeye-caddy` (the c
 stopped), and `incus monitor --type=lifecycle` while it happens: an `instance-restarted` with no `requestor` is
 Incus's own restart; one someone asked for names its client. `incus config get youeye-caddy boot.autorestart` shows
 the key (`true`). A container Incus gave up on stays Stopped; the watchdog starts it at its second tick that finds
-it Stopped (about two minutes), except Pi-hole, which Spine starts. A stop through Incus's API (`incus stop`, an
+it Stopped (about two minutes), except Pi-hole, which Spine starts, and PostgreSQL, which the watchdog's own
+checks need: start it with `incus start youeye-postgres`. A stop through Incus's API (`incus stop`, an
 update) is never undone by Incus.
 
 ## An app install right after a reboot says "The box is still starting"
@@ -1111,7 +1112,9 @@ youeye logs control -n 5000 | grep '\[app-reconciler\] <id>'
 "Update not started: `<container>` did not stop in time. Nothing was changed." (`writer-stop-timeout`): the update
 asks every container of the app to shut down, the app first and its database last, and gives each 60 s (a database
 120 s). This one was still running, so no restore point was taken and nothing changed; the app was started again.
-If it could not be started again the message is another one: "The update failed and the app could not be brought
+If it could not be started again at once, the message says "The app is not back yet: YouEye starts it again by itself
+within a few minutes." and the Apps page says the same while it goes on; there is nothing to do.
+If it still does not start after that the message is another one: "The update failed and the app could not be brought
 back: it stays in maintenance…" (`recovery_required`, shown as a pending update); then run `youeye app recover <id>`.
 A clean stop takes seconds for most apps. To see how long this one takes:
 
@@ -1444,7 +1447,8 @@ journalctl --disk-usage           # the journal is capped at 256 MB
 State normally stays well below half full: the journal is capped and old Spine binaries and boot backups are
 pruned daily (below). If it fills anyway, `youeye update core prune` removes what no update can read again; what
 else grows there is a fault worth a diagnostics report. Below 5% free a System update may fail to write its records
-or keep its backups. For Data, remove apps or files you don't need or move the box to a larger disk (backup and
+or keep its backups. What takes the room on Data is in Settings → System → Usage, sorted by Storage
+([control-panel.md](control-panel.md#usage)); `host.disk.growth` names what grew most. For Data, remove apps or files you don't need or move the box to a larger disk (backup and
 restore onto a fresh install).
 
 ## The build says the System image no longer fits
@@ -1643,6 +1647,13 @@ Panel's log (`youeye logs control`) has the details.
   then restore the app from a recovery point in Settings → Backup, or install it again; either resolves the issue.
   After a server restore whose rollback failed, the same issue names each app the rollback could not put back;
   the state from before the restore is the recovery point the restore's message names.
+- **"The restore of `<app>` was cut off"** (critical in Health): the server or the Control Panel restarted while a
+  restore was replacing the app, so the app does not run. Restore it again in Settings → Backup. Don't remove the
+  app first: a restore of the app alone would then be refused.
+- **"Copies of apps from before a restore take …"** (added to "not enough free space"), or that list in Settings →
+  Backup: a restore that failed keeps the app's state from before it, and that copy stays until the app is restored
+  well or removed with its data. When the app is right, or you don't need that state, remove it there with
+  **Remove**. Before 0.14 nothing showed or deleted these copies; the list names the older ones too.
 - **A restore of a large app (Immich) failed at its health check and was rolled back** (before this release:
   "Restored app … did not pass its health check", a few seconds after the start): the restore waited 3 s for an app
   that needs minutes on a small box. The restore now waits for each container with the app's own health-check

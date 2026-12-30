@@ -123,7 +123,7 @@ The AI pages in Settings mount Pointer's own React UI; the CP does not copy its 
   and builds the menu: sections sorted by `order`, `admin` ones for administrators only, the label in the person's
   language (English when missing; at most 40 characters), `icon` one of box, chart, clock, eye, flask, key, layers,
   plug, route, search, settings, shield, sparkles, star (any other gets sparkles); `also` lists further paths that
-  belong to the section (`/keys` under Instances and keys). An invalid entry is left out alone. With no `sections`
+  belong to the section (`/keys` under Apps and keys). An invalid entry is left out alone. With no `sections`
   (a Pointer before it, or Pointer unreachable) the CP shows its own list (`ai-navigation.ts`: Models, Providers,
   Instances, Groups, Routing, Dashboard, Test model, and Administration for administrators). On a desktop the menu is
   the sub-navigation under AI; on a phone a row of links under the back link.
@@ -154,8 +154,14 @@ The AI pages in Settings mount Pointer's own React UI; the CP does not copy its 
   Query values may contain `/` (model ids). The session, CSRF and per-user assertion are the same for every prefix.
 - The CP calls `http://youeye-pointer.youeye:4001` with a management assertion signed with YouEye ID's key for the
   acting user (`client.ts`, `createPointerManagementAssertion`). Sessions from PAM or the CLI have no YouEye ID user and are refused.
-- The "Test model" page calls `/api/ai-proxy-test` with a Pointer key (`ptr_…`) and an operation `models` or
-  `chat`; nothing else is forwarded.
+- The "Test model" page tries every kind of model through the management route (`/api/test-model`, on the caller's
+  own account). Its answers can take minutes, so the CP waits up to 5 minutes for that path. A clip to transcribe is
+  part of the 8 MiB body. Two headers of the CP's pages are for it: `Permissions-Policy` allows the microphone to the
+  page itself (`microphone=(self)`; camera and location stay off, `next.config.ts`), and `media-src 'self' blob:`
+  lets it play the sound or video a model made (`proxy.ts`). A YouEye before 0.14 sends neither: the page then takes
+  a file instead of a recording, offers a download instead of playing, and says which YouEye the rest needs.
+- `/api/ai-proxy-test` takes a Pointer key (`ptr_…`) and an operation `models` or `chat`, with a body of at most
+  1 MiB; nothing else is forwarded. No screen of the current Pointer uses it.
 
 ## Inference
 
@@ -173,7 +179,17 @@ owned by the installing YouEye ID user and bound to one of their model groups, a
 first and third chat model of the group (`apps/server/src/services/model-aliases.ts`), so changing the group needs no
 app change. A group with fewer chat models than slots answers an empty `secondary` or `utility` slot with the
 `default` model, so an app that asks for `utility` works with a one-model group (an Ollama with one model pulled).
-Stopping the app disables the installation, starting enables it, and uninstall archives it and revokes its key.
+Turning AI off or on for the app restarts it, so its models go or come back at once. Stopping and starting the app
+leave the installation's state as it is; uninstall archives it and revokes its key.
+
+**Jobs besides chat.** `GET /api/platform/v1/capabilities` lists the kinds YouEye AI serves in `protocols.modelKinds`, and
+each group (in `/groups`, and as `selectedGroup` of an app's installation) lists its models per kind in `jobs`:
+`[{ "kind": "image", "models": [{ "model": "…", "name": "…", "provider": "…" }] }]`, in the group's order, `model`
+being the exact name a request sends. The kinds are `chat`, `image`, `video`, `speech` (speech to text), `tts`,
+`embedding`, `rerank` and `decision`; the CP leaves out one it does not know. YouEye AI is released on its own, so
+the CP also works with one that sends neither field: apps then get chat only
+(`control-panel/src/lib/pointer/model-jobs.ts`). What an app is given and when is in
+[market.md](market.md#installing-an-app).
 
 **Apps that serve models.** An app with `provides: - type: ai-models` is a provider in the YouEye AI of everyone it
 lets in ([market.md](market.md#apps-that-serve-ai-models)). Pointer calls it at its **routed address**: the app's
@@ -220,10 +236,11 @@ exist, there is no `pointer` database and the state directory is empty; any othe
 
 In the Pointer repository (Node 26.15.1, pnpm 12.31.0, Bun 1.5.0): the entrypoint `.youeye/build/pointer` with
 `.youeye/build/manifests/pointer.json` (`youeye.build.v1`, build kit `youeye-pointer-build-kit`, kind
-`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.35 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
-stays readable by the 2.100.22 engine of the previous release. The
-output `standalone.tar` carries the Bun runtime, `server.js`, `start.js`, the migrations, provider manifests and the
-UI; the release adds `image.tar` and `image.json`, made from it by the release tooling.
+`bun-standalone`, network denied). The engine package pins OpenCodex 2.100.38 (`packages/engine/package.json`); its state in `/var/lib/pointer/engine`
+stays readable by the 2.100.22 engine of an earlier release, except that some saved answers can no longer be
+continued there (Pointer's `docs/opencodex-engine.md`, "Packaging and updates"). The
+output `standalone.tar` carries the Bun runtime with its licence texts (`third-party/bun-LICENSE.md`), `server.js`,
+`start.js`, the migrations, provider manifests and the UI; the release adds `image.tar` and `image.json`, made from it by the release tooling.
 Builds and promotion follow [releases.md](releases.md): versions `X.Y.Z-dev.N`, promoted without a rebuild.
 Pointer uses YouEye's numbering (since 0.7.0: a normal release raises Y, a patch raises Z). YouEye shows Pointer's
 version as it shows its own, "0.7" or "0.7 Beta 2" (Settings → System, Settings → AI, update messages,

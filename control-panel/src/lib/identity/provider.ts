@@ -350,6 +350,8 @@ function peopleChanged(): void {
   void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
   // Drive follows: a new person's Home, a disabled person's access, a username.
   void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
+  // Apps' notifications name people, and go to the admins among them.
+  void import('@/lib/market/notify-keeper').then(({ requestNotifyPass }) => requestNotifyPass()).catch(() => undefined);
 }
 
 export async function updateUser(id: string, input: {

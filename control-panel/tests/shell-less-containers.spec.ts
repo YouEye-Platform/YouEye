@@ -67,6 +67,7 @@ function provider(exec: ExecAnswer[]) {
     if (module === '@/lib/apps/container-readiness') return loadSource('lib/apps/container-readiness.ts', () => ({}));
     if (module === '@/lib/incus/snapshot') return {
       containerState: async (container: string) => states.get(container),
+      stopTimeoutSec: () => 60, waitForStopToEnd: async () => undefined,
       startContainer: async (container: string) => { events.push(`start:${container}`); states.set(container, 'Running'); },
       waitForRunning: async (container: string) => { assert.equal(states.get(container), 'Running'); },
       waitForContainerExec: snapshot.waitForContainerExec,

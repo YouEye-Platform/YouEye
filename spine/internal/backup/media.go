@@ -19,17 +19,19 @@ var backupMountRoot = "/var/lib/youeye/backups/media"
 // Media describes one non-system disk that can hold a YouEye repository.
 // Device paths are informational only; effectful requests are rebound to ID.
 type Media struct {
-	ID         string   `json:"id"`
-	Device     string   `json:"device"`
-	Model      string   `json:"model,omitempty"`
-	Serial     string   `json:"-"`
-	SizeBytes  uint64   `json:"size_bytes"`
-	State      string   `json:"state"` // blank, available, ready, unsupported
-	Filesystem string   `json:"filesystem,omitempty"`
-	Mountpoint string   `json:"mountpoint,omitempty"`
-	Reason     string   `json:"reason,omitempty"`
-	BackupIDs  []string `json:"backup_ids,omitempty"`
-	partition  string
+	ID         string `json:"id"`
+	Device     string `json:"device"`
+	Model      string `json:"model,omitempty"`
+	Serial     string `json:"-"`
+	SizeBytes  uint64 `json:"size_bytes"`
+	State      string `json:"state"` // blank, available, ready, unsupported
+	Filesystem string `json:"filesystem,omitempty"`
+	Mountpoint string `json:"mountpoint,omitempty"`
+	// FreeBytes is the room left on a mounted YouEye drive, as a store sees it (driveRoom); absent otherwise.
+	FreeBytes *int64   `json:"free_bytes,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	BackupIDs []string `json:"backup_ids,omitempty"`
+	partition string
 }
 
 type blockDevice struct {
@@ -165,8 +167,21 @@ func parseMedia(raw []byte) ([]Media, error) {
 	return result, nil
 }
 
-// ListMedia returns eligible non-system disks without mounting or changing them.
+// ListMedia returns eligible non-system disks, with the room left on the mounted ones, without mounting or changing them.
 func ListMedia() ([]Media, error) {
+	media, err := attachedMedia()
+	for index := range media {
+		if media[index].Mountpoint == "" {
+			continue
+		}
+		if free, known := driveRoom(media[index].Mountpoint); known {
+			media[index].FreeBytes = &free
+		}
+	}
+	return media, err
+}
+
+func attachedMedia() ([]Media, error) {
 	raw, err := runMediaCommand("lsblk", "--json", "--bytes", "--output", "NAME,PATH,TYPE,SIZE,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINTS,RO,SERIAL,WWN,MODEL")
 	if err != nil {
 		return nil, fmt.Errorf("list block devices: %w: %s", err, strings.TrimSpace(string(raw)))
@@ -184,7 +199,7 @@ func ListMedia() ([]Media, error) {
 }
 
 func findMedia(id string) (Media, error) {
-	media, err := ListMedia()
+	media, err := attachedMedia()
 	if err != nil {
 		return Media{}, err
 	}

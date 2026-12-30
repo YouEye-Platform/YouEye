@@ -44,6 +44,9 @@ const MOVE_REFUSALS = new Set(['database-extension-missing', 'database-engine-do
 const RECOVERY_REQUIRED = 'The update failed and the app could not be brought back: it stays in maintenance and its '
   + 'recovery points are kept. Retry recovery (youeye app recover <app>); the cause is in the Control Panel log.';
 
+/** The update ended before it changed anything; its app is started again in the background (update-operations.ts). */
+const STARTS_AGAIN = 'The app is not back yet: YouEye starts it again by itself within a few minutes.';
+
 const SETUP_CHANGED = 'Setup steps changed: the new version of this app, added by URL, runs different setup files inside '
   + 'its containers. Nothing was changed. Update again and allow them (allowSetup; youeye app update <app> --allow-setup) '
   + 'only if you trust its publisher.';
@@ -89,10 +92,13 @@ export function addedSharedFoldersSentence(appName: string | undefined, groups: 
   return `${appName || 'The app'} now uses the shared folder${groups.length > 1 ? 's' : ''} ${list}.`;
 }
 
+const UPDATE_FAILED = 'Update failed. Check the operation status.';
+
 function publicUpdateFailure(code: unknown): string {
   if (code === 'unsupported-shared-resource') return 'Update blocked: app storage or its database has writers outside this app.';
   if (code === 'insufficient-recovery-capacity') return 'Update blocked: insufficient space for the new version\'s download, recovery checkpoints and cleanup.';
   if (code === 'image-download-failed') return 'Update not started: the new version could not be downloaded. Nothing was changed; the app kept running. The cause is in the Control Panel log.';
+  if (code === 'proxy-address-unavailable') return 'Update not started: the address of YouEye\'s reverse proxy on the app\'s network could not be confirmed. The app was not changed.';
   if (code === 'foreign-or-missing-container') return 'Update blocked: an app container has a network interface or owner the update cannot verify (see the Control Panel log).';
   if (code === 'foreign-volume' || code === 'unknown-mutable-volume') return 'Update blocked: app storage ownership could not be verified.';
   if (code === 'unknown-security-state') return 'Update blocked: the app\'s security files could not be read safely (see the Control Panel log).';
@@ -118,18 +124,32 @@ function publicUpdateFailure(code: unknown): string {
   if (code === 'draft-needs-request') return 'Update not started: a newer draft is installed only when its AI agent asks to update it and you allow it on the box (Settings → Keys and access). Nothing was changed.';
   if (code === 'app_changed') return 'Update not started: the app changed since its update was allowed. Nothing was changed.';
   if (code === 'source-changed') return 'Update blocked: this app\'s Market source now points at another market than the app was installed from. Switch the app to that source on its page if you want its updates from there.';
-  return 'Update failed. Check the operation status.';
+  return UPDATE_FAILED;
+}
+
+/** Whether the update changed nothing and YouEye is starting its app again in the background. */
+function startsAgain(result: { errorCode?: string; operationId?: string },
+  operation: { id: string; committed?: boolean; recovering?: boolean } | null): boolean {
+  return operation?.id === result.operationId && operation?.recovering === true && !operation.committed
+    && result.errorCode !== 'recovery_required';
 }
 
 /**
  * What a failed update says. A recovery that failed comes first: the app is in maintenance, so no first failure's
- * "Nothing was changed" is true any more. Otherwise a stop that timed out names its container (the provider's own
- * message) and is not reported as a rollback: nothing was changed.
+ * "Nothing was changed" is true any more, unless nothing was and the app is started again in the background.
+ * Otherwise a stop that timed out names its container (the provider's own message) and is not reported as a rollback:
+ * nothing was changed.
  */
 export function resultFailureMessage(result: { errorCode?: string; error?: string; operationId?: string },
-  operation: { rolledBack: boolean; id: string; committed?: boolean; recoveryRequired?: boolean } | null): string {
+  operation: { rolledBack: boolean; id: string; committed?: boolean; recoveryRequired?: boolean; recovering?: boolean } | null): string {
   if (result.errorCode === 'config-unreadable' && !result.operationId && result.error) return result.error;
+  // Fixed sentences with the app's id, the address and what to do (AppProxyAddressError); refused before any operation.
+  if (result.errorCode === 'proxy-address-unavailable' && !result.operationId && result.error) return result.error;
   const own = operation && operation.id === result.operationId ? operation : null;
+  if (startsAgain(result, operation)) {
+    const why = resultFailureMessage(result, null);
+    return `${why === UPDATE_FAILED ? 'Update not started. Nothing was changed.' : why} ${STARTS_AGAIN}`;
+  }
   if (result.errorCode === 'recovery_required' || own?.recoveryRequired
     || (own && !own.rolledBack && own.committed === false)) return RECOVERY_REQUIRED;
   if (result.errorCode === 'writer-stop-timeout') {
@@ -294,7 +314,8 @@ function settleResult(appId: string, result: Awaited<ReturnType<typeof updateMar
   const operationId = result.operationId ?? null;
   if (operation?.pending) {
     if (!result.success) console.error(`[Market] Update of ${appId} is pending: ${result.errorCode ?? 'no code'}: ${result.error ?? ''}`);
-    const report = pendingUpdateReport(operation);
+    const report = startsAgain(result, operation)
+      ? { message: resultFailureMessage(result, operation), code: 'operation_pending' as const } : pendingUpdateReport(operation);
     return settled(appId,
       { stage: 'pending', message: report.message, ...(report.code === 'recovery_required' ? { extra: { code: report.code } } : {}) },
       { body: { status: 'pending', ...report, message: forApp(report.message, appId) }, status: 409 },

@@ -4,26 +4,23 @@
  * anything (`preflightManagedAISelection`); each answers with these words and code, never a generic failure.
  */
 export const MANAGED_AI_REFUSALS = {
-  /** No provider yet, or none of the group's models is turned on. */
-  'ai-no-model': 'YouEye AI has no model yet: add a provider in Settings → AI, or install with AI off',
+  /** No provider yet, or none of the group's chat models is turned on: every app needs one, whatever else it uses. */
+  'ai-no-model': 'YouEye AI has no chat model yet: add a provider in Settings → AI, or install with AI off',
   /** The model group picked in the install dialog is gone. */
   'ai-group-unavailable': 'The AI model group picked for this app is gone: pick another, or install with AI off',
 } as const;
 
 export type ManagedAIRefusalCode = keyof typeof MANAGED_AI_REFUSALS;
 
-/**
- * The same refusals when an app backup is restored (`assertManifestRestorable`): the reinstall keeps the backup's
- * model group, so there is nothing to pick or to install with AI off; the restore stops before it changes anything.
- */
-export const MANAGED_AI_RESTORE_REFUSALS: Record<ManagedAIRefusalCode, string> = {
-  'ai-no-model': 'The YouEye AI model group this backup uses has no model turned on: turn one on in Settings → AI, then restore again. The app was left as it was',
-  'ai-group-unavailable': 'The YouEye AI model group this backup uses is gone, so the app cannot be restored with it. The app was left as it was',
+/** The same for an installed app whose AI is turned on, or which is given another group (its AI settings). */
+export const MANAGED_AI_CONNECT_REFUSALS: Record<ManagedAIRefusalCode, string> = {
+  'ai-no-model': 'This model group has no chat model yet: add one in Settings → AI, or pick another group',
+  'ai-group-unavailable': 'This model group is gone: pick another',
 };
 
 export class ManagedAIRefusalError extends Error {
-  constructor(readonly code: ManagedAIRefusalCode, during: 'install' | 'restore' = 'install') {
-    super(during === 'restore' ? MANAGED_AI_RESTORE_REFUSALS[code] : MANAGED_AI_REFUSALS[code]);
+  constructor(readonly code: ManagedAIRefusalCode, during: 'install' | 'connect' = 'install') {
+    super({ install: MANAGED_AI_REFUSALS, connect: MANAGED_AI_CONNECT_REFUSALS }[during][code]);
     this.name = 'ManagedAIRefusalError';
   }
 }

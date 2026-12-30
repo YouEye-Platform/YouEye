@@ -9,6 +9,7 @@ import { assertStorageConnected } from './storage-connected';
 import { spineClient } from '@/lib/spine/client';
 import { inspectSharedDatabase } from '../market/removal-inventory';
 import { restoreIncompleteAppDatabase, dumpPostgresDatabase, replacePlatformAppDatabase, PLATFORM_POSTGRES_CONTAINER, PLATFORM_POSTGRES_ADMIN } from './postgres';
+import { fitKeptSources } from '@/lib/market/kept-source';
 import type { InstallMetadata } from '@/lib/market/types';
 import { retainedPolicyApps } from '@/lib/admission/lookups';
 
@@ -23,11 +24,13 @@ export function parseRetainedAppInventory(value: unknown): InstallMetadata[] {
   return result;
 }
 
+const INVENTORY_LIMIT = 4 * 1024 * 1024;
+
 export async function readRetainedAppInventory(stagingDir: string): Promise<InstallMetadata[]> {
   const filename = path.join(stagingDir, 'retained-apps.json');
   try {
     const info = await stat(filename);
-    if (info.size > 4 * 1024 * 1024) throw new Error('Retained app inventory exceeds its limit');
+    if (info.size > INVENTORY_LIMIT) throw new Error('Retained app inventory exceeds its limit');
     return parseRetainedAppInventory(JSON.parse(await readFile(filename, 'utf8')));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
@@ -98,7 +101,7 @@ export async function stageRetainedApps(stagingDir: string) {
       await writeFile(path.join(stagingDir, 'retained-databases', `${metadata.appId}.sql`), dump, { mode: 0o600 });
     }
   }
-  await writeFile(path.join(stagingDir, 'retained-apps.json'), JSON.stringify(inventory), { mode: 0o600 });
+  await writeFile(path.join(stagingDir, 'retained-apps.json'), JSON.stringify(fitKeptSources(inventory, INVENTORY_LIMIT)), { mode: 0o600 });
   return { inventory, runtimes, volumes: [...volumes.values()],
     paths: inventory.map(metadata => `/var/lib/youeye/app-${metadata.appId}`) };
 }

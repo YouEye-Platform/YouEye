@@ -23,6 +23,7 @@ export const SECTION_TAB = {
   permissions: "access",
   ai: "connections",
   connections: "connections",
+  notifications: "connections",
   devices: "connections",
   ports: "connections",
   updates: "updates",

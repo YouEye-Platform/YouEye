@@ -46,14 +46,37 @@ and Remove stops one at once. Source: `api/` (Go), YouEye ID's side in `control-
   show it. Logs: `youeye logs api`
   and the support report.
 
-## Only with a YouEye Name
+## On every box, whatever its certificate
 
 Caddy routes `/mcp`, `/mcp/*`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/*` and
-`/agents.md` (`AGENT_API_PATHS`) at the box's apex to youeye-api only when the
-box's domain is its YouEye Name (`agentApiDial` in `control-panel/src/lib/caddy/client.ts`). An agent needs a
-certificate it trusts and an address that is the same wherever the person is. On another domain the paths are not
-routed, and Settings says agents need a YouEye Name. A path added by an update reaches a box whose route was written
-before: the health monitor's pass puts a route back that lacks one of its paths, as it does a missing route.
+`/agents.md` (`AGENT_API_PATHS`) at the box's apex to youeye-api on every box that has a domain, with or without a
+YouEye Name (`agentApiDial` in `control-panel/src/lib/caddy/client.ts`). A path added by an update reaches a box whose
+route was written before: the health monitor's pass puts a route back that lacks one of its paths, as it does a missing
+route, so a box that had no route before an update gets it without a restart.
+
+An agent refuses a certificate its computer doesn't trust. Neither Keys and access nor `/agents.md` ever tells anyone to
+switch that check off. Settings → Keys and access knows which certificate the box shows at its
+domain and at YouEye ID's address (`boxCertificate` in `control-panel/src/lib/agents/box-certificate.ts`):
+
+- **A YouEye Name or Let's Encrypt** (`public`): every computer trusts it, so there is nothing to do.
+- **The box's own certificate** (`own`; also while a YouEye Name shows it because its own could not be renewed): a step
+  before the prompt lets the agent's computer trust the box. It has the certificate to download
+  (`/settings/api/setup/ca-cert`), its SHA-256 fingerprint and, for Windows, Mac and Linux, the command that
+  shows the downloaded file's and the one that trusts it, how to check it, and the box's address as DNS server for a
+  computer that can't find the name.
+- **An uploaded certificate** (`uploaded`): only its admin knows who trusts it, so one sentence says what a certificate
+  error means, and what agents on Node.js need then.
+
+In the last two the prompt tells the agent to stop at a certificate error and ask its person. It has to say so itself:
+an agent can't read `/agents.md` before its computer trusts the box. What the agents need once the certificate is in
+the computer's list, tried with Claude Code 2.1.354, Codex 0.178.0 and Gemini CLI 0.74.1 on Linux:
+
+| Agent | Reads the computer's list | Its own setting |
+|---|---|---|
+| Claude Code | yes | `NODE_EXTRA_CA_CERTS=<file>` |
+| Codex | yes | `CODEX_CA_CERTIFICATE=<file>` |
+| Gemini CLI | with `NODE_USE_SYSTEM_CA=1` | `NODE_EXTRA_CA_CERTS=<file>` |
+| Claude Desktop's bridge (`mcp-remote`) | with `NODE_USE_SYSTEM_CA=1` | `NODE_EXTRA_CA_CERTS=<file>` |
 
 ## /agents.md
 

@@ -553,7 +553,7 @@ being refused:
   `youeye app remove <id> --keep-data`. An explicit deletion that already removed the database
   volume leaves the other files available for recovery, with the volume listed as missing.
 
-  If all the data remains, install the same version in Market and choose to use its kept data.
+  If all the data remains, install the app in Market and choose to use its [kept data](#kept-data).
   Otherwise the removal result, Health and Market list the missing items. Market blocks reuse of this
   incomplete set. The remaining data keeps its original owners.
   Make a whole-box backup before manual recovery. Its retained inventory lists the surviving volumes
@@ -629,21 +629,73 @@ Sonarr takes the new key, and YouEye AI re-reads an app that serves it models.
 
 **AI Settings.** For an app with `ai:` the install screen offers "Use AI Settings" (on by default when a YouEye ID
 user installs). The installer picks one of their Pointer model groups; the CP creates a managed Pointer
-installation and key for the app (`${ai.*}`). Stopping the app disables that key, starting it enables it again,
-and uninstall archives the Pointer installation and revokes the key (`src/lib/apps/lifecycle.ts`,
-`uninstaller.ts`). With AI Settings off, every `${ai.*}` is empty and the app is configured by hand. YouEye AI must
-have a model for the app: the install route asks before it queues the job, the job again at its turn, and the
-install once more before it creates anything. With no model yet (no provider, or none of the group's models turned
-on) the answer is 409 `ai-no-model`, "YouEye AI has no model yet: add a provider in Settings → AI, or install with
-AI off"; a group picked in the dialog that is gone is `ai-group-unavailable`. The install screen asks the same when
-the switch is on: it starts on a group that has a model, and when none has one it says so before Install, with
-**Install with AI off** and a link to Settings → AI; a picked group with no model keeps Install off and asks for
-another. Since 0.10.0; before, such an install was accepted and failed
+installation and key for the app (`${ai.*}`). Turning AI on or off in the app's settings restarts the app when it
+runs, since an app reads its models as it starts: on turns the key on, writes the values, then restarts (a failure
+turns the key off again); off turns the key off, then restarts, database first, and leaves the values in place. An
+app that can't be restarted then stays off and the page says to restart it. A stopped app stays stopped. Stopping,
+starting or restarting the app leaves its AI switch as it is: off stays off, and a stopped app cannot use its key.
+(Before 0.14 a stop or a failed start turned the key off and a start turned it on. A start or restart turns such a
+key on again, unless an admin turned AI off: `aiConnection.turnedOff` in the install record, which a record from
+before 0.14 gets at the app's next stop, start or restart. A start never waits more than 5 s for YouEye AI; without
+an answer the app starts and the next start tries again.) Uninstall archives the Pointer installation and revokes
+the key (`managed-ai.ts`, `src/lib/apps/lifecycle.ts`, `uninstaller.ts`).
+With AI Settings off, every `${ai.*}` is empty and the app is configured by hand. YouEye AI must have a chat model
+for the app, whatever else the app uses: the install route asks before it queues the job, the job again at its
+turn, and the install once more before it creates anything. With no model yet (no provider, or none of the group's
+chat models turned on) the answer is 409 `ai-no-model`, "YouEye AI has no chat model yet: add a provider in
+Settings → AI, or install with AI off"; a group picked in the dialog that is gone is `ai-group-unavailable`. The
+install screen asks the same when the switch is on: it starts on a group that has a chat model, and when none has
+one it says so before Install, with **Install with AI off** and a link to Settings → AI; a picked group with no
+chat model keeps Install off and asks for another. Since 0.10.0; before, such an install was accepted and failed
 with the generic "Installation failed" line, the reason only in the log. YouEye AI that does not answer (still
 starting after a reboot) holds the request at most 5 s (`INSTALL_AI_CHECK`); the install is then queued and its own
-check decides. Restoring an app backup with AI Settings asks the same before it changes anything, in a restore's
-words: the backup's model group is gone, or has no model turned on (turn one on in Settings → AI, then restore again);
-the app is left as it was.
+check decides. An app with AI Settings on goes on with the key it has when it is updated or gets a new address: YouEye
+AI is not asked, so neither needs it to run.
+
+**AI Settings and a restored app (0.14.0).** Today's choices win over the backup's, as in a server restore: whether AI
+is on, the model group, and whose connection it is. A restore never turns AI on again that an administrator turned
+off. The jobs the app was given (below) come from the backup, with its data. `src/lib/backup/app-restore-ai.ts` decides
+before anything is removed:
+
+- YouEye AI still has the backup's connection with the same key: the app keeps it.
+- The connection is gone, was revoked (the app was removed since) or has another key: the app is connected again with a
+  new key once it is installed, with today's switch and group if it has AI Settings now, else the backup's. The key in
+  the archive is not used.
+  A model group that is gone, or has no model turned on, becomes that person's default one.
+- That can't be done (the person is gone, or no group of theirs has a model): the app comes back with AI off. The
+  result names it (Settings → Backup, also when another part of the restore failed, and the setup from a backup), the
+  progress line has the reason, and AI is turned on again in the app's AI settings.
+- A backup without AI Settings comes back without them.
+
+YouEye AI that does not answer refuses the restore before the app is removed. A restore that fails puts the app back
+with the AI it had before; so does one that is repeated after a Control Panel restart cut it, which reads today's
+choices from the note (`ai.json`) beside the copy the first try made.
+
+**Jobs besides chat (0.14.0).** YouEye AI also makes images and video, turns speech into text and text into speech,
+and serves embeddings, re-ranking and decisions. An app can use a job when its manifest names one of the job's
+variables ([app-environment.md](app-environment.md)); chat always counts. The Market's entry carries them
+(`aiJobs`), and the install screen lists each one under the picked group with the model it gets, or that it stays off.
+What the app was given is written to its install record (`aiModels`, `src/lib/market/ai-jobs.ts`): the install,
+turning AI on, and the buttons below write it, and every later render reads it. An update, a new address, a restore or
+another model group never changes it, so an app does not lose or gain a feature by itself. An embedding model already
+in it stays, also in a reinstall over kept data: the app's search index was made with it.
+
+Settings → Apps → the app → AI lists what the app has, by the group of the person who connected it:
+
+- The group has a model for a job the app was not given: **Turn on and restart**.
+- A job lost its model: the line says that it doesn't work, with a link to the group.
+- The app's embedding model isn't available in the group (it was taken out, or its provider is off): bring it back, or
+  take the group's own one after a question, since the app must then build its search again.
+
+The buttons send `PUT /api/market/app/<id>/ai` `{ "action": "use_jobs", "jobs": ["image"] }` (with `embeddingModel`,
+the name the person was shown, when `embedding` is among them). Only the person whose connection it is may do it. It
+runs under the app's lock, writes the record, the containers' environment and the files, and restarts the app once; a
+stopped app gets the values and stays stopped. When it fails, the record and the values go back. A YouEye AI too old
+to say which jobs a group can do gives chat only, and the lists say so.
+
+Each container gets only the AI values its own environment names: turning AI on later writes main's `env:` and
+`ai.env:` to main, and a sidecar's own `env:` to the sidecar. (Until 0.14.0 main's went to every container; the next
+write takes them out of sidecars that did not ask.)
 
 The install then works in this order (step 1 in the route, the rest in `installApp` in `engine.ts`). From step 5
 on, a failure rolls the install back (`rollbackInstall`).
@@ -830,20 +882,26 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
 - **Connections at install.** The install dialog's "Connect to" (after "Who can use it", for an administrator only)
   lists the connections the install can make right away, both ways: the app's `connects:` whose target is installed,
   and installed apps whose `connects:` reach it (by name, or by a type it provides). `GET /api/market/app/<id>/connections`
-  answers them as `connectNow` (`[{ from, to, fromName, toName, description?, dismissed? }]`) to an administrator
+  answers them as `connectNow` (`[{ from, to, fromName, toName, description?, dismissed?, offAtInstall? }]`) to an administrator
   only (`connectionsToOfferAtInstall`, `lib/bridges/suggestions.ts`), from the manifest of the Market the dialog
-  installs from (`?source=<id>`; the official Market's without it, or for an app added by URL or file). Each is a pair `{ action: approve, from, to }`
+  installs from (`?source=<id>`; the official Market's without it, or for an app added by URL or file; `&kept=1` when the
+  dialog's kept data is ticked: the manifest of the version that comes back). Each is a pair `{ action: approve, from, to }`
   takes once the app is installed: a type entry without `many: true` gets one provider (one it names outright wins,
   else the first installed), an app already connected to a provider of the type is not offered a second one, and a
   pair already connected (or approved and waiting for this app) or a link is not offered. Every switch starts on,
-  except for a pair whose suggestion the admin dismissed before. The ticked pairs go with the install request as
-  `connections: [{ from, to }]` (at most 64, each with the app being installed on one side; anything else is a 400)
-  and are made at the end of the install (step 18 above). The ones left off stay suggestions, as before. The CLI's
-  `youeye app install` sends none: its last line says how many connections wait to be approved (in Settings, or
-  with `youeye app connect`). The connections an install, a bundle or a Connect makes are the asking YouEye ID
-  person's (`Bridge.person`; none for the CLI); one whose file needs that person's own key for the other app and has
-  none that works says "Connected <from> → <to>, but it needs a key for <app>: <reason>", and the app's Market page
-  then asks for it ("Connect ImmichFrame to Immich", the key field with where to find it, Skip for now and Connect;
+  except for a pair whose suggestion the admin dismissed before and one whose `connects:` entry says `off_at_install:
+  true` (`offAtInstall`), under which the dialog says that everyone who uses the consumer will see what comes from the
+  other app ([app-manifest.md](app-manifest.md#connections-by-type-links-and-pages)). The ticked pairs go with the
+  install request as `connections: [{ from, to }]` (at most 64, each with the app being installed on one side;
+  anything else is a 400) and are made at the end of the install (step 18 above). The ones left off stay suggestions,
+  as before (one dismissed before stays dismissed, and the dialog says so). An install that carries `connections` (an
+  empty list too: the dialog showed them) sends the administrators no "New app connection available" notification: its
+  last line counts what is left; one without it (the CLI, a bundle) and an app update do. The CLI's
+  `youeye app install` sends no `connections`: its last line says how many connections wait to be approved (in Settings, or with `youeye app
+  connect`). The connections an install, a bundle or a Connect makes are the asking YouEye ID person's
+  (`Bridge.person`; none for the CLI); one whose file needs that person's own key for the other app and has none that
+  works says "Connected <from> → <to>, but it needs a key for <app>: <reason>", and the app's Market page then asks
+  for it ("Connect ImmichFrame to Immich", the key field with where to find it, Skip for now and Connect;
   [app-manifest.md](app-manifest.md#connections-that-carry-a-persons-key)).
   An update drops the suggestions its new release no longer asks for and adds the new ones, and each start of
   the CP drops what installed apps no longer ask for (`dropSuggestionsOfDroppedWants`; an update before 0.6.15
@@ -862,6 +920,15 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   removes its record; while the consumer still asks for the target and both are installed, its suggestion comes back
   (`suggestAgainAfterDisconnect`), so it can be approved again. A suggestion the admin dismissed stays dismissed,
   also when the pair was connected without approving it (a bundle) and then disconnected.
+  Since 0.14.0 the pair is remembered as disconnected (`disconnectedAt` on its suggestion, kept unlisted while the
+  app does not ask for the target), and that ends the dashboard's own way too: `available` in the app's connections
+  marks the target `active: false`, so the connection proxy (`/api/apps/v1/proxy/<app>/…`) answers 403,
+  `GET /api/v1/my-connections` leaves it out, and no person is asked for its permission, whatever they allowed
+  before. The pair is remembered before the connection is taken away, and the dashboard is told before the Disconnect
+  is answered; one that does not take it within 10 seconds is told by the next pass (every 30 seconds). A pair an
+  admin disconnected before 0.14.0 is not remembered: connect it and disconnect it once more. A switch disconnects the provider it replaces in
+  the same way. An approval ends it, and so does removing either app; an update, a restore from a backup (which
+  leaves such a pair out) or a clean-up of the suggestions doesn't. A pair nobody ever connected goes by each person's own permission, as before.
 - **Switching a provider.** A want by type (`wants: - type: …`) can be filled by any installed app that `provides`
   the type, and each of them is suggested. When the consumer is connected to one and another is installed, the
   consumer's Connections section offers "Use <other>" on that connection (`GET /api/bridges/providers?appId=` lists
@@ -913,6 +980,15 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   Before 0.6.21 a connect file ended with `restart: main` so that Incus's client brought the NIC up, and that
   restart's own stop waited out its 60 s before it was forced; from 0.6.21 on a connect file needs none (a catalog
   file keeps it while boxes on older releases install it).
+  - **An app that ends by itself** (a crash, or an exit on purpose, as Zigbee2MQTT's when its stick doesn't answer)
+    is kept Running by such a client in the same way, with nothing in it, so nothing started it again. Since 0.14.0
+    the app's check looks inside when it fails, also during the app's start time (`onlyConnectionClientsLeft` in
+    `lib/incus/snapshot.ts`): a container under Incus's own init that holds nothing but clients YouEye started, seen
+    twice a second apart, has lost its app. Its clients are ended, the container stops, and the watchdog starts the
+    app like after any other exit (three such starts in five minutes pause it). Any other process, a DHCP client that
+    is not YouEye's included, leaves it alone, and so does an operation that holds the app. There is no exec while the
+    app answers, nor for an app without such a NIC; an app that is never asked anything (UDP only, or a health
+    `command`) is looked into every five minutes.
   - **An image with no DHCP client** (neither busybox `udhcpc` nor `ip` and `dhclient`, as in Chaptarr's,
     Cleanuparr's and Jellystat's .NET images; or no `sh` at all): the activation script exits 10 (an exec without a
     shell answers 127). Incus offers no address from the host side for a NIC added while the container runs (it
@@ -1180,8 +1256,10 @@ sign-in runs ([youeye-id.md](youeye-id.md#endpoints)).
   Members install as the signed-in administrator, as a single install does: a member removed before installs
   again for its owner (since 0.6.21; before, a member uninstalled from the box failed with "Retained
   application data requires explicit owner adoption"). A member whose data was kept asks the install dialog's
-  question first: the Market reads each member's `GET /api/market/app/<id>/retained` and installs the bundle only
-  when every such member is adoptable and adopted; the body `{ "adoptRetainedData": ["<member>", …] }` names
+  question first: the Market reads each member's `GET /api/market/app/<id>/retained?source=<the bundle's>` and installs the bundle only
+  when every such member is adoptable and adopted; each comes back in the version it was kept with, and the household
+  folders asked about are that version's ([Kept data](#kept-data)). A member that can't come back this way (`reason`), or
+  whose data came from an app added by address or file, has to be installed on its own first; the body `{ "adoptRetainedData": ["<member>", …] }` names
   them (an invalid body is refused with 400, a session without an active administrator with 403).
   A member that is not installed and asks for a required value (`inputs:`) stops the bundle before any member
   installs: the stream ends with "Bundle install failed: <app> asks for values only you have …", naming it. Install
@@ -1556,6 +1634,13 @@ GPU under the meters ("No GPU: apps use the processor" without one).
 - **CLI:** `youeye gpu`; `youeye app gpu <app>` shows the switch, `youeye app gpu <app> on|off` changes it (it waits for
   an image change as long as for an update).
 
+## Notifications
+
+An app with `notify:` in its manifest sends its messages into YouEye's notifications, on from a new install and off after
+an update that brings it until an admin turns it on. The switch, who gets a message that names no one, and the
+addresses for wiring any app by hand are in Settings → Apps → the app → Connections:
+[app-notifications.md](app-notifications.md).
+
 ## Start, stop and restart
 
 `youeye app start|stop|restart <id>` and `POST /api/apps/<id>/control` with `{ action }` act on all of the app's own
@@ -1569,7 +1654,7 @@ Use `--delete-data` to delete the app's own data. Before YouEye 0.11.0 the CLI r
 
 An unfinished update blocks removal (409 `recovery_required`), even with `--force`. Try `youeye app recover <id>`.
 After a failed recovery, Health and the app's detail page offer a way out. Remove the app, then open Market
-as its owner, install the same version and choose to use its kept data. When adopting that data, YouEye restores the permissions of a generated
+as its owner, install it and choose to use its [kept data](#kept-data). When adopting that data, YouEye restores the permissions of a generated
 start script if its contents still match the manifest. It leaves edited files alone.
 A repair interrupted after the original file was removed can resume from the kept record.
 If rollback lost a container during replacement, a verified copy from its update supplies the missing root.
@@ -1613,7 +1698,7 @@ Retrying the uninstall deletes them as usual.
   chosen sign-in in `sign-in/` with it), and drops the shared database and role, but only if this installation
   created them.
 - **Keep data:** volumes, database, secrets, inputs and a chosen sign-in stay; the admission record becomes `retained`. A later install
-  can adopt the data only through the app's active owner (`adoptRetainedData`).
+  can adopt the data only through the app's active owner (`adoptRetainedData`; [Kept data](#kept-data)).
 - **Shared folders** (`shared:` in the manifest, the Incus volume `ye-shared-<group>`) belong to the household, not
   to one app: no removal deletes one, in either mode and also when the last app on it goes, and neither does a
   restore's removal of the app or an install's rollback (a folder that install made may already hold files). The
@@ -1627,6 +1712,45 @@ app's lifecycle lock `/var/lib/youeye/state/app-updates/executors/app-<id>.lock`
 the Control Panel's state and a reinstall right after starts clean; after a keep-data removal the operation record
 stays until it is pruned, 24 hours after the operation ends. A removal that went through but found an instance
 already stopped no longer logs that as a failed stop.
+
+### Kept data
+
+An app removed with its data kept comes back **in the version it was removed with**, whatever the Market offers by then,
+and updates as usual afterwards. Its data fits that version only: an update may have to change it first.
+
+- **What a removal keeps.** `retained.json` carries the app's description (`keptSource`: its manifest and setup files as
+  they were installed, the same as `install.json`'s frozen copy, with their digest), where the app came from, and the
+  record of its containers, volumes and packages. A removal that is finished later keeps it too.
+- **An install over it** (`adoptRetainedData: true`) takes manifest, setup files, version and digest from there
+  (`lib/market/install-source.ts`), before anything is checked: ports, `inputs:`, a chosen sign-in, the GPU, setup files to
+  allow, household folders and `requires:` are those of the version that comes back. While the source still has this very
+  version, it is read from the source. `validateRetainedManifest` then compares it with the record as strictly as before.
+  The same goes for a [bundle's](#connections-and-bundles) member and for an install by address.
+- **The source** recorded is the one the app had. It must still be there and accepted: otherwise the install is refused with
+  `kept-data-source` ("This app came from <source>, which is not there or not accepted now. …"; add it again or turn it on), unless the source
+  asked for has the same version with the same digest.
+- **Before the install**, `GET /api/market/app/<id>/retained?source=<id>` answers `canAdopt` with either `app` (the entry of
+  the version that comes back) or `reason` (`kept-data-version` with `version` and `offered`, or `kept-data-source` with
+  `source`). The dialog says "It comes back as version X; you can update it afterwards", and asks for what that version asks
+  for while the kept data is ticked. With a `reason` it says why and the app can't be installed over the data.
+- **An install that fails** puts the kept data back as it was, description included, so it can be taken back again.
+
+**Data kept by YouEye before 0.14** has no description. It comes back as long as the Market still offers the version it was
+kept with. Once the Market has another one, the dialog, the bundle question, the install and the CLI say so
+(`kept-data-version`, HTTP 409): "… Only version X can take the data back. The data is safe." The way back by hand:
+
+1. Find version X's description. The official Market's files are public at
+   [github.com/YouEye-Platform/Market](https://github.com/YouEye-Platform/Market): open the history of
+   `apps/<app>/youeye-app.yaml` there and pick the last commit whose file says `version: X`. The file's raw address with that
+   commit in it (`https://raw.githubusercontent.com/YouEye-Platform/Market/<commit>/apps/<app>/youeye-app.yaml`) serves its
+   setup files beside it. For another Market, ask its publisher for the same file.
+2. In Market → Sources choose **Install from address**, enter that address, and install the app from the page that opens with its kept data
+   ticked.
+3. Move it back to its Market, so that it is updated from there again: **Change** on its page in Settings → Apps, or
+   `youeye app source <app> official`. Then update it as usual.
+
+If the file at that address was changed since without a new version number, it is not the one the data was kept with, and
+the install says that; pick an earlier commit.
 
 ### Shared folders
 
