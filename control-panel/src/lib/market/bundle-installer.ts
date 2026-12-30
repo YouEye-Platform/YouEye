@@ -13,7 +13,10 @@
 
 import { connectInstalledApp, installApp } from './engine';
 import { logOperationFailure, sanitiseInstallEvent, sensitivitySafeInstallError } from './install-tracker';
-import { isMarketAppUnavailable, resolveCatalogApp } from './catalog';
+import { isMarketAppUnavailable } from './catalog';
+import { resolveInstallVersion, type InstallVersion } from './install-source';
+import { isKeptDataRefusal } from './kept-source';
+import { isMarketSourceConsentError } from './source';
 import { listInstalledApps } from './metadata';
 import { connectApps } from '../bridges/manager';
 import { forgetBridgeSuggestion } from '../bridges/suggestions';
@@ -49,18 +52,22 @@ export class BundleFoldersRefusedError extends Error {
   }
 }
 
-type ResolvedMembers = Map<string, Awaited<ReturnType<typeof resolveCatalogApp>>>;
+type ResolvedMembers = Map<string, InstallVersion>;
 
-/** The members a bundle would install, by id, in its order, and why each other one can't be read (it is not installed). */
-async function membersToInstall(bundle: MarketBundle, installed: Set<string>): Promise<{ members: ResolvedMembers; unread: Map<string, unknown> }> {
+/**
+ * The members a bundle would install, by id, in its order, and why each other one can't be read (it is not installed).
+ * A member in `adopt` comes back in the version its kept data has (install-source.ts), the others as the bundle's own
+ * source (the official Market when it names none) offers them.
+ */
+async function membersToInstall(bundle: MarketBundle, installed: Set<string>, adopt: string[]): Promise<{ members: ResolvedMembers; unread: Map<string, unknown> }> {
   const members: ResolvedMembers = new Map();
   const unread = new Map<string, unknown>();
-  for (const memberId of bundle.members) {
-    if (installed.has(memberId)) continue;
+  for (const appId of bundle.members) {
+    if (installed.has(appId)) continue;
     try {
-      members.set(memberId, await resolveCatalogApp(memberId, bundle.sourceId));
+      members.set(appId, await resolveInstallVersion({ appId, sourceId: bundle.sourceId, adoptRetainedData: adopt.includes(appId) }));
     } catch (error) {
-      unread.set(memberId, error);
+      unread.set(appId, error);
     }
   }
   return { members, unread };
@@ -68,17 +75,22 @@ async function membersToInstall(bundle: MarketBundle, installed: Set<string>): P
 
 async function foldersOf(members: ResolvedMembers): Promise<BundleMemberFolders[]> {
   const { previewBundleFolders } = await import('./household-folders');
-  return previewBundleFolders([...members.values()].map(({ manifest, source }) => ({ manifest, sourceId: source.id })));
+  return previewBundleFolders([...members.values()].map(({ manifest, source }) => ({ manifest, sourceId: source.sourceId ?? null })));
 }
 
 /**
  * What the members a bundle would install get of the household folders, for the question before it. Writes nothing.
  * Throws when a member can't be read now: its folders would go unsaid. One its market doesn't offer this box is left
- * out, since the bundle can't install it.
+ * out, since the bundle can't install it. A member with kept data is looked at in the version that comes back: the
+ * bundle installs only once the owner takes that data back; one whose data can't come back is left to that question.
  */
 export async function bundleFolders(bundle: MarketBundle): Promise<BundleMemberFolders[]> {
-  const { members, unread } = await membersToInstall(bundle, new Set((await listInstalledApps()).map((meta) => meta.appId)));
-  for (const error of unread.values()) if (!isMarketAppUnavailable(error)) throw error;
+  const installed = new Set((await listInstalledApps()).map((meta) => meta.appId));
+  const { members, unread } = await membersToInstall(bundle, installed, bundle.members);
+  // An Added app's kept data needs a word for its publisher, which a bundle doesn't ask for.
+  const leftToTheQuestion = (error: unknown) => isKeptDataRefusal(error)
+    || (isMarketSourceConsentError(error) && ['publisher-not-trusted', 'setup-not-allowed'].includes(error.code));
+  for (const error of unread.values()) if (!isMarketAppUnavailable(error) && !leftToTheQuestion(error)) throw error;
   return foldersOf(members);
 }
 
@@ -121,7 +133,7 @@ export async function installBundle(
 
   // Before anything is installed: a member to install that needs values from the owner, or household folders this box
   // can't give, stops the bundle.
-  const { members: resolvedMembers, unread } = await membersToInstall(bundle, installed);
+  const { members: resolvedMembers, unread } = await membersToInstall(bundle, installed, options.adoptRetainedData ?? []);
   const needsValues = [...resolvedMembers].filter(([, { manifest }]) => manifest.inputs?.some((input) => input.required))
     .map(([memberId, { manifest }]) => manifest.metadata.name || memberId);
   if (needsValues.length) throw new BundleInputsError(needsValues);
@@ -130,8 +142,7 @@ export async function installBundle(
 
   // 1. Install missing members in order (providers before consumers). Shared storage
   //    groups are realized by each member's `storageGroup` volume during its install.
-  // Every member comes from the bundle's own source (the official Market when it names none), and is recorded with it.
-  // resolveCatalogApp refuses a custom source the owner has not accepted.
+  // Every member is recorded with the source it comes from. A custom source the owner has not accepted is refused.
   for (const memberId of bundle.members) {
     step++;
     if (installed.has(memberId)) {
@@ -143,19 +154,12 @@ export async function installBundle(
       // Only a member the checks above read is installed.
       const resolved = resolvedMembers.get(memberId);
       if (!resolved) throw unread.get(memberId);
-      const { manifest, reference, source } = resolved;
+      const { manifest, source } = resolved;
       const config: InstallConfig = {
         appId: memberId,
         subdomain: (manifest.metadata.defaultSubdomain || memberId).toLowerCase(),
         domain,
-        catalogKey: `${source.id}:app:${memberId}`,
-        sourceId: source.id,
-        sourceName: source.name,
-        sourceRepoUrl: source.url || undefined,
-        manifestPath: reference.path,
-        manifestRepo: reference.repo,
-        manifestBranch: reference.branch,
-        manifestDigest: reference.digest,
+        ...source,
         // Bundle members stay household-only (the owner is not asked per member).
         publicAccess: false,
         // The bundle installs these members and wires its connections after them (below): the member's line counts

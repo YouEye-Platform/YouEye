@@ -453,7 +453,10 @@ async function fixture(t: test.TestContext) {
   const inConfig = (file: unknown) => typeof file === 'string' && file.startsWith('/var/lib/youeye/config/')
     ? path.join(configDirectory, file.slice('/var/lib/youeye/config/'.length)) : file;
   const fsPromises = require('node:fs/promises');
+  // The apps whose copies from before an earlier restore were removed.
+  const copiesRemoved: string[] = [];
   const restore = load('backup/full-restore.ts', {
+    './leftovers': { removeCopiesOfApp: async (appId: string) => { copiesRemoved.push(appId); return []; } },
     'fs/promises': {
       ...fsPromises,
       readFile: (file: unknown, ...rest: unknown[]) => fsPromises.readFile(inConfig(file), ...rest),
@@ -602,6 +605,8 @@ async function fixture(t: test.TestContext) {
     } },
     '@/lib/apps/service-credential-store': { appServiceCredentials: credentials },
     './app-restore-preflight': load('backup/app-restore-preflight.ts', {
+      '@/lib/apps/unfinished-removal': { restoreUnfinished: async () => false },
+      '@/lib/market/metadata': { readInstallMetadata: async () => null },
       '@/lib/health/issues': {
         INSTALL_GATE_IGNORED_ISSUES: ['service.pointer.down'],
         hasOpenCriticalIssue: async (_appId: string | undefined, except: string[]) => healthIssues.find(issue =>
@@ -660,7 +665,7 @@ async function fixture(t: test.TestContext) {
     dashboard: () => dashboard, credentialSides, forgetCredential, record, install: installFromMarket, uninstall,
     remakeSignInClient, signInWorks, signInClient: (appId: string) => identityClients.get(apps.get(appId)!.ssoClientId!), hooks, rollBackRestore, startWatchdogContainer, restoreApps: (config: Pick<FullRestoreConfig, 'backupPath' | 'passphrase' | 'appIds'>) =>
       restore.restoreApps(config, () => {}) as Promise<void>, backup, appArchive, leases, assertNetworksMatchApps, heldMaintenance,
-    fullRestore, rollbackRestoreConfig, encryptions, healthIssues, appRestoreRuns, notRestored, driveHolds, away,
+    fullRestore, rollbackRestoreConfig, encryptions, healthIssues, appRestoreRuns, notRestored, driveHolds, away, copiesRemoved,
   };
 }
 
@@ -1070,9 +1075,13 @@ test('an app-only restore goes on after an app that fails and names it at the en
   assert.deepEqual(f.uninstalled, []);
   for (const appId of ['notes', 'wiki']) assert.deepEqual(state(f, appId), running, appId);
 
+  // An app's older copies go once it is restored well, not when its restore failed.
+  assert.deepEqual(f.copiesRemoved, ['notes', 'wiki']);
+
   f.fail.restoreApp.clear();
   await f.restoreApps({ backupPath: set.backupPath, passphrase, appIds: ['memos', 'notes'] });
   assert.deepEqual(state(f, 'memos'), running);
+  assert.deepEqual(f.copiesRemoved, ['notes', 'wiki', 'memos', 'notes']);
 });
 
 test('the watchdog does not start a core service that a restore or its rollback has stopped', async t => {
@@ -1130,6 +1139,8 @@ test('a rollback that fails is run again and puts the box back', async t => {
   // The first rollback attempt stops with the core services down; the second starts them and finishes.
   f.fail.database.set('youeye_ui', 1);
   assert.equal(await f.rollBackRestore({ passphrase, appIds: ['memos'], progress }, preRestore), 'recovered');
+  // Neither the failed restore nor its rollback takes the copies of an earlier restore along.
+  assert.deepEqual(f.copiesRemoved, []);
 
   for (const name of CORE) assert.equal(f.containers.get(name), 'Running', name);
   assert.deepEqual([...f.apps.keys()].sort(), ['memos', 'wiki']);
@@ -1298,7 +1309,8 @@ test('the restore route rolls back through rollbackRestoreConfig and only after 
   // The refusing checks run before the pre-restore backup is made.
   const check = route.indexOf('fullRestore({ backupPath, passphrase, appIds, checkOnly: true }');
   assert.ok(check > 0 && check < route.indexOf("createPlatformBackup({ passphrase, reason: 'pre-restore' }"));
-  assert.match(route, /rollBackRestore\(\s*\{ passphrase, appIds, progress \}, \{ backupPath: rollbackPath, apps: rollbackApps \}, logged\('rollback'\)\)/);
+  assert.match(route, /rollBackRestore\(\s*\{ passphrase, appIds, progress \}, \{ backupPath: rollbackPath, apps: rollbackApps \},\s*event => \{ log\(event\);/);
+  assert.match(route, /const log = logged\('rollback'\);/);
   // The watchdog is kept out of the core services across the restore and its rollback, on every way out.
   assert.ok(route.indexOf('holdRestoreServices()') > 0 && route.indexOf('holdRestoreServices()') < route.indexOf('checkOnly: true'));
   assert.match(route, /\} finally \{\s*releaseServices\(\);/);
@@ -1317,6 +1329,7 @@ test('every archive of a set is restored with the encryption the set records, an
   const recorded = await f.backup({ encryption });
   await f.fullRestore({ backupPath: recorded.backupPath, passphrase, appIds: ['memos'] });
   assert.deepEqual(f.encryptions.map(item => item.encryption), [encryption, encryption], 'core and app archive');
+  assert.deepEqual(f.copiesRemoved, ['memos'], 'a server restore that ended well');
   await f.restoreApps({ backupPath: recorded.backupPath, passphrase, appIds: ['memos'] });
   assert.deepEqual(f.encryptions.at(-1)?.encryption, encryption, 'an app restored on its own');
 

@@ -9,9 +9,10 @@ import { readInstalledAppManifest } from '../market/frozen-manifest';
 import { listReadableInstalledApps } from '../market/metadata';
 import type { InstallMetadata, WantSpec } from '../market/types';
 import { personHasKeys } from '../vault/keys';
-import { connectApps, deleteBridge } from './manager';
+import { endConnection } from './disconnect';
+import { connectApps, deleteBridge, pushConnectionsToUI } from './manager';
 import { loadBridges } from './store';
-import { installedProvides, installedWants, removeSuggestion, suggestAgainAfterDisconnect, wantResolvesToApp } from './suggestions';
+import { installedProvides, installedWants, forgetBridgeSuggestion, suggestAgainAfterDisconnect, wantResolvesToApp } from './suggestions';
 
 /** One want by type of an app, with every installed app that provides it, and those the app is connected to. */
 export interface ProviderChoice {
@@ -161,10 +162,10 @@ export async function switchProvider(
     };
   }
   // The pair is connected now: its suggestion, if one waited, is decided.
-  await removeSuggestion(`bridge-${from}-${to}`).catch((err) => console.error(`[bridges] Could not drop the suggestion ${from} → ${to}:`, err));
+  await forgetBridgeSuggestion(from, to).catch((err) => console.error(`[bridges] Could not drop the suggestion ${from} → ${to}:`, err));
 
   try {
-    await deleteBridge(previous.id);
+    await endConnection(previous, deleteBridge);
   } catch (cause) {
     return {
       outcome: 'previous-kept',
@@ -179,5 +180,7 @@ export async function switchProvider(
   } catch (err) {
     console.error(`[bridges] Could not suggest ${from} → ${replaces} again:`, err);
   }
+  // Before the answer: the deletion told the dashboard in the background.
+  await pushConnectionsToUI(from);
   return { outcome: 'switched', bridgeId, suggested };
 }

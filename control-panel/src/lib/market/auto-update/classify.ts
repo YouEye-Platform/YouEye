@@ -15,7 +15,7 @@ export interface UpdateAttempt {
   /** The lifecycle or update queue was busy. */
   busy?: boolean;
   /** The journal operation this attempt made, if it made one. */
-  operation?: { committed: boolean; rolledBack: boolean; pending: boolean; recoveryRequired: boolean; errorCode?: string | null } | null;
+  operation?: { committed: boolean; rolledBack: boolean; pending: boolean; recoveryRequired: boolean; recovering?: boolean; errorCode?: string | null } | null;
   /** The operation reached its apply phase (an `applying` or `verifying` step). */
   reachedApply?: boolean;
 }
@@ -38,7 +38,8 @@ export function classifyAutomaticUpdate(attempt: UpdateAttempt): AutomaticUpdate
     return { kind: 'installed', from: attempt.result.previousVersion ?? '', to: attempt.result.newVersion ?? '', ...added };
   }
   if (code && HELD_CODES.has(code)) return { kind: 'held', code };
-  if (operation) {
+  // Nothing was changed and the app is started again in the background: an alarm comes only if that fails (health).
+  if (operation && !(operation.recovering && !attempt.reachedApply)) {
     if (operation.recoveryRequired || (operation.pending && !operation.rolledBack)) return { kind: 'recovery-required', code: code ?? 'recovery-required' };
     if (attempt.reachedApply) return { kind: 'rolled-back', code: code ?? 'rolled-back' };
   }

@@ -18,6 +18,8 @@ export interface BackupEvent {
   progress?: number;
   archivePath?: string;
   archiveSize?: number;
+  /** The app that is back with AI off: YouEye AI could not connect it again (`message` says why). */
+  aiOff?: string;
 }
 
 /** Callback for backup progress events */
@@ -117,6 +119,8 @@ export interface SetupRestoreCheckpoint {
   step(name: string, retry: 'replace' | 'never', work: () => Promise<void>): Promise<void>;
   rememberQuiesced(names: string[]): Promise<void>;
   quiesced(): string[];
+  /** Notes an app that is back with its AI off, for the restore's status: saved with the app's own step. */
+  noteAppAIOff?(appId: string): void;
   /** Records the set's shared folders the restore went on without, for its status (empty: none). */
   rememberSharedFoldersNotRestored?(entries: SharedFolderNotRestored[]): Promise<void>;
   /** Records the set's Homes the restore went on without, for its status (empty: none). */
@@ -224,6 +228,8 @@ export interface BackupMedia {
   state: 'blank' | 'available' | 'ready' | 'unsupported';
   filesystem?: string;
   mountpoint?: string;
+  /** The room left on a mounted YouEye drive; missing while it is not mounted (and from an older Spine). */
+  free_bytes?: number;
   reason?: string;
   backup_ids?: string[];
 }

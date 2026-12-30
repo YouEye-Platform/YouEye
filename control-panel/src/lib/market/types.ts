@@ -391,6 +391,8 @@ export interface WantSpec {
    * for the other app from their vault (`lib/vault/keys.ts`), made on first need or pasted.
    */
   key?: 'person';
+  /** The install dialog offers it switched off: everyone who uses this app sees what the connection brings in. */
+  offAtInstall?: true;
 }
 
 /** An outside host the app may call through the UI gateway; each user grants it. */
@@ -463,6 +465,31 @@ export interface FrozenAppSource {
   version?: string;
 }
 
+/** Manifest `notify.inbox:`: a person's own list of notifications in the app, read with their key. */
+export interface NotifyInboxSpec {
+  path: string;
+  headers?: Record<string, string>;
+  list?: string;
+  id: string;
+  changed?: string;
+  when?: Record<string, string | number | boolean | null>;
+  kind?: string;
+  titles?: Record<string, string>;
+  title?: string;
+  message?: string;
+  link?: string;
+}
+
+export interface NotifySpec {
+  /** Who gets a message that names no person. */
+  audience: 'everyone' | 'admins';
+  /** The person's vault value that is the app's own id of them. */
+  account?: string;
+  /** Where the app answers a person's key for one of its items (`{id}`). */
+  items?: { path: string };
+  inbox?: NotifyInboxSpec;
+}
+
 export interface AppManifest {
   integration: 'native' | 'basic';
   version: string;
@@ -476,7 +503,7 @@ export interface AppManifest {
   database?: DatabaseSpec;
   /** Declaration of app-enforced UUID namespaces, never an admission grant. */
   data_ownership?: { per_user: 'identity_uuid' };
-  /** The app's environment (`env` plus `sso.env`, `ai.env`, `smtp.env`); main container only. */
+  /** The app's environment (`env` plus `sso.env`, `ai.env`, `smtp.env`, `notify.env`); main container only. */
   env_mapping: Record<string, string>;
   containers: ContainerSpec[];
   /**
@@ -499,6 +526,8 @@ export interface AppManifest {
   /** The secret (in the app's secret store) that holds its API key. */
   apiKey?: { secret: string };
   internet?: InternetSpec;
+  /** Manifest `notify:`: the app sends its notifications into YouEye (docs/app-notifications.md). */
+  notify?: NotifySpec;
   /** Manifest `lan:`: the app may join the home network. */
   lan?: LanSpec;
   /**
@@ -707,6 +736,11 @@ export interface InstallConfig {
     groupName?: string;
     keyPreview?: string;
   };
+  /**
+   * Server-set only: the YouEye AI jobs the app was given besides chat (the record's `aiModels`), for the values of
+   * their variables. An install decides them again, whatever a request says.
+   */
+  aiModels?: import('./ai-jobs').AIModels;
   /** App data placement. Hidden when only one eligible pool exists. */
   storage?: {
     pool?: string;
@@ -753,7 +787,8 @@ export interface InstallConfig {
   /**
    * The connections the owner ticked in the install dialog ("Connect to"): each `from` → `to` names this app on one
    * side and an installed app on the other. Made once the app is installed, as Settings' Approve makes them; one that
-   * fails stays a suggestion and never fails the install. Undefined (the CLI, an older dialog): none is made.
+   * fails stays a suggestion and never fails the install. An empty list: the dialog showed them and none was ticked.
+   * Undefined (the CLI, a bundle, a dialog with nothing to offer): none is made.
    */
   connections?: Array<{ from: string; to: string }>;
   /**
@@ -895,6 +930,11 @@ export interface InstallMetadata {
   admissionOwnerId?: string;
   /** Isolated roots while a failed update is being removed. Only a keep publishes them for adoption. */
   removalRoots?: { operationId: string; map: NonNullable<InstallMetadata['retainedRoots']> };
+  /**
+   * The app's own description (`youeye-app.yaml` and setup files) as it was removed, so its kept data comes back in that
+   * version whatever the Market has by then (kept-source.ts). Optional: a record an earlier YouEye wrote has none.
+   */
+  keptSource?: FrozenAppSource;
   /** Confirmed losses. Only surviving resources are listed in storageVolumes. */
   missingData?: import('./missing-data').MissingAppData;
   /** Offline root copies; original data owners remain independent of administration. */
@@ -1069,7 +1109,18 @@ export interface InstallMetadata {
     credentialSecret: 'pointer_api_key';
     defaultModel: 'default';
     state: 'active' | 'disabled' | 'needs_attention';
+    /**
+     * Why `state` is `disabled`: true when an admin turned AI off for the app, so a start leaves it off. Without it an
+     * older YouEye's stop did it, and false says that a start could not turn it on because YouEye AI did not answer:
+     * the next start turns it on.
+     */
+    turnedOff?: boolean;
   };
+  /**
+   * The YouEye AI jobs the app was given besides chat: `default`, or for `embedding` the model's own name
+   * (ai-jobs.ts). Beside `aiConnection`, which is written anew from YouEye AI's answer. Without it: chat only.
+   */
+  aiModels?: import('./ai-jobs').AIModels;
   /** Crash-recovery owner recorded before Pointer provisioning begins. */
   aiConnectionPending?: {
     externalInstallationId: string;
@@ -1301,6 +1352,11 @@ export interface VariableContext {
      * lease is unknown, so a template that uses it fails to render instead of rendering an empty value.
      */
     network_cidr?: string;
+    /**
+     * The one address Caddy has on the app network, fixed for this app and proved (`provedAppProxyAddress`). Absent
+     * when it is not, so a template that uses it fails to render instead of trusting another container's address.
+     */
+    proxy_address?: string;
   };
   sidecar: Record<string, { host: string; url?: string }>;
   /** The app's other web addresses (manifest `routes:`), by route name. */
@@ -1334,6 +1390,16 @@ export interface VariableContext {
     external_url: string;
     internal_url: string;
   };
+  /** Where the app's notifications go in YouEye (managed-notify.ts); every value empty while they are off. */
+  notify: {
+    url: string;
+    ntfy_url: string;
+    gotify_url: string;
+    webhook_url: string;
+    apprise_url: string;
+    apprise_api_url: string;
+    token: string;
+  };
   smtp: {
     host: string;
     port: string;
@@ -1349,7 +1415,7 @@ export interface VariableContext {
     api_key: string;
     default_model: string;
     utility_model: string;
-  };
+  } & Record<import('./ai-jobs').AIModelVariable, string>;
   youeye: {
     gateway_url: string;
     app_token: string;
@@ -1431,6 +1497,8 @@ export interface MarketApp {
     required?: boolean;
     permissions?: string[];
   }[];
+  /** The app sends its notifications into YouEye (manifest `notify:`): who gets one that names no person. */
+  notify?: 'everyone' | 'admins';
   forwardAuth?: 'default' | 'enabled' | 'disabled';
   /** Manifest `public_access: true`: the app protects itself, so installs default to public access. */
   publicAccess?: true;
@@ -1500,6 +1568,8 @@ export interface MarketApp {
     ai_api?: boolean;
     link_handlers?: Array<{ type: string; description: string; endpoint?: string; triggers: string[] }>;
   };
+  /** The YouEye AI jobs the app can use (ai-jobs.ts), for an app that uses YouEye AI. */
+  aiJobs?: import('../pointer/model-jobs').AIJobKind[];
   surfaces?: SurfaceSpec[];
   /** What the app can connect to (`connects:`): another app by id, or any app that provides a type. */
   connects?: { app?: string; type?: string; description?: string }[];
@@ -1530,8 +1600,10 @@ export interface RestoreOptions {
   restoredIdentity?: { installationId: string; ownerId: string };
   /** Existing installation identity verified when its retained data is adopted. */
   keptInstallationId?: string;
-  /** Authenticated paired backup binding; reuse only after live Pointer validation. */
+  /** The backup's AI connection as the restore goes on with it, checked with YouEye AI (backup/app-restore-ai.ts). */
   restoredManagedAI?: NonNullable<InstallMetadata['aiConnection']>;
+  /** The backed-up or kept record's `aiModels`: a restore keeps them all, a reinstall over kept data the embedding model. */
+  keptAIModels?: unknown;
   desiredState?: 'running' | 'stopped';
   runtimeImages?: Record<string, string>;
   /**

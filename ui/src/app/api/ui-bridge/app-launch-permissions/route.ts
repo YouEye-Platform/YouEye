@@ -54,7 +54,8 @@ function collectConnectionPermissions(connections: Record<string, unknown> | nul
   for (const item of available) {
     if (typeof item !== "object" || item === null) continue;
     const record = item as Record<string, unknown>;
-    if (record.installed !== true) continue;
+    // `active: false`: an admin disconnected it, so no permission of a person opens it.
+    if (record.installed !== true || record.active === false) continue;
     if (typeof record.appId !== "string" || record.appId.length === 0) continue;
     permissions.add(`connection:${record.appId.replace(/^app-/, "").replace(/^ye-/, "")}`);
   }

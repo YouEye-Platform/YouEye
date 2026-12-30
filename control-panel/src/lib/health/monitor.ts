@@ -534,6 +534,11 @@ async function checkDiskSpace(): Promise<void> {
     // Disk check is best-effort
     console.error('[health-monitor] Disk check failed:', err);
   }
+  try {
+    await (await import('../usage/growth')).checkDiskGrowth();
+  } catch (err) {
+    console.error('[health-monitor] Disk growth check failed:', err);
+  }
 }
 
 // ─── Memory Monitoring ────────────────────────────────────────

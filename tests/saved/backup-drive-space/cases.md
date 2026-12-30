@@ -15,3 +15,7 @@
 | Review round 1 | The drive was 10 to 45 MB too small for the set: restic waited for itself for ever, and the backup for 6 hours | TestADriveALittleTooSmallNeverHangs (a real restic), TestASetThatDoesNotFitIsNotBegun |
 | Review round 1 | A backup that was cut off left its part of the set on the drive while nothing was old | TestAStoppedBackupIsCleanedUpByTheNext |
 | Review round 1 | The drive's points could not be listed, and Settings said only "exit status 1" | TestNothingIsRemovedFromADamagedRepository "snapshots" |
+| Leftovers of 0.13 | An app in the automatic backups was removed: every later run failed, for the server and the other apps too | control-panel backup-scheduler-left-out.spec.ts, agent-consent.spec.ts (a backup an agent starts) |
+| Leftovers of 0.13 | A set that did not fit was written to the box again every 30 minutes | backup-scheduler-left-out.spec.ts "a drive that is too full" |
+| Leftovers of 0.13 | A last run, or a failure, saved while the clock was years ahead stopped the automatic backups | backup-scheduler-left-out.spec.ts "years ahead", "whatever the clock said" |
+| Leftovers of 0.13 | A point read while old ones were being removed failed at once | spine TestAReadWaitsForARemoval (a real restic) |

@@ -6,6 +6,7 @@
  * Pi-Hole, Caddy, PostgreSQL, and Spine.
  */
 
+import { cpus } from 'node:os';
 import { getInstanceWithState } from '@/lib/incus/server';
 import { spineClient } from '@/lib/spine/client';
 import { selectedRelease } from '@/lib/releases/installed-release';
@@ -25,7 +26,7 @@ export interface ServiceHealth {
   version: string;
   lastCheck: string;
   cpu: number;
-  /** CPU utilization as a percentage (0-100), or -1 if not available (first poll / Spine) */
+  /** Its share of the box's whole processor in percent (0-100), or -1 if not available (first poll / Spine) */
   cpuPercent: number;
   memory: number;
   restartable: boolean;
@@ -33,7 +34,7 @@ export interface ServiceHealth {
 
 // ─── CPU Delta-Sampling State ────────────────────────────────
 // Incus reports CPU as cumulative nanoseconds. To get real utilization %,
-// we compute (cpu_now - cpu_last) / (wall_now - wall_last) * 100.
+// we compute (cpu_now - cpu_last) / (wall_now - wall_last) / cores * 100: a share of the whole box, as Usage shows it.
 
 interface CpuReading {
   ns: number;
@@ -53,7 +54,7 @@ const processState = globalThis as typeof globalThis & { [healthKey]?: HealthSta
 const healthState: HealthState = processState[healthKey] ??= { readings: new Map() };
 const lastCpuReadings = healthState.readings;
 
-function computeCpuPercent(container: string, currentNs: number): number {
+export function computeCpuPercent(container: string, currentNs: number, cores = Math.max(1, cpus().length)): number {
   const now = Date.now();
   const prev = lastCpuReadings.get(container);
   lastCpuReadings.set(container, { ns: currentNs, timestamp: now });
@@ -71,7 +72,7 @@ function computeCpuPercent(container: string, currentNs: number): number {
 
   // Convert wall delta to nanoseconds for consistent units
   const wallDeltaNs = wallDeltaMs * 1_000_000;
-  const pct = (cpuDeltaNs / wallDeltaNs) * 100;
+  const pct = (cpuDeltaNs / wallDeltaNs / cores) * 100;
   return Math.round(pct * 10) / 10; // one decimal place
 }
 

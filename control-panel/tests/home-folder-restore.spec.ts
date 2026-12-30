@@ -24,6 +24,8 @@ function load(file: string, mocks: Record<string, unknown>): Record<string, any>
   const exports = {};
   new Function('require', 'exports', output)((name: string) => {
     if (name in mocks) return mocks[name];
+    // The copies an app restore left (none here): a refusal for space stays as it is.
+    if (name === './leftovers') return { withRestoreCopiesHint: async (reason: string) => reason };
     if (name.startsWith('node:')) return nodeRequire(name);
     // Where Homes and shared folders are; no record on this machine unless a test makes one.
     if (/(^|\/)storage-places$/.test(name)) return storagePlaces;
@@ -295,9 +297,10 @@ async function restoreRoute(t: test.TestContext) {
       validateBackupPassphrase: (value: unknown) => String(value),
       validateRestoreOperationId: (value: unknown) => String(value),
       withRestoreLock: (work: () => Promise<unknown>) => work(),
+      holdBackupOperations: () => () => undefined,
       writeRestoreStatus: async (status: Record<string, unknown>) => { if (status.status !== 'running') calls.push(`${status.status}: ${status.message}`); },
       readRestoreStatus: async () => null,
-      recoveryImportErrorMessage: () => 'import failed', backupSetPath: () => '/nowhere',
+      recoveryImportErrorMessage: () => 'import failed', recoveryPointBusy: () => false, backupSetPath: () => '/nowhere',
     },
     '@/lib/spine/client': { spineClient: {
       getExternalRecoveryPoints: async () => ({ recovery_points: [

@@ -30,12 +30,12 @@ import {
   withAppNetworkOperationLock,
   withRemovalRequest,
 } from '../incus/app-network';
-import { archivePointerManagedAppIfPresent, readPointerManagedApp } from '@/lib/pointer/managed-apps';
-import { deleteAllAppSecrets, readAppSecret } from '@/lib/infrastructure/secrets';
+import { archivePointerManagedAppIfPresent } from '@/lib/pointer/managed-apps';
+import { deleteAllAppSecrets } from '@/lib/infrastructure/secrets';
 import { removeCaddyTrustBundle } from './caddy-ca';
 import { deleteOwnedInstance } from './instance-ownership';
+import { noteKeptSource } from './kept-source';
 import { routeHosts } from './app-routes';
-import { assertRestoredManagedAI, type RestoredManagedAI } from './restored-managed-ai';
 import { deleteAppStorage, verifyAppStorageRemoval } from './storage';
 import { forgetAppLifecycleLock, withAppInventory, withAppLifecycle } from './update-admission';
 import { revokeAppCredential } from '../apps/service-credential-bridge';
@@ -118,6 +118,7 @@ export async function uninstallApp(
       }
       // Drive's Apps page and the folders it mounts follow at once, not at its next pass.
       void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
+      void import('./notify-keeper').then(({ requestNotifyPass }) => requestNotifyPass()).catch(() => undefined);
       return result;
     } catch (error) {
       if (recorded !== undefined) noteKeepRecorded(error, recorded);
@@ -150,8 +151,8 @@ type UninstallOptions = {
   recovery?: import('./update-removal').RemovalRecovery;
   keepData?: boolean;
   preserveAdmission?: boolean;
-  /** Internal paired restore only, validated before any runtime deletion. */
-  preserveManagedAI?: RestoredManagedAI;
+  /** A restore only: the AI connections its plan keeps (external ids, backup/app-restore-ai.ts). */
+  preserveManagedAI?: string[];
   /** An app restore clears the app and puts it back: each person's key for it (the vault) stays. */
   keepVault?: boolean;
 };
@@ -227,13 +228,8 @@ async function uninstallAppSteps(
   if (options.recovery && !metadata) throw new Error('Cannot verify the interrupted removal without its installation record');
   const aiExternalInstallationId = metadata?.aiConnection?.externalInstallationId
     || metadata?.aiConnectionPending?.externalInstallationId;
-  if (options.preserveManagedAI && aiExternalInstallationId) {
-    if (!options.preserveAdmission || options.keepData !== false
-      || aiExternalInstallationId !== options.preserveManagedAI.externalInstallationId) {
-      throw new Error('Cannot replace a different managed AI installation during restore');
-    }
-    assertRestoredManagedAI(appId, options.preserveManagedAI,
-      await readPointerManagedApp(aiExternalInstallationId), await readAppSecret(appId, 'pointer_api_key'));
+  if (options.preserveManagedAI?.length && (!options.preserveAdmission || options.keepData !== false)) {
+    throw new Error('Only a restore keeps the AI connection of the app it removes');
   }
   const keepData = options.keepData ?? true;
   // A keep request records keep again first thing once admitted: the one before the locks found nothing to record on
@@ -305,6 +301,9 @@ async function uninstallAppSteps(
     metadata.serviceCredentialState = 'pending';
     metadata.enabled = false;
     metadata.desiredState = 'stopped';
+    // The dashboard's row, which holds the app's description, goes below: a kept record needs it to bring this very
+    // version back. Also when the data is to be deleted: a keep may still come in. A restore replacing the app has its own.
+    if (!options.preserveAdmission) await noteKeptSource(metadata);
     await saveInstallMetadata(metadata);
     const existing: string[] = [];
     for (const container of metadata.containers) {
@@ -382,7 +381,7 @@ async function uninstallAppSteps(
     } : metadata, missingRoots);
   }
 
-  if (aiExternalInstallationId && !options.preserveManagedAI) {
+  if (aiExternalInstallationId && !options.preserveManagedAI?.includes(aiExternalInstallationId)) {
     try {
       const archived = await archivePointerManagedAppIfPresent(aiExternalInstallationId);
       if (!archived.archived || !archived.credentialsRevoked) {
@@ -422,7 +421,7 @@ async function uninstallAppSteps(
   }
   try {
     const { forgetSuggestionsForApp } = await import('../bridges/suggestions');
-    await forgetSuggestionsForApp(appId);
+    await forgetSuggestionsForApp(appId, { restoring: options.preserveAdmission === true });
   } catch (error) {
     console.warn(`[Market] Connection suggestions for ${appId} could not be cleared: ${describeErrorChainForLog(error)}`);
   }

@@ -25,6 +25,28 @@ test("Back goes where the Back link goes", () => {
   assert.deepEqual(backChain(at("/settings/apps/notes/title"), sections), ["/settings/apps/notes", "/settings/apps", "/settings"]);
 });
 
+test("Usage: a container leads to its app, an app to Usage, Usage to System", () => {
+  const usage = "/settings/system/usage";
+  assert.equal(backTarget(at(usage), sections), "/settings/system");
+  assert.equal(backTarget(at(`${usage}/notes`), sections), usage, "an app");
+  assert.equal(backTarget(at(`${usage}/_youeye`), sections), usage, "YouEye itself");
+  assert.equal(backTarget(at(`${usage}/notes/app-notes-main`), sections), `${usage}/notes`, "an app's container");
+  assert.equal(backTarget(at(`${usage}/_youeye/youeye-ui`), sections), `${usage}/_youeye`);
+  assert.equal(backTarget(at(`${usage}/_other/default/try-one`), sections), usage, "a container nobody owns");
+  assert.equal(backTarget(at(`${usage}/other/app-other-main`), sections), `${usage}/other`, "an app that is called other");
+  assert.equal(backTarget(at(`${usage}/_other/default`), sections), usage, "no such page");
+  assert.equal(backTarget(at(`${usage}/notes/a/b`), sections), usage, "no such page");
+  assert.deepEqual(backChain(at(`${usage}/notes/app-notes-main`), sections), [`${usage}/notes`, usage, "/settings/system", "/settings"]);
+  assert.equal(stackMove(at("/settings/system"), at(usage), sections), "deeper");
+  assert.equal(stackMove(at(usage), at(`${usage}/notes`), sections), "deeper");
+  assert.equal(stackMove(at(usage), at(`${usage}/notes/app-notes-main`), sections), "deeper", "straight to the container");
+  assert.equal(stackMove(at(`${usage}/notes/app-notes-main`), at(`${usage}/notes`), sections), "back");
+  assert.equal(stackMove(at(`${usage}/_other/default/try-one`), at(usage), sections), "back");
+  assert.equal(stackMove(at(`${usage}/notes`), at("/settings/system"), sections), "back");
+  assert.equal(stackMove(at("/settings/apps/notes"), at(`${usage}/notes`), sections), "none", "from the app's own settings: sideways");
+  assert.equal(backTarget(at("/settings/system/usage-old/x"), sections), "/settings/system", "another page of System");
+});
+
 test("deeper, back or sideways between two screens", () => {
   assert.equal(stackMove(at("/settings"), at("/settings/updates"), sections), "deeper", "the list → a section");
   assert.equal(stackMove(at("/settings/system"), at("/settings/system/health"), sections), "deeper", "a section → a page in it");

@@ -228,6 +228,32 @@ func TestAppUpdateFollowWithoutTheResult(t *testing.T) {
 	}
 }
 
+// No result, and the Control Panel still brings the app back in the background: the follow says so at once and asks for
+// no recovery. A committed update whose cleanup is tried again is waited for.
+func TestAppUpdateFollowOfAnAppThatStartsAgain(t *testing.T) {
+	recovering := func(committed, recovery bool) op {
+		operation := operation("new", true, committed, false, recovery)
+		operation["recovering"] = true
+		return operation
+	}
+	fake := &followFake{stream: "drop", statuses: []interface{}{before, status(recovering(false, true), nil, false)}}
+	useFollowFake(t, fake)
+	var err error
+	printed := captureStdout(t, func() { err = runAppUpdate("immich", nil) })
+	if exitCode(err) != 1 || fake.reads != 2 || !strings.Contains(printed, "starts it again by itself") ||
+		strings.Contains(printed, "app recover") {
+		t.Fatalf("app that starts again: %v after %d reads, printed %q", err, fake.reads, printed)
+	}
+
+	fake = &followFake{stream: "drop", statuses: []interface{}{before, status(recovering(true, false), nil, false),
+		status(operation("new", false, true, false, false), nil, false)}}
+	useFollowFake(t, fake)
+	printed = captureStdout(t, func() { err = runAppUpdate("immich", nil) })
+	if exitCode(err) != 0 || fake.reads != 3 || !strings.Contains(printed, "Update complete") {
+		t.Fatalf("committed update: %v after %d reads, printed %q", err, fake.reads, printed)
+	}
+}
+
 // An earlier, finished update is not this update's outcome: once no update runs and none was recorded, the follow
 // says how to check.
 func TestAppUpdateFollowIgnoresTheUpdateBeforeIt(t *testing.T) {

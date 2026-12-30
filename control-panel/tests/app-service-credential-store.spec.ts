@@ -250,3 +250,52 @@ test('the revoked record a removal leaves holds no secret and is what lets a rei
   const fresh = await new AppServiceCredentialStore(other).provisionForInstall('hedgedoc');
   assert.throws(() => checkAppCredentialTransition(revoked, fresh, fresh.revision - 1), /revision conflict/);
 });
+
+test('a lock a stopped Control Panel left does not refuse the app\'s next restore, removal or requests', async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'app-credential-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  // As the Control Panel uses it: every operation runs while the app's lifecycle lock is held.
+  let held = 0;
+  const store = new AppServiceCredentialStore(directory, undefined, async (_appId, work) => {
+    held++;
+    try { return await work(); } finally { held--; }
+  });
+  const lock = path.join(directory, 'wiki.lock');
+  const left = async (owner: object | null) => {
+    await rm(lock, { recursive: true, force: true });
+    await mkdir(lock, { mode: 0o700 });
+    if (owner) await writeFile(path.join(lock, 'owner.json'), JSON.stringify(owner), { mode: 0o600 });
+  };
+  const gone = { pid: 2147483647, bootId: '00000000-0000-4000-8000-000000000000', started: '1' };
+
+  // A restore's install was cut while it prepared the app's new credential: the same restore, again.
+  await store.provisionForInstall('wiki');
+  const shown = await store.activate('wiki', 1);
+  await left(gone);
+  const fence = await store.fenceForRestore('wiki', shown);
+  assert.equal(fence.status, 'revoked');
+  await left(gone);
+  await store.acknowledgePublication('wiki', fence.revision);
+  await left(gone);
+  const prepared = await store.prepareReinstall('wiki', fence.revision);
+  await left(gone);
+  await store.activate('wiki', prepared.revision);
+  // A running app's own requests, and its removal.
+  await left(gone);
+  assert.ok(await store.authenticate('wiki', await store.runtimeSecret('wiki')));
+  await left(gone);
+  assert.equal((await store.revoke('wiki', prepared.revision + 1)).status, 'revoked');
+  await assert.rejects(lstat(lock), { code: 'ENOENT' });
+
+  // What it still never takes: a lock without a readable owner, and one whose owner is running.
+  await left(null);
+  await assert.rejects(store.projection('wiki'), /lock requires repair/);
+  const stat = await readFile(`/proc/${process.pid}/stat`, 'utf8');
+  await left({
+    pid: process.pid,
+    bootId: (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim(),
+    started: stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19],
+  });
+  await assert.rejects(store.projection('wiki'), /still running/);
+  assert.equal(held, 0);
+});

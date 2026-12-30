@@ -14,6 +14,7 @@ import {
 import { getContainerName } from '@/lib/market/engine-helpers';
 import { isAppId, isUuid } from '../../../../shared/admission';
 import { validateDatabaseNames } from '../market/removal-inventory';
+import { keptVersionRefusal } from '../market/kept-source';
 import { incompleteDataMessage, validMissingAppData } from '../market/missing-data';
 
 async function runtimeOwnersHere(appId: string): Promise<Record<string, string>> {
@@ -171,6 +172,8 @@ export async function retainAppRoots(metadata: InstallMetadata, missingRoots?: R
   } else if (previous) {
     if (previous.installationId !== metadata.installationId) throw new Error('Foreign retained installation');
     metadata.retainedRoots = previous.retainedRoots;
+    // The app's description may be readable no more by now (kept-source.ts).
+    if (!metadata.keptSource && previous.keptSource) metadata.keptSource = previous.keptSource;
   }
   // A restart may see both the pending install record and a retained
   // record already published by the first keep. Never export the pending id.
@@ -191,9 +194,11 @@ export async function retainAppRoots(metadata: InstallMetadata, missingRoots?: R
 
 /** Shape/version changes need an update or explicit recovery, not silent data adoption. */
 export function validateRetainedManifest(metadata: InstallMetadata, manifest: AppManifest, config: InstallConfig) {
+  // Another version or another form of it: by name, for the sentence people read (install-tracker.ts).
+  const refusal = metadata.appId === manifest.metadata.id
+    ? keptVersionRefusal(metadata, { version: manifest.version, digest: manifest.frozen?.digest ?? config.manifestDigest }) : null;
+  if (refusal) throw refusal;
   if (metadata.appId !== manifest.metadata.id
-    || metadata.installedVersion !== (manifest.version ?? '')
-    || (metadata.manifestDigest && metadata.manifestDigest !== (manifest.frozen?.digest ?? config.manifestDigest))
     || metadata.integration !== manifest.integration
     || metadata.containers.length !== manifest.containers.length
     || !manifest.containers.every(container => metadata.containers.some(existing =>
@@ -256,6 +261,7 @@ export async function prepareRetainedAdoption(
     keptImageGpu: { applied: metadata.gpu?.applied, held: metadata.gpu?.held },
     // The kept data never ran the install setup with a secret an update generated late.
     lateSecrets: metadata.lateSecrets,
+    keptAIModels: metadata.aiModels,
     recoveredNativeArtifacts: metadata.nativeArtifacts };
 }
 

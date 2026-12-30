@@ -77,6 +77,8 @@ export interface RestoreStatusRecord {
   updatedAt: string;
   completedAt?: string;
   error?: string;
+  /** Apps that were restored with AI off, as YouEye AI could not connect them again. */
+  aiOff?: string[];
 }
 
 export function validateBackupPassphrase(passphrase: unknown): string {
@@ -86,11 +88,17 @@ export function validateBackupPassphrase(passphrase: unknown): string {
   return passphrase;
 }
 
+/** Whether Spine could not read a point because old ones were being removed from the drive for as long as it waited. */
+export function recoveryPointBusy(error: unknown): boolean {
+  return error instanceof SpineAPIError && error.statusCode === 409;
+}
+
 export function recoveryImportErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : '';
   if (/wrong password|no key found/i.test(message)) {
     return 'The recovery key is incorrect.';
   }
+  if (recoveryPointBusy(error)) return 'Old backups are being removed from the drive. Try again in a few minutes.';
   return 'Could not read the selected recovery point.';
 }
 
@@ -195,6 +203,21 @@ function operationsHeld(): { count: number } {
  */
 export function isBackupOrRestoreRunning(): boolean {
   return operationsHeld().count > 0;
+}
+
+/**
+ * A restore made of several locked steps (the restore request decrypts the picked folders first, then backs the server
+ * up, then restores) counts as one until the returned function is called: what it prepared is in use between them.
+ */
+export function holdBackupOperations(): () => void {
+  const held = operationsHeld();
+  held.count += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    held.count = Math.max(0, held.count - 1);
+  };
 }
 
 /** The body of Spine's `POST /api/backup/repository/store` (contract: `contracts/spine-cp/backup-store-request.json`). */

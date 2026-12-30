@@ -50,7 +50,8 @@ import { appliedGpu, appUsesGpu, containerImage, readHostGpus } from './gpu';
 import { setupFor } from './setup-runner';
 import { applyAppPorts, updatedAppPorts } from './app-ports';
 import { assertYouEyeRequirement, buildCanonicalContext, generateAppToken } from './platform-env';
-import { withAppNetworkOperationLock, writeAppShortNames } from '../incus/app-network';
+import { AppProxyAddressError, reserveAppProxyAddress, withAppNetworkOperationLock, writeAppShortNames } from '../incus/app-network';
+import { usesProxyAddress } from './app-format/variables';
 import { readAppSecret } from '../infrastructure/secrets';
 import {
   createMissingSecret, credentialRecords, generatedSecretStep, InstalledSecretMissingError, lateSecretRecords, lostInstalledSecrets,
@@ -81,7 +82,8 @@ import {
   SSO_ISSUER_STEP, stageUpdateTrust, updateAddsSignIn, updateSignInIO,
 } from './update-sign-in';
 import { installedSsoClient } from './setup-context';
-import { withSignInOff } from './update-configuration';
+import { assertAIValues, withSignInOff } from './update-configuration';
+import { withAIModels } from './ai-jobs';
 import { resolveVariables } from './variables';
 import { isLifecycleBusy } from '@/lib/http/lifecycle-busy';
 import type {
@@ -677,14 +679,34 @@ async function updateMarketAppLocked(
     { youeyeSignIn: installMeta.youeyeSignIn });
   const movesToYouEyeSignIn = signsInWithYouEyeOnly && config.gpu === undefined && !youeyeSignInOn(installMeta);
 
+  // A release that names the reverse proxy it trusts (`${app.proxy_address}`): Caddy's address on the app's network is
+  // fixed and proved before anything of the app changes. An address that was recorded before never changes (it is refused
+  // instead), so what the installed release trusts stays right when this update is refused or undone.
+  if (installMeta.usePerAppBridge === true && usesProxyAddress(manifest)) {
+    try {
+      await reserveAppProxyAddress(appId);
+    } catch (error) {
+      if (!(error instanceof AppProxyAddressError)) throw error;
+      const message = `${error.message} The app was not changed.`;
+      emit(onEvent, step, totalSteps, 'error', message);
+      return { success: false, previousVersion: installedVersion, newVersion: targetVersion, migrationsRun: 0, error: message, errorCode: error.code };
+    }
+  }
+
   // Build variable context — preserves existing secrets. The app's YouEye ID client, when it has one, gives the
   // `${sso.*}` values a release may add, and the derived ones (`${sso.issuer}`, `${sso.discovery_url}`) fresh.
-  const canonicalConfig = { appId, subdomain: installMeta.subdomain, domain: installMeta.domain, youeyeSignIn: signsInWithYouEyeOnly };
+  // AI Settings on: the app's stored key, for a value that holds it among other text. Without it, only an update that
+  // needs it is refused (`assertAIValues`).
+  const aiKey = installMeta.aiConnection ? await readAppSecret(appId, 'pointer_api_key').catch(() => null) : null;
+  const canonicalConfig = { appId, subdomain: installMeta.subdomain, domain: installMeta.domain, youeyeSignIn: signsInWithYouEyeOnly,
+    ...(aiKey ? { aiSettings: { enabled: true, runtimeCredential: aiKey } } : {}) };
   const installedClient = await installedSsoClient(installMeta);
   let ctx = await buildCanonicalContext(
     manifest, canonicalConfig, installedClient, undefined, await generateAppToken(appId),
     installMeta.usePerAppBridge === true,
   );
+  // YouEye AI's jobs as the app was given them: an update asks YouEye AI nothing and gives no new one.
+  ctx = withAIModels(ctx, installMeta);
   const secretValues: Record<string, string> = {};
   ctx.secret = secretValues;
   // The owner's values, kept as they are (an input this version drops keeps its file until the app is removed).
@@ -722,6 +744,7 @@ async function updateMarketAppLocked(
   try {
     const preflight = await prepareIncusAppUpdate(originalInstallMeta, manifest);
     ctx = await preflight.provider.configurationContext(ctx);
+    assertAIValues(preflight.old, manifest, ctx);
     const addsSignIn = updateAddsSignIn(preflight.old, manifest, installMeta);
     // No sign-in before the update and none after it: the release's `${sso.*}` values are empty, as at an install.
     if (!installMeta.enableSSO && !addsSignIn) ctx = withSignInOff(ctx);
@@ -1462,13 +1485,22 @@ async function updateMarketAppLocked(
     const reopened = !!record?.steps.some(s => s.id === 'reopen-compatible-app' && s.state === 'completed');
     // Not committed and its rollback not verified: recovery failed. The app is in maintenance, whatever failed first.
     const recoveryFailed = !!record && !committed && !record.rollbackVerifiedAt;
+    // Nothing was changed and the app is not back yet (its stop still goes on, say): it is started again in the background.
+    let startsAgain = false;
     if (record?.recoveryFailures?.length && !record.cleanupComplete) {
-      const { reportRecoveryFailure } = await import('./update-operations');
-      await reportRecoveryFailure(record).catch(e => logOperationFailure('Recording failed rollback', e));
+      const { reportRecoveryFailure, resumeUnchangedApp } = await import('./update-operations');
+      startsAgain = resumeUnchangedApp(record);
+      if (!startsAgain) await reportRecoveryFailure(record).catch(e => logOperationFailure('Recording failed rollback', e));
     }
     if (!committed && !recoveryFailed) await restoreDroppedGpuSetup();
+    // The app that starts again was told to use the processor and is not up yet: the GPU watch sets it up once it runs.
+    if (startsAgain && gpuDroppedFrom) {
+      const { markGpuSetupPending } = await import('./app-gpu');
+      await markGpuSetupPending(appId)
+        .catch((failure) => logOperationFailure(`Recording the pending GPU setup of ${appId}`, failure));
+    }
     // Rolled back: the folders only the new version declared are not the box's.
-    if (!committed && !recoveryFailed && forgetHouseholdFolders) {
+    if (!committed && (!recoveryFailed || startsAgain) && forgetHouseholdFolders) {
       await forgetHouseholdFolders().catch((failure) => logOperationFailure(`The household folders of ${appId} after its update`, failure));
     }
     if (attemptedOperation) {
@@ -1489,7 +1521,7 @@ async function updateMarketAppLocked(
           + '(checkpoint cleanup or access reconciliation); the cause is in the Control Panel log.'
         : `Version ${shownVersion(installedApp, targetVersion)} is installed, but reopening the app did not finish; it stays in maintenance until `
           + `recovery succeeds (youeye app recover ${appId}).`
-      : recoveryFailed
+      : recoveryFailed && !startsAgain
         ? 'Update recovery requires attention. Maintenance reservations and checkpoints are retained.'
         : error instanceof AppJobError ? jobFailedMessage(error.job, error.personMessage)
         : error instanceof Error ? error.message : 'Application update failed.';
@@ -1500,7 +1532,7 @@ async function updateMarketAppLocked(
       migrationsRun: 0, error: message, operationId: attemptedOperation,
       errorCode: committed ? (reopened ? 'committed-post-update-failed' : 'committed-reopen-pending')
         // Never the first failure's code (a stop timeout says "Nothing was changed"): the failed recovery is the news.
-        : recoveryFailed ? 'recovery_required'
+        : recoveryFailed && !startsAgain ? 'recovery_required'
         : !attemptedOperation && isLifecycleBusy(error) ? 'operation_in_progress'
         : error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined,
     };

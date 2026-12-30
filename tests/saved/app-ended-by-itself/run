@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# An app that ends by itself while a connection made as it ran keeps its container up: its saved tests (cases.md).
+# From the repository root:
+#   tests/saved/app-ended-by-itself/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+
+cd "$top/control-panel"
+export CONTROL_PANEL_ROOT=$PWD
+exec node --import tsx --test tests/app-prober.spec.ts tests/app-prober-state.spec.ts \
+  tests/app-network-caddy-nic.spec.ts tests/spine-dhcp-stop-script.spec.ts

@@ -301,7 +301,7 @@ test('kept data that knew a shared folder on another location follows it there, 
       '@/lib/admission/retained-runtime': { runtimeExists: async () => false, verifyRetainedRuntime: async () => {} },
       '@/lib/admission/lookups': { retainedPolicyApps: async () => ['jellyfin'] },
       '@/lib/market/storage': { listStorageLocations: async () => [{ id: 'default' }, { id: 'usb' }], listSharedFolderVolumes: async () => folders },
-      './storage-connected': { assertStorageConnected: async () => {} }, '../market/removal-inventory': {}, './postgres': {},
+      './storage-connected': { assertStorageConnected: async () => {} }, '../market/removal-inventory': {}, './postgres': {}, '@/lib/market/kept-source': {},
       '@/lib/spine/client': { spineClient: { importIncusInstance: async () => {}, prepareIncusRecovery: async (...args: unknown[]) => {
         asked.push(args.slice(1));
         return { status: 'prepared', runtimes: [{ name: 'ye-retained-1', type: 'lxd', archive_path: 'x' }] };

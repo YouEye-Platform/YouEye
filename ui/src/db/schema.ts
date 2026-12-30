@@ -10,7 +10,9 @@
  */
 
 import {
+  bigint,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uuid,
@@ -485,6 +487,43 @@ export const interAppLog = pgTable("inter_app_log", {
   /** Error message if failed */
   errorMessage: text("error_message"),
   createdAt: timestamp("created_at", { mode: "date" }).defaultNow(),
+});
+
+// ============================================
+// Apps' notifications into YouEye (docs/app-notifications.md)
+// ============================================
+
+/** What the Control Panel last said about each app's notifications. Tokens only as their SHA-256. */
+export const appNotify = pgTable("app_notify", {
+  appId: text("app_id").primaryKey(),
+  /** Kept while they are off, so an app that still sends is told "off", not "wrong token". */
+  tokenHash: text("token_hash"),
+  enabled: boolean("enabled").notNull(),
+  audience: text("audience").notNull(),
+  /** The app can be asked who may see an item (`notify.items`). */
+  items: boolean("items").notNull(),
+  revision: bigint("revision", { mode: "number" }).notNull(),
+  digest: text("digest").notNull(),
+});
+
+/** One person as an app's messages can name them: their own token's SHA-256 and the app's own id of them. */
+export const appNotifyPerson = pgTable("app_notify_person", {
+  appId: text("app_id").notNull(),
+  personId: uuid("person_id").notNull(),
+  tokenHash: text("token_hash"),
+  account: text("account"),
+}, (table) => [primaryKey({ columns: [table.appId, table.personId] })]);
+
+/** Messages about one item of an app, until the Control Panel has asked the app who may see it. */
+export const appNotifyWaiting = pgTable("app_notify_waiting", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  appId: text("app_id").notNull(),
+  item: text("item").notNull(),
+  group: text("item_group"),
+  title: text("title").notNull(),
+  message: text("message"),
+  link: text("link"),
+  createdAt: timestamp("created_at", { mode: "date" }).notNull().defaultNow(),
 });
 
 // ============================================

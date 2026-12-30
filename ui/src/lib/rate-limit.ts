@@ -35,6 +35,8 @@ export const RATE_LIMITS = {
   gateway: { limit: 60, windowMs: 60_000 },
   /** Notification ingest: 10 notifications/minute per app slug */
   notifications: { limit: 10, windowMs: 60_000 },
+  /** Apps' own messages (`/api/apps/v1/notify`): 60/minute per app, all of its people together */
+  appNotify: { limit: 60, windowMs: 60_000 },
   /** Timeline write: 30 events/minute per app slug */
   timeline: { limit: 30, windowMs: 60_000 },
   /** Info card fetch: 120 requests/minute per app slug (read-heavy) */

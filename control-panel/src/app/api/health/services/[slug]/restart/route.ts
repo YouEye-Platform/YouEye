@@ -1,21 +1,16 @@
 /**
  * Service Restart API
  *
- * POST /api/health/services/{slug}/restart — restarts the named container.
- * Not allowed for Spine (self-manages).
+ * POST /api/health/services/{slug}/restart — restarts one of YouEye's own parts (lib/containers/restart.ts), or starts
+ * it when it is stopped. 409 while an install, an update, a backup or a System update runs.
+ * Not for Spine, youeye-api and youeye-drive: they restart themselves, or Spine does it.
  * Requires admin session + CSRF.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, verifyCSRFToken } from '@/lib/auth';
-import { updateInstanceState, getInstanceState } from '@/lib/incus/server';
-
-const SLUG_TO_CONTAINER: Record<string, string> = {
-  pihole: 'youeye-pihole',
-  caddy: 'youeye-caddy',
-  postgres: 'youeye-postgres',
-  pointer: 'youeye-pointer',
-};
+import { restartPart, restartablePart } from '@/lib/containers/restart';
+import { lifecycleRefusalResponse } from '@/lib/http/lifecycle-busy';
 
 export async function POST(
   request: NextRequest,
@@ -32,19 +27,8 @@ export async function POST(
   }
 
   const { slug } = await params;
-  // Spine waits for installs, updates and backups to finish. Send the
-  // response before this process exits.
-  if (slug === 'control-panel') {
-    try {
-      const { spineClient } = await import('@/lib/spine/client');
-      await spineClient.restartControl(5);
-      return NextResponse.json({ success: true, status: 'scheduled' });
-    } catch {
-      return NextResponse.json({ error: 'Could not schedule the Control Panel restart. Check that Spine is running.' }, { status: 503 });
-    }
-  }
-  const container = Object.hasOwn(SLUG_TO_CONTAINER, slug) ? SLUG_TO_CONTAINER[slug] : undefined;
-  if (!container) {
+  const part = restartablePart(slug);
+  if (!part) {
     return NextResponse.json(
       { error: slug === 'spine' ? 'Spine self-manages — cannot restart via UI' : 'Unknown service' },
       { status: 400 }
@@ -52,30 +36,15 @@ export async function POST(
   }
 
   try {
-    // Check current state
-    const stateRes = await getInstanceState(container);
-    const state = stateRes.metadata as { status: string } | undefined;
-    const isStopped = state?.status !== 'Running';
-
-    if (isStopped) {
-      // Start it
-      await updateInstanceState(container, 'start');
-    } else {
-      // Restart
-      await updateInstanceState(container, 'restart');
-    }
-
-    // Incus has finished the start or restart: verify it's running
-    const afterRes = await getInstanceState(container);
-    const afterState = afterRes.metadata as { status: string } | undefined;
-
-    return NextResponse.json({
-      success: true,
-      status: afterState?.status === 'Running' ? 'running' : 'starting',
-      message: `${slug} ${isStopped ? 'started' : 'restarted'} successfully`,
-    });
+    const { status, started } = await restartPart(part);
+    return NextResponse.json({ success: true, status, ...(status === 'scheduled' ? {} : { message: `${slug} ${started ? 'started' : 'restarted'} successfully` }) });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Restart failed';
-    return NextResponse.json({ error: message }, { status: 500 });
+    const refused = lifecycleRefusalResponse(error);
+    if (refused) return refused;
+    console.error(`[health] restart of ${slug} failed:`, error);
+    if (slug === 'control-panel') {
+      return NextResponse.json({ error: 'Could not schedule the Control Panel restart. Check that Spine is running.' }, { status: 503 });
+    }
+    return NextResponse.json({ error: error instanceof Error ? error.message : 'Restart failed' }, { status: 500 });
   }
 }

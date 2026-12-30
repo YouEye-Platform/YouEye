@@ -141,6 +141,7 @@ function loadHealth(world: {
             status: world.running === false ? 'Stopped' : 'Running', cpu: { usage: 1 }, memory: { usage: 1 << 20 } } } };
         },
       };
+      if (id === 'node:os') return { cpus: () => [{}, {}, {}, {}] };
       if (id === '@/lib/incus/container-ip') return { async getContainerIP(name: string) { return name === 'youeye-pihole' ? '10.0.0.14' : null; } };
       if (id === '@/lib/health/dns-probe') return {
         async dnsAnswers(address: string, name: string) { world.calls.push(`dns ${address} ${name}`); return world.dns; },
@@ -162,7 +163,8 @@ function loadHealth(world: {
       throw new Error(`unexpected dependency ${id}`);
     },
   });
-  return exports as { getAllServicesHealth(): Promise<Array<{ slug: string; status: string; version: string; uptime: string }>> };
+  return exports as { getAllServicesHealth(): Promise<Array<{ slug: string; status: string; version: string; uptime: string }>>;
+    computeCpuPercent(container: string, ns: number, cores?: number): number };
 }
 
 test('Pi-hole: DNS and API answering is running; DNS answering but the API down is degraded, with the version read at this start; DNS down is degraded', async () => {
@@ -189,6 +191,14 @@ test('Pi-hole: DNS and API answering is running; DNS answering but the API down 
   world.now += 15_001; world.piholeApi = '6.2'; world.dns = false;
   pihole = await service('pihole');
   assert.deepEqual([pihole.status, pihole.version], ['degraded', '6.2'], 'DNS down: degraded even with the API up');
+});
+
+test('a service\'s processor is its share of the whole box, as Usage shows it, not of one core', () => {
+  const world = { started: {}, dns: true, piholeApi: true, caddy: true, now: 0, calls: [] };
+  const health = loadHealth(world);
+  assert.equal(health.computeCpuPercent('youeye-postgres', 0), -1, 'one reading says nothing');
+  world.now = 10_000;
+  assert.equal(health.computeCpuPercent('youeye-postgres', 10e9), 25, 'one busy core of four');
 });
 
 test('Caddy: its admin API answering is running, not answering (twice) is degraded; a stopped container is not asked', async () => {

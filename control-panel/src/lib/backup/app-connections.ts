@@ -16,7 +16,7 @@
  * person's key").
  */
 import { connectApps, loadBridges } from '@/lib/bridges/manager';
-import { forgetBridgeSuggestion } from '@/lib/bridges/suggestions';
+import { disconnectedTargets, forgetBridgeSuggestion } from '@/lib/bridges/suggestions';
 import { readInstallMetadata } from '@/lib/market/metadata';
 import { describeErrorChainForLog } from '@/lib/market/install-tracker';
 
@@ -87,6 +87,16 @@ export interface RestoredConnection {
   status: 'wired' | 'waiting' | 'waiting-start' | 'setup-failed' | 'left' | 'failed';
   waitingFor?: string;
   reason?: string;
+}
+
+/** A backup's connections without those an admin disconnected and has not connected again (`onBox`: the box's now). */
+export async function withoutDisconnected(fromBackup: RecordedConnection[], onBox: RecordedConnection[]): Promise<RecordedConnection[]> {
+  const kept: RecordedConnection[] = [];
+  for (const connection of fromBackup) {
+    const connected = onBox.some((other) => other.from === connection.from && other.to === connection.to);
+    if (connected || !(await disconnectedTargets(connection.from)).has(connection.to)) kept.push(connection);
+  }
+  return kept;
 }
 
 /**

@@ -6,7 +6,7 @@ import {useLocale} from "next-intl";
 
 
 
-import { useTranslations as useInterfaceTranslations } from "next-intl";
+import { useFormatter, useTranslations as useInterfaceTranslations } from "next-intl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArchiveRestore, CalendarClock, Check, CheckCircle2, Circle, Clock3, HardDrive, HardDriveDownload, Loader2, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -66,7 +66,15 @@ interface BackupConfig {
 /** A drive whose list of recovery points was lost or damaged; its points are read back with the recovery key. */
 interface UnreadableDrive { mediaId: string; driveName: string }
 interface SharedFolderInfo { name: string; sizeBytes: number | null; apps: string[]; keptBy: string[] }
-interface RestoreStatus { status: "running" | "completed" | "failed"; message: string; error?: string }
+/** A copy of an app from before a restore, left by a restore that failed or was cut off. */
+interface RestoreCopy { id: string; appId: string; appName: string; madeAt: string; sizeBytes: number }
+interface RestoreStatus { status: "running" | "completed" | "failed"; message: string; error?: string; aiOff?: string[] }
+
+/** Old backups are being removed from the drive just now, so a point on it could not be read. */
+class DriveBusyError extends Error {}
+
+/** Whether the server refused a backup or restore because it would not fit on Data. */
+const outOfSpace = (error: unknown) => error instanceof Error && /not enough free space/i.test(error.message);
 
 const RESTORE_STATUS_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -99,6 +107,7 @@ export function BackupClient() {
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsServer.backups");
   const listText = useInterfaceTranslations("backupDriveList");
+  const format = useFormatter();
 async function csrfToken() {
   const response = await fetch("/settings/api/auth/csrf", { cache: "no-store" });
   const body = await response.json().catch(() => ({}));
@@ -147,8 +156,8 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
       if (response.ok) {
         const status = await response.json() as RestoreStatus;
         onMessage(status.message);
-        if (status.status === "completed") return;
-        if (status.status === "failed") throw new Error(status.error || status.message);
+        if (status.status === "completed") return status.aiOff ?? [];
+        if (status.status === "failed") throw Object.assign(new Error(status.error || status.message), { aiOff: status.aiOff ?? [] });
       }
     } catch (error) {
       if (error instanceof Error && error.message && !error.message.includes("fetch")) throw error;
@@ -191,6 +200,9 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
   const [sharedFolders, setSharedFolders] = useState<SharedFolderInfo[]>([]);
   const [sharedFoldersOn, setSharedFoldersOn] = useState(false);
   const [homeFoldersOn, setHomeFoldersOn] = useState(false);
+  const [copies, setCopies] = useState<RestoreCopy[]>([]);
+  const [copiesLater, setCopiesLater] = useState<object | null>(null);
+  const [copyToRemove, setCopyToRemove] = useState<RestoreCopy | null>(null);
   // Once backups are set up, the recovery key is asked for only when an action needs it.
   const [keyPrompt, setKeyPrompt] = useState<null | "backup" | "schedule">(null);
 	const configurationInitialized = useRef(false);
@@ -242,6 +254,23 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
 
   useEffect(() => { void loadSharedFolders(); }, [loadSharedFolders]);
 
+  const loadCopies = useCallback(async () => {
+    const response = await fetch("/settings/api/backup/restore-copies", { cache: "no-store" }).catch(() => null);
+    const body = response?.ok ? await response.json().catch(() => null) : null;
+    if (Array.isArray(body?.copies) && !body.running) setCopies(body.copies as RestoreCopy[]);
+    setCopiesLater(body?.running === true ? {} : null);
+  }, []);
+
+  // A backup or restore runs elsewhere: which copies stay is known once it has ended.
+  useEffect(() => {
+    if (!copiesLater || busy) return;
+    const wait = setTimeout(() => void loadCopies(), 10_000);
+    return () => clearTimeout(wait);
+  }, [copiesLater, busy, loadCopies]);
+
+  // At first, and again after each backup or restore made here: a restore can leave a copy or end the need for one.
+  useEffect(() => { if (!busy) void loadCopies(); }, [busy, loadCopies]);
+
   useEffect(() => {
     void load(true);
     const poll = setInterval(() => {
@@ -263,9 +292,29 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
     const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(body) });
     if (!response.ok) {
       const responseBody = await response.json().catch(() => ({}));
+      if (responseBody.code === "drive-busy") throw new DriveBusyError();
       throw new Error(responseBody.error || await response.text().catch(() => "") || translateInterface("m544d23516d8f"));
     }
     return response;
+  }
+
+  /** What a refusal for space says: the room that copies from before a restore take is named with their place here. */
+  function spaceRefusal() {
+    const size = copies.reduce((sum, copy) => sum + copy.sizeBytes, 0);
+    return size ? t("copies.noSpaceWithCopies", { size: formatSize(size) }) : t("copies.noSpace");
+  }
+
+  async function removeCopy() {
+    if (!copyToRemove) return;
+    const { id } = copyToRemove;
+    setCopyToRemove(null); setBusy(true); setError(""); setMessage("");
+    try {
+      const csrf = await csrfToken();
+      const response = await fetch("/settings/api/backup/restore-copies", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify({ action: "remove", id }) });
+      if (response.ok) { setCopies(current => current.filter(copy => copy.id !== id)); setMessage(t("copies.removed")); }
+      else setError((await response.json().catch(() => ({}))).code === "busy" ? t("copies.busy") : t("copies.removeFailed"));
+    } catch { setError(t("copies.removeFailed")); }
+    finally { setBusy(false); }
   }
 
   async function prepareDrive() {
@@ -287,7 +336,7 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
       setMessage(translateInterface("m823b46a25b1a"));
       setPassphrase(""); setConfirmPassphrase(""); setKeyPrompt(null);
       await load(false);
-    } catch (createError) { setError(translateInterface("me4063f6e6091")); }
+    } catch (createError) { setError(outOfSpace(createError) ? spaceRefusal() : translateInterface("me4063f6e6091")); }
     finally { setBusy(false); setProgress(0); setProgressMessage(""); }
   }
 
@@ -354,6 +403,8 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
     finally { setBusy(false); setProgress(0); setProgressMessage(""); }
   }
 
+  const aiOffText = (ids: string[]) => t("restoredAiOff", { count: ids.length, apps: format.list(ids.map(id => apps.find(app => app.id === id)?.name ?? id)) });
+
   async function restoreBackup() {
     if (!restoreTarget) return;
     setConfirmRestore(false); setBusy(true); setError(""); setMessage(""); setProgress(1); setProgressMessage(translateInterface("m2b72eaa1cc4f"));
@@ -371,11 +422,17 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
         homeFolders: restoreHomes,
       });
       await readStream(response, event => { if (event.message) setProgressMessage(event.message); if (typeof event.progress === "number") setProgress(event.progress); }).catch(() => undefined);
-      await waitForRestore(operationId, setProgressMessage);
+      const aiOff = await waitForRestore(operationId, setProgressMessage);
 	  setMessage(restoreCore ? translateInterface("mcd9b5c5a80ab") : restoreHomes.length ? (restoreApps.length || restoreShared.length ? t("homes.restoredWithOthers") : t("homes.restored")) : restoreApps.length && restoreShared.length ? t("shared.appsAndFoldersRestored") : restoreApps.length ? translateInterface("me51663682ecb") : t("shared.restored"));
+      if (aiOff.length) setMessage(current => `${current} ${aiOffText(aiOff)}`);
       setRestorePassphrase(""); setRestoreTarget(null);
       await load(false);
-    } catch (restoreError) { setError(translateInterface("mc998f96febc3")); }
+    } catch (restoreError) {
+      setError(restoreError instanceof DriveBusyError ? listText("busy") : outOfSpace(restoreError) ? spaceRefusal() : translateInterface("mc998f96febc3"));
+      // Some apps can be back all the same.
+      const aiOff = (restoreError as { aiOff?: string[] } | null)?.aiOff;
+      if (aiOff?.length) setMessage(aiOffText(aiOff));
+    }
     finally { setBusy(false); setProgress(0); setProgressMessage(""); }
   }
 
@@ -611,12 +668,22 @@ async function waitForRestore(operationId: string, onMessage: (message: string) 
       </div>}
     </section>
 
+    {copies.length > 0 && <section className="mt-8" aria-labelledby="backup-copies-heading">
+      <h2 id="backup-copies-heading" className="text-[15px] font-semibold">{t("copies.title")}</h2>
+      <p className="mt-1 text-sm text-muted-foreground">{t("copies.description")}</p>
+      <ul className="settings-group mt-3">{copies.map(copy => <li key={copy.id} className="flex min-w-0 items-center gap-3 px-4 py-3">
+        <div className="min-w-0 flex-1"><div className="break-words text-sm font-medium">{t("copies.item", { app: copy.appName })}</div><div className="mt-0.5 text-xs tabular-nums text-muted-foreground">{new Date(copy.madeAt).toLocaleString(locale, { dateStyle: "long", timeStyle: "short" })} · {formatSize(copy.sizeBytes)}</div></div>
+        <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={() => setCopyToRemove(copy)} disabled={busy} aria-label={t("copies.removeLabel", { app: copy.appName })}>{t("copies.remove")}</Button>
+      </li>)}</ul>
+    </section>}
+
     {ready && <section className="mt-8" aria-labelledby="backup-drive-heading">
       <div className="flex items-center justify-between gap-3"><h2 id="backup-drive-heading" className="min-w-0 text-[15px] font-semibold">{translateInterface("me06956e5d7e6")}</h2>{refreshDrives}</div>
       {driveList}
     </section>}
 
     <ConfirmDialog open={Boolean(prepareTarget)} title={translateInterface("ma77f574e36ce")} description={translateInterface("m044b984a0b61")} confirmLabel={translateInterface("m4a5b5e783667")} destructive onConfirm={() => void prepareDrive()} onCancel={() => setPrepareTarget(null)} />
+    <ConfirmDialog open={Boolean(copyToRemove)} title={t("copies.confirmTitle", { app: copyToRemove?.appName ?? "" })} description={t("copies.confirm", { app: copyToRemove?.appName ?? "" })} confirmLabel={t("copies.confirmRemove")} destructive onConfirm={() => void removeCopy()} onCancel={() => setCopyToRemove(null)} />
     <ConfirmDialog open={confirmRestore} title={restoreCore ? translateInterface("mac9c444f8575") : restoreApps.length ? translateInterface("m408579f8979d") : restoreShared.length ? t("shared.restoreConfirmTitle") : t("homes.restoreConfirmTitle")} description={`${restoreCore ? translateInterface("me36abae6dc93") : restoreApps.length ? translateInterface("m073362764359") : ""}${restoreShared.length ? ` ${t("shared.restoreConfirm", { folders: restoreShared.join(", ") })}` : ""}${restoreHomes.length ? ` ${t("homes.restoreConfirm", { people: restoreHomes.map(person => restoreTarget?.homeFolders?.find(home => home.person === person)?.name ?? t("homes.removedPerson")).join(", ") })}` : ""}`.trim()} confirmLabel={translateInterface("ma76e13b98392")} destructive onConfirm={() => void restoreBackup()} onCancel={() => setConfirmRestore(false)} />
   </div>;
 }

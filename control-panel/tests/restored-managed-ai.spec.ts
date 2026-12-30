@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readRestoredManagedAI, assertRestoredManagedAI, type RestoredManagedAI } from '../src/lib/market/restored-managed-ai';
+import { keptManagedAI, readRestoredManagedAI, restoredManagedAILives, type RestoredManagedAI } from '../src/lib/market/restored-managed-ai';
 import type { PointerManagedInstallation } from '../src/lib/pointer/managed-apps';
 
 const saved: RestoredManagedAI = {
@@ -21,31 +21,40 @@ const current: PointerManagedInstallation = {
   drift: { codes: [], healthy: true, unavailableRouteCount: 0, recoveryActions: [] },
 };
 
-test('paired restored AI binding keeps its exact existing identity, including disabled state', () => {
-  const before = structuredClone(current);
-  assert.deepEqual(readRestoredManagedAI('open-webui', saved), saved);
-  assertRestoredManagedAI('open-webui', saved, current, 'protected-fixture');
-  assertRestoredManagedAI('open-webui', { ...saved, state: 'disabled' }, { ...current, state: 'disabled' }, 'protected-fixture');
-  assert.deepEqual(current, before);
+const lives = (live: PointerManagedInstallation) => restoredManagedAILives('open-webui', saved, live);
+
+test('the record of a backup is read as it is, on, off or with its owner away', () => {
+  for (const state of ['active', 'disabled', 'needs_attention'] as const) assert.deepEqual(readRestoredManagedAI('open-webui', { ...saved, state }), { ...saved, state });
   assert.equal(readRestoredManagedAI('open-webui', undefined), undefined);
+  for (const changed of [{ ownerUserId: 'foreign' }, { externalInstallationId: 'market:other:20000000-0000-4000-8000-000000000001' },
+    { credentialSecret: 'other' }, { state: 'archived' }, { pointerInstanceId: '' }])
+    assert.throws(() => readRestoredManagedAI('open-webui', { ...saved, ...changed }));
 });
 
-test('paired restore refuses foreign, missing, revoked, drifting or pending-delivery bindings', () => {
-  for (const changed of [{ ownerUserId: 'foreign' }, { externalInstallationId: 'market:other:20000000-0000-4000-8000-000000000001' },
-    { credentialSecret: 'other' }, { state: 'needs_attention' }, { pointerInstanceId: '' }])
-    assert.throws(() => readRestoredManagedAI('open-webui', { ...saved, ...changed }));
+test('its connection lives while YouEye AI has the same one with the same key, whatever its switch, group and owner', () => {
+  const others: PointerManagedInstallation[] = [current, { ...current, state: 'disabled' },
+    { ...current, selectedGroup: { ...current.selectedGroup!, id: 'other' } },
+    { ...current, routingOwner: { ...current.routingOwner!, id: 'other', externalSubject: '10000000-0000-4000-8000-000000000002' } },
+    { ...current, drift: { ...current.drift, codes: ['routing_owner_unavailable'] } }];
+  for (const live of others) assert.equal(lives(live), true);
+});
+
+test('it does not when it is another, revoked, not delivered or damaged', () => {
   const variants: PointerManagedInstallation[] = [
     { ...current, externalInstallationId: 'foreign' }, { ...current, app: { ...current.app, id: 'foreign' } },
-    { ...current, pointer: { ...current.pointer, instanceId: 'foreign' } },
-    { ...current, pointer: { ...current.pointer, installationId: 'foreign' } },
-    { ...current, routingOwner: { ...current.routingOwner!, externalSubject: 'foreign' } },
-    { ...current, selectedGroup: { ...current.selectedGroup!, id: 'foreign' } },
-    { ...current, credential: { ...current.credential!, revoked: true } },
+    { ...current, pointer: { ...current.pointer, instanceId: 'foreign' } }, { ...current, pointer: { ...current.pointer, installationId: 'foreign' } },
+    { ...current, routingOwner: { ...current.routingOwner!, externalSubject: 'not a person' } }, { ...current, routingOwner: null },
+    { ...current, selectedGroup: null }, { ...current, credential: { ...current.credential!, revoked: true } },
     { ...current, credential: { ...current.credential!, preview: 'foreign' } },
     { ...current, credential: { ...current.credential!, deliveryState: 'pending_acknowledgement' } },
-    { ...current, credential: null }, { ...current, state: 'archived' },
-    { ...current, drift: { ...current.drift, codes: ['instance_state_mismatch'] } },
+    { ...current, credential: null }, { ...current, state: 'archived' }, { ...current, state: 'rotating' },
+    { ...current, drift: { ...current.drift, codes: ['routing_owner_unavailable', 'instance_state_mismatch'] } },
   ];
-  for (const variant of variants) assert.throws(() => assertRestoredManagedAI('open-webui', saved, variant, 'protected-fixture'));
-  assert.throws(() => assertRestoredManagedAI('open-webui', saved, current, null));
+  for (const variant of variants) assert.equal(lives(variant), false);
+});
+
+test('the app\'s new record keeps the key of the backup and takes the rest from YouEye AI', () => {
+  const live = { ...current, selectedGroup: { ...current.selectedGroup!, id: 'kids', name: 'Kids' } };
+  assert.deepEqual(keptManagedAI({ ...saved, turnedOff: true, state: 'disabled' }, live, true), { ...saved, modelGroupId: 'kids', groupName: 'Kids' });
+  assert.deepEqual(keptManagedAI(saved, live, false), { ...saved, modelGroupId: 'kids', groupName: 'Kids', state: 'disabled', turnedOff: true });
 });

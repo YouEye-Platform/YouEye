@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createMemoryThrottle, MEMORY_THROTTLE_MARK } from '../src/lib/health/memory-throttle';
+import { CALM_LOOK_CHECKS, createMemoryThrottle, MEMORY_THROTTLE_MARK } from '../src/lib/health/memory-throttle';
 
 const MIB = 1024 * 1024;
 const meminfo = (availableMB: number, swapFreeMB = 0) =>
@@ -463,4 +463,37 @@ test('a limit Incus set although its operation was not seen to end still goes wh
   box.uses('app-memos', 300, 400);
   await throttle.check();
   assert.equal(box.limit('app-memos'), undefined);
+});
+
+test('a marked container that comes back after memory recovered loses its limit within 10 minutes; an owner\'s limit stays', async () => {
+  const box = fakeBox([app('app-memos', 'memos', 900), app('app-notes', 'notes', 300, { 'limits.memory': '2GiB' })]);
+  const throttle = createMemoryThrottle(box.deps);
+  await throttle.check();
+  // An update's rollback renames its copy to the app's name: the limit of the low spell is back with it.
+  Object.assign(box.byName.get('app-memos')!.config, { 'limits.memory': '900MiB', 'limits.memory.enforce': 'soft', [MEMORY_THROTTLE_MARK]: '900MiB' });
+  for (let i = 0; i < CALM_LOOK_CHECKS; i++) await throttle.check();
+  assert.equal(CALM_LOOK_CHECKS * 15, 600, 'one look every 10 minutes');
+  assert.deepEqual(Object.keys(box.byName.get('app-memos')!.config), ['user.youeye.app_id']);
+  assert.equal(box.limit('app-notes'), '2GiB', 'a hard limit is the owner\'s');
+  assert.ok(box.logs.some((line) => /app-memos \(900MiB; left behind\)/.test(line)), box.logs.join('\n'));
+  assert.deepEqual(box.notices, []);
+});
+
+test('a calm hour lists the containers 6 times; a listing Incus refuses is tried again at the next check', async () => {
+  let refuse = false;
+  let lists = 0;
+  const box = fakeBox([app('app-memos', 'memos', 900)], { refuseList: () => { lists++; return refuse; } });
+  const throttle = createMemoryThrottle(box.deps);
+  await throttle.check();
+  lists = 0;
+  for (let i = 0; i < 240; i++) await throttle.check();
+  assert.equal(lists, 6);
+  for (let i = 0; i < CALM_LOOK_CHECKS - 3; i++) await throttle.check();
+  lists = 0;
+  refuse = true;
+  for (let i = 0; i < 3; i++) await throttle.check();
+  refuse = false;
+  await throttle.check();
+  await throttle.check();
+  assert.equal(lists, 3, 'refused twice, then once more, and then not before the next 10 minutes');
 });

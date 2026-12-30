@@ -290,9 +290,11 @@ function providersModule(world: World) {
       installedProvides: async (m: { appId: string }) => (world.provides[m.appId] ?? []).map((type) => ({ type, scope: 'user' })),
       wantResolvesToApp: (want: { appId?: string; type?: string; link?: true }, target: string, provides: Array<{ type: string }> = []) =>
         (want.link ? false : want.appId ? want.appId === target : !!want.type && provides.some((p) => p.type === want.type)),
-      removeSuggestion: async (id: string) => { calls.push(`unsuggest ${id}`); },
+      forgetBridgeSuggestion: async (from: string, to: string) => { calls.push(`unsuggest bridge-${from}-${to}`); },
       suggestAgainAfterDisconnect: async (from: string, to: string) => { calls.push(`suggest ${from}-${to}`); return true; },
     },
+    './disconnect': { endConnection: async (bridge: { id: string; from: string; to: string }, end: (id: string) => Promise<unknown>) => {
+      calls.push(`remember ${bridge.from}-${bridge.to}`); return end(bridge.id); } },
     './manager': {
       connectApps: async (from: string, to: string, by: string) => {
         calls.push(`connect ${from}-to-${to} ${by}`);
@@ -308,6 +310,7 @@ function providersModule(world: World) {
         world.bridges = world.bridges.filter((b) => b.id !== id);
         return true;
       },
+      pushConnectionsToUI: async (appId: string) => { calls.push(`push ${appId}`); },
     },
   });
   return { mod, calls };
@@ -346,7 +349,7 @@ test('a switch connects the new provider first, then disconnects the old one', a
   const { mod, calls } = providersModule(world);
   assert.deepEqual(await mod.switchProvider('reader', 'search-a', 'search-b'), { outcome: 'switched', bridgeId: 'reader-to-search-b', suggested: true });
   assert.deepEqual(calls, [
-    'connect reader-to-search-b settings', 'unsuggest bridge-reader-search-b', 'delete reader-to-search-a', 'suggest reader-search-a',
+    'connect reader-to-search-b settings', 'unsuggest bridge-reader-search-b', 'remember reader-search-a', 'delete reader-to-search-a', 'suggest reader-search-a', 'push reader',
   ]);
   assert.deepEqual(world.bridges.map((b) => b.id).sort(), ['reader-to-mail', 'reader-to-search-b']);
 });
@@ -382,7 +385,7 @@ test('a failed switch leaves the app with the provider it had', async () => {
   const result = await stuck.mod.switchProvider('reader', 'search-a', 'search-b');
   assert.equal(result.outcome, 'previous-kept');
   assert.match(result.error, /READER uses SEARCH-B now, but SEARCH-A could not be disconnected/);
-  assert.deepEqual(stuck.calls, ['connect reader-to-search-b settings', 'unsuggest bridge-reader-search-b', 'delete reader-to-search-a']);
+  assert.deepEqual(stuck.calls, ['connect reader-to-search-b settings', 'unsuggest bridge-reader-search-b', 'remember reader-search-a', 'delete reader-to-search-a']);
 });
 
 test('a switch the app cannot make changes nothing', async () => {
@@ -487,7 +490,7 @@ function approveRoute(
     '@/lib/bridges/suggestions': {
       listSuggestions: async () => world.suggestions
         ?? [{ id: 'bridge-nextcloud-onlyoffice', type: 'bridge', fromAppId: 'nextcloud', targetAppId: 'onlyoffice' }],
-      removeSuggestion: async (id: string) => { world.removed?.push(id); }, dismissSuggestion: async () => {},
+      forgetBridgeSuggestion: async (from: string, to: string) => { world.removed?.push(`${from}->${to}`); }, dismissSuggestion: async () => {},
     },
     '@/lib/bridges/manager': {
       connectApps: async (from: string, to: string) => { world.connected?.push(`${from}->${to}`); return result; },
@@ -560,7 +563,7 @@ test('the row says "Connected, but setup failed" with the reason and offers Try 
   }
 });
 
-test('the Market approves a pair by its two apps: the suggestion it finds, removed by its own id', async () => {
+test('the Market approves a pair by its two apps: the suggestion it finds goes with it', async () => {
   const bridge = { id: 'sonarr-to-prowlarr', active: true };
   const asked: string[] = [];
   const world = { suggestions: [] as unknown[], bridges: [], connected: [] as string[], removed: [] as string[] };
@@ -569,7 +572,7 @@ test('the Market approves a pair by its two apps: the suggestion it finds, remov
     '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
     '@/lib/bridges/suggestions': {
       listSuggestions: async () => world.suggestions, dismissSuggestion: async () => {},
-      removeSuggestion: async (id: string) => { world.removed.push(id); },
+      forgetBridgeSuggestion: async (from: string, to: string) => { world.removed.push(`${from}->${to}`); },
       suggestionForPair: async (from: string, to: string) => {
         asked.push(`${from}->${to}`);
         return from === 'sonarr' && to === 'prowlarr' ? { id: 'stored-id', type: 'bridge', fromAppId: from, targetAppId: to } : null;
@@ -586,7 +589,7 @@ test('the Market approves a pair by its two apps: the suggestion it finds, remov
   const answer = await route.POST({ json: async () => ({ action: 'approve', from: 'sonarr', to: 'prowlarr' }) });
   assert.deepEqual(answer.body, { ok: true, bridgeId: 'sonarr-to-prowlarr', state: 'connected' });
   assert.deepEqual(world.connected, ['sonarr->prowlarr']);
-  assert.deepEqual(world.removed, ['stored-id']);
+  assert.deepEqual(world.removed, ['sonarr->prowlarr']);
   // A pair the installed apps do not declare is not found; one that is not two app ids is refused before any lookup.
   assert.equal((await route.POST({ json: async () => ({ action: 'approve', from: 'sonarr', to: 'radarr' }) })).status, 404);
   assert.equal((await route.POST({ json: async () => ({ action: 'approve', from: '../x', to: 'prowlarr' }) })).status, 400);
@@ -631,7 +634,7 @@ test('PATCH activate still answers 200 and says how its setup went', async () =>
     '@/lib/http/lifecycle-busy': { userOperationResponse: (_label: string, work: () => Promise<unknown>) => work() },
     '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
     '@/lib/bridges/store': { getBridge: async () => null },
-    '@/lib/bridges/suggestions': { suggestAgainAfterDisconnect: async () => false },
+    '@/lib/bridges/suggestions': { suggestAgainAfterDisconnect: async () => false, forgetBridgeSuggestion: async () => {} }, '@/lib/bridges/disconnect': {},
     '@/lib/bridges/manager': {
       activateBridge: async (id: string) => id === 'gone' ? { bridge: null } : { bridge: { id, active: true }, wiring },
       deactivateBridge: async () => null, deleteBridge: async () => false,
@@ -642,6 +645,55 @@ test('PATCH activate still answers 200 and says how its setup went', async () =>
   assert.equal(res.status, 200);
   assert.deepEqual(res.body, { bridge: { id: 'nextcloud-to-collabora', active: true }, wiring });
   assert.equal((await route.PATCH({ json: async () => ({ action: 'activate' }) }, params('gone'))).status, 404);
+});
+
+test('a disconnect is remembered before the dashboard is told, and answered after that', async () => {
+  const calls: string[] = [];
+  const route = load('src/app/api/bridges/[bridgeId]/route.ts', {
+    'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
+    '@/lib/http/lifecycle-busy': { userOperationResponse: (_label: string, work: () => Promise<unknown>) => work() },
+    '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
+    '@/lib/bridges/store': { getBridge: async (id: string) => ({ id, from: 'search', to: 'searxng' }) },
+    '@/lib/bridges/suggestions': { suggestAgainAfterDisconnect: async (from: string, to: string) => { calls.push(`suggest ${from} ${to}`); return true; } },
+    '@/lib/bridges/disconnect': { endConnection: async (bridge: { id: string; from: string; to: string }, end: (id: string) => Promise<unknown>) => {
+      calls.push(`remember ${bridge.from} ${bridge.to}`); return end(bridge.id); } },
+    '@/lib/bridges/manager': {
+      deleteBridge: async (id: string) => { calls.push(`delete ${id}`); return true; },
+      deactivateBridge: async (id: string) => { calls.push(`deactivate ${id}`); return { id, from: 'search', to: 'searxng' }; },
+      pushConnectionsToUI: async (appId: string) => { await new Promise((resolve) => setTimeout(resolve, 5)); calls.push(`push ${appId}`); },
+    },
+  });
+  const res = await route.DELETE({}, { params: Promise.resolve({ bridgeId: 'search-to-searxng' }) });
+  assert.deepEqual(res.body, { ok: true, suggested: true });
+  assert.deepEqual(calls, ['remember search searxng', 'delete search-to-searxng', 'suggest search searxng', 'push search']);
+  calls.length = 0;
+  await route.PATCH({ json: async () => ({ action: 'deactivate' }) }, { params: Promise.resolve({ bridgeId: 'search-to-searxng' }) });
+  assert.deepEqual(calls, ['remember search searxng', 'deactivate search-to-searxng', 'push search']);
+});
+
+test('nothing is disconnected when that cannot be remembered, and a connection that stays is not noted as disconnected', async () => {
+  const world = { unwritable: false, active: true as boolean | null, calls: [] as string[] };
+  const { endConnection } = load('src/lib/bridges/disconnect.ts', {
+    './store': { getBridge: async () => (world.active === null ? null : { active: world.active }) },
+    './suggestions': { rememberDisconnect: async () => {
+      if (world.unwritable) throw new Error('read-only');
+      world.calls.push('remember');
+      return async () => { world.calls.push('take back'); };
+    } },
+  });
+  const bridge = { id: 'search-to-searxng', from: 'search', to: 'searxng' };
+  const failing = async () => { world.calls.push('end'); throw new Error('busy'); };
+  await assert.rejects(endConnection(bridge, failing), /busy/);
+  assert.deepEqual(world.calls, ['remember', 'end', 'take back']);
+  // Access is gone already, only its record stayed: the pair is still disconnected.
+  for (const active of [false, null]) {
+    Object.assign(world, { active, calls: [] });
+    await assert.rejects(endConnection(bridge, failing), /busy/);
+    assert.deepEqual(world.calls, ['remember', 'end']);
+  }
+  Object.assign(world, { unwritable: true, calls: [] });
+  await assert.rejects(endConnection(bridge, failing), /read-only/);
+  assert.deepEqual(world.calls, []);
 });
 
 test('a bundle install keeps what it left undone on screen instead of "Done — wired and ready."', async () => {

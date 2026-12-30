@@ -60,6 +60,9 @@ func (a *volumeAPI) Do(_ context.Context, method, path string, body any) error {
 		if fingerprint == "slow" {
 			return fmt.Errorf("incus POST /1.0/instances: the operation is still running")
 		}
+		if a.zfs != nil && a.volumes[fingerprint] && !a.zfs[image] {
+			return fmt.Errorf("incus POST /1.0/instances: Failed creating instance from image: Error inserting volume %q for project \"default\" in pool \"default\" of type \"images\" into database: Storage volume record already exists", fingerprint)
+		}
 		if a.zfs != nil && a.zfs[image] && !a.zfs[image+"@readonly"] {
 			return fmt.Errorf("zfs clone %s@readonly: dataset does not exist", image)
 		}
@@ -100,7 +103,8 @@ func TestRepairImageVolumeDeletesOnlyAHalfMadeVolume(t *testing.T) {
 		{"complete volume", "zfs", true, datasets{image: true, image + "@readonly": true}, false},
 		{"cut before the snapshot", "zfs", true, datasets{image: true}, true},
 		{"no volume recorded", "zfs", false, datasets{image: true}, false},
-		{"volume not made yet", "zfs", true, datasets{}, false},
+		{"cut before the dataset", "zfs", true, datasets{}, true},
+		{"nothing recorded, nothing there", "zfs", false, datasets{}, false},
 		{"another driver", "dir", true, datasets{image: true}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,6 +150,16 @@ func TestCreateRepairsAHalfMadeImageVolumeAndTriesAgain(t *testing.T) {
 	}
 	if len(api.deleted) != 1 || len(api.created) != 1 || !zfs[image+"@readonly"] {
 		t.Fatalf("deleted %v, created %v, datasets %v", api.deleted, api.created, zfs)
+	}
+
+	// Cut even before the dataset: Incus has a record of the volume and nothing of it. The same way out.
+	zfs = datasets{}
+	api = &volumeAPI{driver: "zfs", volumes: map[string]bool{fp: true}, zfs: zfs}
+	if err := (Parts{API: api, ZFS: zfs}).CreateStopped(context.Background(), spec); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.deleted) != 1 || len(api.created) != 1 || !zfs[image+"@readonly"] {
+		t.Fatalf("no dataset: deleted %v, created %v, datasets %v", api.deleted, api.created, zfs)
 	}
 
 	// The same through Replace, which makes the new container in place of the old one (kept as -previous).

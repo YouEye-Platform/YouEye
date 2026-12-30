@@ -5,6 +5,8 @@
  * back (it slides away to the right) or sideways (no slide).
  */
 
+import { USAGE_PAGE, usageAddress, usageHref } from "@/lib/usage/address";
+
 /** A screen: its path, and its query (only `from` matters: an app's page opened from System leads back there). */
 export interface Screen {
   pathname: string;
@@ -23,16 +25,25 @@ function clean(pathname: string): string {
   return trimmed || "/";
 }
 
+function decoded(segment: string): string {
+  try { return decodeURIComponent(segment); } catch { return segment; }
+}
+
 /**
- * Where Back goes from a screen, as the shell's Back link does: an app's own sub-page back to that app's page; a page
- * inside a section back to its section (an app's page opened from System back to System); anything else under
- * Settings (a section, AI's pages) back to the list of sections; the list itself nowhere (null).
+ * Where Back goes from a screen, as the shell's Back link does: an app's own sub-page back to that app's page; in Usage
+ * a container's page to its app's and an app's to Usage; a page inside a section back to its section (an app's page
+ * opened from System back to System); anything else under Settings (a section, AI's pages) back to the list of
+ * sections; the list itself nowhere (null).
  */
 export function backTarget({ pathname, search = "" }: Screen, sections: SectionHrefs): string | null {
   const path = clean(pathname);
   if (path === "/settings" || !path.startsWith("/settings/")) return null;
   const segments = path.split("/").filter(Boolean);
   if (segments[1] === "apps" && segments.length > 3) return `/settings/apps/${segments[2]}`;
+  if (`/${segments.slice(0, 3).join("/")}` === USAGE_PAGE && segments.length > 3) {
+    const at = usageAddress(segments.slice(3).map(decoded));
+    return at?.container === undefined ? USAGE_PAGE : usageHref(at.group);
+  }
   if (segments.length > 2 && segments[1] !== "ai") {
     const from = new URLSearchParams(search).get("from");
     const parentId = segments[1] === "apps" && from === "system" ? "system" : segments[1];

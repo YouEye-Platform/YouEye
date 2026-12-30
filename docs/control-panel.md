@@ -247,6 +247,8 @@ the admins the notice "Server memory is low". Over 2 GB the limits go again ("Me
   that versions before 0.6.22 left (a container Incus refused is tried again at the next three checks, that one only, so
   a limit the throttle has set since stays, and one with the mark at every check after them; those versions kept their list in memory only, so a Control Panel restart left the
   limits on; a freshly installed app could keep 64 MiB).
+- **While memory is fine** the marks are looked for every 10 minutes too (since 0.14.0): an update's rollback can give a
+  limited copy its app's name back after the release.
 
 Each lift is one `[throttle] lifted the memory limit of …` line per container.
 
@@ -301,6 +303,8 @@ Spine and the journal write State as root. An older Spine (404): Data is measure
 Data pool it could not read is measured from inside `youeye-control` the same way. That reading counts the unused
 part of the system reserve as free (a few points below Spine's), so it may raise an open Data issue or keep it, but
 never lowers or resolves it: one round whose `zfs list` ran out of time never opens the install gate.
+
+A third one, `host.disk.growth`, warns before a disk is full: [Usage](#usage).
 
 ## Deploy job
 
@@ -398,7 +402,7 @@ gives the dashboard the box's time zone again ([the box's time zone in apps](#th
   (0.6.15 deleted `/api/apps/postgres/*`, whose `query` let any signed-in user run SQL and a root shell in
   `youeye-postgres`). There is no raw Incus API route either (0.6.21 deleted `/api/incus/*`, whose reads were open to
   standard users), and no mail relay (0.6.21 deleted `/api/mail/send`, which took an `X-App-Slug` header as
-  authentication). 0.6.21 deleted `/api/containers` (it served the routing table removed on 2026-09-04; nothing called it). The spec counts
+  authentication). `GET /api/containers` lists the containers for [Usage](#usage) (admins; the route of that name deleted in 0.6.21 was another one). The spec counts
   `if (!session?.isAdmin)` as an admin check only as a whole `if` condition, alone or joined with `||`: a guard joined
   with `&&` (`if (needsAdmin(path) && !session.isAdmin)`) refuses only some requests.
 - **What the public setup routes show:** `GET /api/setup/config` answers an admin session the whole `youeye.yaml`;
@@ -865,13 +869,14 @@ and Sign out. Native apps show the same menu as a frame of the dashboard (`docs/
   (`connect-agent-dialog.tsx`): one prompt to copy, in the person's language, with the box's name, its address and
   `/agents.md` ([youeye-api.md](youeye-api.md#agentsmd)), enough to connect also when the agent cannot read that page. The dialog then waits:
   while it is open and the tab is seen it reads the list again 3 seconds after each answer, and an agent that signed in since the page's own list was read
-  (`signedInAt`) shows as connected, with Details. "Set it up by hand", folded, has the `/mcp`
+  (`signedInAt`) shows as connected, with Details. "Set it up by hand", folded, has tabs (the arrow keys, Home and End move between them) with the `/mcp`
   address and what to paste: Claude Code's commands for all the person's projects (`--scope user`), Codex's, Claude Desktop's
   `claude_desktop_config.json` entry with a local bridge (`npx mcp-remote`, pinned; Claude's own connectors run in
   the cloud and cannot reach a box on a home network), Cursor's `mcp.json`, or the address for another client. **Personal keys** makes a key with a name, ticks
   (scopes and apps; at least one) and a lifetime, shows it once, and lists the person's keys (`yek_…` and its last four, expiry, last use) with
-  Revoke. A box without a YouEye Name says agents need one, and where to get it (Settings → Network for an admin, the
-  box's admin for anyone else); a box whose agent server is not running says so. The 51st working key is refused
+  Revoke. On a box with its own certificate the agent's computer has to trust it first: Connect an agent opens
+  with that step (`trust-box.tsx`; folded once the person has an agent), and a new personal key shows it too
+  ([youeye-api.md](youeye-api.md#on-every-box-whatever-its-certificate)). A box whose agent server is not running says so. The 51st working key is refused
   with the reason, and a Remove or Revoke of one already gone in another tab reads the list again. The
   API is `/settings/api/agents` (`GET`; `POST keys`; `PATCH`/`DELETE <id>`; `GET <id>/activity`), only for a person
   signed in with YouEye ID, writes with the CSRF token ([youeye-id.md](youeye-id.md#ai-agents)). For an admin, the
@@ -900,13 +905,15 @@ and Sign out. Native apps show the same menu as a frame of the dashboard (`docs/
   saying whether updates install automatically (linking to Updates), one list of the platform's services and their
   updates (`system/services`), grouped health (`system/health`), this machine's disk, network adapter and console access
   (`system/machine`), AI and SSH keys.
+  - **Usage** (`/settings/system/usage`): every app and container, what each takes now and over time, its log and a
+    restart ([below](#usage)). The old `/settings/containers` leads here.
   - **Host network** (`components/settings-shell/host-network-card.tsx`): **Join Wi-Fi** looks for networks as soon as
     its sheet opens and again 10 seconds after each scan (`lib/host-network/wifi-look.ts`). It pauses while a name or
     password is typed, while the change is being sent and while the tab is hidden, and ends with the sheet or after
     five minutes; a click in the sheet starts it again. The list follows the installers' rule
     (`lib/host-network/wifi-list.ts`): rows keep their place, the choice stays on its network, and one that is gone
     leaves after three scans.
-- **Network** (`/settings/network`): among its sections, Open ports lists every port apps hold on the box's address,
+- **Network** (`/settings/network`): a row of tabs, moved between as on an app's page (below). Among its sections, Open ports lists every port apps hold on the box's address,
   each linking to its app's Ports section ([app-manifest.md](app-manifest.md#ports-on-the-box-and-apps-with-no-web-page)).
 - **Apps** (`/settings/apps`): every user's apps in one grouped list; for admins also the waiting updates, said once.
   On an installed app’s page (`/settings/apps/<id>`), admins see the app’s name, status and controls above a row of tabs.
@@ -957,6 +964,85 @@ on Advanced. A section anchor selects its tab and focuses the section heading wh
 and `#default-look` and `#diagnostics` open Advanced. Diagnostics unfolds automatically. A matching anchor also
 works alongside a current tab value. An explicit tab wins over a conflicting anchor. See
 `components/settings-shell/app-tabs.ts` for the full map.
+
+### Usage
+
+Settings → System → Usage (`components/usage/`, admins only: anyone else is led to Settings) shows what every app,
+YouEye itself and every other container takes of the box. It shows, reads a log and restarts; it makes, changes and
+deletes nothing.
+
+**Addresses** (`lib/usage/address.ts`): `/settings/system/usage`, an app's `…/<app id>`, its container's
+`…/<app id>/<container>`, YouEye itself `…/_youeye`, any other container `…/_other/<project>/<name>` (an app id never
+begins with `_`). Back leads from a container to its app, from an app to Usage, from Usage to System, and says where
+(`settings-stack.ts`). An app with one container has one page: its container's address leads to the app's.
+
+**Where the numbers come from.** Spine measures ([spine.md](spine.md#usage)); the Control Panel only says whose each
+container, volume and database is (`lib/usage/join.ts`, from the install records, kept data included). Nothing is
+measured for the page, and it reads only while it is visible: every 5 seconds in Live, else every 30.
+
+| Route | Who | Answer |
+|---|---|---|
+| `GET /api/usage` | admin | now: the box, each app with its containers, YouEye itself, what lies on each disk |
+| `GET /api/usage?range=day\|month\|year` | admin | averages and small lines over that time; with `&app=<id>` that one alone, every step |
+| `GET /api/containers` | admin | every container of every Incus project, whose it is, its state and what is wrong with it |
+| `GET /api/containers/<project>/<name>` | admin | addresses, ports, image, disks, snapshots and limits; never its environment or its settings' values |
+| `GET /api/containers/<project>/<name>/log` | admin | its last 500 lines, passwords and keys taken out by Spine |
+| `POST /api/containers/<project>/<name>/restart` | admin, CSRF | below |
+
+- **Processor** is a share of the whole box: 100% is all its cores. Memory counts what was moved to swap.
+- **An app's storage** is its containers, its own volumes and its databases in the shared PostgreSQL. A household folder
+  or a Home it uses is never counted as the app's; the page names it with its size. Storage is counted once an hour.
+- **The shared database's** processor and memory can't be split between apps: an app shows a dash there and says why.
+  The database's own row says "in the apps" for its storage.
+- **What does not run** has empty cells; what could not be measured is a dash. Neither is ever 0.
+- **An older Spine** has no numbers: the containers are listed, and the page says that the numbers come with the next
+  System update.
+
+**A restart** (`lib/containers/restart.ts`) goes one way per kind, always under the locks of installs, updates and
+backups; busy after the usual wait it answers `409 operation_in_progress`. An app's container restarts alone, and the
+health check knows of it; it waits only for what runs on that app. A part of YouEye waits for every app: an install,
+update, restore or removal of any app may be in the middle of using it, and none begins until the restart is over. The dashboard, YouEye ID and the Control Panel are restarted by Spine; YouEye AI, Caddy,
+Pi-hole and PostgreSQL through Incus. Drive and the AI agents' access have no button: YouEye restarts them itself. There
+is none either for an app that is off, for a container that isn't running, for a copy an update kept and for a container
+YouEye doesn't know. The page first says who will notice (for the shared database every app that uses it).
+System → Services uses the same code.
+
+**The disk warning.** When a disk will be full within a week if it goes on as in the last 24 hours (at least 5 GB in
+that day, and still growing in its last 6 hours; `lib/usage/filling.ts`), Usage says so on top and Health opens
+`host.disk.growth` (another disk than the main one has its own, `host.disk.growth.<pool>`), naming what grew most of
+what is still there. Admins get one notification per disk, sent again at the next look when the dashboard couldn't take
+it; it closes by itself, and one that comes back within three days is not notified again. It is a warning only: nothing is stopped or held.
+
+**Containers YouEye doesn't look after** have a row only while there are any:
+
+| What | Why it is there | What removes it |
+|---|---|---|
+| An app's container "before its update" | the update can go back to it | the update itself, when it is done or undone |
+| A YouEye part's old container (`<name>-previous`) | the new one has not proven itself yet | the System update, or the part's, when it is done or undone |
+| YouEye AI's old container | the same | YouEye AI's update; one that is left goes with the next |
+| A removed app's container | the app was removed and its data kept, part of which is in this container | installing the app again takes it back; deleting the kept data removes it |
+| Not known to YouEye | somebody made it by hand | whoever made it |
+
+One that somebody made in Incus's `default` project holds back System updates, because an update can't keep it safe
+(`coreCheckpointContainers` in Spine); Usage says so on top. In an Incus project of its own it holds nothing back.
+
+**Changes made by hand** to a container of YouEye or of an app (with `incus` on the console):
+
+| Change | What becomes of it |
+|---|---|
+| A container of an app that is on, or of YouEye, was stopped | started again within about two minutes; one that keeps stopping only gets another try after 10 minutes. PostgreSQL is not: the Control Panel's checks need it, so start it by hand (`incus start youeye-postgres`) |
+| An app was turned off in Settings and its container started | it runs until the box or the app is started or stopped again; Usage goes on calling the app off |
+| `limits.cpu.priority` on an app's container | set again when YouEye starts it because it was stopped, and at the app's next update |
+| `limits.memory` (hard) and `limits.cpu` on an app's container | stay, also through updates of the app; the page shows them under Limits |
+| `limits.memory` with `limits.memory.enforce=soft` on an app's container | taken away when the Control Panel starts, or once the box has been short of memory: YouEye uses this one itself then |
+| An environment variable the app's manifest declares, its command, a templated file | replaced at the app's next update and when the box's address changes |
+| Network devices, addresses and the doorways of an app | put back within minutes by the app network's check, or reported in Health when it can't tell |
+| `boot.autostart.priority` | set again when the Control Panel starts |
+| Files in the container that are not on one of its volumes | gone at its next update: it is made again from its image |
+| Settings of YouEye's own containers | stay until the next System update (or the part's own), which makes the container again |
+| Drive's folders and doorways | set again within 5 minutes |
+
+A limit meant to last on one of YouEye's own containers therefore can't be set by hand.
 
 ### The installed release
 
@@ -1097,7 +1183,9 @@ key and the backups cannot be read.
   the soonest and once its update no longer holds it (an update that waits for `youeye app recover` would leave it
   out of every set); the error clears once a set holds it, or once it is no longer selected. (Before, the run was recorded for every app it was asked
   for, so a left-out app waited for its next day or week with no word.) The hour is kept in memory: after a restart
-  the app is tried at the next check.
+  the app is tried at the next check. An app that was removed stays in the saved choice, so it is backed up again once
+  it is installed again, and every automatic backup (and one an AI agent starts) leaves it out; until 0.14.0 every
+  automatic backup failed from then on. A choice made by hand that names an app that is not installed is still refused.
 - with the **Shared folders** choice on, one archive per shared folder on the box under `youeye/shared/<group>/`
   (`shared-backup.ts`; Spine's backup run with `backup_type: "shared"` and `shared_group`), made after the apps; the
   running apps that mount it are frozen while its volume is snapshotted, as for an app. The copy holds those apps'
@@ -1183,7 +1271,11 @@ still written next to them until the Release cleanup. A backup shows the YouEye 
 
 **Schedule.** `POST /api/backup/media` with `action: schedule`: daily or weekly at a time (default 03:00), each app
 daily or weekly. The CP checks every minute whether a backup is due. `action: schedule, enabled: false` turns it
-off. A manual backup: `POST /api/backup/core` with the key, the drive and the app IDs. The drive
+off. A backup that failed is tried again after 30 minutes. One that did not fit on the drive (Spine's 507) waits for the
+next time of day the schedule names, because each try writes the whole set to the box first; it is tried sooner when the drive has 1 GiB
+more room than when it failed (`free_bytes` of `GET /api/backup/media`), was taken out and put back, or another drive, other apps,
+other folders or another time were chosen. A last run more than a day ahead of the clock was saved while the clock was
+wrong and counts as none. A manual backup: `POST /api/backup/core` with the key, the drive and the app IDs. The drive
 keeps the automatic backups of the last 7 days, 4 weeks and 6 months; Spine removes the older ones before it writes a new
 one, and never a manual one ([spine.md](spine.md), "Which automatic recovery points stay on the drive"). When it could
 not remove them, the backup still counts as done and the schedule's `lastError`, which Settings → Backup shows, says why until a later
@@ -1318,6 +1410,25 @@ Rules:
     message names those apps ("Some apps are back from their state before the restore, but not checked: …"), and
     the pre-restore backup is kept as a recovery point. When its last attempt fails, each app it was putting back
     that is not installed gets the same issue.
+  - **A restore cut while it replaced the app (since 0.14).** A Control Panel restart can end a restore after it revoked
+    the app's service credential and deleted a container; the record then says `removalForRestore`
+    (`restoreUnfinished`, `src/lib/apps/unfinished-removal.ts`). Restoring the app again finishes that removal and
+    puts the app in. The gate does not refuse it for the app's own network issue (`market.app-network.<app>`, whose missing container
+    is what the cut left), and it makes no second copy of what is left: the one the cut restore made stays until a
+    restore ends well. What the app had of AI Settings before the first try is noted beside that copy (`ai.json`),
+    so the repeated restore keeps today's choices ([market.md](market.md), "AI Settings and a restored app"). Health ("The restore of `<app>` was cut off"), Settings → Apps and the CLI's start say to
+    restore it again, not to remove it: a removal closes the access record that a restore of the app needs.
+  - **What a failed restore leaves goes (since 0.14; `src/lib/backup/leftovers.ts`).** The copies in
+    `/var/lib/youeye/backups/.rollback` (folders `app-<id>-<time>-<random>`) of an app are deleted once a restore of that app
+    ended well (its own, or a server restore that brought it back), and when an admin removes the app with its data.
+    A plain install leaves them: it starts empty, so the copy may be the only one. The app id must match exactly
+    (`note` never takes a copy of `note-pro`). Settings → Backup lists what is there (app, date, size) with
+    **Remove**, which asks first (`GET`/`POST /api/backup/restore-copies`, admin). While a backup or restore runs, its own
+    copy may be in use: the list is empty with `running`, and Remove answers 409 `busy`. A "not enough free space" refusal of a backup or restore adds what
+    those copies take and where they are removed. Unpacked archives in `/var/lib/youeye/backups/.staging/restore` and
+    `…/create` that a cut-off run left are deleted 16 minutes after the Control Panel starts and once a day, when no
+    backup or restore runs here or in Spine and nothing in them changed for 15 minutes; the sweep never follows a
+    link or leaves its own disk.
   - **Shared folders stay as they are.** An app archive made before 0.6.22 still holds the app's shared
     folders. When the box has the folder, that copy never comes back with the app: Spine's Incus prepare imports
     only a volume that is not there, and a folder the box keeps on another storage location than the archive's is

@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { FirstRunActions, FirstRunHeader } from '@/components/first-run/first-run';
-import { homeFoldersNotRestored, recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreSelection } from './restore-status';
+import { appsWithAIOff, homeFoldersNotRestored, recoverableRestoreSelection, sharedFoldersNotRestored, waitForSetupRestoreStatus, type SetupRestoreSelection } from './restore-status';
 import { randomBrowserUUID } from '@/lib/browser-random';
 import { useLatestRef } from '@/lib/use-latest-ref';
 
@@ -64,6 +64,8 @@ export default function SetupRestore({ onStart, onComplete, onBack }: Props) {
   const [foldersLeft, setFoldersLeft] = useState<ReturnType<typeof sharedFoldersNotRestored>>([]);
   // And how many people's Homes it went on without.
   const [homesLeft, setHomesLeft] = useState(0);
+  // And the apps that are back with their AI off.
+  const [aiOff, setAiOff] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [recovery, setRecovery] = useState<'resume' | 'finalize' | null>(null);
   const retainedSelection = useRef<SetupRestoreSelection | null>(null);
@@ -84,6 +86,7 @@ export default function SetupRestore({ onStart, onComplete, onBack }: Props) {
         sessionStorage.removeItem('youeye-setup-restore-operation');
         setFoldersLeft(sharedFoldersNotRestored(status));
         setHomesLeft(homeFoldersNotRestored(status));
+        setAiOff(appsWithAIOff(status));
         setIsComplete(true);
         setPassphrase('');
       } else {
@@ -128,14 +131,14 @@ export default function SetupRestore({ onStart, onComplete, onBack }: Props) {
 
   // Auto-advance on completion
   useEffect(() => {
-    if (isComplete && !hasCompleted.current && foldersLeft.length === 0 && homesLeft === 0) {
+    if (isComplete && !hasCompleted.current && foldersLeft.length === 0 && homesLeft === 0 && aiOff.length === 0) {
       const timer = setTimeout(() => {
         hasCompleted.current = true;
         onComplete();
       }, 2000);
       return () => clearTimeout(timer);
     }
-  }, [isComplete, foldersLeft, homesLeft, onComplete]);
+  }, [isComplete, foldersLeft, homesLeft, aiOff, onComplete]);
 
   const choices = [...recoveryPoints];
   if (retainedChoice && !choices.some(point => point.mediaId === retainedChoice.mediaId && point.backupId === retainedChoice.backupId)) {
@@ -417,7 +420,7 @@ export default function SetupRestore({ onStart, onComplete, onBack }: Props) {
         )}
       </div>
 
-      {isComplete && (foldersLeft.length > 0 || homesLeft > 0) && (
+      {isComplete && (foldersLeft.length > 0 || homesLeft > 0 || aiOff.length > 0) && (
         <>
           <div className="first-run-body mt-5 text-sm">
             {foldersLeft.length > 0 && <div className="first-run-box space-y-3 p-4">
@@ -435,6 +438,11 @@ export default function SetupRestore({ onStart, onComplete, onBack }: Props) {
             {homesLeft > 0 && <div className={`first-run-box space-y-3 p-4${foldersLeft.length > 0 ? ' mt-3' : ''}`}>
               <p className="font-medium">{recoveryText('homeFoldersNotRestored', { count: homesLeft })}</p>
               <p className="text-muted-foreground">{recoveryText('homeFoldersLater')}</p>
+            </div>}
+            {aiOff.length > 0 && <div className={`first-run-box space-y-3 p-4${foldersLeft.length > 0 || homesLeft > 0 ? ' mt-3' : ''}`}>
+              <p className="font-medium">{recoveryText('appsWithAIOff', { count: aiOff.length })}</p>
+              <ul className="space-y-1">{aiOff.map(id => <li key={id}>{id}</li>)}</ul>
+              <p className="text-muted-foreground">{recoveryText('appsWithAIOffLater')}</p>
             </div>}
           </div>
           <FirstRunActions>

@@ -26,6 +26,10 @@ function validHomesNotRestored(value: unknown): value is HomeFolderNotRestored[]
     && (NOT_RESTORED_REASONS as readonly string[]).includes(entry.reason));
 }
 
+function validApps(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 1000 && value.every(id => typeof id === 'string' && APP.test(id));
+}
+
 export class SetupRestoreError extends Error {
   constructor(public readonly code: 'identity-mismatch' | 'resume-required' | 'operation-missing'
     | 'operation-active' | 'operator-required' | 'import-failed' | 'source-mismatch' | 'restore-failed' | 'state-unavailable') {
@@ -58,6 +62,8 @@ export interface SetupRestoreRecord {
   sharedFoldersNotRestored?: SharedFolderNotRestored[];
   /** The set's Homes this restore did not give back, and why (absent when none). */
   homeFoldersNotRestored?: HomeFolderNotRestored[];
+  /** Apps that are back with their AI off: YouEye AI could not connect them again (absent when none). */
+  appsWithAIOff?: string[];
   startedAt: string;
   updatedAt: string;
 }
@@ -160,6 +166,7 @@ export class SetupRestoreStore {
           || (record.operatorRequired !== undefined && typeof record.operatorRequired !== 'boolean')
           || (record.sharedFoldersNotRestored !== undefined && !validNotRestored(record.sharedFoldersNotRestored))
           || (record.homeFoldersNotRestored !== undefined && !validHomesNotRestored(record.homeFoldersNotRestored))
+          || (record.appsWithAIOff !== undefined && !validApps(record.appsWithAIOff))
           || !record.steps || typeof record.steps !== 'object' || Array.isArray(record.steps)
           || Object.entries(record.steps).some(([name, step]) => !/^[a-z][a-z0-9:-]{0,127}$/.test(name)
             || !step || !['started', 'completed'].includes(step.state) || !['replace', 'never'].includes(step.retry))
@@ -214,6 +221,8 @@ export function setupRestoreStatus(record: SetupRestoreRecord, active = false) {
     // Homes the restore went on without (only when there are some); restored later from Settings → Backup too.
     ...(record.homeFoldersNotRestored?.length
       ? { homeFoldersNotRestored: record.homeFoldersNotRestored.map(entry => ({ ...entry })) } : {}),
+    // Apps that are back with their AI off (only when there are some): turned on in the app's own AI settings.
+    ...(record.appsWithAIOff?.length ? { appsWithAIOff: [...record.appsWithAIOff] } : {}),
     message: completed ? 'Restore complete. Sign in with a restored account.'
       : active ? 'Restoring your platform…' : uncertain ? 'Restore needs operator reconciliation before continuing.'
       : 'The original restore can be resumed.',
@@ -316,6 +325,10 @@ async function runUnderLock(
           await save();
         },
         quiesced: () => [...state.quiesced],
+        noteAppAIOff: appId => {
+          if (!APP.test(appId)) throw new SetupRestoreError('state-unavailable');
+          state.appsWithAIOff = [...new Set([...state.appsWithAIOff ?? [], appId])];
+        },
         rememberSharedFoldersNotRestored: async entries => {
           if (!validNotRestored(entries)) throw new SetupRestoreError('state-unavailable');
           if (entries.length) state.sharedFoldersNotRestored = entries.map(entry => ({ group: entry.group, reason: entry.reason }));

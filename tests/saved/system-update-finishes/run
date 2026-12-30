@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# System updates always finish: the saved tests (cases.md). Spine's checkpoint, recovery fence and watchdog, and the
-# Control Panel specs of apps' unfinished starts and stops, of apps whose YouEye part is being replaced, and of the
-# sign-in gate in the minute after an update. From the repository root:
+# System updates always finish: the saved tests (cases.md). Spine's checkpoint, recovery fence and watchdog, the image
+# volume a power cut left half-made, and the Control Panel specs of apps' unfinished starts and stops, of apps whose
+# YouEye part is being replaced, and of the sign-in gate in the minute after an update. From the repository root:
 #   tests/saved/system-update-finishes/run
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -10,6 +10,7 @@ top=$(git -C "$here" rev-parse --show-toplevel)
 cd "$top/spine"
 go test ./internal/systemupdate -count=1 -run 'CoreNICDhcp|EndsConnectionDhcpClients|WriterStop|IncusIsStillStopping|RecoveryFence|CoreRecover|FenceOfAnUpdateThatChangedNothing|CheckpointCommandFailure|CheckpointInventory|HealthPower|CoreHold'
 go test ./internal/api -count=1 -run 'CoreStatusShowsWhy'
+go test ./internal/corepart -count=1 -run 'ImageVolume'
 
 cd "$top/control-panel"
 export CONTROL_PANEL_ROOT=$PWD

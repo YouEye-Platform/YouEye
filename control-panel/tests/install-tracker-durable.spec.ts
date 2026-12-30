@@ -428,7 +428,7 @@ function interruptedCleanup(state: {
 test('an interrupted install with no install record: its running create is waited out, then it is cleaned and unblocked', async () => {
   const f = interruptedCleanup({ meta: null, operations: { ended: ['create-1'] } });
   assert.equal(await f.run(['app-jellyfin']), 'clean');
-  assert.deepEqual(f.calls, ['wait:app-jellyfin', 'cleanup:jellyfin:{"keepData":false,"force":true}', 'block-cleared']);
+  assert.deepEqual(f.calls, ['wait:app-jellyfin', 'cleanup:jellyfin:{"keepData":false,"force":true,"cutInstall":true}', 'block-cleared']);
 });
 
 test('an interrupted install with its install record: the record\'s instances are waited out too', async () => {

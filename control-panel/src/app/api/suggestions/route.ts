@@ -8,7 +8,7 @@
  */
 
 import { NextResponse } from 'next/server';
-import { listSuggestions, dismissSuggestion, removeSuggestion, suggestionForPair } from '@/lib/bridges/suggestions';
+import { discardSuggestion, listSuggestions, dismissSuggestion, suggestionForPair } from '@/lib/bridges/suggestions';
 import { loadBridges } from '@/lib/bridges/manager';
 import { approveConnection } from '@/lib/bridges/approve';
 import { sessionPerson } from '@/lib/vault/http';
@@ -49,7 +49,7 @@ export async function POST(request: Request) {
   }
 
   if (action === 'remove') {
-    await removeSuggestion(sid);
+    await discardSuggestion(sid);
     return NextResponse.json({ ok: true });
   }
 

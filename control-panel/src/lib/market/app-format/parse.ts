@@ -13,7 +13,7 @@ import {
   API_AUTH, API_TOOL_CHANGE_METHODS, AppSchema, FrozenAppSchema, MAX_AGENT_TOOL_NAME, MAX_API_TOOLS_BYTES, BundleSchema, CatalogSchema, PINNED_IMAGE, SetupSchema,
   type AppDocument, type BundleDocument, type CatalogDocument, type KeepSpec, type SetupDocument, type SetupStep,
 } from './schema';
-import { checkVariable, isConnectPurpose, variableReferences, type VariableScope } from './variables';
+import { checkVariable, isConnectPurpose, isPersonPurpose, variableReferences, type VariableScope } from './variables';
 import { MIN_PASSWORD_LENGTH } from './sign-in';
 import { driveProblems } from './drive';
 
@@ -101,10 +101,10 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
  * Where an app document may use `${input.<name>}` and `${access.youeye_sign_in}`: what a change in Settings renders
  * again (env, `command`, file templates). Setup files may use an input anywhere; connect files never (variables.ts).
  */
-const INPUT_PLACES = /^(?:(?:sso|ai|smtp)\.)?env\.[^.[]+$|^(?:(?:sidecars|jobs)\[\d+\]\.)?(?:env\.[^.[]+|command\[\d+\])$|^files\[\d+\]\.template$/;
+const INPUT_PLACES = /^(?:(?:sso|ai|smtp|notify)\.)?env\.[^.[]+$|^(?:(?:sidecars|jobs)\[\d+\]\.)?(?:env\.[^.[]+|command\[\d+\])$|^files\[\d+\]\.template$/;
 
 /** Names a change in Settings (or of the box's address) renders again, and Drive's address for an office app: only in INPUT_PLACES. */
-const RENDERED_AGAIN = /^(input|access|remote_access|credential|opens)\.|^platform\.lan_/;
+const RENDERED_AGAIN = /^(input|access|remote_access|credential|opens|notify)\.|^platform\.lan_/;
 
 function checkVariables(value: unknown, scope: VariableScope): string[] {
   const issues: string[] = [];
@@ -121,7 +121,7 @@ function checkVariables(value: unknown, scope: VariableScope): string[] {
         continue;
       }
       // A job runs on its own schedule with what it was given: the sign-in switch renders the app and its sidecars.
-      if (scope.setupFor === undefined && /^(access|remote_access)\.|^platform\.lan_/.test(name) && /^jobs\[/.test(path)) {
+      if (scope.setupFor === undefined && /^(access|remote_access|notify)\.|^platform\.lan_/.test(name) && /^jobs\[/.test(path)) {
         issues.push(`${path}: \${${name}} works only in the app's and its sidecars' env, command and files[].template, not a job's`);
         continue;
       }
@@ -152,6 +152,7 @@ export function variableScope(app: AppDocument, setupFor?: string, name?: string
     sso: Boolean(app.sso),
     smtp: Boolean(app.smtp),
     ai: Boolean(app.ai),
+    notify: Boolean(app.notify),
     exec: Boolean(app.exec?.length),
     opensWopi: Boolean(app.opens?.wopi),
     gateBypass: Boolean(app.gate_bypass?.length),
@@ -199,6 +200,7 @@ export function parseApp(text: string, options: ParseOptions = {}): AppDocument 
   issues.push(...chooseProblems(app));
   issues.push(...apiAuthProblems(app));
   issues.push(...apiToolProblems(app));
+  issues.push(...notifyProblems(app));
   issues.push(...driveProblems(app));
   if (issues.length > 0) throw new AppFormatError('youeye-app.yaml', issues);
   return app;
@@ -239,6 +241,20 @@ function apiAuthProblems(app: AppDocument): string[] {
   });
   const personKeys = entries.filter((entry) => entry.principal === 'user' && (entry.provision === 'setup' || entry.provision === 'manual'));
   if (personKeys.length > 1) issues.push('api.auth: one entry for a person\'s own key (principal: user with provision: setup or manual); YouEye keeps one key per person and app');
+  return issues;
+}
+
+/** What `notify:` reads with each person's own key needs that key. */
+function notifyProblems(app: AppDocument): string[] {
+  const issues: string[] = [];
+  for (const field of ['items', 'inbox'] as const) {
+    if (app.notify?.[field] && !personKeyAuth(app)) {
+      issues.push(`notify.${field} reads with each person's own key: it needs an api.auth entry with principal: user (provision: setup or manual)`);
+    }
+  }
+  if (app.notify?.account && !appMakesPersonKeys(app)) {
+    issues.push(`notify.account is a value ${API_USER_SETUP_FILE} keeps: it needs an api.auth entry with principal: user and provision: setup`);
+  }
   return issues;
 }
 
@@ -418,12 +434,12 @@ export function keepsOf(steps: readonly SetupStep[]): KeepSpec[] {
 const PERSON_TEXT = /^person\.(username|email|name)$/;
 
 /**
- * A `for: api-user` file may send the person's user name, email and display name only as JSON or form values (`body`,
+ * A person's file (`for: api-user`, `for: notify-user`) may send the person's user name, email and display name only as JSON or form values (`body`,
  * `form`, `set`), which are encoded, and compare them in `if:`. In a command, a path, a header or a file they could
  * change what the step does (a name with a quote in an SQL line); `${person.sub}` (a UUID) may go anywhere.
  */
 function personTextProblems(setup: SetupDocument, what: string): string[] {
-  if (setup.for !== 'api-user') return [];
+  if (!isPersonPurpose(setup.for)) return [];
   const issues: string[] = [];
   const check = (value: unknown, where: string) => {
     for (const [, text] of strings(value, '')) {
@@ -447,10 +463,15 @@ function personTextProblems(setup: SetupDocument, what: string): string[] {
  * `keep:` where it could not work: in `remove:` steps (nothing is kept from an undo), into the vault outside a
  * `for: api-user` file (only a person's run has a vault entry), into a secret from a person's run (one person's run
  * never changes the app for everyone) or into a secret the app does not declare, and an api-user file that keeps no key.
+ * The notify files keep nothing: what they set up in the app is found again by its address when it is taken out.
  */
 function keepProblems(setup: SetupDocument, what: string, app?: AppDocument): string[] {
   const issues: string[] = [];
   if (keepsOf(setup.remove ?? []).length > 0) issues.push(`${what}: keep is for steps:, not remove:`);
+  if (setup.for === 'notify' || setup.for === 'notify-user') {
+    if (keepsOf(setup.steps).length > 0) issues.push(`${what}: a for: ${setup.for} file has no keep step`);
+    return issues;
+  }
   const personRun = setup.for === 'api-user';
   const secrets = app ? appSecretNames(app) : undefined;
   const names = new Set<string>();
@@ -504,6 +525,9 @@ export const PURPOSE_SETUP_FILES = ['setup/sso.yaml', 'setup/install.yaml', 'set
 export const GPU_SETUP_FILE = 'setup/gpu.yaml';
 /** `for: api-user`: only for an app whose `api.auth[]` has YouEye make each person's key (an older box never fetches it). */
 export const API_USER_SETUP_FILE = 'setup/api-user.yaml';
+/** `for: notify` and `for: notify-user`: only for an app whose manifest has `notify:` (an older box never fetches them). */
+export const NOTIFY_SETUP_FILE = 'setup/notify.yaml';
+export const NOTIFY_USER_SETUP_FILE = 'setup/notify-user.yaml';
 
 /** The app or one of its sidecars says `gpu:`. */
 export function appAsksGpu(app: Pick<AppDocument, 'gpu' | 'sidecars'>): boolean {
@@ -518,6 +542,7 @@ export function setupFileNames(app: AppDocument): string[] {
   const names = new Set<string>(PURPOSE_SETUP_FILES);
   if (appAsksGpu(app)) names.add(GPU_SETUP_FILE);
   if (appMakesPersonKeys(app)) names.add(API_USER_SETUP_FILE);
+  if (app.notify) names.add(NOTIFY_SETUP_FILE).add(NOTIFY_USER_SETUP_FILE);
   for (const connect of app.connects ?? []) if (connect.setup) names.add(connect.setup);
   return [...names];
 }
@@ -555,11 +580,20 @@ export function parseAppSource(source: AppSource, options: ParseOptions = {}): P
       issues.push(`${name}: a for: gpu file needs gpu: in the manifest (on the app or a sidecar)`);
     } else if (setup.for === 'api-user' && !appMakesPersonKeys(app)) {
       issues.push(`${name}: a for: api-user file needs an api.auth entry with principal: user and provision: setup`);
+    } else if ((setup.for === 'notify' || setup.for === 'notify-user') && !app.notify) {
+      issues.push(`${name}: a for: ${setup.for} file needs notify: in the manifest`);
+    } else if (setup.for === 'notify-user' && !personKeyAuth(app)) {
+      issues.push(`${name}: a for: notify-user file acts with the person's own key: it needs an api.auth entry with principal: user (provision: setup or manual)`);
     }
     setups.push({ name, setup, raw: readYAML(setupTexts[name], name) });
   }
   if (!options.lenient && appMakesPersonKeys(app) && !setups.some((item) => item.name === API_USER_SETUP_FILE)) {
     issues.push(`api.auth: provision: setup for a person's key needs ${API_USER_SETUP_FILE} (for: api-user), which makes it`);
+  }
+  const account = app.notify?.account;
+  if (!options.lenient && account && !setups.some((item) => item.setup.for === 'api-user'
+    && keepsOf(item.setup.steps).some((keep) => keep.into === 'vault' && keep.name === account))) {
+    issues.push(`notify.account: ${API_USER_SETUP_FILE} keeps no vault value named "${account}"`);
   }
   for (const [index, connect] of (app.connects ?? []).entries()) {
     if (connect.setup && !setups.some((item) => item.name === connect.setup)) {

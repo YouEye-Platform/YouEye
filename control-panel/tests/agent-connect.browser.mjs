@@ -41,7 +41,7 @@ async function withSection(run, first = {}) {
     define: { "process.env.NODE_ENV": '"production"', "process.env": "{}" }, alias: { "@": join(root, "src") },
   });
   // The box as the page sees it: its agents, whether reads fail, and how often the list was read.
-  const box = { agents: [agent(1, "Codex")], served: true, down: false, reads: 0, ...first };
+  const box = { agents: [agent(1, "Codex")], certificate: { kind: "public" }, down: false, reads: 0, ...first };
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/app.js") { res.setHeader("Content-Type", "text/javascript"); return res.end(compiled.outputFiles[0].text); }
@@ -50,7 +50,7 @@ async function withSection(run, first = {}) {
       res.setHeader("Content-Type", "application/json");
       if (box.down) { res.statusCode = 503; return res.end("{}"); }
       return res.end(JSON.stringify({
-        address: ADDRESS, siteName: "Smith home", served: box.served, admin: false, server: null, scopes: ["apps:read"],
+        address: ADDRESS, siteName: "Smith home", certificate: box.certificate, admin: false, server: null, scopes: ["apps:read"],
         keyScopes: ["apps:read"], keyDays: [30], agents: box.agents, keys: [], apps: [],
       }));
     }
@@ -83,7 +83,7 @@ async function withSection(run, first = {}) {
       await new Promise((done) => setTimeout(done, 200));
       assert.equal(box.reads, before, "nothing is read");
     };
-    if (box.served) await page.waitForFunction((text) => document.querySelector("[role=dialog] [role=status]")?.textContent.includes(text), messages.waiting);
+    await page.waitForFunction((text) => document.querySelector("[role=dialog] [role=status]")?.textContent.includes(text), messages.waiting);
     await run({ page, box, dialog, poll, quiet });
   } finally {
     await browser.close();
@@ -170,10 +170,29 @@ test("it reads only while it is open and the tab is seen", { skip }, async () =>
   });
 });
 
-test("without a YouEye Name: the notice, no prompt, and nothing is read", { skip }, async () => {
-  await withSection(async ({ dialog, quiet }) => {
-    await dialog.getByText(messages.notServed).waitFor();
-    assert.equal(await dialog.getByText(messages.promptTitle).count(), 0);
-    await quiet();
-  }, { served: false });
+test("the box's own certificate: the trust step is open for a first agent, stays open when it connects, and a system's command follows its tab", { skip }, async () => {
+  const certificate = { kind: "own", sha256: "AB:CD:EF", address: "192.0.2.10" };
+  await withSection(async ({ dialog, box, poll }) => {
+    await dialog.getByRole("link", { name: messages.trustDownload }).waitFor();
+    assert.equal(await dialog.getByRole("link", { name: messages.trustDownload }).getAttribute("href"), "/settings/api/setup/ca-cert");
+    await dialog.getByRole("tab", { name: "Mac" }).click();
+    await dialog.getByText("sudo security add-trusted-cert", { exact: false }).waitFor();
+    await dialog.getByRole("tab", { name: "Linux" }).click();
+    await dialog.getByText("update-ca-certificates", { exact: false }).waitFor();
+    // By the arrow keys too, round from the last to the first, and the row is one stop for the Tab key.
+    await dialog.getByRole("tab", { name: "Linux" }).press("ArrowRight");
+    await dialog.getByText("certutil", { exact: false }).waitFor();
+    assert.equal(await dialog.getByRole("tab", { name: "Windows" }).evaluate((tab) => tab === document.activeElement && tab.tabIndex === 0), true);
+    assert.equal(await dialog.getByRole("tablist", { name: messages.trustSystems }).locator("[tabindex='0']").count(), 1);
+    await dialog.getByRole("tab", { name: "Windows" }).press("End");
+    await dialog.getByText("update-ca-certificates", { exact: false }).waitFor();
+    box.agents = [agent(2, "Claude Code", { signedInAt: "2026-12-02T10:00:00.000Z" })];
+    await poll();
+    await dialog.getByText(said("connected", { name: "Claude Code" })).waitFor();
+    assert.ok(await dialog.getByRole("link", { name: messages.trustDownload }).isVisible(), "not folded away");
+    // Folded by the person, it stays folded at the next answer.
+    await dialog.getByText(said("trustTitle", { site: "Smith home" })).click();
+    await poll();
+    assert.equal(await dialog.getByRole("link", { name: messages.trustDownload }).isVisible(), false);
+  }, { certificate, agents: [] });
 });

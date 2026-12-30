@@ -120,6 +120,7 @@ async function afterChange(id: string): Promise<void> {
   void import('@/lib/pointer/app-providers').then(({ requestAppProviderReconcile }) => requestAppProviderReconcile()).catch(() => undefined);
   // Drive: a removed person's connections end (their Home stays); a restored one's Home is theirs again.
   void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
+  void import('@/lib/market/notify-keeper').then(({ requestNotifyPass }) => requestNotifyPass()).catch(() => undefined);
   await reconcileAdmissionProjections().catch(() => undefined);
 }
 

@@ -146,6 +146,7 @@ groups are:
 | `/api/appliance/usb`, `/api/appliance/lan` (GET) | the host's USB devices and serial ports; the wired interface apps join the home network on, with the box's address and its `prefix` (the home network's prefix length, from 0.10.0) and `without_link` (its wired ports that have no link now, from 0.12.0) |
 | `/api/appliance/disk` (GET) | the pool's and the disks' health ([Disk care](#disk-care-api-service)); 503 `not_read_yet` before the first read, no such route (404) on a Spine older than it |
 | `/api/appliance/space` (GET) | the room left on State, the running System image and Data ([Disk space](#disk-space)); no such route (404) on a Spine older than it |
+| `/api/appliance/usage?range=` (GET) | what each container takes: live, or with `range=day\|month\|year` its history ([Usage](#usage)); 400 for another range, 503 when the box's own numbers can't be read, no such route (404) on a Spine older than it |
 | `/api/appliance/free-space?path=` (GET) | `{path, free_bytes}`: the space staging may use at a path under `/var/lib/youeye`, without the system reserve ([The system reserve](#the-system-reserve)); 400 for any other path, 404 on a Spine older than it |
 | `/api/appliance/shared-folders/access` (GET `?pool=&volume=`, POST `{pool, volume, remove}`) | household access of a shared folder (`ye-shared-<name>`, only a volume Incus marks `user.youeye.kind=shared`; its path is worked out by Spine, never taken from the caller): POST starts the pass that gives the household group (1000) read and write on every file (`remove`: the one that takes it off and puts back each file's own permissions) and answers at once with the status; GET is the status: `{state: none \| running \| done \| failed \| waiting, remove, files, changed, errors, error, volume_created_at, started_at, ended_at}`. One pass at a time on the box, at the lowest CPU and I/O priority; a folder not mounted (no app on it runs) is `waiting`, and a running pass stops as `waiting` when the last app on it stops. Kept in `/var/lib/youeye/shared-access/<pool>_<volume>.json`; a Spine that restarts starts a running pass over; a shared folder restore stops and forgets it. 400 for a name that is not a shared folder; no such route (404) on a Spine older than it ([market.md](market.md#household-access)) |
 | `/api/appliance/drive-versions` (GET; PUT the wanted state), `/api/appliance/drive-versions/release` (POST `{pool, volume, snapshots?}`) | Drive's older versions: the Homes' and shared folders' Drive snapshots mounted read-only for `youeye-drive` ([Drive's older versions](#drives-older-versions)); no such route (404) on a Spine older than it |
@@ -153,6 +154,7 @@ groups are:
 | `/api/appliance/shared-folders/places` (POST `{pool, volume, places: ["media/movies", …]}`) | makes the places of household folders in a shared folder (only a volume Incus marks `user.youeye.kind=shared`; its path is worked out by Spine). Each part of each place is opened without following a link, or made 2775 with group 1000 and the household's default ACL; a folder with nothing but folders in it that Incus made because it was missing, or that an interrupted call left (root, 0711), is given the same, any other existing folder is left as it is. Answers `{made: [places it made or repaired]}`. A volume Incus has not mounted is mounted at a private path for the call. 409 naming a part that is a link or not a folder (nothing is made), 400 for a name that is not a shared folder; no such route (404) on a Spine older than it ([market.md](market.md#household-folders)) |
 | `/api/backup/*` | backups and restore |
 | `/api/apps/logs?app=&lines=` (GET) | an installed app's last lines (100 by default, 500 at most) per container, without the app's stored secrets (`app-<id>/secrets/*`, the `inputs/*` its installed manifest's frozen copy marks secret, its sign-in client's secret; 6 characters or more, removed by value in their usual encodings; a 500 that says so when YouEye ID does not give the client's secret), redacted as the support report is, then again for secrets an app prints in words ("password is …", `key=…`, credentials, `SECRET_KEY_BASE …`) (`{app, lines, redacted, containers: [{container, role, text, error}]}`; 404 for no such app): what an admin's AI agent reads with `app_logs` ([youeye-api.md](youeye-api.md#managing-the-box)) |
+| `/api/containers/logs?name=&lines=` (GET) | the last lines (100 by default, 500 at most) of one container of the default project, redacted as `/api/apps/logs` is: `{name, source: console \| journal, lines, redacted, text, reason, detail}`. An app's Debian container gives its journal, every other container what it printed (`/var/log/incus/<name>/console.log`, at most the last 4 MB are read): no command ever runs inside a part of YouEye or a container no install record names. YouEye's parts' logs also lose the values of YouEye's own stored secrets. `reason` says why there is no text: `no-log`, `stopped` (an app's Debian container that is off), `unreadable` (`detail`). 400 for a name that can't be a container's, 404 with `no container <name>` for none; a Spine older than it has no such route (404 without that text) |
 | `/api/support/report`, `/api/support/report/<id>` | the diagnostics report ([diagnostics.md](diagnostics.md)) |
 | `/api/app-exec`, `/api/app-exec/<app>` (`GET`, `PUT`, `DELETE`) | the apps' Docker API stand-ins for manifest `exec:` ([architecture.md](architecture.md#app-doorways)) |
 
@@ -277,6 +279,9 @@ What a stopped step leaves is never read as whole by a later run:
   no answer to SIGTERM) leaves its repository lock, with which `check` and `prune` refuse to run: before a store
   or an import Spine runs `restic unlock`, which removes only the locks of processes that are gone;
 - drive import: restic restores into `.importing-*`, removed on every way out; the set gets its name by one rename.
+  A read (`restore`, `dump`, `snapshots`) waits up to 2 minutes for a restic that has the repository to itself
+  (`--retry-lock`; old points are being removed); a point still locked then answers 409 and "try again in a few
+  minutes".
 
 If Spine stops, its socket closes and the wait ends with an error.
 
@@ -664,6 +669,33 @@ For Data, total is used plus available and free equals available. An area that c
 the answer is still 200. `/api/metrics`' `disk` (the Disk card on Settings → System) is the Data area when Spine can
 read it, else `df /` (whole GiB, rounded up as `df -BG`). `df /var/lib/youeye-state /` shows the same Size, Used and
 Avail (Avail is about 5% below `free_bytes`, which counts root's reserve), and `zfs list default` the same Data.
+
+## Usage
+
+`internal/usage`, in the API service, measures what every container takes; `GET /api/appliance/usage` answers it
+(`contracts/spine-cp/usage.json`, `usage-history.json`, schema `youeye.usage.v1`). Spine knows containers, volumes
+and databases by project and name; whose they are is the Control Panel's to say. 100 % is the whole box, not one
+core, and a number that can't be read is `null`, never 0.
+
+| What | Read from |
+|---|---|
+| a container's processor and memory | its cgroup: `/sys/fs/cgroup/lxc.payload.<name>` in the default project, `lxc.payload.<project>_<name>` in another (`cpu.stat`; `memory.current` less the inactive file cache; `memory.swap.current`) |
+| the box | `/proc/stat`, `/proc/meminfo`; ZFS' cache (`arcstats`) apart, for it gives way when programs need the room |
+| the GPU | the kernel's own counters of each open render node (`/proc/<pid>/fdinfo`, drivers `i915`, `amdgpu` and `xe`), only for containers that were given a GPU; no GPU part on a box without a render node, `null` for a driver without counters. `amdgpu` leaves out what a program has not used, so there no counter is 0 |
+| storage | `zfs list` once an hour: each container's root, each volume with its snapshots, the images, what is set aside ([The system reserve](#the-system-reserve)) and the rest; they add up to the pool's use. Each PostgreSQL database's size, scaled to what it takes on the pool. While PostgreSQL does not answer, the count is made again every minute, up to 10 times, before one without the databases goes into the history |
+
+The live numbers are read while someone asks (the page asks every 5 seconds) and compare two readings; the first
+answer takes about a second. Otherwise one reading a minute goes to the history.
+
+**History** is `/var/lib/youeye/usage/`: one sample a minute for 2 days, one per 10 minutes for 31 days and one an
+hour for 366 days, in small files by day and month, with each step's average and highest. What is too old goes once an hour, never at a start, when the clock may still be
+wrong. New samples are written
+every 5 minutes, so a power cut loses at most those. All files together stay under 64 MB: past that the finest go
+first. They are neither on State nor in backups: a box restored elsewhere starts counting anew. `counting_since`
+says when the counting began. `range=day` answers in steps of 5 minutes, `month` of 3 hours, `year` of a day, each
+with the averages; a gap (the box was off, the container stopped) is `null`. An average is over the time the box was
+on, so an app's containers add up to the app. Storage says what its snapshots take apart (`snapshot_bytes`), as the live
+count does. A damaged file is left out and the rest still answers.
 
 ## Drive's older versions
 

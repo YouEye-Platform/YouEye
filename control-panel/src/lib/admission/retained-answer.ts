@@ -1,6 +1,8 @@
 import { incompleteDataMessage } from '../market/missing-data';
 import type { AdmissionPolicy, AdmissionPrincipal } from '../../../../shared/admission';
-import type { InstallMetadata } from '../market/types';
+import type { InstallMetadata, MarketApp } from '../market/types';
+import { readAIModels } from '../market/ai-jobs';
+import { isKeptDataRefusal } from '../market/kept-source';
 import type { SessionPayload } from '@/lib/auth/session';
 
 /**
@@ -27,14 +29,24 @@ export interface RetainedAnswerDeps {
   unchosen(appId: string): Promise<boolean>;
   /** The names of people and groups, as Access settings show them. */
   names(appId: string): Promise<{ users: Array<{ id: string; label: string; active?: boolean }>; groups: Array<{ id: string; label: string }> }>;
+  /** The version the kept data comes back in, asked for from the source `sourceId`; throws what an install would refuse. */
+  comesBackAs?(record: InstallMetadata, sourceId: string | undefined): Promise<MarketApp>;
 }
+
+/** Why kept data its owner may take back can't be now (kept-source.ts). The data is safe. */
+export type KeptDataReason =
+  | { code: 'kept-data-version'; version: string; offered: string }
+  | { code: 'kept-data-source'; source: string; fromFile?: true };
 
 async function serverDeps(): Promise<RetainedAnswerDeps> {
   const [{ readRetainedInstallMetadata }, { getAdmissionSnapshot, unchosenEveryone }, { admissionAdministrator, admissionManagementData }] = await Promise.all([
     import('@/lib/market/metadata'), import('./store'), import('./management'),
   ]);
+  const { installVersionView, keptInstallVersion } = await import('@/lib/market/install-source');
+  const { OFFICIAL_MARKET_SOURCE_ID } = await import('@/lib/market/source');
   return { retained: readRetainedInstallMetadata, snapshot: getAdmissionSnapshot, administrator: admissionAdministrator,
-    unchosen: unchosenEveryone, names: admissionManagementData };
+    unchosen: unchosenEveryone, names: admissionManagementData,
+    comesBackAs: async (record, sourceId) => installVersionView(await keptInstallVersion(record, sourceId || OFFICIAL_MARKET_SOURCE_ID)) };
 }
 
 /**
@@ -56,8 +68,26 @@ async function keptAccess(appId: string, policy: AdmissionPolicy | null, use: Re
   return { ...base, people: ids.flatMap((id) => list.filter((entry) => entry.id === id).map((entry) => entry.label)) };
 }
 
-/** The retained route's answer for an administrator's session. */
-export async function retainedDataAnswer(appId: string, session: SessionPayload, deps?: RetainedAnswerDeps) {
+/**
+ * The version kept data comes back in (`app`: the install dialog asks for what that version asks for), or why this
+ * install can't take it back (`reason`). Neither when the Market can't be read now: the install itself decides then.
+ */
+async function comesBack(record: InstallMetadata, sourceId: string | undefined, use: RetainedAnswerDeps): Promise<{ app?: MarketApp; reason?: KeptDataReason }> {
+  if (!use.comesBackAs) return {};
+  try {
+    return { app: await use.comesBackAs(record, sourceId) };
+  } catch (error) {
+    if (isKeptDataRefusal(error)) {
+      return { reason: error.code === 'kept-data-version' ? { code: error.code, version: error.version, offered: error.offered }
+        : { code: error.code, source: error.source, ...(error.fromFile ? { fromFile: true as const } : {}) } };
+    }
+    console.warn(`[Market] Which version the kept data of ${record.appId} comes back in could not be read: ${error instanceof Error ? error.message : String(error)}`);
+    return {};
+  }
+}
+
+/** The retained route's answer for an administrator's session; `sourceId`: where the app would be installed from. */
+export async function retainedDataAnswer(appId: string, session: SessionPayload, deps?: RetainedAnswerDeps, sourceId?: string) {
   const use = deps ?? await serverDeps();
   const retained = await use.retained(appId);
   const snapshot = await use.snapshot(appId);
@@ -75,11 +105,16 @@ export async function retainedDataAnswer(appId: string, session: SessionPayload,
   // The ports the kept record had open: the dialog starts from them, as the reinstall does where nothing is chosen.
   const ports = (Array.isArray(retained.ports) ? retained.ports : []).map(({ name, container, protocol, host, source }) =>
     ({ name, container, protocol, host, source }));
-  return {
-    retained: true as const, version: retained.installedVersion, existingAccess, ports,
-    canAdopt: policy?.state === 'retained' && policy.installationId === retained.installationId
+  // The model the kept data's search was built with stays with a reinstall (`aiModelsFromGroup`).
+  const aiEmbeddingModel = readAIModels(retained.aiModels).embedding;
+  const mayAdopt = policy?.state === 'retained' && policy.installationId === retained.installationId
       && isActiveRetainedOwner(policy, snapshot?.principals ?? [], actorId)
-      && retained.retainedRoots?.state === 'ready',
+      && retained.retainedRoots?.state === 'ready';
+  const { app, reason } = mayAdopt ? await comesBack(retained, sourceId, use) : {};
+  return {
+    retained: true as const, version: retained.installedVersion, existingAccess, ports, ...(aiEmbeddingModel ? { aiEmbeddingModel } : {}),
+    canAdopt: mayAdopt && !reason,
     message: RETAINED_ADOPTION_MESSAGE,
+    ...(app ? { app } : {}), ...(reason ? { reason } : {}),
   };
 }

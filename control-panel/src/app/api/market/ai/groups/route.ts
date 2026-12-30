@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/auth/rbac';
 import { getUserByUsername } from '@/lib/identity/store';
-import { listPointerActorGroups } from '@/lib/pointer/managed-apps';
+import { listPointerActorGroups, readPointerModelKinds } from '@/lib/pointer/managed-apps';
+import { readAIJobs } from '@/lib/pointer/model-jobs';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,13 +17,19 @@ export async function GET() {
     );
   }
   try {
-    const groups = await listPointerActorGroups({
+    const actor = {
       id: user.id,
       name: user.name || user.username,
       isAdmin: user.is_admin,
-    });
+    };
+    const [groups, modelKinds] = await Promise.all([
+      listPointerActorGroups(actor),
+      readPointerModelKinds(actor).catch(() => null),
+    ]);
     return NextResponse.json({
-      groups,
+      // By job, what each group has; null from an older YouEye AI, which does not say.
+      groups: groups.map((group) => ({ ...group, jobs: readAIJobs(group.jobs) })),
+      modelKinds,
       defaultGroupId: groups.find((group) => group.isDefault)?.id ?? null,
     });
   } catch {

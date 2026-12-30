@@ -1828,6 +1828,9 @@ function configureControlSettingsRoutes(config: CaddyConfig, domain: string, ups
         '/api/dns-providers*',
         '/api/internet-grants*',
         '/api/suggestions*',
+        // Settings → System → Usage: the numbers, the containers, their logs and restarts.
+        '/api/usage',
+        '/api/containers*',
         // The box's USB devices for the device picker (install dialog, an app's settings).
         '/api/system/*',
       ],
@@ -1906,8 +1909,8 @@ export const AGENT_API_PORT = 3005;
 export const AGENT_API_PATHS = ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/*', '/mcp', '/mcp/*', '/agents.md'];
 
 /**
- * Route AI agents' paths at the apex to youeye-api when `upstreamDial` is given (a box with a YouEye Name), and take
- * the route away otherwise: without a certificate every computer trusts, an agent could not sign in safely.
+ * Route AI agents' paths at the apex to youeye-api when `upstreamDial` is given, whatever certificate the box shows,
+ * and take the route away otherwise (no youeye-api, or no domain). It changes no certificate and no TLS setting.
  */
 export function configureAgentApiRoutes(config: CaddyConfig, domain: string, upstreamDial: string | null): void {
   if (!config.apps) config.apps = {};
@@ -1936,13 +1939,10 @@ export function configureAgentApiRoutes(config: CaddyConfig, domain: string, ups
   server.routes = replaceManagedRoutes(routes, [agentRoute]);
 }
 
-/** youeye-api's dial on a box with a YouEye Name for `domain` (its static address, so it needs no lookup); else null. */
-export async function agentApiDial(domain: string): Promise<string | null> {
-  const [{ boxHasYouEyeName }, { getSystemStaticIP }] = await Promise.all([
-    import('@/lib/youeye-names/box-name'), import('@/lib/incus/static-ips'),
-  ]);
-  if (!(await boxHasYouEyeName(domain))) return null;
-  const address = await getSystemStaticIP('youeye-api');
+/** youeye-api's dial (its static address, so it needs no lookup) on a box with a domain, with or without a YouEye Name; else null. */
+export async function agentApiDial(domain: string, staticAddress?: (container: string) => Promise<string | null>): Promise<string | null> {
+  if (!domain.trim()) return null;
+  const address = await (staticAddress ?? (await import('@/lib/incus/static-ips')).getSystemStaticIP)('youeye-api');
   return address && isUsableIPv4(address) ? `${address}:${AGENT_API_PORT}` : null;
 }
 
@@ -2120,7 +2120,7 @@ export interface ManagedRouteDependencies {
   pointerDeployed: () => Promise<boolean>;
   /** The container YouEye ID runs in (its placement record). */
   identity: () => Promise<IdentityContainer>;
-  /** youeye-api's dial when AI agents are served at this domain (a YouEye Name), else null (agentApiDial). */
+  /** youeye-api's dial when AI agents are served at this domain, else null (agentApiDial). */
   agentApi: (domain: string) => Promise<string | null>;
   /** youeye-drive's WebDAV dial (driveDavDial). */
   driveDav: () => Promise<string | null>;
@@ -2199,7 +2199,7 @@ export async function reconcileManagedRoutes(
     const candidate = structuredClone(before);
     configureControlSettingsRoutes(candidate, domain, dials.get('youeye-control:3000')!);
     if (pointer) configurePointerInferenceRoutes(candidate, domain, dials.get('youeye-pointer:4002')!);
-    // AI agents' /mcp only on a box with a YouEye Name; its probe is not part of the check (youeye-api is optional).
+    // AI agents' /mcp, on every box; its probe is not part of the check (youeye-api is optional).
     // youeye-api and youeye-drive are made after an update commits: this start may be inside an update that still
     // rolls back, so their routes are written only once the container is there (ensureCoreContainerRoutes puts them
     // in then, the health monitor's pass; Drive's keeper the pages' route).

@@ -23,8 +23,9 @@ import { requireAdmin } from '@/lib/auth/rbac';
 import { verifyCSRFToken, type SessionPayload } from '@/lib/auth/session';
 import { admissionAdministrator } from '@/lib/admission/management';
 import type { AppManifest, InstallConfig } from '@/lib/market/types';
-import { saveDirectMarketApp } from '@/lib/market/direct-apps';
+import { directSourceIdFor, saveDirectMarketApp } from '@/lib/market/direct-apps';
 import { directAppRefusal } from '@/lib/market/source';
+import { assertKeptDataCanComeBack, keptInstallVersion, readKeptRecord, type InstallVersion } from '@/lib/market/install-source';
 import { readInputValues } from '@/lib/market/app-format/inputs';
 import { installInputsRefusal } from '@/lib/market/app-inputs';
 import { installSignInRefusal } from '@/lib/market/app-sign-in';
@@ -32,7 +33,7 @@ import { readSignInRequest } from '@/lib/market/app-format/sign-in';
 import { identityUnavailableResponse } from '@/lib/identity/unavailable';
 import { activeAppJob } from '@/lib/market/app-queue';
 import { queueStoppedResponse } from '@/lib/http/lifecycle-busy';
-import { canonicalPlatformDomain, followInstallJob, queueInstall, validAppSubdomain } from '@/lib/market/install-jobs';
+import { canonicalPlatformDomain, followInstallJob, queueInstall, validAppSubdomain, keptDataRefusal } from '@/lib/market/install-jobs';
 
 export const dynamic = 'force-dynamic';
 
@@ -156,6 +157,25 @@ async function checkedUrlInstall(request: NextRequest, session: SessionPayload):
     }), { status: 400, headers: { 'Content-Type': 'application/json' } });
   }
 
+  // Over kept data: the version it was kept with, under the source the app had (install-source.ts); an address serves the
+  // app again when that is where it came from, or when it still has this very version.
+  const address = new URL(manifestUrl).toString();
+  const requested: InstallVersion = { manifest, source: { sourceId: directSourceIdFor(address),
+    catalogKey: `${directSourceIdFor(address)}:app:${manifest.metadata.id}`, sourceName: 'Added', sourceRepoUrl: address,
+    manifestPath: address, manifestDigest: manifest.frozen?.digest } };
+  const fetched = manifest;
+  let source = requested.source;
+  const record = await readKeptRecord(manifest.metadata.id);
+  if (record) {
+    try {
+      if (body.adoptRetainedData === true) ({ manifest, source } = await keptInstallVersion(record, requested));
+      else await assertKeptDataCanComeBack(record, requested);
+    } catch (error) {
+      const kept = keptDataRefusal(error);
+      if (!kept) throw error;
+      return Response.json(kept.body, { status: kept.status });
+    }
+  }
   const refusal = directAppRefusal(manifest.setups, body);
   if (refusal) {
     return Response.json({ error: refusal.message, code: refusal.code, ...(refusal.setups ? { setups: refusal.setups } : {}) },
@@ -194,17 +214,15 @@ async function checkedUrlInstall(request: NextRequest, session: SessionPayload):
   console.log(`[Market] URL install started from ${sourceHost} — app: ${manifest.metadata.id} v${manifest.version || 'unknown'} — subdomain: ${subdomain}.${domain}`);
 
   const appName = manifest.metadata?.name || manifest.metadata.id;
-  const directEntry = await saveDirectMarketApp({ manifestUrl, manifest, homeNetworkAddress: scope.homeNetwork });
+  // The address is an Added app only when the install record will name it.
+  if (source.sourceId === requested.source.sourceId) {
+    await saveDirectMarketApp({ manifestUrl, manifest: fetched, homeNetworkAddress: scope.homeNetwork });
+  }
   const config: InstallConfig = {
     appId: manifest.metadata.id,
     admissionActorId: actorId || undefined,
     adoptRetainedData: body.adoptRetainedData,
-    catalogKey: `${directEntry.sourceId}:app:${manifest.metadata.id}`,
-    sourceId: directEntry.sourceId,
-    sourceName: 'Added',
-    sourceRepoUrl: directEntry.manifestUrl,
-    manifestPath: directEntry.manifestUrl,
-    manifestDigest: directEntry.manifestDigest,
+    ...source,
     subdomain,
     domain,
     // An app added by URL is not reviewed: its manifest cannot open itself to the public (the manifest default never

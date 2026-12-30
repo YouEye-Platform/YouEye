@@ -128,7 +128,7 @@ test('the uninstall and the forced cleanup delete data and secrets only once eve
   assert.ok(uninstaller.indexOf('await deleteAllAppSecrets(appId, { keepVault') > uninstaller.indexOf('await deleteAppStorage(metadata.storageVolumes'));
   const reconciler = readFileSync(path.join(root, 'src/lib/market/reconciler.ts'), 'utf8');
   assert.match(reconciler, /if \(!instancesGone\) throw new Error\('its data is kept until its instances are gone'\)/);
-  assert.ok(reconciler.indexOf('await deleteAllAppSecrets(appId);') > reconciler.indexOf('if (own.length) await deleteAppStorage(own);'));
+  assert.ok(reconciler.indexOf('await deleteAllAppSecrets(appId, { keepVault: forRestore });') > reconciler.indexOf('if (own.length) await deleteAppStorage(own);'));
 });
 
 test('a wait that answers with an error while the delete still runs is asked again, never deletes twice', async () => {

@@ -2,7 +2,7 @@ import { createPlatformBackup } from './platform-backup';
 import { spineClient } from '@/lib/spine/client';
 import { restoreHomeFolderChoice, updateBackupConfig } from './backup-config';
 import { applySharedFolderRule } from './shared-folder-choice';
-import type { BackupScheduleConfig } from './types';
+import type { BackupMedia, BackupScheduleConfig } from './types';
 import { sendNotificationToUI } from '@/lib/health/notification-bridge';
 
 const CHECK_INTERVAL_MS = 60_000;
@@ -18,7 +18,20 @@ export const LEFT_OUT_RETRY_MS = 60 * 60 * 1000;
 const leftOut = new Map<string, { reason: string; at: number }>();
 let timer: ReturnType<typeof setInterval> | null = null;
 let running = false;
+const FAILURE_RETRY_MS = 30 * 60 * 1000;
 let lastFailureAt = 0;
+/** Spine's answer to a set that does not fit on the drive (`driveIsFull`, spine/internal/backup/repository.go). */
+const DRIVE_FULL_STATUS = 507;
+/** A drive has clearly more room than when the set did not fit once this much more of it is free. */
+const MORE_ROOM_BYTES = 1024 ** 3;
+/** A saved time this far ahead of the clock was written while the clock was wrong. */
+const CLOCK_SLACK_MS = 24 * 60 * 60 * 1000;
+/**
+ * The last scheduled set did not fit on the drive. Another try writes the whole set to the box again and pauses its
+ * apps, in vain: it waits for the next scheduled time, unless something that decides whether it fits has changed.
+ * Kept in memory: after a restart of the Control Panel there is one more try.
+ */
+let driveFull: { until: number; choice: string; freeBytes?: number } | null = null;
 let attachedMedia = new Set<string>();
 let lastRuleWarning = '';
 
@@ -52,6 +65,34 @@ export async function checkBackupMediaOffers(): Promise<void> {
   await restoreHomeFolderChoice().catch(warnRule);
 }
 
+/** Whether less than `span` has passed since `since`; a time ahead of the clock (it was wrong then) counts as passed. */
+function within(since: number, now: number, span: number): boolean {
+  return since <= now && now - since < span;
+}
+
+/** What the owner chose that decides how large a set is, where it goes and when. */
+function fittingChoice(config: BackupScheduleConfig): string {
+  return JSON.stringify([config.mediaId, config.schedule.core.time, [...config.selectedApps ?? []].sort(), config.sharedFolders === true, config.homeFolders === true]);
+}
+
+/** The next time of day the schedule makes backups at, after `now`. */
+function nextScheduledTime(config: BackupScheduleConfig, now: Date): number {
+  const [hour, minute] = (config.schedule.core.time || '03:00').split(':').map(Number);
+  const next = new Date(now);
+  next.setHours(hour, minute, 0, 0);
+  if (next <= now) next.setDate(next.getDate() + 1);
+  return next.getTime();
+}
+
+/** Whether a set that did not fit would still not fit. A drive that was taken out and put back may have been emptied. */
+function stillFull(config: BackupScheduleConfig, media: BackupMedia, now: Date): boolean {
+  if (!driveFull) return false;
+  const left = driveFull.until - now.getTime();
+  if (left <= 0 || left > 2 * CLOCK_SLACK_MS || driveFull.choice !== fittingChoice(config) || media.state !== 'ready') return false;
+  return driveFull.freeBytes === undefined || media.free_bytes === undefined
+    || media.free_bytes < driveFull.freeBytes + MORE_ROOM_BYTES;
+}
+
 function entryDue(entry: { frequency: string; last_run?: string }, now: Date, time: string): boolean {
   if (entry.frequency !== 'daily' && entry.frequency !== 'weekly') return false;
   const [hour, minute] = time.split(':').map(Number);
@@ -61,13 +102,20 @@ function entryDue(entry: { frequency: string; last_run?: string }, now: Date, ti
   if (now < boundary) return false;
   const lastRun = Date.parse(entry.last_run || '');
   const interval = entry.frequency === 'weekly' ? 7 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
-  return !Number.isFinite(lastRun) || lastRun < boundary.getTime() - (entry.frequency === 'weekly' ? interval - 24 * 60 * 60 * 1000 : 0);
+  // A last run well ahead of now was saved while the clock was wrong: it says nothing.
+  return !Number.isFinite(lastRun) || lastRun > now.getTime() + CLOCK_SLACK_MS || lastRun < boundary.getTime() - (entry.frequency === 'weekly' ? interval - 24 * 60 * 60 * 1000 : 0);
+}
+
+/** An app's own schedule; one saved without a frequency follows the apps' default (Spine answers without it), or the server's. */
+function appEntry(config: BackupScheduleConfig, appId: string): { frequency: string; last_run?: string } {
+  const own = config.schedule.overrides?.[appId];
+  return own?.frequency ? own : { frequency: (config.schedule.defaultApp ?? config.schedule.core).frequency, last_run: own?.last_run };
 }
 
 function dueApps(config: BackupScheduleConfig, now: Date, updateHolds: (appId: string) => boolean): string[] {
   const time = config.schedule.core.time || '03:00';
-  return (config.selectedApps ?? []).filter(appId => entryDue(config.schedule.overrides[appId] || config.schedule.defaultApp, now, time)
-    && !(leftOut.has(appId) && (now.getTime() - leftOut.get(appId)!.at < LEFT_OUT_RETRY_MS || updateHolds(appId))));
+  return (config.selectedApps ?? []).filter(appId => entryDue(appEntry(config, appId), now, time)
+    && !(leftOut.has(appId) && (within(leftOut.get(appId)!.at, now.getTime(), LEFT_OUT_RETRY_MS) || updateHolds(appId))));
 }
 
 /** Whether an app's update holds it now (running, or unfinished and waiting for recovery); unknown counts as no. */
@@ -106,54 +154,78 @@ async function saveResult(config: BackupScheduleConfig, completedAt?: string, co
 }
 
 export async function checkScheduledBackup(now = new Date()): Promise<void> {
-  if (running || Date.now() - lastFailureAt < 30 * 60 * 1000) return;
+  if (running || within(lastFailureAt, Date.now(), FAILURE_RETRY_MS)) return;
   const config = await spineClient.getBackupConfig().catch(() => null);
-	if (!config || !config.enabled || !config.mediaId || !config.recoveryKeyStored) return;
-	const selectedAppIds = dueApps(config, now, await appUpdateHolds().catch(() => () => false));
-	const coreDue = entryDue(config.schedule.core, now, config.schedule.core.time || '03:00');
-	if (!coreDue && selectedAppIds.length === 0) return;
+  if (!config || !config.enabled || !config.mediaId || !config.recoveryKeyStored) return;
+  const dueAppIds = dueApps(config, now, await appUpdateHolds().catch(() => () => false));
+  const coreDue = entryDue(config.schedule.core, now, config.schedule.core.time || '03:00');
+  if (!coreDue && dueAppIds.length === 0) return;
 
   running = true;
+  let choice = fittingChoice(config);
   try {
+    // An app that was removed stays chosen (installed again, it is backed up again), but no set can hold it.
+    const { listInstalledApps } = await import('@/lib/market/metadata');
+    const installed = new Set((await listInstalledApps()).map(app => app.appId));
+    const selectedAppIds = dueAppIds.filter(appId => installed.has(appId));
+    // One that is gone, or that the owner no longer backs up, is no longer waited for.
+    for (const appId of leftOut.keys()) {
+      if (!installed.has(appId) || !(config.selectedApps ?? []).includes(appId)) leftOut.delete(appId);
+    }
+    if (!coreDue && selectedAppIds.length === 0) return;
     const inventory = await spineClient.getBackupMedia();
     const media = inventory.media.find(item => item.id === config.mediaId && (item.state === 'available' || item.state === 'ready'));
     if (!media) {
       // Missing removable media is expected. Keep the point due so inserting
       // the configured drive starts it on the next check without user action.
-	  await saveResult(config, undefined, [], 'Waiting for the configured backup drive.');
+      driveFull = null;
+      await saveResult(config, undefined, [], 'Waiting for the configured backup drive.');
       return;
     }
+    if (stillFull(config, media, now)) return;
+    driveFull = null;
     // The rule may turn the shared-folders choice on before the point is made (shared-folder-choice.ts).
     await applySharedFolderRule({ media: [media], force: true }).catch(warnRule);
+    choice = await spineClient.getBackupConfig().then(fittingChoice).catch(() => choice);
     const set = await createPlatformBackup({
       useStoredPassphrase: true,
-	  selectedAppIds,
+      selectedAppIds,
       mediaId: config.mediaId,
       reason: 'scheduled',
     }, () => undefined);
-	// Only the apps the set holds are backed up. One it left out (its update unfinished, or still running after the
-	// set's hour of waiting) keeps its last run, so it stays due, and is named in the error until a set holds it.
-	const held = selectedAppIds.filter(appId => (set.apps ?? []).includes(appId));
-	for (const appId of held) leftOut.delete(appId);
-	for (const { appId, reason } of set.skippedApps ?? []) {
-	  if (selectedAppIds.includes(appId)) leftOut.set(appId, { reason: leftOutReason(reason), at: now.getTime() });
-	}
-	// An app the owner no longer backs up is no longer waited for.
-	for (const appId of leftOut.keys()) if (!(config.selectedApps ?? []).includes(appId)) leftOut.delete(appId);
-	// Old backups that stay on the drive are said too, although this one is done.
-	await saveResult(config, now.toISOString(), held, [leftOutError(), set.retentionError].filter(Boolean).join(' '));
+    // Only the apps the set holds are backed up. One it left out (its update unfinished, or still running after the
+    // set's hour of waiting) keeps its last run, so it stays due, and is named in the error until a set holds it.
+    const held = selectedAppIds.filter(appId => (set.apps ?? []).includes(appId));
+    for (const appId of held) leftOut.delete(appId);
+    for (const { appId, reason } of set.skippedApps ?? []) {
+      if (selectedAppIds.includes(appId)) leftOut.set(appId, { reason: leftOutReason(reason), at: now.getTime() });
+    }
+    // Old backups that stay on the drive are said too, although this one is done.
+    await saveResult(config, now.toISOString(), held, [leftOutError(), set.retentionError].filter(Boolean).join(' '));
     lastFailureAt = 0;
   } catch (error) {
-    lastFailureAt = Date.now();
-	await saveResult(config, undefined, [], error instanceof Error ? error.message : 'Automatic backup failed').catch(() => undefined);
+    if ((error as { statusCode?: unknown } | null)?.statusCode === DRIVE_FULL_STATUS) await noteDriveFull(config, choice, now);
+    else lastFailureAt = Date.now();
+    await saveResult(config, undefined, [], error instanceof Error ? error.message : 'Automatic backup failed').catch(() => undefined);
   } finally {
     running = false;
   }
 }
 
-/** Tests only: forget the apps left out by earlier runs. */
+/** Remembers a drive that was too full, with its room as the failed store left it. */
+async function noteDriveFull(config: BackupScheduleConfig, choice: string, now: Date): Promise<void> {
+  const inventory = await spineClient.getBackupMedia().catch(() => ({ media: [] as BackupMedia[] }));
+  driveFull = {
+    until: nextScheduledTime(config, now), choice,
+    freeBytes: inventory.media.find(item => item.id === config.mediaId)?.free_bytes,
+  };
+}
+
+/** Tests only: forget what earlier runs left in memory (apps left out, a full drive, a failure). */
 export function resetLeftOutApps(): void {
   leftOut.clear();
+  driveFull = null;
+  lastFailureAt = 0;
 }
 
 export function startBackupScheduler(): void {

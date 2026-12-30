@@ -6,8 +6,8 @@
  */
 
 import { incusRequest, execShell, forgetExecPath, incusImageMetadataFile, openIncusConnection } from './server';
-import { waitForIncusOperation } from './operations';
-import { stopConnectionDhcpClients } from './app-network-caddy-nic';
+import { unfinishedInstanceOperations, waitForIncusOperation } from './operations';
+import { appEndedScript, appNICInterfaces, stopConnectionDhcpClients } from './app-network-caddy-nic';
 import { retryImageFetch } from '../infrastructure/image-fetch-retry';
 
 // ─── Operation Helpers ───────────────────────────────────────────────────────
@@ -87,6 +87,21 @@ export async function stopContainer(name: string, options: { timeoutSec?: number
     throw new ContainerStopTimeoutError(name, timeoutSec);
   }
   throw failure instanceof Error ? failure : new Error(`Container ${name} is ${state} after stop`);
+}
+
+/**
+ * Wait until Incus has finished what it still does with `name` after a clean stop that ran out (`stopContainer`): until
+ * then a start is refused and its state may not be readable. At most `timeoutSec`; what the caller asks next then says
+ * what is wrong. Never cancels or kills.
+ */
+export async function waitForStopToEnd(name: string, timeoutSec: number): Promise<void> {
+  const deadline = Date.now() + timeoutSec * 1000;
+  for (;;) {
+    if ((await unfinishedInstanceOperations([name])).length === 0
+      && ['Running', 'Stopped'].includes(await containerState(name))) return;
+    if (Date.now() >= deadline) return;
+    await new Promise(resolve => setTimeout(resolve, STOP_POLL_MS));
+  }
 }
 
 // ─── An OCI app's own stop ──────────────────────────────────────────────────────────────────────────────────────
@@ -277,6 +292,24 @@ async function settledStop(name: string, cut: boolean, stopEnd: StopEnd): Promis
  */
 export function endConnectionDhcpClients(name: string): Promise<void> {
   return stopConnectionDhcpClients(name, { incusRequest, execShell });
+}
+
+/**
+ * Whether a running OCI app ended by itself and only the DHCP clients of its hot-plugged NICs keep its container
+ * Running (`appEndedScript`). No exec for a container without such a NIC, or whose PID 1 is not Incus's own init: that
+ * one stops with its app. An answer that can't be had is no. Never throws, changes nothing.
+ */
+export async function onlyConnectionClientsLeft(name: string): Promise<boolean> {
+  try {
+    const instance = await incusRequest<{ status?: string } & Parameters<typeof appNICInterfaces>[0]>(
+      'GET', `/1.0/instances/${encodeURIComponent(name)}`);
+    if (instance.type === 'error' || instance.metadata?.status !== 'Running') return false;
+    if (appNICInterfaces(instance.metadata).length === 0 || await appStopSignal(name) === null) return false;
+    const look = await execShell(name, appEndedScript(), { timeout: 8_000 });
+    return look.exitCode === 0 && look.stdout.trim() === 'ended';
+  } catch {
+    return false;
+  }
 }
 
 const STOP_POLL_MS = 1000;

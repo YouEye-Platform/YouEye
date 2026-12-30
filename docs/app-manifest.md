@@ -99,7 +99,7 @@ folders:                         # the household folders the app uses (YouEye 0.
                                  # beside `shared: { media: /data }` a kind of that space takes no path: `movies: {}`
 
 env:                             # the main container's environment (sidecars have their own `env`);
-                                 # sso.env, ai.env and smtp.env are merged into it
+                                 # sso.env, ai.env, smtp.env and notify.env are merged into it
   BASE_URL: ${app.url}
   DEFAULT_PASSWORD: ${secret.admin_password}
 secrets:                         # optional; any ${secret.<name>} used is generated (password, 32 chars)
@@ -160,10 +160,19 @@ ai:                              # the app can use Pointer (AI Settings at insta
   env:
     OPENAI_BASE_URL: ${ai.openai_base_url}
     OPENAI_API_KEY: ${ai.api_key}
+    IMAGE_MODEL: ${ai.image_model}      # a job besides chat (YouEye 0.14.0+): set only when the app was given a
+                                 # model for it, so the app must work without it. All names, and what to do when one is
+                                 # empty: app-environment.md, "Where the values come from"
 smtp:                            # the app sends mail with the box's mail settings
   env:
     SMTP_HOST: ${smtp.host}
     SMTP_PORT: ${smtp.port}
+notify:                          # the app sends its notifications into YouEye (YouEye 0.14.0+; see app-notifications.md)
+  audience: everyone             # who gets a message that names no person: everyone (default) | admins
+  env:                           # optional: an app set up through its own API has setup/notify.yaml instead
+    NTFY_URL: ${notify.ntfy_url}
+                                 # also: account (the app's own id of a person), items (ask the app who may see an
+                                 # item), inbox (read each person's own list), all described there
 forward_auth: false              # only the install record's old gate flag; YouEye ID's access check always applies
 public_access: true              # the app protects itself (its own password, PINs, accounts): "Only <site> users"
                                  # starts off at install (the owner can turn it on). Read from every market, the
@@ -217,7 +226,9 @@ sidecars:                        # extra containers of the same app
     data:
       - { path: /app/media, from: main }                      # main's data volume mounted at /app/media
       - { path: /data/users, from: main, main_path: /app/users }   # main mounts it at /app/users
-    env: { … }                   # sidecars never inherit main's env: repeat what the worker needs
+    env: { … }                   # sidecars never inherit main's env: repeat what the worker needs. That goes for
+                                 # `${ai.*}` too: a sidecar that names none never gets the app's AI key. Name them in
+                                 # `env:`, not in `command:`: turning AI on later does not write the command again
   - name: reader                 # a sidecar mounts household shared folders itself (YouEye 0.9.0+)
     image: ghcr.io/…@sha256:…
     shared: { media: /books }    # as main's `shared:`; main may mount the same group elsewhere, or not at all
@@ -252,6 +263,10 @@ connects:                        # connections this app can make (approved by th
     name: Immich                 # (YouEye 0.11.0+; see "Connections that carry a person's key")
     key: person
     setup: setup/connect-immich.yaml
+  - app: sonarr                  # off_at_install: true: the install dialog offers it switched off and says why
+    name: Sonarr                 # (YouEye 0.14.0+; see "When a connection is made")
+    description: Show upcoming episodes in the calendar
+    off_at_install: true
   - type: search-engine          # many: true takes every installed provider of the type, one connection each
     name: Search engines         # (YouEye 0.6.24+; see "Connections by type, links and pages")
     many: true
@@ -478,7 +493,8 @@ settings after a URL change, and connection wiring.
 
 ```yaml
 schema: youeye.setup.v1
-for: sso                         # sso | install | url-change | gpu | api-user | connect:<app> | connect-type:<type>
+for: sso                         # sso | install | url-change | gpu | api-user | notify | notify-user |
+                                 # connect:<app> | connect-type:<type>
 steps:
   - wait: { http: /health, timeout: 120 }
   - http:
@@ -653,7 +669,8 @@ it is, whatever it says (the first format had them as free text). `hint` and `ch
 ">=0.11.0" }`.
 
 **`setup/api-user.yaml` (`for: api-user`)** makes one person's key. It runs as that person, on first need (a
-connection or an agent asks for the key, or the person taps "Make key"), never for everyone at install. It sees what an
+connection or an agent asks for the key, the person taps "Make key", or the app's notifications need it and the person
+has signed in to the app: [app-notifications.md](app-notifications.md#set-up-for-each-person)), never for everyone at install. It sees what an
 `install` file sees (the app's secrets and its admin sign-in, `${credential.<id>.username}`), plus the person:
 `${person.sub}` (their YouEye ID, the `sub` an app that signs in with YouEye ID keeps), `${person.username}`,
 `${person.email}`, `${person.name}`, and `${vault.<name>}` (what an earlier run kept). User name, email and display
@@ -1173,18 +1190,27 @@ provider with that provider's `${peer.*}`. Disconnecting one runs `remove:` for 
 per provider and offers no "Use …" switch. Without `many` a type entry takes one provider, as before: a second is
 not suggested, and Settings offers "Use …" to switch.
 
-**When a connection is made.** Never by itself (links aside): an administrator approves it. When the app is
-installed, the install dialog's "Connect to" offers each connection that can be made right away, both ways (this
-app's `connects:` whose target is installed, and installed apps whose `connects:` reach this app), switched on, and
-makes the ticked ones at the end of the install ([market.md](market.md#connections-and-bundles)); a type entry
-without `many` is offered one provider there too. Those left off, and those whose target is installed later, are
-suggestions to approve in Settings → Apps → Connections, on the app's page in the Market (Connect) or with
-`youeye app connect`. A bundle approves the connections it declares.
+**When a connection is made.** Never by itself (links aside): an administrator approves it. When the app is installed,
+the install dialog's "Connect to" offers each connection that can be made right away, both ways (this app's
+`connects:` whose target is installed, and installed apps whose `connects:` reach this app), switched on unless the
+entry says `off_at_install: true` or the administrator turned that connection down before, and makes the ticked ones
+at the end of the install ([market.md](market.md#connections-and-bundles)); a type entry without `many` is offered one
+provider there too. Those left off, and those whose target is installed later, are suggestions to approve in Settings
+→ Apps → Connections, on the app's page in the Market (Connect) or with `youeye app connect`. A bundle approves the
+connections it declares.
+
+**`off_at_install: true`** (from YouEye 0.14.0, `requires: { youeye: ">=0.14.0" }`; not with `link`): the install
+dialog offers the connection switched off, with one sentence in the administrator's language: "Everyone who uses
+Home Assistant will see what comes from Sonarr, so it starts switched off." It works whichever of the two apps is
+installed last. Use it only when everyone who uses the app sees what the connection brings in (a household's mail,
+calendars or downloads in a shared dashboard), so that the administrator decides it on purpose. Never use it for a
+connection the app needs to work well (an MQTT broker for Zigbee2MQTT). It changes only how the switch starts: a
+bundle, Connect in the Market or in Settings and `youeye app connect` make the connection as any other.
 
 **`link: true`**: the consumer's file configures the consumer alone (a menu entry that opens the other app's page,
 a list of its addresses). No network path joins the apps: no connection NIC, no firewall rule, no gateway grant,
 so nothing is asked of the owner and no suggestion is made.
-- A link has no `scope`, `port`, `proxy`, `many` or `key`. Its file runs inside the consumer only: it may use `${peer.id}`,
+- A link has no `scope`, `port`, `proxy`, `many`, `key` or `off_at_install`. Its file runs inside the consumer only: it may use `${peer.id}`,
   `${peer.name}`, `${peer.public_url}` and, for `type: page`, `${peer.page.*}`, never `${peer.host}`, `${peer.url}`,
   `${peer.api_key}` or `${self.*}`, and no step has `target: peer` (refused when the app is read).
 - It is made on its own for every installed consumer with a link entry × every installed app it reaches, after an
@@ -1303,7 +1329,7 @@ files:
   gets the value, opened in a new tab); `secret` (a password field, and the value is never shown again);
   `required` (the install refuses until it has a value); `default` (the value of an optional input the owner left
   empty; never on a secret or required input, no `${…}`). An optional input without a value or default is empty.
-- **Where it works**: env (also `sso.env`, `ai.env`, `smtp.env` and a sidecar's `env`), `command` (a sidecar's
+- **Where it works**: env (also `sso.env`, `ai.env`, `smtp.env`, `notify.env` and a sidecar's `env`), `command` (a sidecar's
   too), `files[].template` and every `install`, `sso` or `url-change` setup file: what a change in Settings renders
   again. Anywhere else (a file's `path`, `sso.callback`, …) the manifest is refused. A `connect:<app>` file never
   sees it: the owner's values stay with the app they were given to. A file template puts the value in as it is:
@@ -1995,6 +2021,10 @@ that reads it:
 | `youeye-app.yaml` | `folders`, `sidecars[].folders` | 0.11.0 |
 | setup file | `for` of `api-user` (and `${person.*}`, `${vault.*}` in it) | 0.11.0 |
 | setup file | `steps[].keep` (a `keep` step), `steps[].exec.save`, `remove[].exec.save` | 0.11.0 |
+| `youeye-app.yaml` | `opens.files[].message.changed` | 0.13.0 |
+| `youeye-app.yaml` | `opens.files[].message.clean` | 0.13.0 |
+| `youeye-app.yaml` | `connects[].off_at_install` | 0.14.0 |
+| `youeye-app.yaml` | `notify` (and `${notify.*}`, `setup/notify.yaml`, `setup/notify-user.yaml`) | 0.14.0 |
 
 (`public_access` is 0.6.4: stable 0.6.3 is build 0.6.3-dev.20, made before the field.)
 
@@ -2008,6 +2038,9 @@ Variables work the same way (`VARIABLES_SINCE`): an older box refuses an unknown
 | `${peer.name}`, `${peer.public_url}`, `${peer.page.title}`, `${peer.page.icon}`, `${peer.page.audience}` | 0.6.24 |
 | `${person.sub}`, `${person.username}`, `${person.email}`, `${person.name}` (`setup/api-user.yaml` only) | 0.11.0 |
 | `${opens.wopi_host}` | 0.11.0 |
+| `${ai.image_model}`, `${ai.video_model}`, `${ai.stt_model}`, `${ai.tts_model}`, `${ai.tts_voice}`, `${ai.embedding_model}`, `${ai.rerank_model}`, `${ai.decision_model}` | 0.14.0 |
+| `${item}` | 0.14.0 |
+| `${app.proxy_address}` | 0.14.0 |
 
 - **Only fields newer than 0.6.11 need `requires`.** A market is read only by YouEye 0.6.11 or later
   (`OLDEST_MARKET_READER` in `since.ts`), and every such box knows the fields above, so these rows are kept as a

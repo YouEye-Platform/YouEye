@@ -32,7 +32,8 @@ type logInstance struct {
 	Name string
 	OCI  bool
 	// AppID: the app the Control Panel tagged the container with (`user.youeye.app_id`); older installs have none.
-	AppID string
+	AppID   string
+	Running bool
 }
 
 var (
@@ -53,6 +54,7 @@ func incusLogInstances() ([]logInstance, error) {
 	}
 	var list []struct {
 		Name   string            `json:"name"`
+		Status string            `json:"status"`
 		Config map[string]string `json:"config"`
 	}
 	if err := json.Unmarshal(out, &list); err != nil {
@@ -61,7 +63,7 @@ func incusLogInstances() ([]logInstance, error) {
 	instances := make([]logInstance, 0, len(list))
 	for _, i := range list {
 		instances = append(instances, logInstance{Name: i.Name, OCI: i.Config["volatile.container.oci"] == "true" || i.Config["image.type"] == "oci",
-			AppID: i.Config["user.youeye.app_id"]})
+			AppID: i.Config["user.youeye.app_id"], Running: i.Status == "Running"})
 	}
 	return instances, nil
 }

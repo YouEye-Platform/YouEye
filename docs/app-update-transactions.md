@@ -290,6 +290,12 @@ containing `postgres`, `mysql`, `mariadb`, `mongo` or `database`, or the word `d
 - **Quiesce** stops every container in stop order. A timeout ends the update before its first checkpoint:
   `writer-stop-timeout`, "Update not started: `<container>` did not stop in time. Nothing was changed." Recovery
   restores nothing (nothing changed), starts what was stopped and reopens the app.
+  A stop that ran out of time can still end later. So for an update that changed nothing, recovery waits for that stop
+  to end (as long as the stop's own timeout, never cancelling or killing it), starts the app, starts it once more when
+  the late stop took it down meanwhile, and its fence stops no container (unless the update
+  had already fenced the app's database). When that try fails too, the app is tried
+  again in the background, five times over about 15 minutes, whatever failed; only the last failure raises the app's
+  recovery alarm.
 - **Recovery** (restore and the recovery fence) tries a clean stop twice. It forces the stop only when a kill can
   cost nothing: every restore point the plan needs for that container exists (its runtime copy and the snapshot of
   each mutable volume it mounts), and the update had reached its apply phase (an `applying` or `verifying` step on
@@ -342,9 +348,11 @@ by force. When it can't (an older Spine, or something still reads the root), the
 way the update is rolled back with the code `runtime-busy`, by hand and at night with the advice to restart the box
 ([troubleshooting.md](troubleshooting.md#an-app-update-says-a-part-of-the-app-was-still-in-use)).
 
-1. Persist the frozen recovery plan. Turn off app autostart and add an ingress denial owned by the operation.
-2. Stop every container cleanly in stop order, the database last. Fence a database in the shared PostgreSQL and
-   prove no one else writes to it.
+1. Persist the frozen recovery plan and add an ingress denial owned by the operation.
+2. Stop every container cleanly in stop order, the database last, then turn off their autostart. Fence a database in the
+   shared PostgreSQL and prove no one else writes to it. (Before 0.14.0 autostart went off first. A clean stop that runs
+   out keeps Incus's hold on the instance until the container is really down, and every change to it is refused: an app
+   that ignored its stop stayed closed, because its autostart could not be put back.)
 3. Checkpoint: stopped runtime copies (their NIC and proxy devices masked as `none`), volume snapshots, a validated
    logical archive of a shared-PostgreSQL database, and the scoped metadata.
 4. Run hooks and migrations under a temporary idle init with services stopped. A native runtime made from another

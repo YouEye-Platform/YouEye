@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Apps' notifications: their saved tests (cases.md). From the repository root:
+#   tests/saved/app-notifications/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(git -C "$here" rev-parse --show-toplevel)
+bin=/usr/lib/postgresql/17/bin
+work=""
+
+stop() {
+  [ -n "$work" ] || return 0
+  as_postgres "$bin/pg_ctl" -D "$work/data" -m immediate stop >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+# PostgreSQL refuses to run as root.
+as_postgres() { if [ "$(id -u)" = 0 ]; then (cd / && runuser -u postgres -- "$@"); else "$@"; fi; }
+
+if [ -n "${NOTIFICATIONS_TEST_DATABASE_URL:-}" ]; then
+  echo "Database test: on NOTIFICATIONS_TEST_DATABASE_URL"
+elif [ -x "$bin/initdb" ]; then
+  work=$(mktemp -d)
+  trap stop EXIT
+  [ "$(id -u)" != 0 ] || chown postgres "$work"
+  # A free port of this machine's loopback address; the database ends with this script.
+  port=$(node -e 'const s=require("node:net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')
+  as_postgres "$bin/initdb" -D "$work/data" -U postgres -A trust >/dev/null
+  as_postgres "$bin/pg_ctl" -D "$work/data" -l "$work/log" -w -o "-c listen_addresses=127.0.0.1 -c port=$port -c unix_socket_directories=$work -c fsync=off" start >/dev/null
+  as_postgres "$bin/createdb" -h 127.0.0.1 -p "$port" -U postgres notifications_test
+  export NOTIFICATIONS_TEST_DATABASE_URL="postgresql://postgres:unused@127.0.0.1:$port/notifications_test"
+else
+  echo "Database test: SKIPPED, no PostgreSQL 17 in $bin"
+fi
+
+(cd "$top/control-panel" && CONTROL_PANEL_ROOT=$PWD node --import tsx --test tests/notify-people.spec.ts tests/managed-notify.spec.ts tests/app-proxy-address.spec.ts)
+cd "$top/ui"
+node --import tsx --test tests/app-notify.spec.ts tests/app-notify-database.spec.ts

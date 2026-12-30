@@ -264,7 +264,7 @@ test('the shared check runs first on every forced or delete-data scan cleanup, n
 test('the scan cleanup keeps the secrets while an instance remains, also with no own volumes', () => {
   const source = readFileSync(path.join(root, 'src/lib/market/reconciler.ts'), 'utf8');
   assert.match(source, /if \(!instancesGone\) throw new Error\('its data is kept until its instances are gone'\);\s*if \(own\.length\) await deleteAppStorage\(own\);/);
-  assert.ok(source.indexOf("await deleteAllAppSecrets(appId);\n        repaired.push(`secrets:") > source.indexOf('if (!instancesGone) throw new Error'));
+  assert.ok(source.indexOf("await deleteAllAppSecrets(appId, { keepVault: forRestore });\n        repaired.push(`secrets:") > source.indexOf('if (!instancesGone) throw new Error'));
 });
 
 test('a failed network delete puts the requested mode back on the lease (seen live)', () => {
@@ -329,7 +329,7 @@ test('an adopted retained.json is not kept data; a preparing or ready one is', a
 test('a keep-data finish by the scan cleanup keeps the dashboard data too', () => {
   const source = readFileSync(path.join(root, 'src/lib/market/reconciler.ts'), 'utf8');
   // (also when a keep came in while a delete-data finish ran)
-  assert.match(source, /await deregisterAppFromUI\(appId, options\.keepData !== false \|\| keptMidway\);/);
+  assert.match(source, /await deregisterAppFromUI\(appId, options\.keepData !== false \|\| keptMidway \|\| forRestore\);/);
 });
 
 test('a keep request records keep before waiting; a failing attempt never turns keep into delete', async () => {

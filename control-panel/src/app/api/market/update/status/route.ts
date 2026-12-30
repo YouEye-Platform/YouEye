@@ -35,6 +35,7 @@ export async function GET(request: NextRequest) {
       cleanupComplete: operation.cleanupComplete,
       recoveryRequired: operation.recoveryRequired,
       recoveryFailed: operation.recoveryFailed,
+      recovering: operation.recovering,
       removalPending: operation.removalPending,
       pending: operation.pending,
       reopened: operation.reopened,

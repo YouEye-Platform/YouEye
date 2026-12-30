@@ -157,7 +157,8 @@ export async function coreBackupSpaceShortfall(folder: string,
   if (available >= needed) return null;
   // Need rounded up and free down, so a refusal never reads as needing what is free.
   const gib = (bytes: number, round: (x: number) => number) => `${(round(bytes / GIB * 10) / 10).toFixed(1)} GB`;
-  return `not enough free space on Data for a backup (needs about ${gib(needed, Math.ceil)}, ${gib(available, Math.floor)} free): free some space first`;
+  return (await import('./leftovers')).withRestoreCopiesHint(
+    `not enough free space on Data for a backup (needs about ${gib(needed, Math.ceil)}, ${gib(available, Math.floor)} free): free some space first`);
 }
 
 /** Returns how Spine encrypted the archive (undefined from a Spine that does not say: the parameters before 0.6.15). */
@@ -412,7 +413,7 @@ async function backupCoreHoldingParts(config: CoreBackupConfig, onEvent: BackupE
       }
     }
 
-    if (terminalError) throw new Error(terminalError);
+    if (terminalError) throw new Error(await (await import('./leftovers')).withRestoreCopiesHint(terminalError));
 
     if (!completed) {
       onEvent({

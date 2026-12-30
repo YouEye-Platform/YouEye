@@ -123,7 +123,7 @@ test('Caddy cleanup applies an explicit null and sends only writable instance fi
     cleanup,
     /const devicePatch: IncusDeviceMergePatch = \{ \[deviceName\]: null \}/,
   );
-  assert.match(cleanup, /applyInstanceDeviceMergePatch\(\s*'youeye-caddy',\s*metadata,\s*devicePatch,/);
+  assert.match(cleanup, /applyInstanceDeviceMergePatch\(\s*'youeye-caddy',\s*devicePatch,/);
 });
 
 test('system proxy cleanup null-deletes every matching device before Caddy cleanup', async () => {
@@ -139,7 +139,7 @@ test('system proxy cleanup null-deletes every matching device before Caddy clean
 
   assert.match(cleanup, /const devicePatch: IncusDeviceMergePatch = \{\}/);
   assert.match(cleanup, /devicePatch\[name\] = null/);
-  assert.match(cleanup, /applyInstanceDeviceMergePatch\(\s*instance,\s*metadata,\s*devicePatch,/);
+  assert.match(cleanup, /applyInstanceDeviceMergePatch\(\s*instance,\s*devicePatch,/);
   assert.doesNotMatch(cleanup, /incusRequest\('PATCH'/);
 });
 
@@ -158,6 +158,7 @@ test('writable instance update never echoes the complete read-only response', as
     assert.match(update, new RegExp(`${field}: metadata\\.${field}`));
   }
   assert.doesNotMatch(update, /\.\.\.metadata/);
+  assert.match(update, /\{ ifMatch: read\.etag \}/);
 });
 
 test('uninstall API returns non-success while durable cleanup is incomplete', async () => {
@@ -171,7 +172,7 @@ test('uninstall API returns non-success while durable cleanup is incomplete', as
     // (with code kept_during_removal when a keep request stopped it)
     /NextResponse\.json\(\{ \.\.\.result,[\s\S]*?\.\.\.cancelled \},\s*\{ status: result\.success \? 200 : 409 \}\)/,
   );
-  assert.match(source, /if \(result\.success\) \{\s*emitEvent\('app\.uninstalled'/);
+  assert.match(source, /if \(result\.success\) \{[\s\S]{0,160}?emitEvent\('app\.uninstalled'/);
 });
 
 test('network reconciliation does not turn a supported concurrent app mutation into a critical issue', async () => {

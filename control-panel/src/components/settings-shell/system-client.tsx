@@ -6,6 +6,7 @@ import { gpuLabel, useHostGpu } from "@/components/market/app-gpu";
 import { useLocale } from "next-intl";
 import { useTranslations as useInterfaceTranslations } from "next-intl";
 import Link from "next/link";
+import { USAGE_PAGE } from "@/lib/usage/address";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -18,6 +19,7 @@ import {
   Gpu,
   Database,
   Bot,
+  ChartColumn,
   HardDrive,
   HeartPulse,
   KeyRound,
@@ -214,6 +216,7 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
   const translateInterface = useInterfaceTranslations("interface");
   const t = useInterfaceTranslations("settingsSystem");
   const diskHealthText = useInterfaceTranslations("diskHealth");
+  const usageText = useInterfaceTranslations("usage");
   const SERVICE_META: Record<string, { name: string; desc: string; icon: LucideIcon }> = {
     "host-system": { name: t("services.host.name"), desc: t("services.host.desc"), icon: Server },
     spine: { name: translateInterface("m6a81c94a4745"), desc: translateInterface("m0fc6d6605ce1"), icon: Cog },
@@ -533,6 +536,7 @@ export function SystemClient({ release, view = "overview" }: { release?: string;
         attention: (openIssues ?? 0) > 0,
       },
       { href: "/settings/system/services", icon: Server, title: t("services.title"), hint: t("overview.servicesHint") },
+      { href: USAGE_PAGE, icon: ChartColumn, title: usageText("title"), hint: usageText("hint") },
       ...(isAppliance ? [{ href: "/settings/system/ssh", icon: KeyRound, title: t("ssh.title"), hint: systemPages("ssh.hint") }] : []),
       ...(isAppliance ? [{ href: "/settings/system/machine", icon: Monitor, title: systemPages("machine.title"), hint: systemPages("machine.hint") }] : []),
       { href: "/settings/system/ai", icon: Sparkles, title: translateInterface("mb535945fa809"), hint: systemPages("ai.hint") },

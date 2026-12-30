@@ -18,6 +18,7 @@ import {
 import { SYSTEM_APP_IDS } from '@/lib/incus/app-network';
 import { requireAdminCsrf, requireAdmin } from '@/lib/auth/rbac';
 import { withKeyNeeds } from '@/lib/bridges/connection-keys';
+import { forgetBridgeSuggestion } from '@/lib/bridges/suggestions';
 import { sessionPerson } from '@/lib/vault/http';
 
 export async function GET(request: Request) {
@@ -69,6 +70,7 @@ export async function POST(request: Request) {
 
     if (activate) {
       const { bridge: activated, wiring, restarted } = await activateBridge(bridge.id);
+      await forgetBridgeSuggestion(from, to);
       return NextResponse.json({ bridge: activated, ...(wiring ? { wiring } : {}), ...(restarted ? { restarted } : {}) });
     }
 

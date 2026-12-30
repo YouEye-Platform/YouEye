@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -148,6 +149,21 @@ func resticCommand(ctx context.Context, repository, passphrase string, args ...s
 	}
 	cmd.Env = append(environment, "RESTIC_PASSWORD="+passphrase)
 	return cmd
+}
+
+// waitForLock lets a restic that reads the repository wait for one that has it to itself: old points are being removed
+// or their room given back. Without it restic fails at once.
+var waitForLock = "2m"
+
+// ErrRepositoryBusy says that the repository was still locked after waitForLock.
+var ErrRepositoryBusy = errors.New("old recovery points are being removed from the drive; try again in a few minutes")
+
+// resticLocked is restic's exit code for a repository another restic has locked.
+const resticLocked = 11
+
+func repositoryBusy(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == resticLocked
 }
 
 // unlockRepository removes the locks of restic processes that are gone ("restic unlock" removes only those). A
@@ -461,7 +477,10 @@ func ImportBackupSet(ctx context.Context, request RepositoryImportRequest) (stri
 	}
 	defer os.RemoveAll(temporary)
 	unlockRepository(ctx, repository, request.Passphrase)
-	output, err := stepOutput(ctx, resticCommand(ctx, repository, request.Passphrase, "restore", "latest", "--tag", "backup-id:"+request.BackupID, "--target", temporary), false)
+	output, err := stepOutput(ctx, resticCommand(ctx, repository, request.Passphrase, "restore", "--retry-lock", waitForLock, "latest", "--tag", "backup-id:"+request.BackupID, "--target", temporary), false)
+	if stepEnded(ctx) == nil && repositoryBusy(err) {
+		return "", ErrRepositoryBusy
+	}
 	if err != nil {
 		return "", fmt.Errorf("read encrypted recovery point: %w: %s", err, strings.TrimSpace(string(output)))
 	}

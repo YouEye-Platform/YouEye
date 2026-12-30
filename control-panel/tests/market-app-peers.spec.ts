@@ -217,7 +217,7 @@ function approveRoute(suggestionForPair: (from: string, to: string) => Promise<u
     'next/server': { NextResponse: { json: (body: unknown, init?: { status?: number }) => ({ body, status: init?.status ?? 200 }) } },
     '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
     '@/lib/bridges/suggestions': {
-      listSuggestions: async () => [], removeSuggestion: async () => {}, dismissSuggestion: async () => {}, suggestionForPair,
+      listSuggestions: async () => [], forgetBridgeSuggestion: async () => {}, dismissSuggestion: async () => {}, suggestionForPair,
     },
     '@/lib/bridges/manager': { connectApps: async (from: string, to: string) => {
       connected.push(`${from}>${to}`);

@@ -42,5 +42,5 @@ for (const asset of [...registry.assets].sort((a, b) => a.id.localeCompare(b.id)
   ].join('\n') + notice);
 }
 
-const header = `YOUEYE THIRD-PARTY NOTICES\n\nThis file records bundled third-party assets and vendored source. Runtime dependency and operating-system package inventories are also provided by each release SBOM. Entries marked for review must be resolved before a public Stable release.`;
+const header = `YOUEYE THIRD-PARTY NOTICES\n\nThis file records bundled third-party assets and vendored source. Runtime dependency and operating-system package inventories are also provided by each release SBOM. The YouEye AI package carries its own notices, NOTICE.md and the third-party folder, among them the license of the Bun runtime it includes. Entries marked for review must be resolved before a public Stable release.`;
 await writeFile(outputPath, `${header}\n\n${sections.join('\n\n---\n\n')}\n`);

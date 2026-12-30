@@ -11,7 +11,7 @@ containers. This page says what lives where and how the parts talk. Install and 
  Browser ──HTTPS──▶ host :443/:80 ──▶ youeye-caddy ──┬─▶ youeye-ui        (dashboard, :3000)
                                                      ├─▶ youeye-control   (Control Panel :3000)
                                                      ├─▶ youeye-id        (YouEye ID :3001)
-                                                     ├─▶ youeye-api       (AI agents' /mcp :3005, with a YouEye Name)
+                                                     ├─▶ youeye-api       (AI agents' /mcp :3005)
                                                      ├─▶ youeye-pihole    (web UI :80)
                                                      ├─▶ youeye-pointer   (AI inference :4002)
                                                      └─▶ app-<id>         (one or more containers per app)
@@ -252,7 +252,10 @@ and checks are in `control-panel/src/lib/incus/app-network-ipam.ts` and `app-net
   reach Caddy only on TCP 80 and 443. Caddy runs while the NIC is added, so YouEye brings it up with busybox
   `udhcpc` (`activateCaddyAppNIC` in `lib/incus/app-network.ts`); a run that ends with no address (no lease, exit
   6 or 7, for example while the bridge's dnsmasq restarts) is tried once more 3 s later with a fresh `udhcpc` before
-  the install fails (from 0.6.24).
+  the install fails (from 0.6.24). The bridge's DHCP server chooses the address, except for an app that uses
+  `${app.proxy_address}`: there Caddy's NIC has a fixed one (`ipv4.address`, recorded on the bridge as
+  `user.youeye.proxy_address`), so the app can trust exactly that address (`reserveAppProxyAddress`;
+  [app-environment.md](app-environment.md)).
 - **Egress ACL** `ye-app-<id>-egress`: an app may reach its own subnet, the UI bridge port, and only the core
   services it is entitled to. It is refused the Control Panel dashboard (`:3000`), Caddy's and Pi-hole's addresses,
   direct Pointer access, PostgreSQL unless it uses the shared database, and every other app's /27.
@@ -415,7 +418,8 @@ being created, started or stopped (as after a System update, while YouEye ID is 
 Since 0.13.0 the pass tells this apart by the container's state and its unfinished operations in Incus
 (`PlatformContainerNotReadyError`), checks everything else of the app's network in the same pass (DNS, NAT, the other
 doorways, the egress ACL), stops nothing, and connects the app on a later pass. When apps have waited for the same core
-service for more than 5 minutes, Health shows one warning that names it ("Apps wait for YouEye ID (sign-in)"), which closes by itself. An
+service for more than 5 minutes, Health shows one warning that names it ("Apps wait for YouEye ID (sign-in)"), which closes by itself
+once none waits (an app the pass could not look at, because something else works on it, counts only if it waited before). An
 app whose own isolation can't be verified is still stopped, with a critical issue, also in such a pass. Until 0.13.0 the
 missing core service counted as that: the app was stopped and stayed off.
 

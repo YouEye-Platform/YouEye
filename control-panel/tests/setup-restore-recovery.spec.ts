@@ -412,3 +412,27 @@ test('Homes the restore went on without are kept in the record and named in its 
   await writeFile(file, JSON.stringify(without), { mode: 0o600 });
   assert.equal('homeFoldersNotRestored' in (await f.store.readStatus(identity.operationId))!.status, false);
 });
+
+test('apps that are back with their AI off are kept in the record, also over a restore that is resumed', async t => {
+  const f = await fixture(t);
+  let cut = true;
+  f.io.restore = async checkpoint => {
+    await checkpoint.step('restore-app:open-webui', 'never', async () => {
+      assert.throws(() => checkpoint.noteAppAIOff!('../core'), code('state-unavailable'));
+      checkpoint.noteAppAIOff!('open-webui'); checkpoint.noteAppAIOff!('open-webui');
+    });
+    if (cut) throw new Error('cut');
+    await checkpoint.step('restore-app:karakeep', 'never', async () => checkpoint.noteAppAIOff!('karakeep'));
+  };
+  await assert.rejects(runSetupRestore(identity, 'start', f.io));
+  cut = false;
+  await runSetupRestore(identity, 'resume', f.io);
+  const status = (await f.store.readStatus(identity.operationId))!.status as Record<string, unknown>;
+  assert.deepEqual(status.appsWithAIOff, ['open-webui', 'karakeep']);
+  const file = path.join(f.directory, 'records', `${identity.operationId}.json`);
+  const { appsWithAIOff: _apps, ...without } = JSON.parse(await readFile(file, 'utf8'));
+  await writeFile(file, JSON.stringify({ ...without, appsWithAIOff: ['Not An App'] }), { mode: 0o600 });
+  await assert.rejects(f.store.read(identity.operationId));
+  await writeFile(file, JSON.stringify(without), { mode: 0o600 });
+  assert.equal('appsWithAIOff' in (await f.store.readStatus(identity.operationId))!.status, false);
+});

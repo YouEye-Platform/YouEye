@@ -92,6 +92,8 @@ const EXAMPLES: Record<string, { manifest: Record<string, unknown>; setups?: Rec
     manifest: appDocument({ routes: [{ name: 'docs', port: 8081 }] }),
   },
   'app:connects[].link': { manifest: appDocument({ connects: [{ type: 'page', name: 'Pages of other apps', link: true }] }) },
+  'app:connects[].off_at_install': { manifest: appDocument({ connects: [{ app: 'sonarr', name: 'Sonarr', off_at_install: true }] }) },
+  'app:notify': { manifest: appDocument({ notify: { audience: 'admins', env: { NTFY_URL: '${notify.ntfy_url}' } } }) },
   'app:connects[].many': { manifest: appDocument({ connects: [{ type: 'pvr', name: 'Video managers', many: true }] }) },
   'app:connects[].key': {
     manifest: appDocument({ connects: [{ app: 'immich', name: 'Immich', key: 'person', setup: 'setup/connect-immich.yaml' }] }),
@@ -265,6 +267,24 @@ test('an HTTP timeout in setup or removal requires YouEye 0.11.0 in the Market',
   }
 });
 
+test('a connection offered switched off requires YouEye 0.14.0: builds called 0.13.0 refuse the field', () => {
+  const example = EXAMPLES['app:connects[].off_at_install'];
+  assert.deepEqual(requiresProblems(parse(example), OLDEST_MARKET_READER), [
+    'youeye-app.yaml: connects[].off_at_install needs YouEye 0.14.0, but requires.youeye is missing (write requires: { youeye: ">=0.14.0" })',
+  ]);
+  assert.equal(requiresProblems(parse(example, '>=0.13.0'), OLDEST_MARKET_READER).length, 1);
+  assert.deepEqual(requiresProblems(parse(example, '>=0.14.0'), OLDEST_MARKET_READER), []);
+});
+
+test('notifications into YouEye require 0.14.0', () => {
+  const example = EXAMPLES['app:notify'];
+  assert.deepEqual(requiresProblems(parse(example), OLDEST_MARKET_READER), [
+    'youeye-app.yaml: notify needs YouEye 0.14.0, but requires.youeye is missing (write requires: { youeye: ">=0.14.0" })',
+  ]);
+  assert.equal(requiresProblems(parse(example, '>=0.13.0'), OLDEST_MARKET_READER).length, 1);
+  assert.deepEqual(requiresProblems(parse(example, '>=0.14.0'), OLDEST_MARKET_READER), []);
+});
+
 test('rows at or below the floor are not enforced: no box that old reads where the app is published', () => {
   assert.equal(OLDEST_MARKET_READER, '0.6.11');
   for (const row of FIELDS_SINCE) {
@@ -349,6 +369,16 @@ test('a variable newer than the first format needs its YouEye version, like a fi
     { variable: 'person.email', since: '0.11.0' },
     { variable: 'person.name', since: '0.11.0' },
     { variable: 'opens.wopi_host', since: '0.11.0' },
+    { variable: 'ai.image_model', since: '0.14.0' },
+    { variable: 'ai.video_model', since: '0.14.0' },
+    { variable: 'ai.stt_model', since: '0.14.0' },
+    { variable: 'ai.tts_model', since: '0.14.0' },
+    { variable: 'ai.tts_voice', since: '0.14.0' },
+    { variable: 'ai.embedding_model', since: '0.14.0' },
+    { variable: 'ai.rerank_model', since: '0.14.0' },
+    { variable: 'ai.decision_model', since: '0.14.0' },
+    { variable: 'item', since: '0.14.0' },
+    { variable: 'app.proxy_address', since: '0.14.0' },
   ]);
   for (const row of VARIABLES_SINCE) assert.ok(findVariable(row.variable), row.variable);
   const example = { manifest: appDocument({ env: { ND_REVERSEPROXYWHITELIST: '${app.network_cidr}' } }) };
@@ -358,9 +388,32 @@ test('a variable newer than the first format needs its YouEye version, like a fi
   assert.deepEqual(requiresProblems(parse(example, '>=0.6.14'), OLDEST_MARKET_READER).length, 1);
   assert.deepEqual(requiresProblems(parse(example, '>=0.6.15'), OLDEST_MARKET_READER), []);
   assert.equal(youeyeVersionNeeded(parse(example))?.since, '0.6.15');
+  const proxy = { manifest: appDocument({ env: { TRUSTED_PROXY: '${app.proxy_address}' } }) };
+  assert.deepEqual(requiresProblems(parse(proxy, '>=0.13.0'), OLDEST_MARKET_READER), [
+    'youeye-app.yaml: ${app.proxy_address} needs YouEye 0.14.0, but requires.youeye is ">=0.13.0" (write requires: { youeye: ">=0.14.0" })',
+  ]);
+  assert.deepEqual(requiresProblems(parse(proxy, '>=0.14.0'), OLDEST_MARKET_READER), []);
   // In a setup file too.
   const setup = { manifest: appDocument(), setups: { 'setup/install.yaml': installSetup({ steps: [{ http: { method: 'POST', path: '/x', body: { trusted: '${app.network_cidr}' } } }] }) } };
   assert.equal(newerFieldsUsed(parse(setup)).find(use => use.field === '${app.network_cidr}')?.file, 'setup/install.yaml');
+});
+
+test('each AI job value is read from an app, and an app that names one without its YouEye version is refused', async () => {
+  const { VARIABLES_SINCE } = await import('../src/lib/market/app-format/since');
+  const jobs = VARIABLES_SINCE.filter((row) => row.variable.startsWith('ai.'));
+  assert.equal(jobs.length, 8);
+  for (const { variable, since } of jobs) {
+    for (const app of [
+      { ai: { env: { OPENAI_API_KEY: '${ai.api_key}', JOB: `\${${variable}}` } } },
+      { ai: { env: { OPENAI_API_KEY: '${ai.api_key}' } }, sidecars: [{ name: 'worker', image: `ghcr.io/example/worker@sha256:${'a'.repeat(64)}`, env: { JOB: `\${${variable}}` } }] },
+    ]) {
+      const example = { manifest: appDocument(app) };
+      assert.deepEqual(requiresProblems(parse(example), OLDEST_MARKET_READER), [
+        `youeye-app.yaml: \${${variable}} needs YouEye ${since}, but requires.youeye is missing (write requires: { youeye: ">=${since}" })`,
+      ]);
+      assert.deepEqual(requiresProblems(parse(example, `>=${since}`), OLDEST_MARKET_READER), [], variable);
+    }
+  }
 });
 
 test('the app network variable is the lease of the app; without a lease a template that uses it fails to render', async () => {
@@ -369,6 +422,8 @@ test('the app network variable is the lease of the app; without a lease a templa
   const vm = await import('node:vm');
   const ts = (await import('typescript')).default;
   const variables = await import('../src/lib/market/variables');
+  const aiJobs = await import('../src/lib/market/ai-jobs');
+  const registry = await import('../src/lib/market/app-format/variables');
   const nodeRequire = createRequire(import.meta.url);
   const load = (lease: { cidr: string } | null) => {
     const exports = {} as Pick<typeof import('../src/lib/market/platform-env'), 'buildCanonicalContext'>;
@@ -384,6 +439,8 @@ test('the app network variable is the lease of the app; without a lease a templa
       './engine-helpers': { getContainerName: (app: string) => `app-${app}` },
       './update-admission': { withAppLifecycle: async (_app: string, fn: () => unknown) => fn() },
       './variables': variables,
+      './ai-jobs': aiJobs,
+      './app-format/variables': registry,
       './app-format/requires': { youeyeRequirementProblem: () => null },
       './app-routes': appRoutes,
     };
@@ -412,5 +469,5 @@ test('the app network variable is the lease of the app; without a lease a templa
   const reconfigure = readFileSync('src/lib/reconfigure/index.ts', 'utf8');
   assert.match(reconfigure, /await buildCanonicalContext\(manifest,[\s\S]{0,200}sso, dbPassword, appToken, meta\.usePerAppBridge === true\)/);
   assert.match(readFileSync('src/lib/market/app-inputs-settings.ts', 'utf8'),
-    /buildCanonicalContext\(manifest, \{ appId: meta\.appId, subdomain: meta\.subdomain, domain: meta\.domain \},\s+sso, dbPassword, undefined, meta\.usePerAppBridge === true\)/);
+    /buildCanonicalContext\(manifest, \{ appId: meta\.appId, subdomain: meta\.subdomain, domain: meta\.domain,[\s\S]{0,120}sso, dbPassword, undefined, meta\.usePerAppBridge === true\)/);
 });

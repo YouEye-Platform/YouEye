@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import * as aiSwitch from '../src/lib/market/ai-switch';
 import { containerOrder, loadSource, realOperations } from './fixtures/update-provider-harness';
 
 /** Incus on a box that is still starting: a change waits `startingMs`, then works; a caller that waits less gets a time-out. */
-function box(meta: any, options: { startingMs?: number; states?: Record<string, string>; busy?: boolean; identity?: () => void; stopFails?: boolean } = {}) {
+function box(meta: any, options: { startingMs?: number; states?: Record<string, string>; busy?: boolean; identity?: () => void; stopFails?: boolean; aiDown?: () => boolean } = {}) {
   const states: Record<string, string> = options.states ?? {};
   const saved: any[] = [];
   const calls: string[] = [];
@@ -27,6 +28,7 @@ function box(meta: any, options: { startingMs?: number; states?: Record<string, 
   let record = structuredClone(meta);
   const held: string[] = [];
   const api = loadSource('lib/apps/lifecycle.ts', (name) => {
+    if (name === '@/lib/market/ai-switch') return aiSwitch;
     if (name === '@/lib/incus/server' || name === '../incus/server') return server;
     if (name.endsWith('incus/operations')) return realOperations(server);
     if (name === '@/lib/market/metadata') return {
@@ -40,7 +42,10 @@ function box(meta: any, options: { startingMs?: number; states?: Record<string, 
       held.push(appId); return work();
     } };
     if (name === './app-reconciler') return { appReconciler: () => ({ resetCrashLoop() { calls.push('fresh crash count'); } }) };
-    if (name === '@/lib/pointer/managed-apps') return { setPointerManagedAppEnabled: async (id: string, on: boolean) => { pointer.push([id, on]); } };
+    if (name === '@/lib/pointer/managed-apps') return { setPointerManagedAppEnabled: async (id: string, on: boolean) => {
+      if (options.aiDown?.()) throw new Error('YouEye AI is not answering');
+      pointer.push([id, on]);
+    } };
     if (name === '@/lib/ui/app-status') return { pushAppRuntimeStatusToUI: async () => true };
     if (name === '@/lib/incus/snapshot') return { stopContainerOrForce: async (name: string) => {
       calls.push(`stop ${name}`); if (options.stopFails) throw new Error('it does not stop'); states[name] = 'Stopped';
@@ -259,4 +264,83 @@ test('the watchdog completes them: every container of the app Running, each minu
 
   const monitor = readFileSync(join(import.meta.dirname, '../src/lib/health/monitor.ts'), 'utf8');
   assert.match(monitor.slice(monitor.indexOf('async function checkContainerWatchdog')), /completeUnfinishedStarts\(/);
+});
+
+// The app's YouEye AI switch: a stop leaves it, a start or restart turns on only what an older YouEye turned off.
+const withAI = (state: string, more: object = {}, turnedOff?: boolean) => app({
+  aiConnection: { externalInstallationId: 'ai-1', state, ...(turnedOff === undefined ? {} : { turnedOff }) }, ...more });
+const offByStop = { enabled: false, desiredState: 'stopped' };
+const aiOf = (f: ReturnType<typeof box>) => { const { state, turnedOff } = f.record().aiConnection; return [state, turnedOff]; };
+
+test('stop, then start or restart: the AI switch stays as a person left it, and YouEye AI is not asked', async () => {
+  for (const [state, mark] of [['active', undefined], ['disabled', true]] as const) {
+    const f = box(withAI(state, {}, mark), { states: { 'app-navidrome': 'Running' } });
+    for (const action of ['stop', 'start', 'restart'] as const) {
+      await f.api.controlInstalledApp('navidrome', action, 'owner');
+      assert.deepEqual([f.pointer, aiOf(f)], [[], [state, mark]], action);
+    }
+  }
+});
+
+test('AI a start could not turn on is tried again, also while whoever connected it is away', async () => {
+  const f = box(withAI('needs_attention', offByStop, false), { states: { 'app-navidrome': 'Stopped' } });
+  await f.api.controlInstalledApp('navidrome', 'start', 'owner');
+  assert.deepEqual([f.pointer, aiOf(f)], [[['ai-1', true]], ['needs_attention', undefined]]);
+  // Away, with no key turned off by a stop: nothing to turn on.
+  for (const mark of [undefined, true]) {
+    const other = box(withAI('needs_attention', offByStop, mark), { states: { 'app-navidrome': 'Stopped' } });
+    await other.api.controlInstalledApp('navidrome', 'start', 'owner');
+    assert.deepEqual([other.pointer, aiOf(other)], [[], ['needs_attention', mark]]);
+  }
+});
+
+test('stopped by an older YouEye, which turned its key off: on again after its start, or a forced restart', async () => {
+  for (const [action, options] of [['start', {}], ['restart', { force: true }]] as const) {
+    const f = box(withAI('disabled', offByStop), { states: { 'app-navidrome': 'Stopped' } });
+    await f.api.controlInstalledApp('navidrome', action, 'owner', options);
+    assert.deepEqual(f.pointer, [['ai-1', true]]);
+    assert.deepEqual(aiOf(f), ['active', undefined]);
+  }
+});
+
+test('switched off before the update while it ran: off through a stop, a start and a restart', async () => {
+  for (const first of ['stop', 'restart'] as const) {
+    const f = box(withAI('disabled'), { states: { 'app-navidrome': 'Running' } });
+    await f.api.controlInstalledApp('navidrome', first, 'owner');
+    assert.deepEqual(aiOf(f), ['disabled', true]);
+    await f.api.controlInstalledApp('navidrome', 'stop', 'owner');
+    await f.api.controlInstalledApp('navidrome', 'start', 'owner');
+    assert.deepEqual([f.pointer, aiOf(f)], [[], ['disabled', true]]);
+  }
+});
+
+test('an older start that failed turned its key off: that is no person\'s choice, and a start or restart turns it on', async () => {
+  for (const state of ['partial', 'applying']) for (const actions of [['stop', 'start'], ['start'], ['restart', 'stop', 'start']] as const) {
+    const f = box(withAI('disabled', { lifecycleOperation: unfinished({ state }) }), { states: { 'app-navidrome': 'Running' } });
+    for (const action of actions) await f.api.controlInstalledApp('navidrome', action, 'owner');
+    assert.deepEqual([f.pointer, aiOf(f)], [[['ai-1', true]], ['active', undefined]], actions.join());
+  }
+  // A person's choice stays, also there.
+  const off = box(withAI('disabled', { lifecycleOperation: unfinished() }, true), { states: { 'app-navidrome': 'Running' } });
+  await off.api.controlInstalledApp('navidrome', 'restart', 'owner');
+  assert.deepEqual([off.pointer, aiOf(off)], [[], ['disabled', true]]);
+});
+
+test('a restart that fails leaves the key on: the app was not switched off, and one that does not run cannot use it', async () => {
+  const f = box(withAI('disabled', { lifecycleOperation: unfinished() }), { states: { 'app-navidrome': 'Running' }, startingMs: 600_000 });
+  await f.api.controlInstalledApp('navidrome', 'restart', 'owner');
+  assert.equal(f.record().lifecycleOperation.state, 'partial');
+  assert.deepEqual([f.pointer, aiOf(f)], [[['ai-1', true]], ['active', undefined]]);
+});
+
+test('YouEye AI down: a stop, a start and a restart all work, and the next start turns the key on', async () => {
+  let down = true;
+  const f = box(withAI('disabled', offByStop), { states: { 'app-navidrome': 'Stopped' }, aiDown: () => down });
+  for (const action of ['start', 'restart', 'stop'] as const) {
+    assert.equal((await f.api.controlInstalledApp('navidrome', action, 'owner')).success, true, action);
+    assert.deepEqual(aiOf(f), ['disabled', false], 'not taken for a person\'s choice');
+  }
+  down = false;
+  await f.api.controlInstalledApp('navidrome', 'start', 'owner');
+  assert.deepEqual(aiOf(f), ['active', undefined]);
 });

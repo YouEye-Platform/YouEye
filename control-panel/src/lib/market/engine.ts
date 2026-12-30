@@ -59,6 +59,7 @@ import { joinHomeNetworkAndWait } from './home-network-join';
 import type { InstallInputPlan } from './app-inputs';
 import { appSignInStore, assertKeptSignIn, planInstallSignIn, settleKeptSignIn, type InstallSignInPlan } from './app-sign-in';
 import { usesRestartSignIn } from './app-format/sign-in';
+import { APP_NETWORK_VARIABLES, usesNotify, usesProxyAddress, usesVariable } from './app-format/variables';
 import { usbDevicesFor } from './usb-devices';
 import { containerImage, gpuDevicesFor, gpuPlacementRecord, gpuVariables, recordedGpuPlacement } from './gpu';
 import { adoptRestoredLXDContainer, deployMarketLXDContainer } from '../infrastructure/lxd-deployer';
@@ -108,6 +109,8 @@ import { CONTAINER_DOMAIN } from './constants';
 import {
   createAppNetwork,
   addCaddyToAppNetwork,
+  reserveAppProxyAddress,
+  AppProxyAddressError,
   getSystemServices,
   addSystemProxyDevices,
   removeSystemProxyDevices,
@@ -128,7 +131,7 @@ import { activatePendingBridges, pushConnectionsToUI } from '../bridges/manager'
 import { generateSuggestionsForApp } from '../bridges/suggestions';
 import { describeErrorChainForLog, logOperationFailure, recordInstallContainers } from './install-tracker';
 import { getUserById } from '@/lib/identity/store';
-import { assertRestoredManagedAI, type RestoredManagedAI } from './restored-managed-ai';
+import { keptManagedAI, restoredManagedAILives, type RestoredManagedAI } from './restored-managed-ai';
 import {
   recoveredNativeArtifacts,
   stageMarketNativeArtifacts,
@@ -140,6 +143,7 @@ import {
   ensurePointerManagedApp,
   listPointerActorGroups,
   readPointerManagedApp,
+  setPointerManagedAppEnabled,
   type PointerManagedInstallation,
 } from '@/lib/pointer/managed-apps';
 import { deleteAppStorage, ensureAppStorage, findAppOwnedVolumes, volumesForContainer } from './storage';
@@ -154,6 +158,8 @@ import { containerRole, containerTargets, orderContainers } from '../apps/contai
 import { appAutostartPriority } from '../apps/autostart-order';
 import { assertPrivateCredentialMapping, assertPrivateCredentialConfig } from '../apps/service-credential-runtime';
 import { ManagedAIRefusalError } from './managed-ai-refusal';
+import { aiModelsField, aiModelsFromGroup, readAIModels } from './ai-jobs';
+import { groupHasChatModel } from '../pointer/model-jobs';
 import { forgetUIRegistrations } from './ui-registrations-cache';
 import { requestAppIconsSync } from './app-icons-sync';
 import { chosenAppIcon, resolveAppIcon } from './app-icon';
@@ -578,9 +584,14 @@ async function managedAIActor(config: InstallConfig) {
 
 async function preflightManagedAISelection(
   manifest: AppManifest,
-  config: InstallConfig
+  config: InstallConfig,
+  options: { restoring?: boolean; keptAIModels?: unknown } = {},
 ): Promise<void> {
-  if (!usesManagedAI(manifest, config)) return;
+  // What the app gets besides chat is decided here, never by the request. A restore puts back what the app had; over
+  // kept data the embedding model stays, also while AI is off (its search index is in that data).
+  config.aiModels = options.restoring ? readAIModels(options.keptAIModels) : aiModelsFromGroup(manifest, null, options.keptAIModels);
+  // A restore takes over the connection YouEye AI has: nothing to pick, and nothing to refuse.
+  if (!usesManagedAI(manifest, config) || options.restoring) return;
   const actor = await managedAIActor(config);
   const groups = await listPointerActorGroups(actor);
   const picked = config.aiSettings?.modelGroupId;
@@ -590,6 +601,9 @@ async function preflightManagedAISelection(
   // A picked group that is gone; no default group yet, or a group with no model turned on, is "no model yet".
   if (!selected) throw new ManagedAIRefusalError(picked ? 'ai-group-unavailable' : 'ai-no-model');
   if (selected.status === 'empty' || selected.enabledModelCount === 0) throw new ManagedAIRefusalError('ai-no-model');
+  // Every app needs a chat model.
+  if (!groupHasChatModel(selected)) throw new ManagedAIRefusalError('ai-no-model');
+  config.aiModels = aiModelsFromGroup(manifest, selected, options.keptAIModels);
   config.aiSettings = {
     ...config.aiSettings!,
     modelGroupId: selected.id,
@@ -602,7 +616,7 @@ async function preflightManagedAISelection(
 
 /**
  * The managed AI refusals of an install (Pointer not answering, the model group gone or empty, the owner no longer
- * an administrator), asked without installing: an app restore asks them before it removes the app.
+ * an administrator), asked without installing.
  */
 export async function assertManagedAISelectable(
   manifest: AppManifest,
@@ -646,22 +660,28 @@ async function provisionManagedAI(
   restored?: RestoredManagedAI,
 ): Promise<NonNullable<InstallMetadata['aiConnection']> | null> {
   if (!usesManagedAI(manifest, config)) return null;
+  if (restored) {
+    // The restore left this connection and its acknowledged key in YouEye AI (backup/app-restore-ai.ts): never made
+    // again, rotated or archived here, nor marked for the rollback.
+    const current = await readPointerManagedApp(restored.externalInstallationId);
+    const credential = await readAppSecret(manifest.metadata.id, 'pointer_api_key');
+    if (!credential || !restoredManagedAILives(manifest.metadata.id, restored, current)) {
+      throw new Error(`The AI connection of this backup of ${manifest.metadata.id} changed in YouEye AI during the restore`);
+    }
+    const on = restored.turnedOff !== true;
+    const connection = keptManagedAI(restored, current, on);
+    // YouEye AI turns nothing on for an owner who is away.
+    if ((current.state === 'active') !== on && !(on && connection.state === 'needs_attention')) {
+      await setPointerManagedAppEnabled(restored.externalInstallationId, on);
+    }
+    config.aiSettings = { ...config.aiSettings!, runtimeCredential: credential };
+    return connection;
+  }
   const actor = await managedAIActor(config);
   const externalInstallationId = config.aiSettings?.externalInstallationId;
   const groupId = config.aiSettings?.modelGroupId;
   if (!externalInstallationId || !groupId) {
     throw new Error('AI Settings preflight did not produce an exact installation and group');
-  }
-  if (restored) {
-    // Paired restore already recovered the installation and acknowledged key.
-    // Do not ensure/rotate/archive that binding or mark it provisioned for rollback.
-    if (externalInstallationId !== restored.externalInstallationId || groupId !== restored.modelGroupId
-      || actor.id !== restored.ownerUserId) throw new Error('Restore AI Settings identity changed');
-    const current = await readPointerManagedApp(externalInstallationId, actor);
-    const credential = await readAppSecret(manifest.metadata.id, 'pointer_api_key');
-    assertRestoredManagedAI(manifest.metadata.id, restored, current, credential);
-    config.aiSettings = { ...config.aiSettings!, runtimeCredential: credential! };
-    return { ...managedAIConnection(config, current), state: restored.state };
   }
   const ensured = await ensurePointerManagedApp({
     actor,
@@ -736,6 +756,7 @@ function countSteps(manifest: AppManifest, ssoEnabled: boolean, managedAI = fals
   if (setupFor(manifest, 'install')) steps++;
   // The GPU setup file
   if (setupFor(manifest, 'gpu')) steps++;
+  if (setupFor(manifest, 'notify')) steps++;
 
   steps += 2; // Save metadata + register with UI
   return steps;
@@ -942,6 +963,7 @@ function buildInstallRecoveryMetadata(
           ownerUserId: config.aiSettings.ownerUserId,
         }
       : undefined,
+    ...aiModelsField(config.aiModels),
     usePerAppBridge: true,
   };
 }
@@ -1087,7 +1109,9 @@ async function preflightInstallResources(
 
   if (ssoEnabled) {
     const { getClient } = await import('@/lib/identity/store');
-    if (await getClient(`youeye-app-${appId}`)) {
+    // One an earlier installation left goes first, when nothing else of it is here.
+    if (await getClient(`youeye-app-${appId}`)
+      && (restoreOptions || !await import('./reconciler').then((reconciler) => reconciler.clearLeftoverSignInClient(appId)))) {
       throw new AppNetworkOperationConflictError(`App ${appId} already has an identity OAuth client`);
     }
   }
@@ -1605,7 +1629,8 @@ export async function installApp(
       };
     }
     assertPrivateCredentialConfig(manifest.configFiles);
-    await preflightManagedAISelection(manifest, config);
+    await preflightManagedAISelection(manifest, config,
+      { restoring: restoringBackup, keptAIModels: restoreOptions?.keptAIModels });
     rollbackCtx.aiExternalInstallationId = config.aiSettings?.externalInstallationId;
     const selectedIntegrations = getSelectedIntegrations(manifest, config);
     const ssoEnabled = shouldEnableSSO(manifest, selectedIntegrations);
@@ -2070,9 +2095,27 @@ async function installAppLocked(
   // The policy the app keeps after the install (written then when it differs from the install-time one).
   let finalEgress: Parameters<typeof applyAppEgressAcl>[2] | null = null;
 
+  // An app that names the reverse proxy it trusts (`${app.proxy_address}`) needs Caddy on its network before anything is
+  // rendered; for every other app Caddy joins after the app is healthy (Step 6b).
+  if (appBridgeName && usesProxyAddress(manifest)) {
+    checkCancelled();
+    try {
+      await reserveAppProxyAddress(appId);
+    } catch (err) {
+      // The reason is in the message: an event's detail is never shown (install-tracker.ts).
+      emit(onEvent, step, totalSteps, 'error', err instanceof AppProxyAddressError ? err.message
+        : "The address of YouEye's reverse proxy could not be confirmed");
+      await rollbackInstall(rollbackCtx, onEvent, totalSteps);
+      throw err;
+    }
+  }
+
   await prepareCredentialForAppInstall(appId, appServiceCredentials);
   rollbackCtx.credentialProvisioned = true;
   const appToken = await generateAppToken(appId);
+  // Before the environment is rendered: an app that sends its notifications into YouEye has its address from the start.
+  const managedNotify = await (await import('./managed-notify')).boxManagedNotify();
+  await managedNotify.beforeInstall(appId, manifest, Boolean(restoreOptions));
   const ctx = await buildCanonicalContext(manifest, config, ssoResult, dbPassword, appToken, !!appBridgeName);
   ctx.secret = secrets;
   ctx.input = inputPlan.values;
@@ -2287,10 +2330,13 @@ async function installAppLocked(
         const containerConfigFiles = manifest.configFiles.filter((item) => item.container === containerSpec.name);
         // Kept or restored configuration stays as it is, except the files that use an input or a sign-in YouEye keeps
         // (change: restart): those are written again from the stores, so they agree with the app's environment and
-        // its secret files, also after an earlier install over this data failed and put the old values back.
+        // its secret files, also after an earlier install over this data failed and put the old values back. So are
+        // those that name the app's network, the proxy on it or the box's address there (notifications): this installation has a network of its own.
         const configFilesToWrite = restoreOptions?.skipConfigFiles
           ? containerConfigFiles.filter((item) => usesInput(item.template)
-            || usesRestartSignIn(item.template, manifest.credentials))
+            || usesRestartSignIn(item.template, manifest.credentials)
+            || usesVariable(item.template, APP_NETWORK_VARIABLES)
+            || usesNotify(item.template))
           : containerConfigFiles;
         if (containerConfigFiles.length > 0) {
           if (restoreOptions?.retainedRuntimes?.[containerName] && containerSpec.type === 'oci'
@@ -2535,6 +2581,29 @@ async function installAppLocked(
     }
   }
 
+  // ── Step 7a2: The notify setup file ──────────────────
+  // The app's own settings for its notifications into YouEye. A failure doesn't fail the install, and an app whose data
+  // came back may still get its database: the notify keeper runs the file then (`pending`).
+  if (setupFor(manifest, 'notify') && !restoreOptions) {
+    checkCancelled();
+    step++;
+    emit(onEvent, step, totalSteps, 'running', `Setting up the notifications of ${manifest.metadata.name}...`);
+    try {
+      await runSetup(manifest, 'notify', {
+        appId,
+        containers: setupContainers,
+        variables: ctx,
+        onProgress: (message) => emit(onEvent, step, totalSteps, 'running', message),
+      });
+      await managedNotify.installedSetup(appId);
+      emit(onEvent, step, totalSteps, 'success', `${manifest.metadata.name} sends its notifications into YouEye`);
+    } catch (err) {
+      logOperationFailure(`setup/notify.yaml of ${appId} (the install goes on)`, err);
+      emit(onEvent, step, totalSteps, 'warning',
+        `The notifications of ${manifest.metadata.name} could not be set up yet: it is tried again in a few minutes`);
+    }
+  }
+
   // ── Step 7b: The home network ──────────────────
   // After the setup files, which talk to the app through its own network: the app's own container gets `lan0` and
   // restarts (an OCI container's DHCP client runs only at start), and is healthy again before its route is added.
@@ -2688,6 +2757,7 @@ async function installAppLocked(
     execSidecars: manifest.exec?.length ? [...manifest.exec] : undefined,
     wants: manifest.wants?.length ? manifest.wants : undefined,
     aiConnection,
+    ...aiModelsField(config.aiModels),
     usePerAppBridge: !!appBridgeName,
     ...(devicePlan.lanRecord ? { lan: devicePlan.lanRecord } : {}),
     ...reach.record,
@@ -2734,11 +2804,11 @@ async function installAppLocked(
 
   // ── Step 12: Suggestions for the connections not approved ──
   // Quietly: what was made and what is left is said in one line once the install is done (installConnectionsLine).
-  // The connections ticked in the install dialog get their suggestion too (kept when their approval fails), but no
-  // notice: the install approves them next.
+  // The connections ticked in the install dialog get their suggestion too (kept when their approval fails). No notice
+  // when the dialog showed the connections (`connections`, an empty list too): the owner has just decided on them.
 
   try {
-    await generateSuggestionsForApp(manifest, undefined, { approving: config.connections ?? [] });
+    await generateSuggestionsForApp(manifest, undefined, { shown: config.connections !== undefined });
   } catch (error) {
     logOperationFailure(`Connection suggestions for ${appId}`, error);
   }

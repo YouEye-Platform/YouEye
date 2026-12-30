@@ -127,6 +127,9 @@ var (
 	bearerRe = regexp.MustCompile(`(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}`)
 	// Known token shapes: our HQ keys, GitHub, GitLab, Slack and OpenAI-style keys.
 	tokenPrefixRe = regexp.MustCompile(`\b(?:hqk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs]|sk)[_-][A-Za-z0-9_-]{8,}`)
+	// An app's or a person's notification token, which is part of an address (…/notify/webhook/yena_…): found wherever it
+	// stands, also after an encoded slash (%2Fyena_…).
+	notifyTokenRe = regexp.MustCompile(`yen[ap]_[A-Za-z0-9_-]{8,}`)
 	// name=value and "name": "value" where the name says it is a secret: the name and the separator (with the value's
 	// opening quote); secretValueEnd reads the value.
 	secretKVRe = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:token|password|passwd|passphrase|secret|api[_-]?key|access[_-]?key|encryption[_-]?key|signing[_-]?key|credential|cookie|authorization|private[_-]?key)s?)(\\*"?\\*'?\s*[=:]\s*\[?\s*\\*"?\\*'?)`)
@@ -328,6 +331,9 @@ func (r *Redactor) line(s string, terms []string) string {
 			r.count("token")
 			return "<removed:token>"
 		})
+	}
+	if strings.Contains(s, "yena_") || strings.Contains(s, "yenp_") {
+		s = notifyTokenRe.ReplaceAllStringFunc(s, func(string) string { r.count("token"); return "<removed:token>" })
 	}
 	if strings.Contains(s, "://") && strings.Contains(s, "@") {
 		s = urlCredRe.ReplaceAllStringFunc(s, func(m string) string {

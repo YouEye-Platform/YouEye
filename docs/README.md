@@ -63,6 +63,7 @@ wording about YouEye must match it; a change that adds or limits a fact updates 
 | [App environment](app-environment.md) | The `${…}` variables an app can use, and the doorways |
 | [App access](app-admission.md) | Admission: owner, users, groups, public access; ownership and restore |
 | [App service credentials](app-service-credentials.md) | The per-app Bearer credential for the dashboard's service APIs: make, store, publish, rotate, restore |
+| [App notifications](app-notifications.md) | Apps send into YouEye's notifications: the addresses (ntfy, Gotify, webhook, Apprise), who gets a message, `notify:` in a manifest, wiring an app by hand |
 | [Native apps](native-apps.md) | Canvas, the native manifest, the gateway, sign-in, widgets, building and releasing |
 | [Pointer runtime](pointer-runtime.md) | Pointer's container, ports, schema, inference and managed app keys |
 

@@ -19,7 +19,8 @@ const systemParts = {
 const passingPreflight = { assertRestoreGate: async () => {}, assertManifestRestorable: async () => {},
   archivedNativeRuntimes: async () => ({}) };
 function loadModule(file: string, mocks: Record<string, unknown>, globals: Record<string, unknown> = {}) {
-  if (file === 'backup/app-restore.ts') mocks = { './storage-connected': { assertStorageConnected: async () => {} }, './app-restore-preflight': passingPreflight, ...systemParts, ...mocks };
+  if (file === 'backup/app-restore.ts') mocks = { './storage-connected': { assertStorageConnected: async () => {} }, './app-restore-preflight': passingPreflight,
+    '@/lib/apps/unfinished-removal': { restoreUnfinished: async () => false }, ...systemParts, ...mocks };
   const exports: Record<string, any> = {};
   vm.runInNewContext(ts.transpileModule(readFileSync(path.join(process.cwd(), 'src/lib', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -36,7 +37,8 @@ function loadModule(file: string, mocks: Record<string, unknown>, globals: Recor
   return exports;
 }
 // The restored app had no connections (an app with connections is covered by tests/restore-connections.spec.ts).
-const noConnections = { approvedConnectionsOf: async () => [], readBackupConnections: () => [],
+const noConnections = { approvedConnectionsOf: async () => [], withoutDisconnected: async (list: unknown[]) => list,
+  readBackupConnections: () => [],
   mergeConnections: (...lists: unknown[][]) => lists.flat(), restoreAppConnections: async () => [] };
 const binding = { appId: 'canvas-test', name: 'app-canvas-test',
   installationId: '20000000-0000-4000-8000-000000000001',
@@ -141,7 +143,7 @@ for (const currentMode of ['none', 'own', 'shared']) test(`historical restore re
       withAppLifecycle: async (_id: string, fn: () => unknown) => fn() },
     './app-restore-intent': { readAppRestoreIntent: () => ({}) },
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
-    '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
+    './app-restore-ai': { readNotedAIChoice: async () => null, noteAIChoice: async () => {}, planRestoredAI: async () => ({ keep: [], archive: [] }) },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
     '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {}, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
@@ -180,7 +182,7 @@ for (const variant of ['no-manifest', 'digest-mismatch']) test(`restore refuses 
       withAppLifecycle: async (_id: string, fn: () => unknown) => fn() },
     './app-restore-intent': { readAppRestoreIntent: () => ({}) },
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
-    '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
+    './app-restore-ai': { readNotedAIChoice: async () => null, noteAIChoice: async () => {}, planRestoredAI: async () => ({ keep: [], archive: [] }) },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
     '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {}, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
@@ -243,7 +245,7 @@ for (const installRecordLeft of [false, true]) test(`a restore whose reinstall f
       withAppLifecycle: async (_id: string, fn: () => unknown) => fn() },
     './app-restore-intent': { readAppRestoreIntent: () => ({ desiredState: 'running' }) },
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
-    '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
+    './app-restore-ai': { readNotedAIChoice: async () => null, noteAIChoice: async () => {}, planRestoredAI: async () => ({ keep: [], archive: [] }) },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
     '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {}, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },
@@ -340,7 +342,7 @@ function sharedArchiveRestore({ prepared, live = [{ pool: 'default' }], archiveP
       withAppLifecycle: async (_id: string, fn: () => unknown) => fn() },
     './app-restore-intent': { readAppRestoreIntent: () => ({ desiredState: 'running' }) },
     '@/lib/admission/store': { getAdmissionPolicy: async () => ({}) },
-    '@/lib/market/restored-managed-ai': { readRestoredManagedAI: () => undefined },
+    './app-restore-ai': { readNotedAIChoice: async () => null, noteAIChoice: async () => {}, planRestoredAI: async () => ({ keep: [], archive: [] }) },
     '@/lib/market/app-reach': { restoredReachOf: () => undefined },
     '@/lib/market/household-folders': { assertHouseholdFoldersFit: async () => {}, keptHouseholdFolders: () => undefined, keptWholeSpaces: () => undefined },
     '@/lib/market/remote-access': { keptRemoteAccessOf: () => null },

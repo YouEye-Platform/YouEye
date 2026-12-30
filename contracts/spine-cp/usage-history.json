@@ -1,0 +1,335 @@
+{
+  "schema": "youeye.usage.v1",
+  "read_at": "2027-01-30T10:12:30Z",
+  "counting_since": "2027-01-30T10:00:00Z",
+  "storage": {
+    "counted_at": "2027-01-30T10:00:30Z",
+    "pools": [
+      {
+        "name": "default",
+        "incus_pools": [
+          "default"
+        ],
+        "main": true,
+        "used_bytes": 10737418240,
+        "available_bytes": 32212254720,
+        "reserved_bytes": 1275068416,
+        "image_bytes": 1073741824,
+        "other_bytes": 2113929216
+      }
+    ],
+    "containers": [
+      {
+        "project": "default",
+        "name": "app-film",
+        "pool": "default",
+        "bytes": 268435456,
+        "snapshot_bytes": 0
+      },
+      {
+        "project": "lab",
+        "name": "try-one",
+        "pool": "default",
+        "bytes": 67108864,
+        "snapshot_bytes": 0
+      }
+    ],
+    "volumes": [
+      {
+        "project": "default",
+        "pool": "default",
+        "name": "app-film-data",
+        "bytes": 1073741824,
+        "snapshot_bytes": 536870912
+      },
+      {
+        "project": "default",
+        "pool": "default",
+        "name": "ye-shared-media",
+        "bytes": 4294967296,
+        "snapshot_bytes": 0
+      }
+    ],
+    "databases": [
+      {
+        "name": "notes",
+        "bytes": 33554432,
+        "size_bytes": 67108864
+      }
+    ]
+  },
+  "history": {
+    "range": "day",
+    "from": "2027-01-30T10:00:00Z",
+    "to": "2027-01-30T10:12:30Z",
+    "step_seconds": 300,
+    "storage_step_seconds": 3600,
+    "box": {
+      "cpu_percent": [
+        33.33,
+        33.33,
+        33.33
+      ],
+      "cpu_percent_highest": [
+        33.33,
+        33.33,
+        33.33
+      ],
+      "memory_bytes": [
+        4710400,
+        4710400,
+        4710400
+      ],
+      "memory_bytes_highest": [
+        4710400,
+        4710400,
+        4710400
+      ],
+      "gpu_percent": [
+        40,
+        40,
+        40
+      ],
+      "gpu_percent_highest": [
+        40,
+        40,
+        40
+      ],
+      "cpu_percent_average": 33.33,
+      "memory_bytes_average": 4710400,
+      "gpu_percent_average": 40
+    },
+    "containers": [
+      {
+        "project": "default",
+        "name": "app-film",
+        "cpu_percent": [
+          25,
+          25,
+          25
+        ],
+        "cpu_percent_highest": [
+          25,
+          25,
+          25
+        ],
+        "memory_bytes": [
+          301989888,
+          301989888,
+          301989888
+        ],
+        "memory_bytes_highest": [
+          301989888,
+          301989888,
+          301989888
+        ],
+        "gpu_percent": [
+          40,
+          40,
+          40
+        ],
+        "gpu_percent_highest": [
+          40,
+          40,
+          40
+        ],
+        "cpu_percent_average": 25,
+        "memory_bytes_average": 301989888,
+        "gpu_percent_average": 40
+      },
+      {
+        "project": "default",
+        "name": "app-notes",
+        "cpu_percent": [
+          0.5,
+          0.5,
+          0.5
+        ],
+        "cpu_percent_highest": [
+          0.5,
+          0.5,
+          0.5
+        ],
+        "memory_bytes": [
+          94371840,
+          94371840,
+          94371840
+        ],
+        "memory_bytes_highest": [
+          94371840,
+          94371840,
+          94371840
+        ],
+        "cpu_percent_average": 0.5,
+        "memory_bytes_average": 94371840
+      },
+      {
+        "project": "default",
+        "name": "app-photos",
+        "cpu_percent": [
+          null,
+          null,
+          null
+        ],
+        "cpu_percent_highest": [
+          null,
+          null,
+          null
+        ],
+        "memory_bytes": [
+          0,
+          0,
+          0
+        ],
+        "memory_bytes_highest": [
+          0,
+          0,
+          0
+        ],
+        "gpu_percent": [
+          0,
+          0,
+          0
+        ],
+        "gpu_percent_highest": [
+          0,
+          0,
+          0
+        ],
+        "cpu_percent_average": null,
+        "memory_bytes_average": 0,
+        "gpu_percent_average": 0
+      },
+      {
+        "project": "lab",
+        "name": "try-one",
+        "cpu_percent": [
+          0,
+          0,
+          0
+        ],
+        "cpu_percent_highest": [
+          0,
+          0,
+          0
+        ],
+        "memory_bytes": [
+          41943040,
+          41943040,
+          41943040
+        ],
+        "memory_bytes_highest": [
+          41943040,
+          41943040,
+          41943040
+        ],
+        "cpu_percent_average": 0,
+        "memory_bytes_average": 41943040
+      }
+    ],
+    "storage": {
+      "pools": [
+        {
+          "name": "default",
+          "used_bytes": [
+            null,
+            null,
+            10737418240
+          ],
+          "reserved_bytes": [
+            null,
+            null,
+            1275068416
+          ],
+          "other_bytes": [
+            null,
+            null,
+            2113929216
+          ],
+          "image_bytes": [
+            null,
+            null,
+            1073741824
+          ]
+        }
+      ],
+      "containers": [
+        {
+          "project": "default",
+          "name": "app-film",
+          "bytes": [
+            null,
+            null,
+            268435456
+          ],
+          "snapshot_bytes": [
+            null,
+            null,
+            0
+          ]
+        },
+        {
+          "project": "lab",
+          "name": "try-one",
+          "bytes": [
+            null,
+            null,
+            67108864
+          ],
+          "snapshot_bytes": [
+            null,
+            null,
+            0
+          ]
+        }
+      ],
+      "volumes": [
+        {
+          "project": "default",
+          "pool": "default",
+          "name": "app-film-data",
+          "bytes": [
+            null,
+            null,
+            1073741824
+          ],
+          "snapshot_bytes": [
+            null,
+            null,
+            536870912
+          ]
+        },
+        {
+          "project": "default",
+          "pool": "default",
+          "name": "ye-shared-media",
+          "bytes": [
+            null,
+            null,
+            4294967296
+          ],
+          "snapshot_bytes": [
+            null,
+            null,
+            0
+          ]
+        }
+      ],
+      "databases": [
+        {
+          "name": "notes",
+          "bytes": [
+            null,
+            null,
+            33554432
+          ],
+          "snapshot_bytes": [
+            null,
+            null,
+            0
+          ]
+        }
+      ]
+    }
+  }
+}

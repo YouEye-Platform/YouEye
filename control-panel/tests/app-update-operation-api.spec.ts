@@ -577,6 +577,10 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
       AppInputs: () => null, InputFields: stub, inputProblem: () => null, missingInputs: () => [], typedInputs: (values: unknown) => values,
     },
     '@/components/market/app-ports': { AppPorts: () => null },
+    '@/components/market/ai-job-list': { AIJobList: () => null, AIJobPreviewList: () => null, useAIJobText: () => ({}) },
+    '@/lib/pointer/model-jobs': { aiJobsPreview: () => [] },
+    '@/lib/market/install-ai-settings': { installAIGroupUsable: () => true },
+    '@/components/market/app-notifications': { AppNotifications: () => null },
     '@/lib/market/household-lines': householdLines,
     '@/components/market/household-folder-lines': { HouseholdFolderLines: () => null, useFolderRefusals: () => () => '' },
     './app-section': { AppSection: ({ children }: any) => React.createElement('section', null, children), groupClass: '', selectClass: '' },
@@ -602,6 +606,7 @@ function uiFixture(op: ReturnType<typeof operation> | null, updateAvailable = fa
     './page-header': { PageHeader: stub },
     './update-channels': {},
     '@/lib/version': load('src/lib/version.ts', {}),
+    '@/lib/usage/address': load('src/lib/usage/address.ts', {}),
   };
   const client = load('src/components/settings-shell/apps-client.tsx', dependencies, '\nexport { AdminAppSections };');
   return {

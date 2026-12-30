@@ -90,9 +90,6 @@ export function AgentsSection() {
 
 function ServerNotices({ data }: { data: AgentAccessData }) {
   const t = useTranslations("agentAccess");
-  if (!data.served) {
-    return <Alert className="mb-3"><AlertDescription>{t(data.admin ? "notServedAdmin" : "notServed")}</AlertDescription></Alert>;
-  }
   if (data.server && (data.server.state === "retrying" || data.server.state === "absent")) {
     return (
       <Alert variant="destructive" className="mb-3">

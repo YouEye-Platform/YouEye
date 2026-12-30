@@ -51,6 +51,19 @@ test('an unfinished removal: the record pending and the credential revoked, noth
     /removal of sabnzbd did not finish.*youeye app remove sabnzbd --keep-data if you chose to keep its data, youeye app remove sabnzbd --delete-data to delete it \(or Remove in Settings, which asks\)/);
 });
 
+test('a removal a restore began and that was cut: restoring again is what finishes it, and only then', async () => {
+  const m = removalModule({ memos: { status: 'revoked', operationKind: 'revoke' }, notes: { status: 'active', operationKind: 'provision' } });
+  assert.equal(await m.restoreUnfinished({ appId: 'memos', serviceCredentialState: 'pending', removalForRestore: true }), true);
+  // The owner's own removal; a restore cut before it revoked anything (the app is whole); an app that runs again.
+  assert.equal(await m.restoreUnfinished({ appId: 'memos', serviceCredentialState: 'pending' }), false);
+  assert.equal(await m.restoreUnfinished({ appId: 'notes', serviceCredentialState: 'pending', removalForRestore: true }), false);
+  assert.equal(await m.restoreUnfinished({ appId: 'memos', serviceCredentialState: 'ready', removalForRestore: true }), false);
+  assert.equal(await m.restoreUnfinished(null), false);
+  // Never "remove it": that closes the record the restore needs.
+  assert.match(m.unfinishedRemovalMessage('memos', true), /restore memos again in Settings → Backup$/);
+  assert.doesNotMatch(m.unfinishedRemovalMessage('memos', true), /remove/);
+});
+
 /** The real start path of `lib/apps/lifecycle.ts`, with the record and the store faked. */
 function lifecycle(meta: Record<string, unknown>, credentialStatus: string | null) {
   const removal = removalModule(credentialStatus ? { [String(meta.appId)]: { status: credentialStatus, operationKind: credentialStatus === 'revoked' ? 'revoke' : 'provision' } } : {});
@@ -76,6 +89,7 @@ test('start: an unfinished removal says how to finish it; an ordinary pending cr
   await assert.rejects(lifecycle(meta, 'revoked')('start'), /removal of sabnzbd did not finish.*youeye app remove sabnzbd/);
   await assert.rejects(lifecycle(meta, 'revoked')('restart'), /removal of sabnzbd did not finish/);
   await assert.rejects(lifecycle(meta, 'active')('start'), /requires credential reconciliation before start/);
+  await assert.rejects(lifecycle({ ...meta, removalForRestore: true }, 'revoked')('start'), /restore sabnzbd again in Settings/);
 });
 
 /** The real POST of `app/api/market/credentials/[appId]/route.ts`. */
@@ -116,6 +130,8 @@ test('reconcile: an unfinished removal answers what finishes it, and runs no rec
   assert.equal(body.code, 'removal-unfinished');
   assert.match(body.error, /removal of sabnzbd did not finish.*youeye app remove sabnzbd/);
   assert.deepEqual(unfinished.operated, []);
+  const cutRestore = await credentialRoute({ appId: 'sabnzbd', serviceCredentialState: 'pending', removalForRestore: true }, 'revoked').post('reconcile');
+  assert.match((await cutRestore.json()).error, /restore sabnzbd again in Settings/);
   // Any other pending credential is reconciled as before (and its failure answers as before).
   const ordinary = credentialRoute({ appId: 'sabnzbd', serviceCredentialState: 'pending' }, 'active');
   const answer = await ordinary.post('reconcile');
@@ -133,11 +149,13 @@ test('Settings: no Reconcile button for an unfinished removal, its own status li
   assert.match(source, /const canReconcile = isAdmin && credentialState === "pending" && !removalUnfinished;/);
   assert.match(source, /\{canReconcile && \(\s*<Button variant="outline" onClick=\{\(\) => void reconcileCredentials\(\)\}/);
   assert.doesNotMatch(source, /isAdmin && credentialState === "pending" && \(/, 'no other path shows Reconcile');
+  assert.match(source, /restoreUnfinished \? \{ text: t\("status\.restoreCut", \{ app: title \}\), serious: true \}\s*: removalUnfinished \?/);
   assert.match(source, /removalUnfinished \? \{ text: translateInterface\("m176648d8341c"\), serious: true \}/);
   assert.match(source, /isAdmin && isUserApp && <AppUninstall appId=\{appId\} appName=\{title\}\s[^]{0,200}onLeft=/);
   for (const lang of ['en', 'ru', 'es', 'de', 'fr']) {
     const catalogue = JSON.parse(readFileSync(path.join(ROOT, `messages/${lang}.json`), 'utf8'));
     assert.ok(catalogue.interface.m176648d8341c, `${lang} has the line`);
+    assert.match(catalogue.settingsApps.status.restoreCut, /\{app\}.*→/, `${lang} says to restore it again`);
   }
   // The unified API marks it, only for a record that says pending.
   const unified = readFileSync(path.join(ROOT, 'src/app/api/apps/unified/route.ts'), 'utf8');

@@ -21,6 +21,9 @@ stores, publishes, rotates and restores it. Code: `control-panel/src/lib/apps/se
   server-only helpers that read the credential from the protected runtime and replace any supplied authority
   headers.
 
+- It is not the token of an app's notification address (`yena_…`, `yenp_…`, [app-notifications.md](app-notifications.md)):
+  that one opens only those addresses, and a service credential does not open them.
+
 ## Storage (Control Panel)
 
 - One protected record per installed app under `/var/lib/youeye/state/app-service-credentials`
@@ -91,7 +94,8 @@ Every credential operation holds the app's lifecycle lock (shared with updates, 
   never bring back a retired secret.
 - Operations use the frozen manifest of the installed version. App updates must pass the same probe before they
   commit.
-- Lock recovery checks the owner's boot ID, PID and process start time; a live lock is never taken over.
+- Lock recovery checks the owner's boot ID, PID and process start time; a live lock is never taken over. Every
+  credential operation runs under the app's lifecycle lock and clears a lock that a stopped Control Panel left.
 
 ### Admin actions
 

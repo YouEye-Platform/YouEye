@@ -34,6 +34,7 @@ test('health route bundles share cold/warm observations and recover after expiry
               state: { status: 'Running', cpu: { usage: now * 10 }, memory: { usage: 1024 } } } };
           },
         };
+        if (id === 'node:os') return { cpus: () => [{}, {}, {}, {}] };
         if (id === '@/lib/incus/container-ip') return { async getContainerIP() { return '10.0.0.14'; } };
         if (id === '@/lib/health/dns-probe') return { async dnsAnswers() { return true; } };
         if (id === '@/lib/apps/pihole-api') return { async getPiholeVersion() { return '6.0'; } };

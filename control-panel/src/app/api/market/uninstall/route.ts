@@ -64,6 +64,12 @@ export async function POST(request: NextRequest) {
     }
   };
 
+  const requestedAt = Date.now();
+  // Removed with its data as an admin asked: its copies from before a restore go too. Only here: a removal that a restore,
+  // an install or a recovery makes for itself keeps them.
+  const removeCopies = () => import('@/lib/backup/leftovers')
+    .then(({ removeCopiesOfApp }) => removeCopiesOfApp(body.appId!, { madeBefore: requestedAt })).catch(() => undefined);
+
   try {
     const keepData = body.keepData ?? true;
 
@@ -84,6 +90,7 @@ export async function POST(request: NextRequest) {
       const cleaned = await withUserOperationLockWait(() => cleanupAppByScan(appId, { keepData, force: true, forRestore }));
       if (cleaned.unresolved.length) logOperationFailure(`Forced removal of ${appId}`, new Error(cleaned.unresolved.join('; ')));
       // A keep request that came in while it ran stopped it before the data: the reply says so.
+      if (!keepData && !forRestore && cleaned.unresolved.length === 0) await removeCopies();
       const kept = cleaned.unresolved.some((line) => line.startsWith(`data:${appId}:kept,`));
       return NextResponse.json({ success: cleaned.unresolved.length === 0, removed: cleaned.repaired, errors: cleaned.unresolved,
         ...(kept ? { code: 'kept_during_removal' } : {}), ...(cleaned.unresolved.length === 0 ? cancelQueued(appId) : {}) },
@@ -95,6 +102,7 @@ export async function POST(request: NextRequest) {
       logOperationFailure(`Uninstall of ${appId}`, new Error(result.errors.join('; ')));
     }
     if (result.success) {
+      if (!keepData && result.verification.dataRemoved === true) await removeCopies();
       emitEvent('app.uninstalled', { appId: body.appId, keepData });
     }
     const cancelled = result.success ? cancelQueued(appId) : {};

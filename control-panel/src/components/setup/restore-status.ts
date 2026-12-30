@@ -12,6 +12,8 @@ export interface SetupRestoreStatus {
   sharedFoldersNotRestored?: Array<{ group: string; reason: 'no-space' | 'no-copy' | 'not-connected' | 'failed' }>;
   /** The point's Homes a completed restore went on without (absent when none). */
   homeFoldersNotRestored?: Array<{ person: string; reason: 'no-space' | 'no-copy' | 'not-connected' | 'failed' }>;
+  /** Apps that are back with their AI off (absent when none). */
+  appsWithAIOff?: string[];
 }
 
 /** The shared folders a completed restore went on without, as the status names them; malformed entries are left out. */
@@ -26,6 +28,12 @@ export function homeFoldersNotRestored(status: SetupRestoreStatus): number {
   if (!Array.isArray(status.homeFoldersNotRestored)) return 0;
   return Math.min(1000, status.homeFoldersNotRestored.filter(entry => !!entry && typeof entry.person === 'string'
     && /^[a-z0-9][a-z0-9-]{0,54}$/.test(entry.person) && ['no-space', 'no-copy', 'not-connected', 'failed'].includes(entry.reason)).length);
+}
+
+/** The apps a completed restore brought back with their AI off, as the status names them. */
+export function appsWithAIOff(status: SetupRestoreStatus): string[] {
+  if (!Array.isArray(status.appsWithAIOff)) return [];
+  return status.appsWithAIOff.filter(id => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(id)).slice(0, 100);
 }
 
 export interface SetupRestoreSelection { mediaId: string; backupId: string; appIds: string[] }

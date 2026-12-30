@@ -190,7 +190,7 @@ test('exec runs argv only and file steps write absolute paths', () => {
   rejects(() => parseSetup(setup({ steps: [{ file: { path: '/x', text: 'a', json: {} } }] })), /exactly one of json, yaml, ini or text/);
   rejects(() => parseSetup(setup({ steps: [{ wait: { http: '/' }, exec: { run: ['ls'] } }] })), /exactly one of/);
   rejects(() => parseSetup(setup({ for: 'everything' })), /for is sso/);
-  rejects(() => parseSetup(setup({ for: 'ai' })), /for is sso, install, url-change, gpu, api-user, connect:<app> or connect-type:<type>/);
+  rejects(() => parseSetup(setup({ for: 'ai' })), /for is sso, install, url-change, gpu, api-user, notify, notify-user, connect:<app> or connect-type:<type>/);
 });
 
 test('set and save keys never reach the prototype chain', () => {
@@ -353,8 +353,18 @@ test('a type entry may name a connect-type file: it parses and compiles, one ent
   ] }), setups: { 'setup/connect-pvr.yaml': pvr } }).wants.length, 2);
 });
 
+test('off_at_install: carried for the install dialog when true, on an entry by app or by type; else nothing changes', () => {
+  const wants = (extra: Record<string, unknown>) => loadApp({ manifest: appYAML({ connects: [
+    { app: 'sonarr', name: 'Sonarr', ...extra }, { type: 'pvr', name: 'Video managers', many: true, ...extra },
+  ] }) }).wants;
+  assert.deepEqual(wants({ off_at_install: true }).map((want) => want.offAtInstall), [true, true]);
+  assert.deepEqual(wants({ off_at_install: false }), wants({}));
+  assert.ok(wants({}).every((want) => !('offAtInstall' in want)));
+  rejects(() => parseApp(appYAML({ connects: [{ app: 'sonarr', name: 'Sonarr', off_at_install: 'yes' }] })), /connects\.0\.off_at_install/);
+});
+
 test('link and many: what each refuses', () => {
-  for (const field of [{ scope: 'service' }, { port: 8123 }, { proxy: { paths: ['/api'] } }, { many: true }]) {
+  for (const field of [{ scope: 'service' }, { port: 8123 }, { proxy: { paths: ['/api'] } }, { many: true }, { off_at_install: true }]) {
     rejects(() => parseApp(appYAML({ connects: [{ type: 'page', name: 'Pages', link: true, ...field }] })),
       new RegExp(`connects\\.0\\.${Object.keys(field)[0]}: a link \\(link: true\\) has no ${Object.keys(field)[0]}`));
   }
@@ -1175,6 +1185,72 @@ test('setup/gpu.yaml: for an app with gpu:, the only file that reads ${gpu.*}', 
   // A source that cannot list folders fetches setup/gpu.yaml only for an app that asks.
   assert.ok(setupFileNames(parseApp(appYAML({ gpu: { use: ['video'] } }))).includes('setup/gpu.yaml'));
   assert.ok(!setupFileNames(parseApp(appYAML())).includes('setup/gpu.yaml'));
+});
+
+// ─── Notifications into YouEye ────────────────────────────
+
+const personKey = { auth: [{ id: 'own', principal: 'user', scheme: 'header:X-Api-Key', provision: 'setup' }] };
+const apiUserSetup = (keep: Array<Record<string, unknown>> = []) => setup({ for: 'api-user', steps: [
+  { http: { path: '/me', save: { made: 'key', account: 'id' } } },
+  { keep: { into: 'vault', name: 'key', value: '${vars.made}' } }, ...keep.map((item) => ({ keep: item })),
+] });
+
+test('notify: its env joins the app\'s, and the audience is everyone unless the manifest says admins', () => {
+  const compiled = appFixture({ env: { A: '1' }, notify: { env: { NTFY: '${notify.ntfy_url}', TOKEN: '${notify.token}' } } });
+  assert.deepEqual(compiled.notify, { audience: 'everyone' });
+  assert.deepEqual(compiled.env_mapping, { A: '1', NTFY: '${notify.ntfy_url}', TOKEN: '${notify.token}' });
+  assert.deepEqual(appFixture({ notify: { audience: 'admins' } }).notify, { audience: 'admins' });
+  assert.equal('notify' in appFixture(), false);
+  rejects(() => appFixture({ notify: { audience: 'all' } }), /notify\.audience/);
+  rejects(() => appFixture({ notify: { to: 'x' } }), /unknown field "to"/);
+});
+
+test('${notify.*} needs notify:, and works only where turning them on renders again', () => {
+  rejects(() => parseApp(appYAML({ env: { A: '${notify.url}' } })), /needs `notify:` in the manifest/);
+  assert.ok(parseApp(appYAML({ notify: {}, sidecars: [{ name: 'worker', image: `worker${PIN}`, env: { A: '${notify.webhook_url}' } }] })));
+  rejects(() => parseApp(appYAML({ notify: {}, jobs: [{ name: 'migrate', image: `demo${PIN}`, env: { A: '${notify.url}' } }] })), /not a job's/);
+  const http = { http: { method: 'POST', path: '/x', body: { url: '${notify.webhook_url}' } } };
+  rejects(() => parseAppSource({ manifest: appYAML({ notify: {} }), setups: { 'setup/install.yaml': setup({ for: 'install', steps: [http] }) } }),
+    /only available in the manifest and in setup\/notify\.yaml/);
+  assert.equal(parseAppSource({ manifest: appYAML({ notify: {} }), setups: { 'setup/notify.yaml': setup({ for: 'notify', steps: [http], remove: [structuredClone(http)] }) } })
+    .setups[0].setup.for, 'notify');
+});
+
+test('setup/notify.yaml and setup/notify-user.yaml: only with notify:, the second with a person\'s key, and neither keeps', () => {
+  const file = (purpose: string, steps: unknown[] = [{ wait: { http: '/health' } }]) => setup({ for: purpose, steps });
+  rejects(() => parseAppSource({ manifest: appYAML(), setups: { 'setup/notify.yaml': file('notify') } }), /a for: notify file needs notify:/);
+  rejects(() => parseAppSource({ manifest: appYAML({ notify: {} }), setups: { 'setup/notify-user.yaml': file('notify-user') } }), /it needs an api\.auth entry/);
+  const own = { manifest: appYAML({ notify: {}, api: personKey }) };
+  const person = { http: { method: 'PUT', path: '/me', headers: { 'X-Api-Key': '${vault.key}' }, body: { name: '${person.username}', url: '${notify.webhook_url}' } } };
+  assert.ok(parseAppSource({ ...own, setups: { 'setup/api-user.yaml': apiUserSetup(), 'setup/notify-user.yaml': file('notify-user', [person]) } }));
+  rejects(() => parseAppSource({ ...own, setups: { 'setup/api-user.yaml': apiUserSetup(), 'setup/notify-user.yaml': file('notify-user', [{ http: { path: '/${person.username}' } }]) } }),
+    /person\.username/);
+  rejects(() => parseAppSource({ manifest: appYAML({ notify: {} }), setups: { 'setup/notify.yaml': file('notify', [{ http: { path: '/x', headers: { A: '${vault.key}' } } }]) } }), /vault/);
+  rejects(() => parseAppSource({ ...own, setups: { 'setup/api-user.yaml': apiUserSetup(),
+    'setup/notify-user.yaml': file('notify-user', [{ keep: { into: 'vault', name: 'x', value: '1' } }]) } }), /has no keep step/);
+  assert.ok(setupFileNames(parseApp(appYAML({ notify: {} }))).includes('setup/notify.yaml'));
+  assert.ok(!setupFileNames(parseApp(appYAML())).includes('setup/notify.yaml'));
+});
+
+test('notify.account, items and inbox read with a person\'s own key', () => {
+  const inbox = { path: '/api/notifications?all=false', list: 'data', id: 'id', changed: 'updated_at', when: { unread: true }, title: '{subject.title}', link: '{subject.html_url}' };
+  for (const field of [{ items: { path: '/Items/{id}' } }, { inbox }]) {
+    rejects(() => parseApp(appYAML({ notify: field })), /each person's own key/);
+    assert.ok(parseApp(appYAML({ notify: field, api: personKey })));
+  }
+  const manifest = appYAML({ notify: { account: 'account' }, api: personKey });
+  rejects(() => parseAppSource({ manifest, setups: { 'setup/api-user.yaml': apiUserSetup() } }), /keeps no vault value named "account"/);
+  const parsed = parseAppSource({ manifest, setups: { 'setup/api-user.yaml': apiUserSetup([{ into: 'vault', name: 'account', value: '${vars.account}' }]) } });
+  assert.equal(parsed.app.notify?.account, 'account');
+  const bad = (change: Record<string, unknown>) => parseApp(appYAML({ notify: { inbox: { ...inbox, ...change } }, api: personKey }));
+  rejects(() => bad({ path: 'https://elsewhere.example/x' }), /inbox\.path/);
+  rejects(() => bad({ path: '/x/${secret.a}' }), /inbox\.path/);
+  rejects(() => bad({ title: undefined }), /title or titles/);
+  rejects(() => bad({ titles: { 1: 'New video' } }), /kind and titles go together/);
+  rejects(() => bad({ title: '{a b}' }), /inbox\.title/);
+  assert.ok(bad({ title: undefined, kind: 'type', titles: { 1: 'New video: {video.name}' } }));
+  assert.ok(bad({ when: { read_at: null } }));
+  for (const path of ['/Items', '/Items/{id}/{id}', '//x/{id}', '/../{id}']) rejects(() => parseApp(appYAML({ notify: { items: { path } }, api: personKey })), /items\.path/);
 });
 
 // ─── Compose features: short names, command health ─────────

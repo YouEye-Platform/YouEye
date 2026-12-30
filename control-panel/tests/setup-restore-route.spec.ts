@@ -92,9 +92,9 @@ async function fixture(t: { after: (work: () => Promise<void>) => void }) {
     },
     '@/lib/setup/app-picks': appPicks,
     '@/lib/backup/full-restore': {
-      fullRestore: async (config: FullRestoreConfig) => {
+      fullRestore: async (config: FullRestoreConfig, relay: (event: object) => void) => {
         state.restores++;
-        await config.setupRecovery!.step('restore-app:notes', 'never', () => state.restore(config));
+        await config.setupRecovery!.step('restore-app:notes', 'never', () => state.restore(config, relay));
       },
     },
     '@/lib/backup/shared-restore': {
@@ -382,6 +382,13 @@ test('the set\'s Homes come back after the shared folders, with Drive held from 
   assert.equal(status.status, 'completed');
   assert.deepEqual(status.sharedFoldersNotRestored, []);
   assert.deepEqual(status.homeFoldersNotRestored, [{ person: missing, reason: 'no-copy' }]);
+});
+
+test('an app that came back with its AI off is named in the status', async t => {
+  const f = await fixture(t);
+  f.state.restore = async (_config: unknown, relay: (event: object) => void) => relay({ step: 1, totalSteps: 1, status: 'progress', message: 'x', aiOff: 'open-webui' });
+  assert.match(await (await f.post()).text(), /"complete":true/);
+  assert.deepEqual((await (await f.get()).json()).appsWithAIOff, ['open-webui']);
 });
 
 test('a failed setup restore lets Drive go too', async t => {

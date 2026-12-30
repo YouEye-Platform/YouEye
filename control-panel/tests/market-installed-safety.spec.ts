@@ -3,6 +3,7 @@
  */
 import assert from 'node:assert/strict';
 import * as missingData from '../src/lib/market/missing-data';
+import * as keptSource from '../src/lib/market/kept-source';
 import * as retainedAnswer from '../src/lib/admission/retained-answer';
 import * as platformAutorestart from '../src/lib/incus/platform-autorestart';
 import * as deployErrorModule from '../src/lib/infrastructure/deploy-error';
@@ -31,7 +32,9 @@ import { fixture as postgresFixture } from './fixtures/app-update-postgres';
 import * as postgresUpdate from '../src/lib/market/update-postgres';
 import { AppUpdateWorkspace, updateDigest } from '../src/lib/market/update-workspace';
 import { appFixture } from './fixtures/app-format';
+import type { AppManifest } from '../src/lib/market/types';
 import { freeLifecycle } from './fixtures/free-lifecycle';
+import { load as loadMarketModule } from './fixtures/market-world';
 import * as queue from '../src/lib/market/app-queue';
 
 const require = createRequire(import.meta.url);
@@ -52,6 +55,7 @@ function loadModule(file: string, mocks: Record<string, unknown>, globals: Recor
     // The deployer's platform check is the real one: an app never gets Incus's automatic restart.
     if (name === '../incus/platform-autorestart') return platformAutorestart;
     if (name.endsWith('/deploy-error')) return deployErrorModule;
+    if (name === '../market/kept-source') return keptSource; // which version may take kept data back: pure
     if (name.startsWith('node:') || ['path', 'crypto'].includes(name)) return require(name);
     return new Proxy({}, { get: (_target, property) => {
       if (property === '__esModule') return true;
@@ -216,6 +220,7 @@ function uninstallFixture(options: {
     // The app's web addresses (its own and its other ones) are the real module's.
     './app-routes': appRoutes,
     './missing-data': missingData,
+    './kept-source': { noteKeptSource: async () => { calls.push(`description:${saved.length}`); return false; } },
     './removal-inventory': { inspectRemovalInventory: async () => undefined },
     './update-provider': { clearRecoveryLabels: async () => {} },
     './update-removal': { removeAfterFailedRecovery: async (_: string, id: string, work: (recovery: unknown) => unknown) => {
@@ -269,7 +274,6 @@ function uninstallFixture(options: {
     },
     './caddy-ca': { removeCaddyTrustBundle: async (appId: string) => { calls.push(`ca:${appId}`); } },
     './instance-ownership': ownershipModule(incus.incusRequest),
-    './restored-managed-ai': {},
     './storage': {
       deleteAppStorage: async () => { if (options.failStorage) throw Error('volume busy'); calls.push('storage'); },
       verifyAppStorageRemoval: async () => !options.failStorage,
@@ -333,6 +337,16 @@ test('uninstalling foo never touches foo-bar and removes its database, secrets a
   assert.equal(f.metadata(), null);
 });
 
+test('a removal takes the app\'s description into its record before anything goes, a restore\'s removal does not', async () => {
+  // Also when the data is to go: a keep may still come in while it runs.
+  for (const [options, taken] of [[{ keepData: false }, true], [{ keepData: false, preserveAdmission: true }, false]] as const) {
+    const f = uninstallFixture();
+    assert.equal((await f.uninstaller.uninstallApp('foo', options)).success, true);
+    assert.equal(f.calls.includes('description:0'), taken);
+    if (taken) assert.ok(f.calls.indexOf('description:0') < f.calls.indexOf('revoke'));
+  }
+});
+
 test('uninstall runs the connections\' remove: steps while the app still runs, before any deletion', async () => {
   // SABnzbd as the consumer (its connect file removes its download client from Sonarr) and as the app another one
   // connects to: both connections are undone before the app is stopped and before its containers or secrets go.
@@ -382,6 +396,64 @@ test("a restore's removal says so in the install record before anything goes; th
     await assert.rejects(owner.uninstaller.uninstallApp('foo', { keepData }), /YouEye ID unreachable/);
     assert.equal('removalForRestore' in owner.saved.at(-1), false);
   }
+});
+
+test("a restore's removal of an app with AI on that failed or was cut after its secrets went can be repeated", async () => {
+  const externalInstallationId = 'market:foo:123e4567-e89b-42d3-a456-426614174000';
+  const box = () => {
+    const state = { key: 'the-key' as string | null, credential: 'active', piholeDown: false, cut: false, archived: 0, reachedCut: () => {} };
+    const f = uninstallFixture({ bridges: [], recoveryModules: {
+      '../apps/unfinished-removal': loadModule('lib/apps/unfinished-removal.ts', { './service-credential-store': {
+        appServiceCredentials: { observeCopyStatus: async () => ({ status: state.credential, operationKind: state.credential === 'revoked' ? 'revoke' : 'provision' }) } } }),
+      '../apps/service-credential-bridge': { revokeAppCredential: async () => { state.credential = 'revoked'; } },
+      '@/lib/pointer/managed-apps': { archivePointerManagedAppIfPresent: async () => { state.archived++; return { archived: true, credentialsRevoked: true }; } },
+      '@/lib/infrastructure/secrets': { deleteAllAppSecrets: async () => { state.key = null; } },
+      '../apps/app-dns': { removeAppDNSRecords: async () => { if (state.piholeDown) throw Error('Pi-hole does not answer'); }, hasAppDNSRecords: async () => false },
+      // The Control Panel stops here: the secrets are gone, the record is still there.
+      './installed-apps': { removeInstalledApp: async () => { if (state.cut) { state.reachedCut(); await new Promise(() => {}); } }, getInstalledApp: async () => null },
+    } });
+    f.metadata().aiConnection = { externalInstallationId };
+    const restore = (preserveManagedAI: string[] = [externalInstallationId]) => f.uninstaller.uninstallApp('foo',
+      { keepData: false, preserveAdmission: true, preserveManagedAI, keepVault: true });
+    return { f, state, restore };
+  };
+  const failed = async () => {
+    const b = box();
+    b.state.piholeDown = true;
+    assert.equal((await b.restore()).success, false);
+    return b;
+  };
+  const cut = async () => {
+    const b = box();
+    b.state.cut = true;
+    const reached = new Promise<void>((resolve) => { b.state.reachedCut = resolve; });
+    void b.restore();
+    await reached;
+    b.state.cut = false;
+    return b;
+  };
+  for (const [what, stopped] of [['failed at its DNS step', failed], ['cut by a Control Panel restart', cut]] as const) {
+    const b = await stopped();
+    assert.deepEqual([b.state.key, Boolean(b.f.metadata())], [null, true], what);
+    if (b.state.piholeDown) {
+      // The way back runs at once: the same step fails again, never the check of the key that went.
+      const again = await b.restore();
+      assert.match(again.errors.join('; '), /Pi-Hole DNS/, what);
+      b.state.piholeDown = false;
+    }
+    const done = await b.restore();
+    assert.equal(done.success, true, `${what}: ${done.errors.join('; ')}`);
+    assert.deepEqual([b.f.metadata(), b.state.archived], [null, 0], `${what}: its AI key was never revoked`);
+  }
+  // A connection the restore's plan does not keep is revoked with the app, as by any removal.
+  for (const kept of [[], ['market:foo:another']]) {
+    const b = box();
+    assert.equal((await b.restore(kept)).success, true);
+    assert.equal(b.state.archived, 1);
+  }
+  const owner = box();
+  await assert.rejects(owner.f.uninstaller.uninstallApp('foo', { keepData: false, preserveManagedAI: [externalInstallationId] }), /Only a restore keeps/);
+  assert.deepEqual([owner.f.saved.length, owner.f.incus.effects.length], [0, 0]);
 });
 
 test('a failing remove: step never blocks the uninstall: it is reported in warnings', async () => {
@@ -723,10 +795,11 @@ test('app icons come only from a picture of the market the app installs from, ne
 
 // ─── Setup files need an explicit approval for URL installs ──
 
-function routeModule(file: string, setups: Array<{ name: string; for: string }>, options: { inputs?: unknown[] } = {}) {
+function routeModule(file: string, setups: Array<{ name: string; for: string }>, options: { inputs?: unknown[]; kept?: unknown; manifest?: AppManifest } = {}) {
   const started: string[] = [];
   const configs: Array<Record<string, unknown>> = [];
-  const manifest = { metadata: { id: 'demo', name: 'Demo', defaultSubdomain: 'demo' }, version: '1.0.0', setups,
+  const saved: unknown[] = [];
+  const manifest = options.manifest ?? { metadata: { id: 'demo', name: 'Demo', defaultSubdomain: 'demo' }, version: '1.0.0', setups,
     containers: [], secrets: [], capabilities: {}, ...(options.inputs ? { inputs: options.inputs } : {}) };
   const json = (body: unknown, init?: ResponseInit) => Response.json(body, init);
   const direct = { sourceId: 'direct:0123456789abcdef', manifest, manifestUrl: 'https://example.com/youeye-app.yaml', manifestDigest: 'sha256:d' };
@@ -754,7 +827,7 @@ function routeModule(file: string, setups: Array<{ name: string; for: string }>,
     '@/lib/auth/session': { verifyCSRFToken: async () => true },
     '@/lib/admission/management': { admissionAdministrator: async () => INSTALLATION },
     '@/lib/market/direct-apps': {
-      saveDirectMarketApp: async () => { started.push('saved'); return direct; },
+      saveDirectMarketApp: async (entry: { manifest: unknown }) => { started.push('saved'); saved.push(entry.manifest); return direct; }, directSourceIdFor: () => direct.sourceId,
       // The job reads the saved Added app again at its turn.
       getDirectMarketApp: async () => direct,
     },
@@ -772,12 +845,16 @@ function routeModule(file: string, setups: Array<{ name: string; for: string }>,
     '@/lib/events/emitter': { emitEvent() {} },
     '@/lib/health/issues': { hasOpenCriticalIssue: async () => null, INSTALL_GATE_IGNORED_ISSUES: [] },
   };
-  const globals = { Response, TextEncoder, ReadableStream, structuredClone, AbortController };
+  const globals = { Response, TextEncoder, ReadableStream, structuredClone, AbortController, URL };
+  mocks['@/lib/market/kept-source'] = keptSource;
+  mocks['@/lib/market/install-source'] = loadMarketModule('src/lib/market/install-source.ts', { './catalog': {},
+    './source': marketSource, './direct-apps': mocks['@/lib/market/direct-apps'], './metadata': { readRetainedInstallMetadata: async () => options.kept ?? null },
+    './platform-env': { assertYouEyeRequirement: async () => {} } });
   mocks['@/lib/market/install-jobs'] = loadModule('lib/market/install-jobs.ts', mocks, globals);
   (mocks['@/lib/market/install-jobs'] as { registerInstallJobs(): void }).registerInstallJobs();
   void queue.startAppQueue();
   const loaded = loadModule(file, mocks, globals);
-  return { loaded, started, configs };
+  return { loaded, started, configs, saved };
 }
 
 const post = (body: unknown) => new Request('https://cp.example.test/api', { method: 'POST', body: JSON.stringify(body) });
@@ -835,6 +912,32 @@ test('install-url: a URL app takes inputs; a missing required one or a value wit
   await accepted.text();
   assert.deepEqual(route.started.slice(0, 3), ['saved', 'tracking', 'install']);
   assert.deepEqual(route.configs[0].inputs, { api_key: 'the-key' });
+});
+
+test('install-url over kept data: the kept version comes back and the address keeps what it serves now; a version it can\'t take is refused by name', async () => {
+  const was = appFixture({ version: '1.0.0' });
+  const now = appFixture({ version: '1.1.0', env: { API_KEY: '${input.api_key}' }, inputs: { api_key: { label: 'API key', required: true } } });
+  const url = 'https://example.com/youeye-app.yaml';
+  const body = { url, acceptUnverifiedPublisher: true, adoptRetainedData: true };
+  const kept = (changes: Record<string, unknown>) => ({ appId: 'demo', installedVersion: '1.0.0', manifestDigest: was.frozen!.digest, integration: was.integration,
+    databaseMode: 'none', containers: [{ name: was.containers[0].name, type: 'oci', containerName: 'app-demo' }], keptSource: was.frozen, retainedRoots: { schemaVersion: 1, state: 'ready', roots: [] }, ...changes });
+
+  const again = routeModule('app/api/market/install-url/route.ts', [], { manifest: now, inputs: now.inputs,
+    kept: kept({ sourceId: 'direct:0123456789abcdef', sourceName: 'Added', sourceRepoUrl: url, manifestPath: url }) });
+  // 1.0.0 asks for no value: neither the missing one nor a given one of 1.1.0 counts.
+  const accepted = await again.loaded.POST(post(body));
+  assert.equal(accepted.status, 200, await accepted.clone().text());
+  await accepted.text();
+  assert.deepEqual([again.configs[0].manifestDigest, again.configs[0].sourceId, again.configs[0].adoptRetainedData], [was.frozen!.digest, 'direct:0123456789abcdef', true]);
+  assert.deepEqual(again.saved, [now], 'the update to 1.1.0 is offered afterwards');
+
+  const other = routeModule('app/api/market/install-url/route.ts', [], { manifest: now, kept: kept({ sourceId: 'direct:other', keptSource: undefined }) });
+  const refused = await other.loaded.POST(post(body));
+  assert.equal(refused.status, 409);
+  const answer = await refused.json();
+  assert.deepEqual([answer.code, answer.version, answer.offered], ['kept-data-version', '1.0.0', '1.1.0']);
+  assert.match(answer.error, /Only version 1\.0\.0 can take the data back/);
+  assert.deepEqual(other.started, [], 'nothing saved or installed');
 });
 
 test('validate-url refuses to add an app with setup files unless allowSetup is sent', async () => {
@@ -1449,7 +1552,7 @@ test(`failed recovery removal through the route, restart and whole-box restore: 
     await assert.rejects(adopt(), /whole-box backup/);
   }
   const archive = loadModule('lib/backup/retained-apps.ts', {
-    '@/lib/market/metadata': io, '@/lib/admission/retained-data': data,
+    '@/lib/market/metadata': io, '@/lib/admission/retained-data': data, '@/lib/market/kept-source': keptSource,
     '@/lib/admission/retained-runtime': { ...runtime, runtimeExists: async () => false },
     '@/lib/admission/lookups': { retainedPolicyApps: async () => ['foo'] },
     '@/lib/market/storage': { listStorageLocations: async () => [{ id: 'default' }] },
@@ -1842,6 +1945,7 @@ test(`app-owned PostgreSQL removal, restart and whole-box restore: ${scenario}`,
   const adopt = () => data.prepareRetainedAdoption(manifest, { adoptRetainedData: true, admissionActorId: FOREIGN });
   const archive = loadModule('lib/backup/retained-apps.ts', {
     '@/lib/market/metadata': io, '@/lib/admission/retained-data': data, '@/lib/admission/retained-runtime': runtime,
+    '@/lib/market/kept-source': keptSource,
     '@/lib/admission/lookups': { retainedPolicyApps: async () => ['fixture'] },
     '@/lib/market/storage': { listStorageLocations: async () => [{ id: 'default' }] },
     './storage-connected': { assertStorageConnected: async () => {} },

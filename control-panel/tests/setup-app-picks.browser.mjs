@@ -462,11 +462,20 @@ test("turning the phone keeps the person at the same apps", options, () => withS
   assert.notEqual(upright, "setup-app-immich");
   await page.setViewportSize({ width: 844, height: 390 });
   await fitIs(page, "page");
-  const order = GROUPS.flatMap((group) => group.apps.map((app) => `setup-app-${app.id}`));
-  assert.ok(Math.abs(order.indexOf(await topmost()) - order.indexOf(upright)) <= 1, `${upright} → ${await topmost()}`);
+  // Where it was: in the upper half of what is seen of the list. How many apps stand above it there depends on the font.
+  const stays = async () => {
+    const seen = await page.evaluate((id) => {
+      const area = document.querySelector(".setup-scroll").getBoundingClientRect();
+      const card = document.getElementById(id).getBoundingClientRect();
+      const top = Math.max(0, area.top);
+      return { top, half: (top + Math.min(innerHeight, area.bottom)) / 2, card: { top: card.top, bottom: card.bottom } };
+    }, upright);
+    assert.ok(seen.card.bottom > seen.top + 1 && seen.card.top < seen.half, `${upright}: ${JSON.stringify(seen)}; topmost ${await topmost()}`);
+  };
+  await stays();
   await page.setViewportSize({ width: 390, height: 844 });
   await fitIs(page, "window");
-  assert.ok(Math.abs(order.indexOf(await topmost()) - order.indexOf(upright)) <= 2, `${upright} → ${await topmost()}`);
+  await stays();
 }));
 
 test("the secure-connection panel below: the list makes room for it, and gives way when it opens", options, () => withSetup(async ({ open }) => {

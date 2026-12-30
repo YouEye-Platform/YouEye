@@ -94,6 +94,7 @@ async function reconcile() {
   // Who may open an app changed (not this process's first round): Drive's folders of apps' own files follow.
   if (peopleChanged || [...sent.keys()].some(appId => !listed.has(appId))) {
     void import('@/lib/drive/keeper').then(({ requestDriveReconcile }) => requestDriveReconcile()).catch(() => undefined);
+    void import('@/lib/market/notify-keeper').then(({ requestNotifyPass }) => requestNotifyPass()).catch(() => undefined);
   }
   for (const appId of [...sent.keys()]) if (!listed.has(appId)) sent.delete(appId);
 

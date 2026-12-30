@@ -196,6 +196,7 @@ function prober(f: ReturnType<typeof box>, options: { httpMs?: number; httpOk?: 
       if (id === './health') return { tcpAccepts: async () => assert.fail('an app with an HTTP check is not checked by TCP') };
       if (id.endsWith('container-maintenance')) return { isContainerMaintenanceActive: () => false };
       if (id.endsWith('storage')) return { inspectAppStorage: async () => ({ available: true }) };
+      if (id.endsWith('incus/snapshot')) return { onlyConnectionClientsLeft: async () => false, endConnectionDhcpClients: async () => { calls.incusWrites += 1; } };
       if (id.endsWith('agents/app-catalog')) return { agentCatalogAppHealthy() {} };
       if (id.endsWith('intended-restarts')) return { isIntendedRestart: (appId: string) => isIntendedRestart(appId, f.clock.now()) };
       throw new Error(`Unexpected dependency ${id}`);

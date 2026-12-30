@@ -6,6 +6,7 @@ import { Check, Copy, Loader2, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { AgentActivityLine, AgentGrantView } from "@/lib/identity/agents";
 import type { AgentAppGrants, OfferedAgentApp } from "@/lib/identity/agent-apps";
+import type { BoxCertificate } from "@/lib/agents/box-certificate";
 import type { SpineAgentServerStatus } from "@/lib/spine/client";
 import { isBoxManageTool } from "@/lib/agents/box-manage-tools";
 
@@ -14,8 +15,9 @@ export interface AgentAccessData {
   address: string;
   /** The box's name, for the prompt and the words around it. */
   siteName: string;
-  served: boolean;
-  /** Whether the signed-in person is an admin (what the no-Name notice tells them to do). */
+  /** Whether the agent's computer has to trust the box's certificate first (trust-box.tsx). */
+  certificate: BoxCertificate;
+  /** Whether the signed-in person is an admin: only they answer what waits for an admin. */
   admin: boolean;
   server: SpineAgentServerStatus | null;
   /** What the person may give an agent (Manage the box too, for an admin). */

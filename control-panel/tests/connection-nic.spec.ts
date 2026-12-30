@@ -671,7 +671,7 @@ function managerOver(f: ReturnType<typeof fixture>, options: { restartBringsNicU
   vm.runInNewContext(source, {
     exports, process: { env: {} }, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, Buffer, structuredClone, AbortController,
     require: withRealOperations((name: string) => mocks[name] ?? (['crypto', 'path', 'node:crypto'].includes(name) ? require(name) : {})),
-    fetch: async () => ({ ok: true }), console: { log() {}, warn() {}, error: (...args: string[]) => { logs.push(args.join(' ')); } },
+    AbortSignal, fetch: async () => ({ ok: true }), console: { log() {}, warn() {}, error: (...args: string[]) => { logs.push(args.join(' ')); } },
   });
   return { api: exports, wired, restarts, files, reads, logs, certificateInjections, route: () => scopedRoute, bridges: () => bridges };
 }

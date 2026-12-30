@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Disconnecting two apps: its saved tests (cases.md).
+# From the repository root:
+#   tests/saved/app-disconnect/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(git -C "$here" rev-parse --show-toplevel)
+cd "$root/control-panel"
+node --import tsx --test tests/app-connections.spec.ts tests/suggestions-after-update.spec.ts \
+  tests/connection-audit-round.spec.ts tests/connection-person-bridges.spec.ts tests/restore-connections.spec.ts
+cd "$root/ui"
+exec node --import tsx --test tests/disconnected-connections.spec.ts

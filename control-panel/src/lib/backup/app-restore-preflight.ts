@@ -7,19 +7,24 @@ import { readFile } from 'fs/promises';
 import { existsSync } from 'fs';
 import path from 'path';
 import { CriticalIssueBlockedError, hasOpenCriticalIssue, INSTALL_GATE_IGNORED_ISSUES } from '@/lib/health/issues';
-import { assertManagedAISelectable, preflightManifestStorage } from '@/lib/market/engine';
-import { isManagedAIRefusal, ManagedAIRefusalError } from '@/lib/market/managed-ai-refusal';
+import { restoreUnfinished } from '@/lib/apps/unfinished-removal';
+import { readInstallMetadata } from '@/lib/market/metadata';
+import { preflightManifestStorage } from '@/lib/market/engine';
 import { assertYouEyeRequirement } from '@/lib/market/platform-env';
-import type { AppManifest, InstallConfig } from '@/lib/market/types';
+import type { AppManifest } from '@/lib/market/types';
 
 /**
  * The install's gate, asked before anything changes: an open critical Health issue of the box (a full system disk, a
  * degraded pool, a failing disk) or of this app refuses the reinstall, so it refuses the restore first. Checked after
  * the app was removed (as before), it ended a restore and its rollback with the app gone. The issues an install does
- * not wait for (`INSTALL_GATE_IGNORED_ISSUES`) do not refuse a restore either.
+ * not wait for (`INSTALL_GATE_IGNORED_ISSUES`) do not refuse a restore either, nor does the app's own network issue
+ * once an earlier restore was cut while it replaced the app (`restoreUnfinished`): the missing container is what that
+ * issue is about, and only this restore brings it back.
  */
 export async function assertRestoreGate(appId: string | undefined, what = `Restore of ${appId}`): Promise<void> {
-  const issue = await hasOpenCriticalIssue(appId, INSTALL_GATE_IGNORED_ISSUES);
+  const ignored = appId && await restoreUnfinished(await readInstallMetadata(appId))
+    ? [...INSTALL_GATE_IGNORED_ISSUES, `market.app-network.${appId}`] : INSTALL_GATE_IGNORED_ISSUES;
+  const issue = await hasOpenCriticalIssue(appId, ignored);
   if (!issue) return;
   throw new CriticalIssueBlockedError(what, issue, `${what} refused, nothing was changed: ${issue.title} is open in `
     + 'Health. Fix it, or ignore it in Health, then restore again.');
@@ -62,20 +67,11 @@ export async function archivedNativeRuntimes(stagingDir: string): Promise<Record
 }
 
 /**
- * What the reinstall would refuse from the backup's manifest alone: a YouEye newer than this box's, a storage
- * declaration it cannot mount, and for an app with managed AI, a Pointer that does not answer or a model group that
- * is gone (Pointer down does not refuse the gate, since an install asks Pointer before it creates anything; a restore
- * must ask before it removes the app). (The native runtime check is `assertNativeRestorable`, with
- * `archivedNativeRuntimes`.)
+ * What the reinstall would refuse from the backup's manifest alone: a YouEye newer than this box's, and a storage
+ * declaration it cannot mount. (The native runtime check is `assertNativeRestorable`, with `archivedNativeRuntimes`;
+ * the AI connection is `planRestoredAI`'s.)
  */
-export async function assertManifestRestorable(manifest: AppManifest, aiSettings?: InstallConfig['aiSettings']): Promise<void> {
+export async function assertManifestRestorable(manifest: AppManifest): Promise<void> {
   await assertYouEyeRequirement(manifest);
   preflightManifestStorage(manifest);
-  try {
-    await assertManagedAISelectable(manifest, aiSettings);
-  } catch (error) {
-    // The install's words ask to pick another group or install with AI off; a restore can do neither.
-    if (isManagedAIRefusal(error)) throw new ManagedAIRefusalError(error.code, 'restore');
-    throw error;
-  }
 }

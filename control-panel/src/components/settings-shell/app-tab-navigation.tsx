@@ -1,5 +1,7 @@
 import { ChevronRight } from "lucide-react";
+import Link from "next/link";
 import type { useTranslations } from "next-intl";
+import { tabFromKey } from "@/lib/tab-keys";
 import { AppSection, groupClass } from "./app-section";
 import { appTabs, type AppTab } from "./app-tabs";
 
@@ -30,7 +32,7 @@ function TabLabel({ id, nav }: { id: AppTab; nav: Navigation }) {
 
 function tabClass(active: boolean) {
   return [
-    "-mb-px flex min-h-11 max-w-[85%] shrink-0 items-center border-b-2 px-3 py-2.5 text-sm font-medium transition-colors sm:px-4",
+    "flex min-h-11 max-w-[85%] shrink-0 items-center border-b-2 px-3 py-2.5 text-sm font-medium transition-colors sm:px-4",
     "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
     active ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:border-muted-foreground/30 hover:text-foreground",
   ].join(" ");
@@ -39,7 +41,7 @@ function tabClass(active: boolean) {
 export function AppTabBar({ nav, active }: { nav: Navigation; active: AppTab }) {
   const tabs = appTabs(nav.hasOwnSettings);
   return (
-    <div role="tablist" aria-label={nav.t("tabs.label", { app: nav.title })} className="relative mb-6 flex min-w-0 items-stretch gap-1 overflow-x-auto border-b">
+    <div role="tablist" aria-label={nav.t("tabs.label", { app: nav.title })} className="relative mb-6 flex min-w-0 items-stretch gap-1 overflow-x-auto">
       {tabs.map((id, index) => (
         <button
           key={id}
@@ -52,13 +54,8 @@ export function AppTabBar({ nav, active }: { nav: Navigation; active: AppTab }) 
           className={tabClass(active === id)}
           onClick={() => nav.select(id)}
           onKeyDown={(event) => {
-            if (event.altKey || event.ctrlKey || event.metaKey) return;
-            const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
-              : event.key === "ArrowRight" ? (index + 1) % tabs.length
-              : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length : null;
-            if (next === null) return;
-            event.preventDefault();
-            nav.select(tabs[next]);
+            const next = tabFromKey(event, index, tabs.length);
+            if (next !== null) nav.select(tabs[next]);
           }}
         >
           <TabLabel id={id} nav={nav} />
@@ -68,8 +65,12 @@ export function AppTabBar({ nav, active }: { nav: Navigation; active: AppTab }) 
   );
 }
 
-export function AppOverview({ nav, connection, version, updateInfo, updateBlocked = false }: {
+const overviewRow = "flex w-full min-w-0 items-center justify-between gap-4 px-4 py-3.5 text-left text-sm hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
+
+export function AppOverview({ nav, usage, connection, version, updateInfo, updateBlocked = false }: {
   nav: Navigation;
+  /** The last row: the app's page in Usage. */
+  usage: { href: string; title: string; hint: string };
   connection?: { from: string; to: string };
   version?: string;
   updateInfo?: string;
@@ -111,7 +112,7 @@ export function AppOverview({ nav, connection, version, updateInfo, updateBlocke
             <button
               key={id}
               type="button"
-              className="flex w-full min-w-0 items-center justify-between gap-4 px-4 py-3.5 text-left text-sm hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+              className={overviewRow}
               onClick={() => select(id)}
             >
               <span className="min-w-0 font-medium">
@@ -121,6 +122,13 @@ export function AppOverview({ nav, connection, version, updateInfo, updateBlocke
               <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
             </button>
           ))}
+          <Link href={usage.href} className={overviewRow}>
+            <span className="min-w-0 font-medium">
+              {usage.title}
+              <span className="mt-0.5 block font-normal text-muted-foreground [overflow-wrap:anywhere]">{usage.hint}</span>
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          </Link>
         </div>
       </AppSection>
     </div>

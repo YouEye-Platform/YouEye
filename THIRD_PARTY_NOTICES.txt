@@ -1,6 +1,6 @@
 YOUEYE THIRD-PARTY NOTICES
 
-This file records bundled third-party assets and vendored source. Runtime dependency and operating-system package inventories are also provided by each release SBOM. Entries marked for review must be resolved before a public Stable release.
+This file records bundled third-party assets and vendored source. Runtime dependency and operating-system package inventories are also provided by each release SBOM. The YouEye AI package carries its own notices, NOTICE.md and the third-party folder, among them the license of the Bun runtime it includes. Entries marked for review must be resolved before a public Stable release.
 
 branding-opentype-vendor
 Kind: vendored-source

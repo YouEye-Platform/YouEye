@@ -629,18 +629,22 @@ const runBackup: Action = async () => {
   if (!config?.mediaId || !config.recoveryKeyStored) {
     throw new AgentActionRefusal(409, 'backups_not_set_up', 'Backups are not set up on this box with a saved recovery key; set them up in Settings → Backup');
   }
+  // An app that was removed stays chosen for when it is installed again; no backup can hold it.
+  const { listInstalledApps } = await import('@/lib/market/metadata');
+  const installed = new Set((await listInstalledApps()).map((app) => app.appId));
+  const apps = (config.selectedApps ?? []).filter((appId) => installed.has(appId));
+  const { createPlatformBackup } = await import('@/lib/backup/platform-backup');
   const status = await spineClient.getBackupStatus().catch(() => null);
   if (backupRunning || (status?.status && status.status !== 'idle' && status.status !== 'completed' && status.status !== 'failed')) {
     throw new AgentActionRefusal(409, 'backup_running', 'A backup or restore is already running');
   }
-  const { createPlatformBackup } = await import('@/lib/backup/platform-backup');
   backupRunning = true;
   // Like Settings' Back up now, with the key the box keeps (the agent never sees it); it runs on after this answer.
-  void createPlatformBackup({ useStoredPassphrase: true, mediaId: config.mediaId, selectedAppIds: config.selectedApps ?? [], reason: 'manual' }, () => undefined)
+  void createPlatformBackup({ useStoredPassphrase: true, mediaId: config.mediaId, selectedAppIds: apps, reason: 'manual' }, () => undefined)
     .catch((error) => console.warn('[agent-door] The backup failed:', error instanceof Error ? error.message : error))
     .finally(() => { backupRunning = false; });
   return {
-    result: { started: true, apps: config.selectedApps ?? [], message: 'The backup started; list_backups shows it once it is done' },
+    result: { started: true, apps, message: 'The backup started; list_backups shows it once it is done' },
     activity: { action: 'backup', detail: 'started a backup' },
   };
 };

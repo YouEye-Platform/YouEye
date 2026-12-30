@@ -113,6 +113,9 @@ const STANDARD_USER_HANDLERS: Record<string, string> = {
   'GET /api/market': 'catalog',
   'GET /api/market/app/[appId]': 'catalog entry',
   'GET /api/market/app/[appId]/connections': 'connections an app could make, for the install dialog',
+  'GET /api/market/app/[appId]/notify/me': 'the caller\'s own notification address for an app that admits them (sessionPerson)',
+  'POST /api/market/app/[appId]/notify/me': 'makes the caller\'s own notification address (sessionPerson, CSRF)',
+  'DELETE /api/market/app/[appId]/notify/me': 'removes the caller\'s own notification address (sessionPerson, CSRF)',
   'GET /api/market/catalog': 'catalog',
   'GET /api/market/install-status': 'install progress',
   'GET /api/market/providers': 'installed providers',
@@ -127,6 +130,7 @@ const STANDARD_USER_HANDLERS: Record<string, string> = {
   'PATCH /api/ui-settings/[...path]': 'proxies to the UI\'s settings API with the caller\'s role; the UI checks admin itself',
   'DELETE /api/ui-settings/[...path]': 'proxies to the UI\'s settings API with the caller\'s role; the UI checks admin itself',
   'GET /settings/api/apps/[appId]/icon': 'installed provider icon, only for a signed-in person with access to the app',
+  'GET /settings/api/setup/ca-cert': 'the box CA certificate for the signed-in person\'s own agents\' computers: public by nature, every connection shows what it signed',
   'POST /api/user/avatar': 'the caller\'s own avatar',
   'DELETE /api/user/avatar': 'the caller\'s own avatar',
   'POST /api/user/password': 'the caller\'s own password',
@@ -374,7 +378,8 @@ test('standard users read the Market; every Market change is an admin\'s', () =>
   // Install, update, uninstall, sources (and version checks, which read every market) stay admin-only.
   const market = Object.keys(STANDARD_USER_HANDLERS).filter(key => / \/api\/(market|apps\/check-updates)\b/.test(key));
   // POST /api/market/validate is an admin's too: its image check makes the box reach any registry a manifest names.
-  assert.deepEqual(market.filter(key => !key.startsWith('GET ')), []);
+  // A person's own address for an app's notifications changes nothing but where that address leads: to themselves.
+  assert.deepEqual(market.filter(key => !key.startsWith('GET ') && !key.endsWith('/notify/me')), []);
 });
 
 test('the apps picked during setup and the owner\'s name: every handler takes only the claimed owner\'s setup session', () => {

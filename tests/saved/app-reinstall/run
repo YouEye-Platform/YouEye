@@ -39,4 +39,9 @@ node --import tsx --test --test-force-exit --test-concurrency=3 \
   tests/admission-store.test.ts tests/admission-public-access-install.test.ts tests/admission-backup.test.ts \
   tests/removal-finished-later.spec.ts tests/leftover-removal.spec.ts tests/retained-adoption.spec.ts \
   tests/bundle-reinstall.spec.ts tests/pihole-ask-again.spec.ts tests/install-tracker-durable.spec.ts \
-  tests/market-installed-safety.spec.ts tests/app-network-noop.spec.ts
+  tests/market-installed-safety.spec.ts tests/app-network-noop.spec.ts \
+  tests/kept-source.spec.ts tests/kept-data-version.spec.ts tests/app-restore-keeps-app.spec.ts \
+  tests/restore-leftovers.spec.ts tests/server-restore-in-place.spec.ts tests/market-ai-enable-convergence.spec.ts \
+  tests/unfinished-removal.spec.ts tests/unfinished-start.spec.ts \
+  tests/app-restore-ai.spec.ts tests/managed-ai-jobs.spec.ts \
+  tests/app-service-credential-store.spec.ts

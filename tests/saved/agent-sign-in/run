@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Agent sign-in (youeye-api): its saved tests (cases.md). Spine's System update checkpoint beside a kept old
 # youeye-api, the page an agent sets itself up from and how the server introduces itself, then the Control Panel specs
-# of the agent route, the Connect dialog and the permission page (YOUEYE_BROWSER_TEST=1 also runs the dialog in a real
+# of the agent route, the certificate the box shows, the Connect dialog and the permission page (YOUEYE_BROWSER_TEST=1 also runs the dialog in a real
 # browser). From the repository root:
 #   tests/saved/agent-sign-in/run
 set -euo pipefail
@@ -18,10 +18,11 @@ top=$(git -C "$here" rev-parse --show-toplevel)
 
 cd "$top/control-panel"
 export CONTROL_PANEL_ROOT=$PWD
-# /mcp is routed only once youeye-api exists, and put in without a restart once Spine has made it.
+# /mcp is routed on every box with a domain, a YouEye Name or not, but only once youeye-api exists; it is put in without
+# a restart once Spine has made it.
 node --import tsx --test \
-  --test-name-pattern "youeye-api and youeye-drive|core containers' routes back|an older version wrote gets" tests/caddy-managed-reconciliation.spec.ts
-node --import tsx --test tests/agent-connect.spec.ts tests/agent-consent-apps.spec.ts \
+  --test-name-pattern "agents' apex route|youeye-api and youeye-drive|core containers' routes back|an older version wrote gets" tests/caddy-managed-reconciliation.spec.ts
+node --import tsx --test tests/box-certificate.spec.ts tests/agent-connect.spec.ts tests/agent-consent-apps.spec.ts \
   tests/agent-consent-timeline.spec.ts
 node --test tests/agent-connect.browser.mjs
 # What is ticked and what YouEye ID answers, on a real database: skipped without YOUEYE_IDENTITY_TEST_DB_URL.

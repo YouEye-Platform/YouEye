@@ -640,6 +640,8 @@ test('kept images keep their GPU in the record; a restored database gets the set
   assert.match(updater, /if \(!appUsesGpu\(manifest\) && appUsesGpu\(preflight\.old\) && appliedGpu\(originalInstallMeta\) !== null/);
   assert.match(updater, /await runGpuSetup\(appId, preflight\.old, null\)/);
   assert.match(updater, /if \(!committed && !recoveryFailed\) await restoreDroppedGpuSetup\(\);/);
+  // Undone, but the app only starts again in the background: the file is left pending for the watch.
+  assert.match(updater, /if \(startsAgain && gpuDroppedFrom\) \{\n.*\n\s+await markGpuSetupPending\(appId\)/);
   // A restore from an Intel box onto one without a GPU: the record says Intel's images, so the watch swaps them.
   assert.equal(gpuChangeKind(manifest({ images: true }), { gpu: { on: true, applied: 'intel' } }, null), 'update');
   // The same images (an app without gpu.images): the setup file runs again live.

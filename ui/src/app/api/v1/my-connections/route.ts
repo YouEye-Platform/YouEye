@@ -86,7 +86,8 @@ export async function GET(request: NextRequest) {
     if (serviceUser) {
       for (const candidate of available) {
         const targetAppId = typeof candidate.appId === "string" ? candidate.appId : "";
-        if (!targetAppId || candidate.installed !== true) continue;
+        // `active: false`: an admin disconnected it.
+        if (!targetAppId || candidate.installed !== true || candidate.active === false) continue;
         if (!(await evaluateUiUserAdmission(targetAppId.replace(/^app-/, '').replace(/^ye-/, ''), serviceUser.id)).allowed) continue;
         const permission = `connection:${targetAppId.replace(/^app-/, "").replace(/^ye-/, "")}`;
         const granted = await checkPermission(serviceUser.id, appId, permission);

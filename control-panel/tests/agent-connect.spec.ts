@@ -13,6 +13,7 @@ import {
   CLAUDE_CODE_SIGN_IN, ConnectDialog, MCP_REMOTE_PACKAGE, agentInstructions, calledSinceSignIn, claudeCodeCommand, claudeDesktopConfig, codexCommand,
   cursorConfig, newlyConnected,
 } from '../src/components/keys-access/connect-agent-dialog';
+import { CERTIFICATE_DOWNLOAD, FINGERPRINT_COMMANDS, TRUST_COMMANDS, TrustBox, systemOf } from '../src/components/keys-access/trust-box';
 import type { AgentAccessData, AgentGrantView } from '../src/components/keys-access/agent-access-shared';
 import { root } from './fixtures/market-world';
 
@@ -26,17 +27,21 @@ const agent = (id: string, extra: Partial<AgentGrantView> = {}): AgentGrantView 
 function dialog(locale: string, extra: Partial<AgentAccessData> = {}): string {
   const messages = JSON.parse(readFileSync(path.join(root, 'messages', `${locale}.json`), 'utf8'));
   const data: AgentAccessData = {
-    address, siteName: 'Ann & Bob', served: true, admin: false, server: { state: 'running' } as AgentAccessData['server'], scopes: ['apps:read'], keyScopes: ['apps:read'],
+    address, siteName: 'Ann & Bob', certificate: { kind: 'public' }, admin: false, server: { state: 'running' } as AgentAccessData['server'], scopes: ['apps:read'], keyScopes: ['apps:read'],
     keyDays: [90], agents: [], keys: [], apps: [], ...extra,
   };
   return renderToStaticMarkup(createElement(NextIntlClientProvider, { locale, messages, timeZone: 'UTC' },
     createElement(ConnectDialog, { data, onConnected: () => {}, onDetails: () => {}, onClose: () => {} })));
 }
 
+const LOCALES = ['en', 'ru', 'es', 'de', 'fr'];
+const promptOf = (html: string) => html.match(/<p class="[^"]*whitespace-pre-wrap[^"]*">([^<]*)<\/p>/)?.[1] ?? '';
+const OWN: Extract<AgentAccessData['certificate'], { kind: 'own' }> = { kind: 'own', sha256: 'AB:CD:EF', address: '192.0.2.10' };
+
 test('the prompt is enough by itself, in every language', () => {
-  for (const locale of ['en', 'ru', 'es', 'de', 'fr']) {
+  for (const locale of LOCALES) {
     const html = dialog(locale);
-    const prompt = html.match(/<p class="[^"]*whitespace-pre-wrap[^"]*">([^<]*)<\/p>/)?.[1] ?? '';
+    const prompt = promptOf(html);
     assert.match(prompt, /Ann &amp; Bob/, `${locale}: the box's name`);
     assert.ok(prompt.includes('https://home.example/agents.md'), `${locale}: the instructions`);
     assert.ok(prompt.includes(address), `${locale}: the address, when the agent can't read them`);
@@ -47,12 +52,76 @@ test('the prompt is enough by itself, in every language', () => {
   assert.match(dialog('en'), /<details[^>]*><summary[^>]*>Set it up by hand</, 'folded');
 });
 
-test('without a YouEye Name there is only the notice', () => {
-  for (const admin of [true, false]) {
-    const html = dialog('en', { served: false, admin });
-    assert.match(html, /This box has none, so agents can&#x27;t connect yet/);
-    assert.doesNotMatch(html, /Waiting for your agent|agents\.md|Set it up by hand|home\.example/);
+test('a YouEye Name or Let\'s Encrypt: nothing about certificates, neither in the dialog nor in the prompt', () => {
+  const html = dialog('en');
+  assert.doesNotMatch(html, /certificate|NODE_USE_SYSTEM_CA|ca-cert/i);
+});
+
+test('the box\'s own certificate: the step to trust it comes before the prompt, in every language', () => {
+  for (const locale of LOCALES) {
+    const html = dialog(locale, { certificate: OWN });
+    const step = html.indexOf(CERTIFICATE_DOWNLOAD);
+    assert.ok(step > 0 && step < html.indexOf(promptOf(html)), `${locale}: before the prompt`);
+    for (const word of ['AB:CD:EF', '192.0.2.10', 'NODE_USE_SYSTEM_CA=1', 'Claude Code', 'Codex', 'Gemini CLI']) assert.ok(html.includes(word), `${locale}: ${word}`);
+    assert.match(html, /<details class="group\/trust" open="">/, `${locale}: open for a first agent`);
+    // The agent can't read /agents.md before the computer trusts the box, so the prompt says what to do.
+    const prompt = promptOf(html);
+    assert.ok(prompt.startsWith(promptOf(dialog(locale))), `${locale}: the same prompt first`);
+    assert.match(prompt.slice(promptOf(dialog(locale)).length), /NODE_USE_SYSTEM_CA=1/, locale);
+    assert.doesNotMatch(html, /\{\w+\}/, `${locale}: nothing left to fill in`);
   }
+  assert.match(promptOf(dialog('en', { certificate: OWN })), /certificate error[^]*stop and ask me[^]*Never turn certificate checking off/);
+  // Folded for someone who has connected an agent already; no fingerprint and no address when they are not known.
+  const later = dialog('en', { certificate: { kind: 'own', sha256: null, address: null }, agents: [agent('a')] });
+  assert.match(later, /<details class="group\/trust">/);
+  assert.doesNotMatch(later, /fingerprint|DNS server/);
+  assert.match(later, /ca-cert/);
+});
+
+test('an uploaded certificate: one sentence, and the prompt stops at a certificate error', () => {
+  for (const locale of LOCALES) {
+    const html = dialog(locale, { certificate: { kind: 'uploaded' } });
+    assert.doesNotMatch(html, /ca-cert|group\/trust/, locale);
+    assert.ok(html.replaceAll('&quot;', '').includes('NODE_USE_SYSTEM_CA=1'), `${locale}: what Node.js needs once the computer trusts it`);
+    assert.ok(promptOf(html).length > promptOf(dialog(locale)).length, locale);
+  }
+  const html = dialog('en', { certificate: { kind: 'uploaded' } });
+  assert.match(html, /Ann &amp; Bob uses a certificate its admin uploaded/);
+  assert.match(promptOf(html), /because of the certificate, stop and tell me\. Never turn certificate checking off\./);
+});
+
+test('nothing YouEye tells an agent or its person switches certificate checking off', () => {
+  const texts = LOCALES.map(locale => JSON.stringify(JSON.parse(readFileSync(path.join(root, 'messages', `${locale}.json`), 'utf8')).agentAccess));
+  const off = /NODE_TLS_REJECT_UNAUTHORIZED|--insecure|curl -k\b|sslVerify|strict-ssl/i;
+  for (const text of [...texts, ...Object.values(TRUST_COMMANDS), ...Object.values(FINGERPRINT_COMMANDS), claudeDesktopConfig(address, true), readFileSync(path.join(root, '../api/internal/server/agents.md'), 'utf8')]) {
+    assert.doesNotMatch(text, off);
+  }
+});
+
+test('the step opens on the system the page is open on, and its command names the downloaded file', () => {
+  assert.equal(systemOf('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'), 'mac');
+  assert.equal(systemOf('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36'), 'linux');
+  assert.equal(systemOf('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'), 'windows');
+  assert.equal(systemOf('Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36'), 'windows', 'a phone: agents run on a computer');
+  assert.equal(systemOf('Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)'), 'windows');
+  assert.doesNotMatch(TRUST_COMMANDS.linux, /Downloads/, 'the folder has another name on a desktop in another language');
+  const route = readFileSync(path.join(root, 'src/app/api/setup/ca-cert/route.ts'), 'utf8');
+  for (const command of [...Object.values(TRUST_COMMANDS), ...Object.values(FINGERPRINT_COMMANDS)]) {
+    assert.ok(command.includes('youeye-ca.crt'), command);
+    assert.ok(route.includes('filename="youeye-ca.crt"'));
+  }
+  for (const command of [TRUST_COMMANDS.windows, FINGERPRINT_COMMANDS.windows]) assert.ok(command.includes('$env:USERPROFILE\\Downloads\\youeye-ca.crt'), 'one backslash each');
+  assert.doesNotMatch(FINGERPRINT_COMMANDS.linux, /Downloads/);
+  const messages = JSON.parse(readFileSync(path.join(root, 'messages/en.json'), 'utf8'));
+  const beside = renderToStaticMarkup(createElement(NextIntlClientProvider, { locale: 'en', messages, timeZone: 'UTC' },
+    createElement(TrustBox, { certificate: OWN, siteName: 'Ann & Bob', address, startOpen: false })));
+  assert.doesNotMatch(beside, /open=""/, 'folded beside a new key');
+});
+
+test('Claude Desktop\'s bridge reads the computer\'s certificates on a box with its own', () => {
+  assert.deepEqual(JSON.parse(claudeDesktopConfig(address)).mcpServers.youeye, { command: 'npx', args: ['-y', MCP_REMOTE_PACKAGE, address] });
+  assert.deepEqual(JSON.parse(claudeDesktopConfig(address, true)).mcpServers.youeye,
+    { command: 'npx', args: ['-y', MCP_REMOTE_PACKAGE, address], env: { NODE_USE_SYSTEM_CA: '1' } });
 });
 
 test('connected: a finished sign-in since the dialog opened, never an edit or an Allow that did not reach the agent', () => {

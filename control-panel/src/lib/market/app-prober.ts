@@ -5,6 +5,7 @@ import { getContainerIP } from '@/lib/infrastructure/oci-deployer';
 import { forgetLeasesExcept, runningInstanceAddress, type InstanceRecord } from '@/lib/incus/container-ip';
 import { tcpAccepts } from './health';
 import { incusRequest, execShell } from '@/lib/incus/server';
+import { endConnectionDhcpClients, onlyConnectionClientsLeft } from '@/lib/incus/snapshot';
 import { observeIssue, resolveIssue } from '@/lib/health/issues';
 import type { InstallMetadata } from './types';
 import { isContainerMaintenanceActive } from '@/lib/maintenance/container-maintenance';
@@ -284,6 +285,12 @@ async function probeOne(appId: string, meta: InstallMetadata | null, persistedSt
     return await handleFailure(appId, containerName, 'L3', l3.detail, meta, healthcheck, instance.started);
   }
 
+  // Nothing asks this app anything, so no check of it can fail: whether it is still there is looked at now and then.
+  if (!l3 && !service && lookDue(containerName, instance.started)) {
+    const ended = await endedByItself(appId, containerName, meta);
+    if (ended) return ended;
+  }
+
   const previous = states.get(appId);
   const nextState = {
     failures: 0,
@@ -324,6 +331,32 @@ function appStartTimeMs(healthcheck: any): number {
   return Number.isFinite(timeout) && timeout > 0 ? timeout : START_TIMEOUT_DEFAULT_MS;
 }
 
+/** An app that nothing is asked of: looked at every SERVICE_CHECK_STEADY_MS, and first that long after its start. */
+function lookDue(containerName: string, started: string): boolean {
+  const key = `${containerName}\u0000`;
+  const at = Date.now();
+  const kept = serviceChecks.get(key);
+  if (kept && kept.started === started && at >= kept.at && at - kept.at < SERVICE_CHECK_STEADY_MS) return false;
+  serviceChecks.set(key, { at, started });
+  return kept?.started === started;
+}
+
+/**
+ * An app that ended by itself after a connection was approved while it ran: the DHCP client of that connection's NIC
+ * keeps its container Running with nothing in it. That client is ended, so the container stops and the watchdog starts
+ * the app again, as after any other exit (and counts it towards the crash loop). Null: the app is still there, or was
+ * taken by an operation meanwhile.
+ */
+async function endedByItself(appId: string, containerName: string, meta: InstallMetadata): Promise<AppProbeResult | null> {
+  if (!await onlyConnectionClientsLeft(containerName)) return null;
+  if (takenMeanwhile(appId, containerNames(meta))) return busy(appId);
+  console.warn(`[app-prober] ${appId} ended by itself; only the DHCP client of a connection kept ${containerName} running: ending it, so that the app is started again`);
+  await endConnectionDhcpClients(containerName);
+  const detail = `${containerName} ended by itself and is started again`;
+  await updateHealthStatus(appId, 'unknown', { appHealthState: 'starting', failingLevel: 'L1', healthDetail: detail });
+  return { appId, state: 'starting', failingLevel: 'L1', detail };
+}
+
 /** `started`: the running container's last start; none for a container that does not run (L1). */
 async function handleFailure(
   appId: string,
@@ -335,6 +368,12 @@ async function handleFailure(
   started = '',
 ): Promise<AppProbeResult> {
   if (takenMeanwhile(appId, containerNames(meta))) return busy(appId);
+  // Before the start time's answer: an app that ended while it was starting is not starting.
+  if (failingLevel !== 'L1') {
+    const ended = await endedByItself(appId, containerName, meta);
+    if (ended) return ended;
+    if (takenMeanwhile(appId, containerNames(meta))) return busy(appId);
+  }
   forgetServiceChecks(containerNames(meta));
   const now = Date.now();
   const current = states.get(appId) ?? initialProbeState();

@@ -10,7 +10,7 @@ node --import tsx --test tests/app-tabs.spec.ts tests/settings-old-links.spec.ts
   ../tests/saved/app-settings-tabs/off-app.spec.mjs
 if node -e 'require("../node_modules/.pnpm/playwright@1.59.1/node_modules/playwright").chromium
   .launch({ args: ["--no-sandbox"] }).then((browser) => browser.close(), () => process.exit(1))' 2>/dev/null; then
-  YOUEYE_BROWSER_TEST=1 node --test tests/app-settings-tabs.browser.mjs tests/app-settings-reads.browser.mjs
+  YOUEYE_BROWSER_TEST=1 node --test tests/app-settings-tabs.browser.mjs tests/app-settings-reads.browser.mjs tests/settings-tab-rows.browser.mjs
 else
-  echo "no Playwright browser here: tests/app-settings-{tabs,reads}.browser.mjs skipped"
+  echo "no Playwright browser here: tests/app-settings-{tabs,reads} and settings-tab-rows.browser.mjs skipped"
 fi

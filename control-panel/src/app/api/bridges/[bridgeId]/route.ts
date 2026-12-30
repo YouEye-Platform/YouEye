@@ -13,9 +13,11 @@ import {
   activateBridge,
   deactivateBridge,
   deleteBridge,
+  pushConnectionsToUI,
 } from '@/lib/bridges/manager';
+import { endConnection } from '@/lib/bridges/disconnect';
 import { getBridge } from '@/lib/bridges/store';
-import { suggestAgainAfterDisconnect } from '@/lib/bridges/suggestions';
+import { forgetBridgeSuggestion, suggestAgainAfterDisconnect } from '@/lib/bridges/suggestions';
 import { requireAdminCsrf, requireAdmin } from '@/lib/auth/rbac';
 
 export async function GET(
@@ -50,11 +52,15 @@ export async function PATCH(
       // restarted to finish it (an image with no DHCP client takes its connection NIC at its start).
       const { bridge, wiring, restarted } = await activateBridge(bridgeId);
       if (!bridge) return NextResponse.json({ error: 'not found' }, { status: 404 });
+      // Connected again: no longer remembered as disconnected.
+      await forgetBridgeSuggestion(bridge.from, bridge.to);
       return NextResponse.json({ bridge, ...(wiring ? { wiring } : {}), ...(restarted ? { restarted } : {}) });
     }
 
     if (body.action === 'deactivate') {
-      const bridge = await deactivateBridge(bridgeId);
+      const connected = await getBridge(bridgeId);
+      const bridge = connected ? await endConnection(connected, deactivateBridge) : null;
+      if (bridge) await pushConnectionsToUI(bridge.from);
       if (!bridge) return NextResponse.json({ error: 'not found' }, { status: 404 });
       return NextResponse.json({ bridge });
     }
@@ -73,7 +79,7 @@ export async function DELETE(
 
     const { bridgeId } = await params;
     const bridge = await getBridge(bridgeId);
-    const deleted = await deleteBridge(bridgeId);
+    const deleted = bridge ? await endConnection(bridge, deleteBridge) : await deleteBridge(bridgeId);
     if (!deleted) {
       return NextResponse.json({ error: 'not found' }, { status: 404 });
     }
@@ -85,6 +91,8 @@ export async function DELETE(
       } catch (err) {
         console.error(`[bridges] Could not suggest ${bridge.from} → ${bridge.to} again:`, err);
       }
+      // Before the answer: the deletion told the dashboard in the background.
+      await pushConnectionsToUI(bridge.from);
     }
     return NextResponse.json({ ok: true, suggested });
   });

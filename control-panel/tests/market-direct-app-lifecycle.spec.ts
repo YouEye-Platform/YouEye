@@ -31,13 +31,16 @@ test('direct manifests become instance-local Market entries and open the normal 
 });
 
 test('direct entries install through the normal engine and remain removable only when uninstalled', async () => {
-  // The install route checks and queues; the job (install-jobs.ts) reads the entry again at its turn and installs it.
+  // The install route checks and queues; the job (install-jobs.ts) reads the entry again at its turn
+  // (install-source.ts) and installs it.
   const install = await source('src/lib/market/install-jobs.ts');
   const remove = await source('src/app/api/market/direct/[sourceId]/route.ts');
   const detailPage = await source('src/app/market/[appId]/page.tsx');
 
-  assert.match(install, /getDirectMarketApp/);
-  assert.match(install, /directAppRefusal\(direct\.manifest\.setups, config\)/);
+  const version = await source('src/lib/market/install-source.ts');
+  assert.match(install, /resolveInstallVersion/);
+  assert.match(version, /getDirectMarketApp/);
+  assert.match(version, /directAppRefusal\(/);
   assert.match(install, /updateInstalledAppSource\(config\.appId, 'url'/);
   assert.match(remove, /Uninstall this app before removing it from Market/);
   assert.match(detailPage, /Remove from Market/);

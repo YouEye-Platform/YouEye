@@ -1,4 +1,3 @@
-import { getInstanceState, updateInstanceState } from '@/lib/incus/server';
 import { readHealthRegistry, writeHealthRegistry } from '@/lib/health/issue-store';
 
 export type IssueSeverity = 'info' | 'warning' | 'error' | 'critical';
@@ -27,13 +26,6 @@ export interface IssueStore {
 }
 
 const DEFAULT_DEBOUNCE_THRESHOLD = 2;
-const RESTARTABLE_SERVICE_CONTAINERS: Record<string, string> = {
-  pihole: 'youeye-pihole',
-  caddy: 'youeye-caddy',
-  postgres: 'youeye-postgres',
-  pointer: 'youeye-pointer',
-};
-
 let mutationTail: Promise<void> = Promise.resolve();
 
 async function loadStore(): Promise<IssueStore> {
@@ -165,17 +157,13 @@ export async function runIssueRepair(id: string): Promise<{ ok: boolean; message
     }
     case issue.repairFn?.startsWith('restart-service:') ? issue.repairFn : '': {
       const slug = issue.repairFn.slice('restart-service:'.length);
-      const container = RESTARTABLE_SERVICE_CONTAINERS[slug];
-      if (!container) return { ok: false, message: `Unknown restartable service: ${slug}` };
-
-      const before = await getInstanceState(container);
-      const wasRunning = (before.metadata as { status?: string } | undefined)?.status === 'Running';
-      await updateInstanceState(container, wasRunning ? 'restart' : 'start');
-      const after = await getInstanceState(container);
-      const running = (after.metadata as { status?: string } | undefined)?.status === 'Running';
-      if (running) {
+      const { restartPart, restartablePart } = await import('@/lib/containers/restart');
+      const part = restartablePart(slug);
+      if (!part) return { ok: false, message: `Unknown restartable service: ${slug}` };
+      const { status, started } = await restartPart(part);
+      if (status !== 'starting') {
         await resolveIssue(id);
-        return { ok: true, message: `${slug} ${wasRunning ? 'restarted' : 'started'} successfully` };
+        return { ok: true, message: `${slug} ${started ? 'started' : 'restarted'} successfully` };
       }
       return { ok: false, message: `${slug} did not return to Running after repair` };
     }

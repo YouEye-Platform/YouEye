@@ -245,7 +245,7 @@ test('DNS-name dial repair is atomic, preserves unrelated routes and security or
   assert.equal(fixture.verified(), 2, 'no-op still requires proxy acceptance');
 });
 
-test("AI agents' apex route follows the YouEye Name: added with youeye-api's address, taken away without one", async () => {
+test("AI agents' apex route: youeye-api's address on any domain, with or without a YouEye Name; gone without an address", async () => {
   const fixture = routeFixture();
   await reconcileManagedRoutes('example.test', { ...fixture.dependencies, agentApi: async () => '10.45.18.19:3005' });
   let routes = fixture.read().apps!.http!.servers!.srv0.routes!;
@@ -256,7 +256,7 @@ test("AI agents' apex route follows the YouEye Name: added with youeye-api's add
   assert.equal(JSON.stringify(agents).includes('load_balancing'), false, 'not the Control Panel\'s retry');
   const catchAll = routes.findIndex((route) => route['@id'] === 'owner-ordered-app');
   assert.ok(catchAll < 0 || routes.indexOf(agents) < catchAll || !routes[catchAll].match?.[0]?.host?.includes('example.test'));
-  // The lease released, the certificate replaced: the next reconciliation takes it away; a failing check does too.
+  // No address to send them to: the next reconciliation takes it away; one that can't be read does too.
   await reconcileManagedRoutes('example.test', fixture.dependencies);
   routes = fixture.read().apps!.http!.servers!.srv0.routes!;
   assert.equal(routes.some((route) => route['@id'] === 'youeye-api-route'), false);
@@ -366,9 +366,9 @@ test("once youeye-api and youeye-drive are made, /mcp and /dav are routed withou
   made.delete('youeye-drive');
   assert.equal(await ensureCoreContainerRoutes('example.test', dependencies), false);
   assert.ok(routeIds(fixture.read()).includes('youeye-drive-dav-route'));
-  // No YouEye Name: no /mcp to put back.
-  const noName = routeFixture();
-  const deps = { ...noName.dependencies, ...coreDials, agentApi: async () => null, driveDav: async () => null };
+  // No address for either: nothing to put back.
+  const noAddress = routeFixture();
+  const deps = { ...noAddress.dependencies, ...coreDials, agentApi: async () => null, driveDav: async () => null };
   await reconcileManagedRoutes('example.test', deps);
   assert.equal(await ensureCoreContainerRoutes('example.test', deps), false);
 });

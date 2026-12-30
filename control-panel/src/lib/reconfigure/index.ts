@@ -565,7 +565,7 @@ export async function renameRender(
 ): Promise<AppRename> {
   const { installedEnvironments, serverDeps, templateRenders } = await import('@/lib/market/app-inputs-settings');
   const { readAppInputs } = await import('@/lib/market/app-inputs');
-  const { updateConfigurationContext, withSignInOff } = await import('@/lib/market/update-configuration');
+  const { aiSettingsOn, updateConfigurationContext, withSignInOff } = await import('@/lib/market/update-configuration');
   const { buildCanonicalContext, clearPlatformContextCache } = await import('@/lib/market/platform-env');
   const { readAppSecret } = await import('@/lib/infrastructure/secrets');
   const { secretsInUse } = await import('@/lib/market/manifest-secrets');
@@ -588,7 +588,7 @@ export async function renameRender(
   const aiKey = meta.aiConnection ? await readAppSecret(appId, 'pointer_api_key') : null;
   clearPlatformContextCache();
   const canonical = await buildCanonicalContext(manifest,
-    { appId, subdomain: meta.subdomain, domain: newDomain, ...(aiKey ? { aiSettings: { enabled: true, runtimeCredential: aiKey } } : {}) },
+    { appId, subdomain: meta.subdomain, domain: newDomain, ...(aiKey ? { aiSettings: { enabled: true, runtimeCredential: aiKey }, aiModels: meta.aiModels } : {}) },
     sso, dbPassword, appToken, meta.usePerAppBridge === true);
   if (canonical.platform?.domain !== newDomain || (identityOrigin && canonical.identity?.external_url !== identityOrigin)) {
     throw new Error(options.locale
@@ -611,7 +611,7 @@ export async function renameRender(
   if (missing.length) throw new Error(`${appId}: the box cannot read a secret it uses, ${missing.join(', ')}`);
   const environments = await installedEnvironments(meta, manifest);
   let ctx = updateConfigurationContext(manifest, environments, { ...canonical, secret },
-    (path, value) => RENAMED_PATH.test(path) ? null : value);
+    (path, value) => RENAMED_PATH.test(path) ? null : value, aiSettingsOn(meta));
   // The owner's values (`inputs:`), kept beside the secrets.
   ctx = { ...ctx, input: await readAppInputs(meta.appId, manifest) };
   const appUrl = `https://${meta.subdomain}.${newDomain}`;
@@ -2141,7 +2141,7 @@ async function reconfigureLocked(
       const connections = await markConnectionsForAddressChange();
       // Connections through Caddy hold the other app's address in their record. As nobody's operation (this change's
       // own holds are not lent to it), and awaited, so its Caddy write never meets the ones below.
-      await outsideOperation(() => refreshScopedConnections());
+      await outsideOperation(() => refreshScopedConnections(undefined, { addressChange: true }));
       const { markLinksForAddressChange } = await import('@/lib/bridges/link-manager');
       const links = await markLinksForAddressChange();
       if (connections.length + links.length > 0) {

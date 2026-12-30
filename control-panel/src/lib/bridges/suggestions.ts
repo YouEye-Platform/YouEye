@@ -8,7 +8,7 @@
 
 import { readFile, mkdir } from 'fs/promises';
 import { join } from 'path';
-import { listReadableInstalledApps } from '../market/metadata';
+import { listReadableInstalledApps, readInstallMetadata } from '../market/metadata';
 import { readInstalledAppManifest } from '../market/frozen-manifest';
 import { sendNotificationToUI } from '../health/notification-bridge';
 import { loadBridges } from './store';
@@ -42,13 +42,29 @@ export interface Suggestion {
    * it waits here for a new approval, and Settings says why. A later approval removes the suggestion.
    */
   failure?: { code: InstallConnectionFailure; at: string };
+  /**
+   * An admin disconnected this pair (Disconnect, or a switch to another provider) and has not connected it since: the
+   * dashboard lets the app use the target no more, whatever permission a person gave (`disconnectedTargets`). An
+   * approval removes it with the suggestion, a removal of either app too; an update or a cleanup keeps it.
+   */
+  disconnectedAt?: string;
+  /** Kept for `disconnectedAt` alone: the app does not ask for the target now, so it is not listed. */
+  unasked?: true;
 }
 
+/** No file, or a damaged one, holds no suggestions. One that can't be read is an error: it says what is disconnected. */
 async function readStore(): Promise<Suggestion[]> {
+  let raw: string;
   try {
-    const raw = await readFile(STORE_FILE, 'utf8');
+    raw = await readFile(STORE_FILE, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return [];
+    throw error;
+  }
+  try {
     return JSON.parse(raw);
-  } catch {
+  } catch (error) {
+    console.error('[bridges] The suggestions file is damaged and starts empty:', error);
     return [];
   }
 }
@@ -73,7 +89,7 @@ function withSuggestionStore<T>(work: () => Promise<T>): Promise<T> {
 }
 
 export async function listSuggestions(includesDismissed = false): Promise<Suggestion[]> {
-  const suggestions = await readStore();
+  const suggestions = (await readStore()).filter(s => !s.unasked);
   if (includesDismissed) return suggestions;
   return suggestions.filter(s => !s.dismissed);
 }
@@ -90,20 +106,76 @@ export function dismissSuggestion(id: string): Promise<void> {
   });
 }
 
-export function removeSuggestion(id: string): Promise<void> {
+/** The owner drops a suggestion without approving it: a pair they disconnected stays so, its suggestion only goes. */
+export function discardSuggestion(id: string): Promise<void> {
   return withSuggestionStore(async () => {
     const suggestions = await readStore();
-    const filtered = suggestions.filter(s => s.id !== id);
-    await writeStore(filtered);
+    const kept = suggestions.filter(s => s.id !== id || s.disconnectedAt);
+    for (const s of kept) if (s.id === id) s.dismissed = true;
+    await writeStore(kept);
   });
 }
+
+/** The apps an admin disconnected `fromAppId` from (`disconnectedAt`). */
+export async function disconnectedTargets(fromAppId: string): Promise<Set<string>> {
+  return new Set((await readStore()).flatMap((s) =>
+    (s.type === 'bridge' && s.fromAppId === fromAppId && s.disconnectedAt && s.targetAppId ? [s.targetAppId] : [])));
+}
+
+/**
+ * Before an admin's Disconnect ends the connection `from` → `target`: the pair is remembered as disconnected
+ * (`disconnectedAt`; it counts once the connection is not active). Throws when it can't be, and nothing is
+ * disconnected then. Nothing is remembered for an app that is not installed. The answer takes it back, for a
+ * connection that could not be ended.
+ */
+export function rememberDisconnect(fromAppId: string, targetAppId: string): Promise<() => Promise<void>> {
+  const ofPair = (s: Suggestion) => s.type === 'bridge' && s.fromAppId === fromAppId && s.targetAppId === targetAppId;
+  return withSuggestionStore(async () => {
+    // A record that can't be read is an installed app's.
+    for (const appId of [fromAppId, targetAppId]) {
+      if (await readInstallMetadata(appId).catch(() => undefined) === null) return async () => undefined;
+    }
+    const suggestions = await readStore();
+    const at = new Date().toISOString();
+    const prior = suggestions.find(ofPair);
+    const before = prior?.disconnectedAt;
+    if (prior) prior.disconnectedAt = at;
+    else {
+      suggestions.push({
+        id: `bridge-${fromAppId}-${targetAppId}`,
+        type: 'bridge',
+        fromAppId,
+        fromAppName: await nameOf(fromAppId),
+        targetAppId,
+        targetAppName: await nameOf(targetAppId),
+        targetInstalled: true,
+        scope: 'user',
+        dismissed: false,
+        createdAt: at,
+        disconnectedAt: at,
+        unasked: true,
+      });
+    }
+    await writeStore(suggestions);
+    return () => withSuggestionStore(async () => {
+      const now = await readStore();
+      const noted = now.find((s) => ofPair(s) && s.disconnectedAt === at);
+      if (!noted) return;
+      if (before) noted.disconnectedAt = before;
+      else delete noted.disconnectedAt;
+      await writeStore(now.filter((s) => s !== noted || prior));
+    });
+  });
+}
+
+const nameOf = (appId: string) => readInstalledAppManifest(appId).then((m) => m.metadata.name || appId, () => appId);
 
 /**
  * An admin disconnected `from` → `target` (Settings → Apps → Connections): the approval removed its
  * suggestion, and suggestions are otherwise made only at an install or an update, so it comes back here, waiting for
  * a new approval, while the consumer still asks for the target and both are installed. A suggestion the admin
  * dismissed is not brought back. No notification: the admin has just chosen this. Returns whether a
- * suggestion is waiting now.
+ * suggestion is waiting now. In each case the pair is remembered as disconnected (`disconnectedAt`).
  */
 export function suggestAgainAfterDisconnect(fromAppId: string, targetAppId: string): Promise<boolean> {
   return withSuggestionStore(async () => {
@@ -114,16 +186,19 @@ export function suggestAgainAfterDisconnect(fromAppId: string, targetAppId: stri
     if ((await loadBridges()).some((b) => b.from === fromAppId && b.to === targetAppId)) return false;
     const targetProvides = await installedProvides(target);
     const want = (await installedWants(consumer)).find((w) => wantResolvesToApp(w, targetAppId, targetProvides));
-    if (!want) return false;
-    const nameOf = (appId: string) => readInstalledAppManifest(appId).then((m) => m.metadata.name || appId, () => appId);
     const suggestions = await readStore();
+    const disconnectedAt = new Date().toISOString();
     const prior = suggestions.find((s) => s.type === 'bridge' && s.fromAppId === fromAppId && s.targetAppId === targetAppId);
+    // A suggestion the admin dismissed stays dismissed: the pair was connected without approving it (a bundle
+    // wires its members without touching their suggestions), and undoing that is no reason to ask again.
+    const waiting = !!want && !prior?.dismissed;
     if (prior) {
-      // A suggestion the admin dismissed stays dismissed: the pair was connected without approving it (a bundle
-      // wires its members without touching their suggestions), and undoing that is no reason to ask again.
-      if (prior.dismissed) return false;
-      if (prior.targetInstalled !== false) return true;
-      prior.targetInstalled = true;
+      prior.disconnectedAt = disconnectedAt;
+      if (want) {
+        if (prior.unasked) prior.scope = want.scope ?? 'user';
+        delete prior.unasked;
+        prior.targetInstalled = true;
+      } else prior.unasked = true;
     } else {
       suggestions.push({
         id: `bridge-${fromAppId}-${targetAppId}`,
@@ -133,13 +208,15 @@ export function suggestAgainAfterDisconnect(fromAppId: string, targetAppId: stri
         targetAppId,
         targetAppName: await nameOf(targetAppId),
         targetInstalled: true,
-        scope: want.scope ?? 'user',
+        scope: want?.scope ?? 'user',
         dismissed: false,
-        createdAt: new Date().toISOString(),
+        createdAt: disconnectedAt,
+        disconnectedAt,
+        ...(want ? {} : { unasked: true as const }),
       });
     }
     await writeStore(suggestions);
-    return true;
+    return waiting;
   });
 }
 
@@ -218,6 +295,8 @@ export interface InstallConnectionOffer {
   description?: string;
   /** The owner dismissed this pair's suggestion before (an earlier install of the app): offered, but not ticked. */
   dismissed?: true;
+  /** The consumer's entry says `off_at_install: true`: offered, but not ticked. */
+  offAtInstall?: true;
 }
 
 /**
@@ -246,6 +325,7 @@ export async function connectionsToOfferAtInstall(manifest: AppManifest): Promis
       from, to, fromName: names.get(from) ?? from, toName: names.get(to) ?? to,
       ...(want.description ? { description: want.description } : {}),
       ...(dismissed ? { dismissed: true as const } : {}),
+      ...(want.offAtInstall ? { offAtInstall: true as const } : {}),
     });
   };
   /** The entry of `wants` that governs `from` → `target` (as `suggestionForPair` picks it). */
@@ -296,20 +376,27 @@ export function forgetBridgeSuggestion(fromAppId: string, targetAppId: string): 
 /**
  * Forget an uninstalled app: drop the suggestions it made, and mark suggestions that point at it
  * as waiting for their target again (without why an install of it did not make them: that install is gone).
+ * `restoring`: a restore from a backup removes the app to put it back, so what an admin disconnected stays so.
  */
-export function forgetSuggestionsForApp(appId: string): Promise<void> {
+export function forgetSuggestionsForApp(appId: string, options: { restoring?: boolean } = {}): Promise<void> {
   return withSuggestionStore(async () => {
     const suggestions = await readStore();
-    const kept = suggestions.filter((s) => s.fromAppId !== appId);
+    const kept = suggestions.filter((s) => s.fromAppId !== appId || (options.restoring && s.disconnectedAt));
     let changed = kept.length !== suggestions.length;
     for (const s of kept) {
+      if (s.targetAppId === appId && s.disconnectedAt && !options.restoring) {
+        delete s.disconnectedAt;
+        changed = true;
+      }
       if (s.targetAppId === appId && (s.targetInstalled !== false || s.failure)) {
         s.targetInstalled = false;
         delete s.failure;
         changed = true;
       }
     }
-    if (changed) await writeStore(kept);
+    // A pair kept only for its disconnect has nothing left to say.
+    const settled = kept.filter((s) => !s.unasked || s.disconnectedAt);
+    if (changed) await writeStore(settled);
   });
 }
 
@@ -389,6 +476,26 @@ export function withoutDroppedWants(
 }
 
 /**
+ * The stored suggestions once `appId` asks for `wants`: as `withoutDroppedWants`, except that a pair an admin
+ * disconnected is kept, unlisted (`unasked`), so that a later release asking for the target again finds it so.
+ */
+function settleDroppedWants(
+  suggestions: Suggestion[],
+  appId: string,
+  wants: WantSpec[],
+  providesOf: (targetAppId: string) => ProvidesSpec[] | null | undefined,
+): { kept: Suggestion[]; dropped: number } {
+  const asked = new Set(withoutDroppedWants(suggestions, appId, wants, providesOf));
+  let dropped = 0;
+  const kept = suggestions.flatMap((s): Suggestion[] => {
+    if (asked.has(s) || s.unasked) return [s];
+    dropped += 1;
+    return s.disconnectedAt ? [{ ...s, unasked: true }] : [];
+  });
+  return { kept, dropped };
+}
+
+/**
  * After an app update: its new release may want other apps than the installed one did. Drop the suggestions it
  * no longer asks for (Translate 0.6.5 dropped LibreTranslate and kept "waiting for libretranslate" for ever), then
  * add the ones it asks for now.
@@ -397,8 +504,8 @@ export async function refreshSuggestionsForUpdatedApp(manifest: AppManifest): Pr
   const actionable = await withSuggestionStore(async () => {
     const existing = await readStore();
     const provides = await installedProvidesByApp(await listReadableInstalledApps());
-    const kept = withoutDroppedWants(existing, manifest.metadata.id, manifest.wants ?? [], (id) => provides.get(id));
-    if (kept.length !== existing.length) await writeStore(kept);
+    const { kept, dropped } = settleDroppedWants(existing, manifest.metadata.id, manifest.wants ?? [], (id) => provides.get(id));
+    if (dropped > 0) await writeStore(kept);
     return (await generateSuggestionsInStore(manifest)).actionable;
   });
   await notifyNewConnections(actionable);
@@ -421,6 +528,7 @@ export function dropSuggestionsOfDroppedWants(): Promise<number> {
     const provides = new Map<string, ProvidesSpec[] | null>();
     const providesOf = (id: string) => provides.get(id);
     let kept = existing;
+    let gone = 0;
     for (const meta of installed) {
       if (!kept.some((s) => s.fromAppId === meta.appId)) continue;
       let wants: WantSpec[];
@@ -434,11 +542,12 @@ export function dropSuggestionsOfDroppedWants(): Promise<number> {
         if (s.fromAppId !== meta.appId || !target || provides.has(target) || !installed.some((m) => m.appId === target)) continue;
         provides.set(target, await readInstalledAppManifest(target).then((m) => m.provides ?? [], () => null));
       }
-      kept = withoutDroppedWants(kept, meta.appId, wants, providesOf);
+      const settled = settleDroppedWants(kept, meta.appId, wants, providesOf);
+      kept = settled.kept;
+      gone += settled.dropped;
     }
-    if (kept.length === existing.length) return 0;
-    await writeStore(kept);
-    return existing.length - kept.length;
+    if (gone > 0) await writeStore(kept);
+    return gone;
   });
 }
 
@@ -477,23 +586,24 @@ async function notifyNewConnections(newBridges: Suggestion[]): Promise<void> {
  *     (so installing a provider lights up the pending-connection count for existing consumers).
  *
  * Then pushes one heads-up notification covering the connections that can be approved now
- * (target installed) — whether created this pass or flipped to approvable by the reverse-scan.
+ * (target installed) — whether created this pass or flipped to approvable by the reverse-scan —
+ * unless the install dialog has just shown them.
  *
  * @param skipTargetIds - target app IDs to skip (already approved at install time)
- * @param install - set by the app's install: `approving` are the pairs ticked in its dialog. The app's pairs start
- *   afresh (an earlier install's failure note is dropped).
+ * @param install - set by the app's install: `shown` when its dialog showed the connections (the request carried
+ *   `connections`, an empty list too). The app's pairs start afresh (an earlier install's failure note is dropped).
  */
 export async function generateSuggestionsForApp(
   manifest: AppManifest,
   skipTargetIds?: Set<string>,
-  install?: { approving: ReadonlyArray<{ from: string; to: string }> },
+  install?: { shown: boolean },
 ): Promise<Suggestion[]> {
-  const approving = install?.approving ?? [];
   const { created, actionable } = await withSuggestionStore(() => generateSuggestionsInStore(manifest, skipTargetIds, !!install));
   // Heads-up notification for connections that can be approved right now (outside the store's queue: it waits
-  // for the dashboard). Not for those the install approves next (`approving`, ticked in the install dialog): their
-  // suggestion is made all the same, and stays when the approval fails.
-  await notifyNewConnections(actionable.filter((s) => !approving.some((p) => p.from === s.fromAppId && p.to === s.targetAppId)));
+  // for the dashboard). Not for an install whose dialog showed them: the ones ticked there are approved next, the
+  // others were left off a moment ago, and the install's last line counts what is left (also a further provider of a
+  // type, which the dialog does not offer). Their suggestions are made all the same.
+  if (!install?.shown) await notifyNewConnections(actionable);
   return created;
 }
 
@@ -544,6 +654,7 @@ async function generateSuggestionsInStore(
     if (prior) {
       // The target may have just become installed, or its scope may have changed — refresh.
       let changed = false;
+      if (prior.unasked) { delete prior.unasked; changed = true; }
       if (targetInstalled && prior.targetInstalled === false) {
         prior.targetInstalled = true;
         changed = true;

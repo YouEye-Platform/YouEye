@@ -7,6 +7,7 @@ import * as updateStages from '../../src/lib/market/update-stages';
 import * as unanswered from '../../src/lib/incus/unanswered';
 import * as householdLines from '../../src/lib/market/household-lines';
 import * as environmentBase from '../../src/lib/bridges/environment-base';
+import * as aiJobs from '../../src/lib/market/ai-jobs';
 import * as deployError from '../../src/lib/infrastructure/deploy-error';
 
 const SRC = join(import.meta.dirname, '../../src');
@@ -55,11 +56,13 @@ export function loadSource(file: string, require: (name: string) => unknown, glo
   }).outputText;
   const exports: any = {};
   // The update stages' names and texts, and the household folder lines, are plain data, and what an unanswered Incus
-  // request looks like, an app's own values under its connections' and the parts of a deployment are pure: every loaded module gets the real ones.
+  // request looks like, an app's own values under its connections', what an app was given of YouEye AI and the parts of
+  // a deployment are pure: every loaded module gets the real ones.
   const resolve = (name: string) => /(^|\/)update-stages$/.test(name) ? updateStages
     : /(^|\/)household-lines$/.test(name) ? householdLines
     : /(^|\/)incus\/unanswered$/.test(name) ? unanswered
     : /(^|\/)environment-base$/.test(name) ? environmentBase
+    : /(^|\/)ai-jobs$/.test(name) ? aiJobs
     : name.endsWith('/deploy-error') ? deployError
     : isOperations(file, name) ? operationsFor(require, name) : require(name);
   new Function('require', 'exports', ...Object.keys(globals), output)(resolve, exports, ...Object.values(globals));
@@ -112,6 +115,26 @@ export function fakeIncus() {
   const warnings: string[] = [];
   const volumes = new Map<string, FakeVolume>();
   const stuck = new Set<string>();
+  /**
+   * A clean stop that runs out and goes on: seconds after its timeout until the container is down. `inIncus`: Incus's
+   * operation lasts as long (a start meanwhile is refused); otherwise only the app is still on its way down.
+   */
+  const slowStops = new Map<string, { seconds: number; inIncus: boolean }>();
+  const goingDown = new Map<string, { at: number; inIncus: boolean }>();
+  /**
+   * As Incus does (driver_lxc.go Shutdown, operationlock.go): a clean stop that ran out keeps its hold on the instance
+   * until the container is really down, long after its operation failed. Every change to the instance is refused then.
+   */
+  const heldByStop = new Set<string>();
+  const settleStops = () => {
+    for (const [name, { at }] of goingDown) {
+      if (clock.t < at) continue;
+      goingDown.delete(name);
+      const instance = instances.get(name);
+      if (instance) instance.status = 'Stopped';
+      heldByStop.delete(name);
+    }
+  };
   const refused = new Set<string>();
   const trackDevices = new Set<string>();
   /**
@@ -138,6 +161,11 @@ export function fakeIncus() {
   }
   async function incusRequest(method: string, url: string, body?: any): Promise<any> {
     const parts = url.split('?')[0].split('/').slice(2).map(decodeURIComponent);
+    settleStops();
+    if (parts[0] === 'operations' && !parts[1] && method === 'GET') {
+      return ok({ running: [...goingDown].filter(([, stop]) => stop.inIncus).map(([name]) => ({ id: `stop-${name}`, status_code: 103,
+        description: 'Stopping instance', resources: { instances: [`/1.0/instances/${name}`] } })) });
+    }
     // The store holds every image an update downloaded (a rebuild asks for its fingerprint first).
     if (parts[0] === 'images' && parts[1] && method === 'GET') return ok({ fingerprint: parts[1] });
     if (parts[0] === 'instances') {
@@ -150,13 +178,27 @@ export function fakeIncus() {
           else if (settling && clock.t >= settling.unreadableAt) return { type: 'error', error_code: 500, status_code: 500, error: 'Invalid PID -1' };
           return ok({ status: instance.status });
         }
+        if (goingDown.get(instance.name)?.inIncus) {
+          return { type: 'error', error_code: 500, status_code: 500, error: 'Instance is busy running a "stop" operation' };
+        }
         if (body.action === 'start') { log.push(`start:${instance.name}`); instance.status = 'Running'; }
-        else if (body.force) { log.push(`kill:${instance.name}`); instance.status = 'Stopped'; }
+        else if (body.force) { log.push(`kill:${instance.name}`); instance.status = 'Stopped'; heldByStop.delete(instance.name); }
         else {
           log.push(`stop:${instance.name}:${body.timeout}`);
           if (refused.has(instance.name)) return { type: 'error', error_code: 500, status_code: 500, error: 'Instance is busy running a "stop" operation' };
-          if (stuck.has(instance.name)) clock.t += body.timeout * 1000;
-          else instance.status = 'Stopped';
+          const slow = slowStops.get(instance.name);
+          if (slow) {
+            clock.t += body.timeout * 1000;
+            slowStops.delete(instance.name);
+            goingDown.set(instance.name, { at: clock.t + slow.seconds * 1000, inIncus: slow.inIncus });
+            heldByStop.add(instance.name);
+          } else if (stuck.has(instance.name)) {
+            clock.t += body.timeout * 1000;
+            heldByStop.add(instance.name);
+          } else {
+            instance.status = 'Stopped';
+            heldByStop.delete(instance.name);
+          }
         }
         return ok();
       }
@@ -182,7 +224,7 @@ export function fakeIncus() {
       if (!instance) return notFound;
       if (method === 'PUT') {
         if (faults.put?.(instance.name, body)) return { type: 'error', error_code: 400, status_code: 400, error: 'Invalid config' };
-        if (faults.busy?.(instance.name, body)) {
+        if (heldByStop.has(instance.name) || faults.busy?.(instance.name, body)) {
           log.push(`busy:${instance.name}`);
           return { type: 'error', error_code: 500, status_code: 500, error: 'Failed to create instance update operation: Instance is busy running a "stop" operation' };
         }
@@ -256,7 +298,7 @@ export function fakeIncus() {
     }
     throw new Error(`fake Incus: ${method} ${url}`);
   }
-  return { instances, volumes, trackDevices, stuck, refused, faults, clock, log, addInstance, addVolume, incusRequest, appStops, imageMetadata, metadataReads, warnings, events };
+  return { instances, volumes, trackDevices, stuck, slowStops, refused, faults, clock, log, addInstance, addVolume, incusRequest, appStops, imageMetadata, metadataReads, warnings, events };
 }
 
 /** An OCI app container's config as Incus keeps it: its app runs under LXC's init unless `entrypoint` is an init. */

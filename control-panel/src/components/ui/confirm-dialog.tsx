@@ -1,13 +1,14 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useEffect, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 
 /**
  * ConfirmDialog — minimal dependency-free confirm modal (CP has no Dialog
  * primitive). Overlay + centered panel, Cancel / Confirm, optional checkbox
- * children. Used for guarded actions like system-app updates.
+ * children. Used for guarded actions like system-app updates. The keyboard stays inside it and Escape is Cancel; it
+ * opens on Cancel and gives the focus back where it was.
  */
 interface ConfirmDialogProps {
   open: boolean;
@@ -36,11 +37,36 @@ export function ConfirmDialog({
   children,
 }: ConfirmDialogProps) {
   const t = useTranslations("common");
+  const panel = useRef<HTMLDivElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const before = document.activeElement;
+    // A dialog that asks for something first (a name, a tick) focuses that itself.
+    if (!panel.current?.contains(before)) cancel.current?.focus();
+    return () => { if (before instanceof HTMLElement && before.isConnected) before.focus({ preventScroll: true }); };
+  }, [open]);
   if (!open) return null;
+
+  const keys = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && !event.defaultPrevented) {
+      event.stopPropagation();
+      onCancel();
+    }
+    if (event.key !== "Tab") return;
+    const stops = [...panel.current?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]') ?? []]
+      .filter((element) => element.getClientRects().length > 0);
+    const [first, last] = [stops[0], stops[stops.length - 1]];
+    if (!first || (event.shiftKey ? document.activeElement !== first : document.activeElement !== last)) return;
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  };
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div className="absolute inset-0 bg-black/50" onClick={onCancel} aria-hidden />
       <div
+        ref={panel}
+        onKeyDown={keys}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -50,7 +76,7 @@ export function ConfirmDialog({
         {description && <p className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">{description}</p>}
         {children && <div className="mt-4 space-y-2.5">{children}</div>}
         <div className="mt-5 flex justify-end gap-2">
-          <Button variant="ghost" size="sm" onClick={onCancel}>
+          <Button ref={cancel} variant="ghost" size="sm" onClick={onCancel}>
             {cancelLabel ?? t("cancel")}
           </Button>
           <Button variant={destructive ? "destructive" : "default"} size="sm" disabled={confirmDisabled} onClick={onConfirm}>

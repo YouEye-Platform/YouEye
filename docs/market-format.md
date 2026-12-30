@@ -249,7 +249,7 @@ skipped; other folders (`drafts/`, `tests/`) are not published. A symbolic link 
   `requires: { youeye: ">=<that version>" }` or higher, and the error says what to write. Rows at or below 0.6.11
   (all of today's fields) are kept as a record. Variables newer than the format have the same table
   (`VARIABLES_SINCE`; `${app.network_cidr}` needs `>=0.6.15`, `${exec.docker_host}` `>=0.6.21`,
-  `${opens.wopi_host}` `>=0.11.0`, enforced; `${input.*}`
+  `${opens.wopi_host}` `>=0.11.0`, `${app.proxy_address}` `>=0.14.0`, enforced; `${input.*}`
   needs `inputs:`, which needs `>=0.6.21`; `${credential.<id>.username}` needs `credentials[].id`, which needs
   `>=0.11.0`). The tables and their rules are in
   [app-manifest.md](app-manifest.md#fields-newer-than-the-format).

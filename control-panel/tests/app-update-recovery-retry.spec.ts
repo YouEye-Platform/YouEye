@@ -19,7 +19,8 @@ import { load } from './fixtures/market-world';
 
 const hash = 'a'.repeat(64);
 
-function receipt(store: AppUpdateJournalStore, appId = 'fixture', committed = false) {
+/** `unchanged`: the update ended while its app was being stopped, before it changed anything. */
+function receipt(store: AppUpdateJournalStore, appId = 'fixture', committed = false, unchanged = false) {
   const resources: UpdateResource[] = [
     { kind: 'app', scope: 'market', name: appId, ownerAppId: appId, mutable: false },
     { kind: 'container', scope: 'incus', name: `app-${appId}`, ownerAppId: appId, mutable: true },
@@ -30,11 +31,18 @@ function receipt(store: AppUpdateJournalStore, appId = 'fixture', committed = fa
   };
   const lease = store.create(input);
   lease.transition('quiescing');
+  if (unchanged) {
+    lease.intent('quiesce-writers');
+    lease.release();
+    return lease.snapshot().id;
+  }
   lease.transition('checkpointing');
   lease.checkpoint({ resource: updateResourceKey(resources[1]), method: 'runtime-copy', reference: 'point', sha256: hash,
     verifiedAt: new Date().toISOString() });
   lease.transition('prepared');
   lease.transition('applying');
+  lease.intent('allow-migration-database');
+  lease.complete('allow-migration-database');
   if (committed) {
     lease.transition('verifying');
     lease.commit(hash, 'fixture verified');
@@ -369,4 +377,70 @@ test('a Control Panel restart in between starts over', async t => {
   await w.operations().reconcileAppUpdateOperations(w.deps);
   assert.equal(w.store.read(id).cleanupComplete, true);
   assert.deepEqual(w.issues, []);
+});
+
+test('an update that changed nothing: its app is started again in the background, whatever failed, with no alarm', async t => {
+  const w = world(t, attempt => { if (attempt <= 2) throw new Error('app-fixture did not pass its health check'); });
+  const id = receipt(w.store, 'fixture', false, true);
+  const operations = w.operations();
+  assert.equal(operations.resumeUnchangedApp(w.store.read(id), w.deps), true);
+  assert.equal(operations.getAppUpdateOperation('fixture').recovering, true);
+  await Promise.all(operations.pendingRecoveryRetries());
+  assert.deepEqual(w.sleeps, [30_000, 60_000, 120_000]);
+  assert.deepEqual(w.issues, []);
+  assert.equal(w.store.read(id).cleanupComplete, true);
+  assert.equal(operations.getAppUpdateOperation('fixture').recovering, false);
+  // Finished: nothing to resume.
+  assert.equal(operations.resumeUnchangedApp(w.store.read(id), w.deps), false);
+});
+
+test('an app that never comes back: the tries end, then one alarm; the same at a start of the Control Panel', async t => {
+  for (const atStart of [false, true]) {
+    const w = world(t, () => { throw new Error('app-fixture did not pass its health check'); });
+    const id = receipt(w.store, 'fixture', false, true);
+    const operations = w.operations();
+    w.hooks.sleep = () => { assert.deepEqual(w.issues, []); };
+    if (atStart) await operations.reconcileAppUpdateOperations(w.deps);
+    else operations.resumeUnchangedApp(w.store.read(id), w.deps);
+    await Promise.all(operations.pendingRecoveryRetries());
+    assert.deepEqual(w.sleeps, [30_000, 60_000, 120_000, 240_000, 480_000]);
+    assert.equal(w.issues.length, 1);
+    assert.equal(operations.getAppUpdateOperation('fixture').recovering, false);
+    assert.equal(w.store.read(id).phase, 'recovery_required');
+  }
+});
+
+test('the owner is first: a recovery or removal of theirs in the meantime ends the tries', async t => {
+  const w = world(t, attempt => { if (attempt === 1) throw new Error('not up'); });
+  const id = receipt(w.store, 'fixture', false, true);
+  const operations = w.operations();
+  w.hooks.sleep = async () => {
+    if (w.sleeps.length !== 2) return;
+    await operations.recoverAppUpdateOperation('fixture', id);
+  };
+  operations.resumeUnchangedApp(w.store.read(id), w.deps);
+  await Promise.all(operations.pendingRecoveryRetries());
+  assert.equal(w.attempts(), 2);
+  assert.deepEqual(w.issues, []);
+
+  const removed = world(t, () => { throw new Error('not up'); });
+  const other = receipt(removed.store, 'fixture', false, true);
+  const second = removed.operations();
+  removed.hooks.sleep = async () => {
+    if (removed.sleeps.length === 2) await removed.store.withExecutor(other, async lease => { lease.requestRemoval(); });
+  };
+  second.resumeUnchangedApp(removed.store.read(other), removed.deps);
+  await Promise.all(second.pendingRecoveryRetries());
+  assert.equal(removed.attempts(), 1);
+  assert.deepEqual(removed.issues, []);
+});
+
+test('an update that reached its apply phase, or was committed, is not resumed this way', async t => {
+  for (const committed of [false, true]) {
+    const w = world(t, () => {});
+    const id = receipt(w.store, 'fixture', committed);
+    const operations = w.operations();
+    assert.equal(operations.resumeUnchangedApp(w.store.read(id), w.deps), false);
+    assert.equal(operations.pendingRecoveryRetries().length, 0);
+  }
 });

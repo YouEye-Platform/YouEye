@@ -43,7 +43,7 @@ test('real connection projection skips unchanged posts and repairs observed drif
     'fs/promises': { readFile: async () => 'fixture-token' },
     './connection-projection': { sameConnectionProjection },
   }, {
-    fetch: async (_url: string, request: any) => {
+    AbortSignal, fetch: async (_url: string, request: any) => {
       assert.equal(request.headers['X-UI-Bridge-Token'], 'fixture-token');
       requests.push(JSON.parse(request.body)); return { ok: true };
     },
@@ -234,7 +234,7 @@ function connections(initial: FixtureBridge[], options: {
     AbortController,
     setTimeout: (fn: () => void) => { timers.push(fn); return timers.length; },
     clearTimeout: () => undefined,
-    fetch: async (_url: string, request: any) => { posts.push(JSON.parse(request.body)); return { ok: true }; },
+    AbortSignal, fetch: async (_url: string, request: any) => { posts.push(JSON.parse(request.body)); return { ok: true }; },
     console: { ...console, warn: (line: string) => warnings.push(line), error: (line: string) => errors.push(line) },
   });
   /** The stored row a UI would hold if it equals what was just posted for `appId`. */
@@ -652,7 +652,7 @@ test('PATCH /api/bridges/:id no longer changes a direction, and a new connection
     '@/lib/http/lifecycle-busy': { userOperationResponse: (_label: string, work: () => Promise<unknown>) => work() },
     '@/lib/auth/rbac': { requireAdminCsrf: async () => ({}), requireAdmin: async () => ({}) },
     '@/lib/bridges/store': { getBridge: async () => null },
-    '@/lib/bridges/suggestions': { suggestAgainAfterDisconnect: async () => false },
+    '@/lib/bridges/suggestions': { suggestAgainAfterDisconnect: async () => false }, '@/lib/bridges/disconnect': {},
     '@/lib/bridges/manager': { activateBridge: async () => null, deactivateBridge: async () => null, deleteBridge: async () => false },
   });
   const res = await route.PATCH({ json: async () => ({ direction: 'both-ways' }) }, { params: Promise.resolve({ bridgeId: 'search-to-searxng' }) });

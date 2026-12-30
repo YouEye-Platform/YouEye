@@ -35,7 +35,8 @@ export async function sharedFolderSpaceShortfall(folder: Pick<SharedFolderVolume
   if (available >= needed) return null;
   // Need rounded up and free down, so a refusal never reads as needing what is free.
   const gib = (bytes: number, round: (x: number) => number) => `${(round(bytes / GIB * 10) / 10).toFixed(1)} GB`;
-  return `not enough free space on Data to copy ${folder.group} (needs about ${gib(needed, Math.ceil)}, ${gib(available, Math.floor)} free)`;
+  return (await import('./leftovers')).withRestoreCopiesHint(
+    `not enough free space on Data to copy ${folder.group} (needs about ${gib(needed, Math.ceil)}, ${gib(available, Math.floor)} free)`);
 }
 
 /** Free space on Data outside the system reserve: the copy may not use the room kept for the running box. */
@@ -124,7 +125,9 @@ async function backupSharedFolderUnderApps(config: SharedFolderBackupConfig, app
       onEvent({ step: 0, totalSteps: 1, status: 'progress', stage: `shared-${folder.group}`,
         message: status.message || `Backing up the shared folder ${folder.group}`, progress: status.progress });
       if (status.status === 'completed') return status.encryption;
-      if (status.status === 'failed') throw new Error(status.error || `Backup of the shared folder ${folder.group} failed`);
+      if (status.status === 'failed') {
+        throw new Error(await (await import('./leftovers')).withRestoreCopiesHint(status.error || `Backup of the shared folder ${folder.group} failed`));
+      }
     }
     throw new Error(`Backup of the shared folder ${folder.group} did not finish within 6 hours`);
   } finally {

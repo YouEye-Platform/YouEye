@@ -82,6 +82,7 @@ async function fixture(t: test.TestContext) {
     '@/lib/spine/client': { spineClient },
     './backup-config': load('src/lib/backup/backup-config.ts', { '@/lib/spine/client': { spineClient } }),
     './shared-folder-choice': { applySharedFolderRule: async () => false },
+    '@/lib/market/metadata': { listInstalledApps: async () => [{ appId: 'memos' }, { appId: 'photos' }] },
     '@/lib/health/notification-bridge': { sendNotificationToUI: async () => {} },
   });
   return { state, backup, scheduler, sets };

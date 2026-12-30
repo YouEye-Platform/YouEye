@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { InstallMetadata } from '../src/lib/market/types';
 import { scanCleanupWorld, type AccessRecord } from './fixtures/scan-cleanup';
+import { assertRestoredAdmission } from '../src/lib/backup/app-restore-intent';
 import { identityTestURL, withIdentityTestDatabase } from './fixtures/identity-database';
 
 test('actual store SQL preserves grants, enforces administration and restores immutable ownership', { skip: !identityTestURL }, async () => {
@@ -277,7 +278,7 @@ test('an app removed with its data comes back new; one whose data was kept comes
   await withIdentityTestDatabase(async () => {
     const identity = await import('../src/lib/identity/store');
     const store = await import('../src/lib/admission/store');
-    const { retainAdmissionOnUninstall } = await import('../src/lib/admission/lifecycle');
+    const { closeAbandonedAdmission, putBackAbandonedAdmission, retainAdmissionOnUninstall } = await import('../src/lib/admission/lifecycle');
     const { quarantineAdmissionData } = await import('../src/lib/admission/management');
     await identity.applyIdentitySchema();
     const first = '10000000-0000-4000-8000-0000000000a1';
@@ -426,6 +427,65 @@ test('an app removed with its data comes back new; one whose data was kept comes
       await stuck.reconciler.closeAbandonedAccessRecord('later-stuck');
       await install('later-stuck', second, 'owner');
       assert.deepEqual(await access('later-stuck'), fresh(second, 'owner'));
+    });
+
+    await t.test('a new install that fails gives back the record it closed: state, owner, who may use the app, what it owned', async () => {
+      const before = await install('given-back', first, 'owner');
+      const { installationId } = before;
+      await identity.identityCommand(`INSERT INTO admission_user_data_contracts VALUES ('${installationId}')`);
+      await change('given-back', { mode: 'users', userIds: [person], groupIds: [] });
+      // A restore removed the app and failed, and so did its way back: the record is open, nothing else is here.
+      await store.setAdmissionAppEnabled('given-back', installationId, false);
+      const left = await access('given-back');
+      const owned = () => identity.identityRows(`SELECT resource_id, owner_id::text, private_user_id::text, state, declaration
+        FROM admission_resources WHERE installation_id='${installationId}' ORDER BY resource_id`);
+      const resources = await owned();
+      const box = scanCleanupWorld({ appId: 'given-back', installationId, record: null, instances: [], volumes: [], access: {
+        read: async () => await store.getAdmissionPolicy('given-back') as AccessRecord | null,
+        close: (keepData) => retainAdmissionOnUninstall('given-back', keepData),
+        closeAbandoned: () => closeAbandonedAdmission('given-back'), putBack: () => putBackAbandonedAdmission('given-back'),
+      } });
+      box.world.lease = null;
+      const failed = () => box.reconciler.closeFailedInstallRecord('given-back', { adopting: false });
+      for (const reached of ['nothing', 'its record', 'the end'] as const) {
+        await box.reconciler.closeAbandonedAccessRecord('given-back');
+        assert.equal((await access('given-back')).state, 'deleted');
+        if (reached === 'its record') await store.ensureAppAdmission({ appId: 'given-back', actorId: second, mode: 'all_users', routes: [{ host: 'given-back.example.test' }] });
+        if (reached === 'the end') await install('given-back', second, 'all_users');
+        await failed();
+        assert.deepEqual(await access('given-back'), left, reached);
+        // A clean-up that runs once more (its network could not be deleted the first time) leaves it given back.
+        await failed();
+        assert.deepEqual(await access('given-back'), left, `${reached}, cleaned up twice`);
+        assert.deepEqual(await owned(), resources, reached);
+        assert.deepEqual(await identity.identityRows(`SELECT host FROM admission_routes WHERE installation_id='${installationId}'`), []);
+        const policy = await store.getAdmissionPolicy('given-back');
+        assert.doesNotThrow(() => assertRestoredAdmission(policy, { installationId, ownerId: first }));
+      }
+      // Its decisions still count as those of the app that is there (sinceBaselineSql).
+      assert.equal((await audits(installationId)).filter((row) => row.action === 'install_baseline').length, 1);
+      // Given back once. The owner removes what is left, and somebody else's failed install finds nothing to give back.
+      await retainAdmissionOnUninstall('given-back', false);
+      await store.ensureAppAdmission({ appId: 'given-back', actorId: second, mode: 'owner', routes: [] });
+      await failed();
+      assert.equal((await access('given-back')).state, 'deleted');
+    });
+
+    await t.test('an install that worked ends it: a later removal and a later failed install close the record as ever', async () => {
+      const { installationId } = await install('worked', first, 'owner');
+      await store.setAdmissionAppEnabled('worked', installationId, false);
+      await closeAbandonedAdmission('worked');
+      await install('worked', second, 'owner');
+      await retainAdmissionOnUninstall('worked', false);
+      await store.ensureAppAdmission({ appId: 'worked', actorId: second, mode: 'owner', routes: [] });
+      assert.equal(await putBackAbandonedAdmission('worked'), false);
+      assert.deepEqual(await access('worked'), fresh(second, 'owner'));
+      // Kept data is never touched.
+      await closeAbandonedAdmission('worked');
+      await install('worked', second, 'owner');
+      await retainAdmissionOnUninstall('worked', true);
+      assert.equal(await putBackAbandonedAdmission('worked'), false);
+      assert.equal((await access('worked')).state, 'retained');
     });
 
     await t.test('removed keeping its data: the same access and owner, and nobody else takes it', async () => {

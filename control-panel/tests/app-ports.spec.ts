@@ -181,7 +181,7 @@ test('the install dialog starts a kept-data reinstall from the kept ports, and n
   assert.deepEqual(keptPortChoices(app, []), { mqtt: 'closed', ws: 'closed' });
   // Turning a port on while taking kept data back sends its number (an unnamed port would stay as it was kept).
   assert.match(source('src/components/market/app-ports.tsx'), /onCheckedChange=\{\(on\) => set\(port\.name, on \? \(explicit \? String\(port\.host\) : undefined\) : 'closed'\)\}/);
-  assert.match(source('src/components/market/install-dialog.tsx'), /setPortChoices\(event\.target\.checked \? keptPortChoices\(app, keptPorts\) : \{\}\);/);
+  assert.match(source('src/components/market/install-dialog.tsx'), /setPortChoices\(checked \? keptPortChoices\(next, keptPorts\) : \{\}\);/);
   assert.match(source('src/components/market/install-dialog.tsx'), /explicit=\{adoptRetainedData\} \/>/);
 });
 

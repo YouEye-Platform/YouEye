@@ -4,6 +4,7 @@ import {
   type PointerLifecycleActor,
 } from '@/lib/identity/tokens';
 import { POINTER_MANAGEMENT_BASE } from './client';
+import { readAIModelKinds } from './model-jobs';
 
 export interface PointerManagedGroup {
   id: string;
@@ -13,6 +14,8 @@ export interface PointerManagedGroup {
   connectedProviderCount: number;
   unavailableRouteCount: number;
   status: 'empty' | 'degraded' | 'available';
+  /** The group's models by job, as YouEye AI sent them (`readAIJobs`); an older one sends none. */
+  jobs?: unknown;
 }
 
 export interface PointerManagedInstallation {
@@ -38,6 +41,8 @@ export interface PointerManagedInstallation {
     modelCount: number;
     providerCount: number;
     unavailableRouteCount: number;
+    /** As on a group, for the group of whoever connected the app. */
+    jobs?: unknown;
   } | null;
   credential: {
     id: string;
@@ -124,6 +129,11 @@ export async function listPointerActorGroups(actor: PointerLifecycleActor) {
   return response.items;
 }
 
+/** The kinds of model YouEye AI serves; null when it does not say (an older one: chat only). */
+export async function readPointerModelKinds(actor: PointerLifecycleActor = POINTER_SYSTEM_LIFECYCLE_ACTOR) {
+  return readAIModelKinds(await lifecycleFetch<unknown>(actor, '/api/platform/v1/capabilities'));
+}
+
 export async function ensurePointerManagedApp(input: {
   actor: PointerLifecycleActor;
   externalInstallationId: string;
@@ -181,13 +191,15 @@ export async function readPointerManagedApp(
 export async function setPointerManagedAppEnabled(
   externalInstallationId: string,
   enabled: boolean,
-  actor: PointerLifecycleActor = POINTER_SYSTEM_LIFECYCLE_ACTOR
+  actor: PointerLifecycleActor = POINTER_SYSTEM_LIFECYCLE_ACTOR,
+  signal?: AbortSignal
 ) {
   return lifecycleFetch<PointerManagedInstallation>(
     actor,
     `${installationPath(externalInstallationId)}/${enabled ? 'enable' : 'disable'}`,
     {
       method: 'POST',
+      signal,
       headers: { 'Idempotency-Key': idempotency(enabled ? 'enable' : 'disable') },
       body: '{}',
     }

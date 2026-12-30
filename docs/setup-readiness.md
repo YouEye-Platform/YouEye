@@ -75,7 +75,8 @@ A fresh box can be set up from a backup drive (`POST /api/setup/restore`; `lib/s
 - `GET /api/setup/restore?operationId=<uuid>` (no-store) returns `status`, `phase`, `active`, `recovery`,
   `messageCode`, `message`, the original `mediaId`, `backupId` and `appIds`, and `sharedFoldersNotRestored`
   (`[{ group, reason }]`, empty when every shared folder came back; since 0.6.22), and `homeFoldersNotRestored`
-  (`[{ person, reason }]`, only when a Home did not come back).
+  (`[{ person, reason }]`, only when a Home did not come back) and `appsWithAIOff` (app ids, only when an app came back
+  with its AI off; since 0.14.0).
   - A running operation reports `status: running`, `recovery: none`; keep polling.
   - An interrupted one reports `status: failed` with `recovery: resume`, `finalize` or `operator-required`.
 - The apps picked during setup go before the recovery point is read, and once more before setup counts as done, so
@@ -100,6 +101,9 @@ A fresh box can be set up from a backup drive (`POST /api/setup/restore`; `lib/s
   uid of its own) before the people's Homes are back. A Home that can't be restored never holds up setup either: it
   is kept in the journal with a reason code (`homeFoldersNotRestored`: `no-space`, `no-copy` or `failed`), and the
   wizard says how many and waits for Continue; the owner restores it later from Settings → Backup.
+- An app that YouEye AI could not connect again comes back with its AI off (see [market.md](market.md), "AI Settings and
+  a restored app"). The wizard names it (`appsWithAIOff`) and waits for Continue; AI is turned on again in the app's AI
+  settings.
 - Finishing records completion before removing the marker and never re-applies a completed restore.
 - A setup restore whose operation ID already has a normal backup-restore status is refused (`409`,
   `operator-required`).

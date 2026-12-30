@@ -242,8 +242,9 @@ function restoreRoute(directory: string, moments: {
       validateBackupPassphrase: (value: unknown) => String(value),
       validateRestoreOperationId: (value: unknown) => String(value),
       withRestoreLock: (work: () => Promise<unknown>) => work(),
+      holdBackupOperations: () => () => undefined,
       writeRestoreStatus: async () => {}, readRestoreStatus: async () => null,
-      recoveryImportErrorMessage: () => 'import failed', backupSetPath: () => '/nowhere',
+      recoveryImportErrorMessage: () => 'import failed', recoveryPointBusy: () => false, backupSetPath: () => '/nowhere',
     },
     '@/lib/spine/client': { spineClient: {
       getExternalRecoveryPoints: async () => ({ recovery_points: moments.points

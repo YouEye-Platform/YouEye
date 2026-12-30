@@ -31,6 +31,8 @@ import { injectCaddyRootCA } from '../market/caddy-ca';
 import { readCaddyRootCertificate } from '../caddy/root-ca';
 import { readFile } from 'fs/promises';
 import { listInternetGrants } from './internet-store';
+import { disconnectedTargets } from './suggestions';
+import { readReconfigureJournal } from '../reconfigure/journal';
 import {
   addScopedAppGrantRoute, readScopedAppGrantRoute, removeScopedAppGrantRoute, scopedAppGrantRouteMatches, type ScopedAppGrantRoute,
 } from '../caddy/client';
@@ -147,6 +149,12 @@ function wantedTypes(meta: InstallMetadata | null | undefined): string[] {
  */
 async function computeAvailableBackends(appId: string, round?: AddressRound): Promise<Array<Record<string, unknown>>> {
   const available: Array<Record<string, unknown>> = [];
+  /**
+   * An admin disconnected the pair and it is not connected now: the dashboard neither offers nor serves it
+   * (`active: false`), whatever permission a person has. A pair nobody ever connected goes by that permission alone.
+   */
+  let disconnected = new Set<string>();
+  const closed = (targetAppId: string) => (disconnected.has(targetAppId) ? { active: false } : {});
   async function installedTarget(meta: InstallMetadata, fallbackPort?: number, type?: string): Promise<{ host?: string; port?: number }> {
     const primary = primaryContainer(meta);
     const containerName = primary?.containerName || (meta?.appId ? `app-${meta.appId}` : undefined);
@@ -163,6 +171,10 @@ async function computeAvailableBackends(appId: string, round?: AddressRound): Pr
     if (wants.length === 0) return available;
     const allMeta = await installedInRound(round);
     const installedById = new Map(allMeta.map(m => [m.appId, m]));
+    disconnected = await disconnectedTargets(appId);
+    if (disconnected.size > 0) {
+      for (const bridge of await getBridgesForApp(appId)) if (bridge.from === appId && bridge.active) disconnected.delete(bridge.to);
+    }
 
     for (const want of wants) {
       if (want.appId) {
@@ -179,6 +191,7 @@ async function computeAvailableBackends(appId: string, round?: AddressRound): Pr
           accessMode: 'proxy',
           allowedPaths: want.proxy?.paths,
           allowedMethods: want.proxy?.methods,
+          ...closed(want.appId),
         });
       } else if (want.type) {
         // Type-based want — find all providers of this type
@@ -205,6 +218,7 @@ async function computeAvailableBackends(appId: string, round?: AddressRound): Pr
             host: target.host,
             port: target.port,
             accessMode: 'proxy',
+            ...closed(meta.appId),
           });
         }
       }
@@ -299,9 +313,30 @@ async function containerAddress(name: string, round?: AddressRound): Promise<str
   return (await runningInstanceAddress(record)).address;
 }
 
-export async function pushConnectionsToUI(
+/**
+ * One push per app at a time: each reads the state when its turn comes, so the last one asked for is the last to land.
+ * Kept on globalThis: a route's module copy and the pass's share one queue.
+ */
+const pushesKey = Symbol.for('youeye.connection-pushes');
+const pushesGlobal = globalThis as typeof globalThis & { [pushesKey]?: Map<string, Promise<void>> };
+const pushes = (pushesGlobal[pushesKey] ??= new Map());
+
+export function pushConnectionsToUI(
   appId: string,
   options: { required?: boolean; observed?: unknown; auditOnly?: boolean; round?: AddressRound } = {},
+): Promise<void> {
+  if (options.auditOnly) return projectConnections(appId, options);
+  const push = () => projectConnections(appId, options);
+  const run = (pushes.get(appId) ?? Promise.resolve()).then(push, push);
+  pushes.set(appId, run);
+  const done = () => { if (pushes.get(appId) === run) pushes.delete(appId); };
+  void run.then(done, done);
+  return run;
+}
+
+async function projectConnections(
+  appId: string,
+  options: { required?: boolean; observed?: unknown; auditOnly?: boolean; round?: AddressRound },
 ): Promise<void> {
   try {
     if (!_bridgeToken) {
@@ -395,6 +430,8 @@ export async function pushConnectionsToUI(
         'X-UI-Bridge-Token': _bridgeToken,
       },
       body: JSON.stringify(payload),
+      // A dashboard that hangs must not hold up a Disconnect: the next pass tells it again.
+      signal: AbortSignal.timeout(10_000),
     }).finally(forgetUIRegistrations);
     if (!response.ok) throw new Error('UI connection projection was not accepted');
   } catch (error) {
@@ -590,10 +627,40 @@ async function scopedProxyGrant(bridge: Bridge): Promise<ScopedGrant | null> {
   return { hostname, url: `https://${hostname}`, ...grantSpec };
 }
 
-/** The Caddy route of a scoped connection as its two apps stand now: the consumer's token, the target's address. */
-async function scopedProxyRoute(bridge: Bridge, grant: ScopedGrant, fromContainer: string, toContainer: string): Promise<ScopedAppGrantRoute> {
+/**
+ * The tokens the checks of the scoped connections read from a file inside a container, by consumer app, each for one
+ * start of its container: a pass every 30 s must not fetch the file again and again. In memory only, never on disk or
+ * in a log, and on globalThis: a key renewed through a route's module copy is forgotten by the pass's too.
+ */
+interface KeptAppToken { start: string; token: Promise<string> }
+const keptTokensKey = Symbol.for('youeye.scoped-connection-tokens');
+const keptTokensGlobal = globalThis as typeof globalThis & { [keptTokensKey]?: Map<string, KeptAppToken> };
+const keptTokens = (keptTokensGlobal[keptTokensKey] ??= new Map());
+
+/** The app's key, container or files changed (every app's without `appId`): the next check reads the token itself. */
+function forgetAppToken(appId?: string): void {
+  if (appId) keptTokens.delete(appId);
+  else keptTokens.clear();
+}
+
+/** The consumer's token, read once per `start` of its container; a read that `forgetAppToken` overtook is not kept. */
+function keptAppToken(appId: string, start: string, read: () => Promise<string>): Promise<string> {
+  const kept = keptTokens.get(appId);
+  if (kept?.start === start) return kept.token;
+  const entry: KeptAppToken = { start, token: read() };
+  keptTokens.set(appId, entry);
+  entry.token.catch(() => { if (keptTokens.get(appId) === entry) keptTokens.delete(appId); });
+  return entry.token;
+}
+
+/**
+ * The Caddy route of a scoped connection as its two apps stand now: the consumer's token, the target's address. A check
+ * gives the start of the consumer's container (`consumerStart`) and may use the token it read since then.
+ */
+async function scopedProxyRoute(bridge: Bridge, grant: ScopedGrant, fromContainer: string, toContainer: string, consumerStart?: string): Promise<ScopedAppGrantRoute> {
   const oci = primaryContainer(await readInstallMetadata(bridge.from))?.type === 'oci';
-  const appToken = await readConnectionAppToken(fromContainer, oci);
+  const readToken = () => readConnectionAppToken(fromContainer, oci);
+  const appToken = await (consumerStart ? keptAppToken(bridge.from, `${fromContainer} ${consumerStart}`, readToken) : readToken());
 
   const targetPrimary = primaryContainer(await readInstallMetadata(bridge.to));
   const targetContainer = targetPrimary?.containerName || toContainer;
@@ -650,6 +717,9 @@ async function appTokenRevoked(appId: string): Promise<boolean> {
 /** What a scoped connection's route and record lack now: a route to write, or to remove (null), and the new record. */
 interface ScopedRepair { route?: ScopedAppGrantRoute | null; record?: Partial<Bridge> }
 
+/** `addressChange`: asked by the change of the box's address itself, which holds its journal. */
+interface ScopedRefreshOptions { addressChange?: boolean }
+
 /** Null when nothing has to change, or nothing can be known yet. */
 async function scopedRepair(bridge: Bridge): Promise<ScopedRepair | null> {
   let live: Awaited<ReturnType<typeof readScopedAppGrantRoute>>;
@@ -680,9 +750,14 @@ async function scopedRepair(bridge: Bridge): Promise<ScopedRepair | null> {
 async function currentScopedRoute(bridge: Bridge, grant: ScopedGrant): Promise<ScopedAppGrantRoute | null> {
   const [from, to] = await Promise.all([resolveContainerName(bridge.from), resolveContainerName(bridge.to)]);
   // A stopped system container's token is in a file inside it: not worth mounting it at every pass.
-  if (primaryContainer(await readInstallMetadata(bridge.from))?.type !== 'oci' && (await instanceRunning(from)) === false) return null;
+  let consumerStart: string | undefined;
+  if (primaryContainer(await readInstallMetadata(bridge.from))?.type !== 'oci') {
+    const state = await instanceState(from);
+    if (state?.running === false) return null;
+    consumerStart = state?.start;
+  }
   try {
-    return await scopedProxyRoute(bridge, grant, from, to);
+    return await scopedProxyRoute(bridge, grant, from, to, consumerStart);
   } catch (error) {
     // A target that is stopped, or has just started and has no address yet.
     if (isConnectionTargetStopped(error)
@@ -693,12 +768,19 @@ async function currentScopedRoute(bridge: Bridge, grant: ScopedGrant): Promise<S
   }
 }
 
-/** `refreshScopedGrant` with the connection's admission held: read again, then written. */
-async function refreshScopedGrantLocked(bridgeId: string): Promise<void> {
+/**
+ * `refreshScopedGrant` with the connection's admission held: read again (the token too: a kept one may be why the route
+ * did not match), then written. While the box's address changes, what was read a moment ago may be the old address:
+ * only the change itself (`addressChange`) writes then, and the next pass does the rest. A revoked token still loses
+ * its route at once.
+ */
+async function refreshScopedGrantLocked(bridgeId: string, options: ScopedRefreshOptions): Promise<void> {
   const bridge = await getBridge(bridgeId);
   if (!bridge?.active || isNetworkConnection(bridge)) return;
+  forgetAppToken(bridge.from);
   const repair = await scopedRepair(bridge);
   if (!repair) return;
+  if (repair.route !== null && !options.addressChange && await readReconfigureJournal()) return;
   if (repair.route === null) {
     await removeScopedProxyGrant(bridge);
     console.log(`[bridges] Connection ${bridgeId}: its route is removed, the service token of ${bridge.from} is revoked`);
@@ -723,10 +805,10 @@ async function refreshScopedGrantLocked(bridgeId: string): Promise<void> {
  * Compared without a lock, and written only on a difference, under the connection's admission. An app that is busy is
  * left to the next pass, quietly, and the route of a stopped target to its start.
  */
-async function refreshScopedGrant(bridge: Bridge): Promise<void> {
+async function refreshScopedGrant(bridge: Bridge, options: ScopedRefreshOptions = {}): Promise<void> {
   try {
     if (!(await scopedRepair(bridge))) return;
-    await withBridgeAdmission(bridge.id, 'bridge-scoped-refresh', undefined, () => refreshScopedGrantLocked(bridge.id), { noWait: true });
+    await withBridgeAdmission(bridge.id, 'bridge-scoped-refresh', undefined, () => refreshScopedGrantLocked(bridge.id, options), { noWait: true });
   } catch (error) {
     if (!appBusy(error)) throw error;
   }
@@ -736,7 +818,8 @@ async function refreshScopedGrant(bridge: Bridge): Promise<void> {
  * Bring the scoped connections (those `appId` makes, or all of them) up to date now, without waiting for the next
  * pass: after a change of the app's service token and after an address change. Never throws; the pass retries.
  */
-export async function refreshScopedConnections(appId?: string): Promise<void> {
+export async function refreshScopedConnections(appId?: string, options: ScopedRefreshOptions = {}): Promise<void> {
+  forgetAppToken(appId);
   let bridges: Bridge[];
   try {
     bridges = await loadBridges();
@@ -747,7 +830,7 @@ export async function refreshScopedConnections(appId?: string): Promise<void> {
   for (const bridge of bridges) {
     if (!bridge.active || isNetworkConnection(bridge) || (appId && bridge.from !== appId)) continue;
     try {
-      await refreshScopedGrant(bridge);
+      await refreshScopedGrant(bridge, options);
     } catch (error) {
       console.error(`[bridges] Refreshing connection ${bridge.id} failed: ${describeErrorChainForLog(error)}`);
     }
@@ -1438,15 +1521,21 @@ async function instanceMissing(name: string): Promise<boolean> {
   return answer?.type === 'error' && (answer.error_code === 404 || answer.status_code === 404);
 }
 
-/** Whether an instance runs now (null when Incus could not say). */
-async function instanceRunning(name: string): Promise<boolean | null> {
+/** Whether an instance runs now, and which start of it that is; null when Incus could not say. */
+async function instanceState(name: string): Promise<{ running: boolean; start?: string } | null> {
   try {
-    const state = await incusRequest<{ status?: string }>('GET', `/1.0/instances/${encodeURIComponent(name)}/state`);
-    if (state.type === 'error') return state.error_code === 404 ? false : null;
-    return state.metadata?.status === 'Running';
+    const state = await incusRequest<{ status?: string; pid?: number; started_at?: string }>('GET', `/1.0/instances/${encodeURIComponent(name)}/state`);
+    if (state.type === 'error') return state.error_code === 404 ? { running: false } : null;
+    const { status, pid, started_at: startedAt } = state.metadata ?? {};
+    return { running: status === 'Running', ...(pid ? { start: `${pid} ${startedAt ?? ''}` } : {}) };
   } catch {
     return null;
   }
+}
+
+/** Whether an instance runs now (null when Incus could not say). */
+async function instanceRunning(name: string): Promise<boolean | null> {
+  return (await instanceState(name))?.running ?? null;
 }
 
 /**
@@ -1498,6 +1587,8 @@ async function refreshBridgeGrants(bridge: Bridge, addressWaits?: TargetAddressW
  * change takes its admission (`refreshScopedGrant`). Returns the bridges it could not check.
  */
 export async function refreshConnectionGrants(appId?: string): Promise<string[]> {
+  // The app started, or was updated or restored: its container may hold another token now.
+  if (appId) forgetAppToken(appId);
   const failed: string[] = [];
   // The periodic pass skips network connections with a stopped side: nothing flows, and starting an app refreshes its
   // own connections (apps/lifecycle.ts). A scoped one is always looked at: its record names an address the dashboard's
@@ -1540,7 +1631,7 @@ async function activateBridgeLocked(bridgeId: string): Promise<{ bridge: Bridge 
       await refreshBridgeGrants(bridge);
       return { bridge, restarted: [] };
     }
-    await refreshScopedGrantLocked(bridgeId);
+    await refreshScopedGrantLocked(bridgeId, {});
     return { bridge: await getBridge(bridgeId), restarted: [] };
   }
 

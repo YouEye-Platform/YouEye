@@ -59,6 +59,8 @@ const PATTERNS: Array<[RegExp, string]> = [
   [/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g, '<redacted jwt>'],
   [/\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}/gi, `$1$2${REDACTED}`],
   [/\b(?:hqk|ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs]|sk)[_-][A-Za-z0-9_-]{8,}/g, REDACTED],
+  // A notification token is part of an address (…/notify/webhook/yena_…), also after an encoded slash.
+  [/yen[ap]_[A-Za-z0-9_-]{8,}/g, REDACTED],
   [/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, `$1$2:${REDACTED}@`],
   // --password value, --client-secret value
   [/(^|\s)(--?[a-z0-9-]*?(?:password|passwd|passphrase|secret|token|api-?key|access-?key|pass|pwd))(\s+)(?!-)(\S+)/gi, `$1$2$3${REDACTED}`],

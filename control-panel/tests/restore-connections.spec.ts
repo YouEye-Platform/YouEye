@@ -11,7 +11,7 @@ import { load, root } from './fixtures/market-world';
 const bridge = (from: string, to: string, approvedBy = 'owner') => ({ id: `${from}-to-${to}`, from, to, direction: 'one-way',
   approved: true, active: true, envMappings: [], approvedBy, approvedAt: '2026-11-28T22:00:00Z' });
 
-function connections(world: { bridges?: unknown[]; installed: string[]; failing?: string[]; stopped?: string[]; setupFails?: string[] }) {
+function connections(world: { bridges?: unknown[]; installed: string[]; failing?: string[]; stopped?: string[]; setupFails?: string[]; disconnected?: Record<string, string[]> }) {
   const connected: string[] = [];
   const forgotten: string[] = [];
   const mod = load('src/lib/backup/app-connections.ts', {
@@ -30,7 +30,10 @@ function connections(world: { bridges?: unknown[]; installed: string[]; failing?
         return { bridge: bridge(from, to, approvedBy), activated: world.installed.includes(to) };
       },
     },
-    '@/lib/bridges/suggestions': { forgetBridgeSuggestion: async (from: string, to: string) => { forgotten.push(`${from}->${to}`); } },
+    '@/lib/bridges/suggestions': {
+      forgetBridgeSuggestion: async (from: string, to: string) => { forgotten.push(`${from}->${to}`); },
+      disconnectedTargets: async (from: string) => new Set(world.disconnected?.[from] ?? []),
+    },
     '@/lib/market/metadata': { readInstallMetadata: async (appId: string) => world.installed.includes(appId) ? { appId } : null },
     '@/lib/market/install-tracker': { describeErrorChainForLog: (error: Error) => error.message },
   });
@@ -124,7 +127,15 @@ test('the backup writes connections.json; the restore reads them before the remo
   const completed = restore.indexOf("stage: 'completed'");
   assert.ok(noted > 0 && noted < removed && removed < healthy && healthy < connected && connected < completed,
     [noted, removed, healthy, connected, completed].join(' '));
-  assert.match(restore, /mergeConnections\(\s*readBackupConnections\(existsSync\(connectionsPath\)/);
+  assert.match(restore, /mergeConnections\(\s*(?:\/\/.*\s*)?await withoutDisconnected\(readBackupConnections\(existsSync\(connectionsPath\)/);
+});
+
+test("a backup's connection an admin disconnected since is left out, unless it is connected again", async () => {
+  const { mod } = connections({ installed: [], disconnected: { search: ['searxng', 'wiki'], notes: ['search'] } });
+  const pair = (from: string, to: string) => ({ from, to, approvedBy: 'owner' });
+  const kept = await mod.withoutDisconnected([pair('search', 'searxng'), pair('search', 'wiki'), pair('notes', 'search'), pair('chat', 'search')],
+    [pair('search', 'wiki')]);
+  assert.deepEqual(kept.map((c: { from: string; to: string }) => `${c.from}->${c.to}`), ['search->wiki', 'chat->search']);
 });
 
 test('a restored connection whose setup failed says so with the reason, not "wired"', async () => {

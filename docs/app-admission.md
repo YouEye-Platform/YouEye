@@ -212,7 +212,8 @@ characters of the SHA-256 of the complete app ID, within Linux's 15-byte name
 limit, so apps sharing an ID prefix keep distinct interfaces
 (`lib/incus/app-network-caddy-nic.ts`). Only that exact name on the app's own
 bridge is accepted; a foreign bridge, any other name or a name collision fails
-before attachment.
+before attachment. An app that uses `${app.proxy_address}` has that interface at one
+fixed address ([app-environment.md](app-environment.md)).
 WebSocket handshakes receive the same admission check as ordinary HTTP. The
 authorization subrequest removes connection-upgrade headers so the identity
 server handles it as an HTTP request. After admission, the application backend
@@ -501,6 +502,14 @@ removal or a failed install is closed by the next install, when neither containe
 installation are left; else the install is refused with "Parts of an earlier `<id>` installation are still on this box
 …" and the command that removes them. A record that is set aside (`quarantined`) is never closed this way.
 
+Since 0.14.0 a new install that fails and leaves nothing gives such a record back as it was: its state, owner, who may
+use the app and what it owned. So an app restore that failed can still be run again after a failed new install. What the
+record held is in the audit row `abandoned_record_closed` until then; a new install that works ends it. The app's sign-in
+client (`youeye-app-<id>`), when a removal on an older release left it, goes before the next install and with
+`youeye app remove <id> --force`; until 0.13.x it refused the install with "already has an identity OAuth client". It
+stays for an app with an install record, kept data or a restore that has not finished, and nothing is changed while
+Incus or YouEye ID can't be read.
+
 **A backup from before.** An app backup made before the app was removed with its data can be restored after somebody
 else installed it: the data comes back, the app's present owner and access stay, and the volumes, containers and
 database that were the former owner's become the present owner's (`validateResourceRestore`, `takeOverRestoredVolume`).
@@ -512,8 +521,9 @@ all (an update had dropped it before the removal) comes back as the app's own. D
 Keep-data uninstall retains the installation identity, grants and declarations.
 Reopening requires the active application owner's explicit authenticated adoption
 (`adoptRetainedData: true` on the install API), current administrator authority
-and CSRF protection. The original manifest/version is required; recorded
-publisher metadata is resolved by the server. App Settings offers the explicit
+and CSRF protection. The app comes back in the version its data was kept with: the
+server takes that version's manifest and setup files from the kept record, and the recorded
+publisher metadata with them ([market.md](market.md#kept-data)). App Settings offers the explicit
 adoption choice. A transferred administrator cannot reopen quarantined private
 data. A declared UUID namespace belonging to a known deleted principal may stay
 quarantined inside an adopted runtime; its ownership, tombstone and denial are
@@ -589,9 +599,12 @@ Updates record the exact manifest digest and reference that were applied
 (`manifestDigest` in install metadata). Adopting retained data requires the
 original manifest: same app ID, installed version, manifest digest, integration,
 container set and database mode (`validateRetainedManifest` in
-`lib/admission/retained-data.ts`). Anything else is refused with "Retained data
-requires the original app manifest/version; adopt it before updating". There is
-no recovery from an older or mismatched catalog binding. Ownership, retained
+`lib/admission/retained-data.ts`). That manifest comes from the kept record
+(`keptSource`), so a newer version in the Market doesn't matter. A record from
+before 0.14 has no manifest: another version or digest than it names is refused
+with `kept-data-version`, which names both versions ([market.md](market.md#kept-data)
+has the way back by hand). A changed integration, container set or database mode is refused with
+"Retained data requires the original app manifest/version; adopt it before updating". Ownership, retained
 roots, storage and database validation remain mandatory.
 
 Imported and retained native runtimes must have exactly one pool-backed root disk before reconciliation. Adoption keeps that root explicitly, including when the retained runtime has no inherited profile, and replaces other devices with the target manifest data mounts and app network. Missing or ambiguous roots fail before provider mutation.

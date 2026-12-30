@@ -34,6 +34,8 @@ const (
 		"Control Panel log."
 	updateRecoveryRequiredText = "The update failed and the app could not be brought back: it stays in maintenance and its " +
 		"recovery points are kept. Retry recovery (youeye app recover %s); the cause is in the Control Panel log."
+	updateStartsAgainText = "The update did not finish. The app is not back yet: YouEye starts it again by itself " +
+		"within a few minutes."
 )
 
 // appUpdateOperation is the projection of the status's operation record that the CLI reads.
@@ -43,6 +45,7 @@ type appUpdateOperation struct {
 	RolledBack       bool
 	RecoveryRequired bool
 	Pending          bool
+	Recovering       bool // the Control Panel goes on trying to bring the app back in the background
 }
 
 // appUpdateResult is what the app's last update said as it returned, in the stream's words.
@@ -82,6 +85,7 @@ func readAppUpdateStatus(appID string) (*appUpdateStatus, error) {
 		operation.RolledBack, _ = op["rolledBack"].(bool)
 		operation.RecoveryRequired, _ = op["recoveryRequired"].(bool)
 		operation.Pending, _ = op["pending"].(bool)
+		operation.Recovering, _ = op["recovering"].(bool)
 		status.Operation = operation
 	}
 	parse := func(res map[string]interface{}) *appUpdateResult {
@@ -248,7 +252,7 @@ func followAppUpdate(name string, prior *appUpdateStatus, streamErr error, known
 			case ours == "":
 				return fmt.Errorf("the Control Panel recorded no update of %s (it may have restarted); check the app "+
 					"with: youeye app info %s", shown, shown)
-			case operation != nil && operation.ID == ours && !operation.Pending:
+			case operation != nil && operation.ID == ours && (!operation.Pending || startsAgain(operation)):
 				output.Warn("The Control Panel did not record the update's final result (it restarted); its operation " +
 					"record says:")
 				return reportAppUpdateOperation(shown, operation)
@@ -289,9 +293,18 @@ func reportAppUpdateResult(name string, result *appUpdateResult) error {
 	return &ExitError{Code: 1}
 }
 
-// reportAppUpdateOperation reports a finished operation from its record, as the stream would have.
+// startsAgain says whether the update did not go through and its app comes back without its owner.
+func startsAgain(operation *appUpdateOperation) bool {
+	return operation.Recovering && !operation.Committed
+}
+
+// reportAppUpdateOperation reports an operation that ended, or whose app starts again by itself, from its record, as
+// the stream would have.
 func reportAppUpdateOperation(shown string, operation *appUpdateOperation) error {
 	switch {
+	case startsAgain(operation):
+		output.Error(updateStartsAgainText)
+		return &ExitError{Code: 1}
 	case operation.RecoveryRequired:
 		output.Error(fmt.Sprintf(updateRecoveryRequiredText, shown))
 		return &ExitError{Code: 1}

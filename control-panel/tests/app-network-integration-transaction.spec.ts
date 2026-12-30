@@ -27,7 +27,7 @@ test('explicit integration lifecycle is locked, sensitivity-safe, and read-back 
   }
   assert.match(manager, /runConnectionWiring\(bridge\.from, bridge\.to, undefined, \{ remove: true, leaving \}\)/);
   assert.match(manager, /withAppLifecycle\(appIds\[index\]/);
-  assert.match(manager, /await readConnectionAppToken\(fromContainer, oci\)/);
+  assert.match(manager, /const readToken = \(\) => readConnectionAppToken\(fromContainer, oci\)/);
   assert.match(manager, /await prepareConnectionEnvironment\(fromContainer, oci, bridge\.envMappings\);\s*if \(environment\) \{\s*await environment\.apply\(\);/);
   // Both runtime kinds send values through the Incus API and check what was actually stored.
   assert.match(environment, /file: await incusDownloadFile\(container, envPath\(container\)\)/);

@@ -5,7 +5,7 @@ import {
   containerState, stopContainer, forceStopContainer, stopTimeoutSec, ContainerStopTimeoutError,
   startContainer, waitForRunning, waitForContainerExec,
   deleteInstance, rebuildContainer, type LocalImage,
-  buildRollbackCopyRequest,
+  buildRollbackCopyRequest, waitForStopToEnd,
 } from '@/lib/incus/snapshot';
 import { waitForIncusOperation } from '@/lib/incus/operations';
 import { containerTargets, orderContainers, type ContainerTarget } from '@/lib/apps/container-order';
@@ -37,7 +37,7 @@ import { writeAllConfigFiles } from './config-writer';
 import { envToString, platformVariables, withPlatformVariables } from './platform-env';
 import { CONTAINER_DOMAIN } from './constants';
 import { isManagedTrustMount } from './caddy-ca';
-import { updateConfigurationContext, updateEnvironment, resolveUpdateTemplate } from './update-configuration';
+import { aiSettingsOn, updateConfigurationContext, updateEnvironment, resolveUpdateTemplate } from './update-configuration';
 import { restoreUpdateSignIn, SSO_CLIENT_STEP, withTrustVariables } from './update-sign-in';
 import { resolveCommand } from './app-format/command';
 import {
@@ -548,7 +548,8 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
   }
   async configurationContext(canonical: Partial<VariableContext>): Promise<Partial<VariableContext>> {
     if (!this.plan) throw new Error('Preflight context is unavailable');
-    return updateConfigurationContext(this.plan.manifest, await this.environments(this.plan), canonical);
+    return updateConfigurationContext(this.plan.manifest, await this.environments(this.plan), canonical,
+      undefined, aiSettingsOn(this.plan.metadata));
   }
   /**
    * `imageEnvironments`: the `Env` of each rebuilt container's new image, by container name in the manifest.
@@ -1053,7 +1054,14 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     this.workspace(record).put('plan', Buffer.from(JSON.stringify(this.plan)));
     this.load(record);
   }
-  private async bootFence(record: AppUpdateRecord, fenced: boolean) {
+  /**
+   * Fence the app's autostart (or give it back). In a recovery (`again`) an update that changed nothing and closed no
+   * database gets no new fence: its own app on its own data may start with the box, and a change to an instance whose
+   * clean stop ran out is refused by Incus until that container is really down, which one that ignores its stop
+   * never is. The identity of every container is checked all the same.
+   */
+  private async bootFence(record: AppUpdateRecord, fenced: boolean, again = false) {
+    const keep = again && fenced && !this.mutated(record) && !this.optionalFence(record);
     for (const original of this.load(record).instances) {
       const current = await optionalInstance(original.name);
       if (!current) {
@@ -1065,6 +1073,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         && current.config['user.youeye.update_restored'] !== record.id) {
         throw new Error('App runtime identity changed outside the update');
       }
+      if (keep) continue;
       const config = { ...current.config };
       if (fenced) config['boot.autostart'] = 'false';
       else if (Object.hasOwn(original.config, 'boot.autostart')) config['boot.autostart'] = original.config['boot.autostart'];
@@ -1198,7 +1207,6 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
   }
   async quiesce(record: AppUpdateRecord): Promise<void> {
     const plan = this.load(record);
-    await this.bootFence(record, true);
     await this.ingress(record, true);
     // Clean stops in stop order: the app first, its database last, so every volume is at rest for its snapshot.
     for (const { name } of this.targets(plan, 'stop')) {
@@ -1211,6 +1219,9 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       }
       if (await containerState(name) !== 'Stopped') throw new Error('App writers did not quiesce');
     }
+    // Only now: a stop that ran out leaves nothing to put back (`bootFence`). A box that restarts before this starts the
+    // app as it was, and nothing of it was changed yet.
+    await this.bootFence(record, true);
     const pg = await this.postgres(record);
     if (pg) {
       await pg.preflightFence(async receipt => {
@@ -1234,8 +1245,11 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
   async fenceRecovery(record: AppUpdateRecord): Promise<void> {
     if (this.noProviderEffects(record)) return;
     const plan = this.load(record);
-    await this.bootFence(record, true);
+    await this.bootFence(record, true, true);
     await this.ingress(record, true);
+    // Nothing was changed and its database is open: the app's own version on its own data needs no fence but the closed
+    // address. Stopping it again would only end the start this recovery asked for, at every try.
+    if (!this.mutated(record) && !this.optionalFence(record)) return;
     for (const { name } of this.targets(plan, 'stop')) {
       const original = plan.instances.find(i => i.name === name)!;
       const instance = await optionalInstance(name);
@@ -1661,7 +1675,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
         + 'restoring data and keeping the current policy and credentials');
     }
     await this.ingress(record, true);
-    await this.bootFence(record, true);
+    await this.bootFence(record, true, true);
     await this.removeAddedRoutes(record, plan);
     const mutated = this.mutated(record);
     // Nothing was changed before the apply phase: what still runs keeps running, and verifyRestored starts the rest.
@@ -1801,10 +1815,24 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
       const current = await read<Instance>(`/1.0/instances/${e(name)}`);
       if (current.config['volatile.base_image'] !== original.config['volatile.base_image']) throw new Error('Restored runtime differs from checkpoint');
       if (record.originalRunning[name]) {
-        if (await containerState(name) !== 'Running') await startContainer(name, { reason: 'app rollback start' });
-        await waitForRunning(name);
-        await waitForContainerExec(name);
-        await this.waitReady(plan, name, plan.manifest);
+        const start = async () => {
+          if (await containerState(name) !== 'Running') await startContainer(name, { reason: 'app rollback start' });
+          await waitForRunning(name);
+          await waitForContainerExec(name);
+          await this.waitReady(plan, name, plan.manifest);
+        };
+        if (this.mutated(record)) {
+          await start();
+          continue;
+        }
+        // The clean stop that ended this update may still be going on, in Incus or in the app.
+        await waitForStopToEnd(name, this.stopTimeout(plan, name));
+        try {
+          await start();
+        } catch (error) {
+          if (await containerState(name) !== 'Stopped') throw error;
+          await start();
+        }
       } else if (await containerState(name) !== 'Stopped') throw new Error('Original stopped state was not restored');
     }
   }
@@ -1813,7 +1841,7 @@ export class IncusAppUpdateProvider implements AppUpdateProvider {
     const plan = this.load(record);
     // No security comparison here: after a commit nothing old is restored, and a rollback compared in restore().
     // Recheck frozen runtime identity before starting any fenced workload.
-    await this.bootFence(record, true);
+    await this.bootFence(record, true, true);
     const pg = await this.postgres(record);
     const fence = this.optionalFence(record);
     if (pg && fence) {

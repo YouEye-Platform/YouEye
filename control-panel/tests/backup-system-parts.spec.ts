@@ -38,6 +38,7 @@ function coreBackup(staging: string, freeBytes = 2 ** 40) {
       getConfig: async () => { events.push('read youeye-caddy'); return {}; },
       getRoutes: async () => [],
     },
+    './leftovers': { withRestoreCopiesHint: async (reason: string) => reason },
     './workspace': { BACKUP_STAGING_ROOT: staging, runningContainers: async (names: string[]) => names,
       volumeMappings: () => [] },
     './postgres': {

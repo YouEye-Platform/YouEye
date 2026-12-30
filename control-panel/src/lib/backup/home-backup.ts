@@ -72,7 +72,9 @@ export async function backupHomeFolder(config: HomeFolderBackupConfig, onEvent: 
       onEvent({ step: 0, totalSteps: 1, status: 'progress', stage: `home-${home.person}`,
         message: status.message || `Backing up ${homeLabel(home)}`, progress: status.progress });
       if (status.status === 'completed') return status.encryption;
-      if (status.status === 'failed') throw new Error(status.error || `Backup of ${homeLabel(home)} failed`);
+      if (status.status === 'failed') {
+        throw new Error(await (await import('./leftovers')).withRestoreCopiesHint(status.error || `Backup of ${homeLabel(home)} failed`));
+      }
     }
     throw new Error(`Backup of ${homeLabel(home)} did not finish within 6 hours`);
   } finally {
